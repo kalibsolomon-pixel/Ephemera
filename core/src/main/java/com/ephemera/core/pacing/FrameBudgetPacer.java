@@ -457,6 +457,34 @@ public final class FrameBudgetPacer {
 		return true;
 	}
 
+	/**
+	 * True when every remaining non-player section snapshot in this frame is guaranteed to be
+	 * denied (both snapshot headroom is spent and {@code maxPriorityFloor} has been met, or the
+	 * hard deadline has already passed with at least one item completed). Both conditions are
+	 * monotonically sticky within a frame, so callers can latch this boolean and skip per-section
+	 * distance/budget checks for the tail of {@code visibleSections}.
+	 */
+	public boolean isSnapshotBudgetExhausted(int maxPriorityFloor, boolean reserveGpuUploadSlice) {
+		if (!frameStreamingDeadlineSet) {
+			return false;
+		}
+		if (pastHardDeadline()) {
+			return frameStreamingItemsDone >= 1;
+		}
+		int minItems = Math.max(1, maxPriorityFloor);
+		if (frameStreamingItemsDone < minItems) {
+			return false;
+		}
+		long cap = reserveGpuUploadSlice ? (frameStreamingBudgetNs * 3L) / 4L : frameStreamingBudgetNs;
+		return frameStreamingSpentNs >= cap;
+	}
+
+	/** Records one throttled non-player snapshot skipped via the latched fast path. */
+	public void recordSnapshotThrottled() {
+		throttledUploadCount++;
+		frameStreamingThrottled++;
+	}
+
 	/** Records one completed non-urgent chunk-streaming item and its actual CPU/upload duration. */
 	public void recordStreamingWork(long elapsedNs) {
 		frameStreamingItemsDone++;

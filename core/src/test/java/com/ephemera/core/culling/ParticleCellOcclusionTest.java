@@ -52,14 +52,29 @@ class ParticleCellOcclusionTest {
         // Same terrainStamp and exact camera across frames reuses the cell proof with zero reads.
         assertTrue(p.isOccluded(.5, 131.6, .5, .5, 130.5, 12.5, .2, 2, 1));
         assertEquals(afterFirst, reads[0]);
+        // Small camera moves within CAMERA_REUSE_RADIUS (0.125 L-inf) around the anchor reuse with zero reads.
+        assertTrue(p.isOccluded(.58, 131.68, .42, .5, 130.5, 12.5, .2, 3, 1));
+        assertEquals(afterFirst, reads[0], "camera inside anchor reuse box must need zero further reads");
+        // Wall removal while camera is STILL inside the reuse box must immediately invalidate via terrainStamp.
         wall[0] = false;
-        assertFalse(p.isOccluded(.5, 131.6, .5, .5, 130.5, 12.5, .2, 2, 2));
+        assertFalse(p.isOccluded(.58, 131.68, .42, .5, 130.5, 12.5, .2, 3, 2));
         wall[0] = true;
-        assertTrue(p.isOccluded(.5, 131.6, .5, .5, 130.5, 12.5, .2, 3, 3));
-        int before = reads[0];
-        assertTrue(p.isOccluded(.51, 131.6, .5, .5, 130.5, 12.5, .2, 3, 3));
-        assertTrue(reads[0] > before, "even movement within a quantized camera cell must invalidate");
-        assertFalse(p.isOccluded(20.5, 131.6, .5, .5, 130.5, 12.5, .2, 3, 3));
+        assertTrue(p.isOccluded(.5, 131.6, .5, .5, 130.5, 12.5, .2, 4, 3));
+        int beforeDrift = reads[0];
+        // Cumulative steps staying <= 0.125 from anchor (.5) reuse; crossing 0.125 must invalidate (no anchor drift).
+        assertTrue(p.isOccluded(.60, 131.6, .5, .5, 130.5, 12.5, .2, 5, 3));
+        assertEquals(beforeDrift, reads[0]);
+        assertTrue(p.isOccluded(.63, 131.6, .5, .5, 130.5, 12.5, .2, 6, 3));
+        assertTrue(reads[0] > beforeDrift, "crossing CAMERA_REUSE_RADIUS from fixed anchor must invalidate");
+        assertFalse(p.isOccluded(20.5, 131.6, .5, .5, 130.5, 12.5, .2, 6, 3));
+    }
+
+    @Test void doorwayEdgeNeverFalselyCullsWithinAnchorCameraBox() {
+        // 1-block doorway right in front of the camera: anchor at x=0.5, wall at z=2 with gap at x=1.
+        // Moving the live eye by +0.125 shifts rays toward x=1, so the camera-box proof must fail open.
+        ParticleCellOcclusion p = new ParticleCellOcclusion((x, y, z) -> z == 2 && x != 1);
+        assertFalse(p.isOccluded(0.95, 0.5, 0.5, 1.0, 0.5, 8.5, 0.2, 1, 1));
+        assertFalse(p.isOccluded(1.05, 0.5, 0.5, 1.0, 0.5, 8.5, 0.2, 2, 1));
     }
 
     @Test void collisionsOnlyEvictAndVisibleResultsAreCachedToo() {
@@ -75,10 +90,16 @@ class ParticleCellOcclusionTest {
     }
 
     @Test void reverseNegativeCoordinatesAndEveryAxisWork() {
+        assertTrue(new ParticleCellOcclusion((x, y, z) -> x == 10).isOccluded(
+                .5, .5, .5, 12.5, .5, .5, .2, 1, 1));
         assertTrue(new ParticleCellOcclusion((x, y, z) -> x == -10).isOccluded(
                 .5, .5, .5, -12.5, .5, .5, .2, 1, 1));
         assertTrue(new ParticleCellOcclusion((x, y, z) -> y == 10).isOccluded(
                 .5, .5, .5, .5, 12.5, .5, .2, 1, 1));
+        assertTrue(new ParticleCellOcclusion((x, y, z) -> y == -10).isOccluded(
+                .5, .5, .5, .5, -12.5, .5, .2, 1, 1));
+        assertTrue(new ParticleCellOcclusion((x, y, z) -> z == 10).isOccluded(
+                .5, .5, .5, .5, .5, 12.5, .2, 1, 1));
         assertTrue(new ParticleCellOcclusion((x, y, z) -> z == -10).isOccluded(
                 .5, .5, .5, .5, .5, -12.5, .2, 1, 1));
     }
@@ -106,19 +127,27 @@ class ParticleCellOcclusionTest {
 
     @Test void randomizedOpenRaysThroughPunchedWallsNeverCull() {
         Random random = new Random(0x262E9FEL);
+        double r = ParticleCellOcclusion.CAMERA_REUSE_RADIUS;
         for (int i = 0; i < 2000; i++) {
-            double cx = random.nextDouble() * 8 - 4, cy = random.nextDouble() * 8 - 4;
+            double ax = random.nextDouble() * 8 - 4, ay = random.nextDouble() * 8 - 4;
+            double az = 0.0;
+            // Live eye anywhere inside [-R, +R]^3 around the cached anchor.
+            double cx = ax + (random.nextDouble() * 2 - 1) * r;
+            double cy = ay + (random.nextDouble() * 2 - 1) * r;
+            double cz = az + (random.nextDouble() * 2 - 1) * r;
             double x = random.nextDouble() * 8 - 4, y = random.nextDouble() * 8 - 4;
             double z = 12 + random.nextDouble() * 10, radius = random.nextDouble() * .5;
-            // Punch a hole on an actual ray to a point INSIDE the rendered sphere.
+            // Punch a hole on an actual ray from the live eye to a point INSIDE the rendered sphere.
             double ex = x + radius * .5, ey = y - radius * .5;
-            double xa = cx + (ex - cx) * (10 / z), xb = cx + (ex - cx) * (11 / z);
-            double ya = cy + (ey - cy) * (10 / z), yb = cy + (ey - cy) * (11 / z);
+            double xa = cx + (ex - cx) * ((10 - cz) / (z - cz)), xb = cx + (ex - cx) * ((11 - cz) / (z - cz));
+            double ya = cy + (ey - cy) * ((10 - cz) / (z - cz)), yb = cy + (ey - cy) * ((11 - cz) / (z - cz));
             int hx0 = (int) Math.floor(Math.min(xa, xb)), hx1 = (int) Math.floor(Math.max(xa, xb));
             int hy0 = (int) Math.floor(Math.min(ya, yb)), hy1 = (int) Math.floor(Math.max(ya, yb));
             ParticleCellOcclusion p = new ParticleCellOcclusion((bx, by, bz) -> bz == 10
                     && !(bx >= hx0 && bx <= hx1 && by >= hy0 && by <= hy1));
-            assertFalse(p.isOccluded(cx, cy, 0, x, y, z, radius, 1, 1), "case " + i);
+            // Seed anchor at (ax, ay, az), then verify live eye (cx, cy, cz) reuses and never falsely culls.
+            assertFalse(p.isOccluded(ax, ay, az, x, y, z, radius, 1, 1), "anchor case " + i);
+            assertFalse(p.isOccluded(cx, cy, cz, x, y, z, radius, 2, 1), "live-eye reuse case " + i);
         }
     }
 

@@ -48,6 +48,8 @@ public final class ParticleCullingManager {
     private static float frameDepthFar;
     private static Class<?> lastQuadClass;
     private static boolean lastQuadStandard;
+    /** Single-reference positive-only rotation reuse cache (atomic reference read, zero off-thread tearing). */
+    private static Class<?> lastSafeRotClass;
     private static SingleQuadParticle.Layer lastSheetLayer;
     private static int lastSheetIdx;
     // Only inherited vanilla quad extraction has the size contract used for the envelope.
@@ -119,6 +121,7 @@ public final class ParticleCullingManager {
         Arrays.fill(SHEET_COUNTS, 0);
         lastQuadClass = null;
         lastQuadStandard = false;
+        lastSafeRotClass = null;
         lastSheetLayer = null;
         lastSheetIdx = -1;
     }
@@ -160,8 +163,12 @@ public final class ParticleCullingManager {
         // overrides extractRotatedQuad could stash the reference beyond that window, so it keeps
         // a private instance. Deliberately independent of the isStandardQuad culling-envelope
         // gate, which guards particle size assumptions instead.
-        if (!SAFE_ROTATION_REUSE.get(particle.getClass())) {
-            return null;
+        Class<?> cls = particle.getClass();
+        if (cls != lastSafeRotClass) {
+            if (!SAFE_ROTATION_REUSE.get(cls)) {
+                return null;
+            }
+            lastSafeRotClass = cls;
         }
         Thread cur = Thread.currentThread();
         if (cur == renderThread) {

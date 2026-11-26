@@ -403,8 +403,11 @@ public final class EntityOcclusionManager {
     private static boolean isOpaqueUnchecked(int x, int y, int z) {
         return SECTIONS.isOpaque(level, x, y, z, sectionResetStamp, frame);
     }
+    private static final double PARTICLE_OCCLUSION_MAX_HORIZ_SQ = 288.0 * 288.0;
     public static boolean particleOccluded(double x, double y, double z, double radius) {
         if (!ready()) return false;
+        double dx = x - cameraX, dz = z - cameraZ;
+        if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
         try { return PARTICLES.isOccluded(cameraX, cameraY, cameraZ, x, y, z, radius, frame, terrainStamp); }
         finally { if (!frameActive) releaseSection(); }
     }
@@ -417,6 +420,10 @@ public final class EntityOcclusionManager {
     }
     /** Fast unchecked particle occlusion probe; caller must have verified {@link #isReadyForParticles} this frame. */
     public static boolean particleOccludedFast(double x, double y, double z, double radius) {
+        // Bound occlusion proofs strictly within the 320-block chunk invalidation radius (with 32-block slack)
+        // so chunk edits affecting any intervening blocker always bump terrainStamp.
+        double dx = x - cameraX, dz = z - cameraZ;
+        if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
         return PARTICLES.isOccludedFast(x, y, z, radius);
     }
     public static long terrainStamp() { return terrainStamp; }

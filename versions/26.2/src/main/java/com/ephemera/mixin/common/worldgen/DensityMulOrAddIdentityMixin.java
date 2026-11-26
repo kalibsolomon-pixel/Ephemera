@@ -17,9 +17,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  *
  * <p>Applies the visitor exactly once and never falls through: identity returns {@code this},
  * otherwise reconstructs the exact node vanilla's body builds —
- * {@code new MulOrAdd(node.specificType, mapped, mapped.minValue(), mapped.maxValue(),
- * node.argument)} — through {@link DensityGraphReconstruction} (the type is package-private
- * with a private constructor and its {@code Type} enum is not referencable from this package).
+ * {@code new MulOrAdd(node.specificType, mapped, outMin, outMax, node.argument)} with
+ * vanilla's transformed range bounds (ADD shifts both bounds by {@code argument}; MUL scales
+ * both and swaps when {@code argument < 0}) — through {@link DensityGraphReconstruction} (the
+ * type is package-private with a private constructor and its {@code Type} enum is not
+ * referencable from this package).
  * A HEAD pre-apply that falls through is what made the wave-5 identity mixins double-visit every
  * non-identity subtree (O(2^d) in graph depth); single-apply is vanilla semantics, so this is a
  * correctness fix as much as a performance one.

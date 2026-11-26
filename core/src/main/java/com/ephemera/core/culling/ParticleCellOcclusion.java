@@ -3,6 +3,10 @@ package com.ephemera.core.culling;
 /** Bounded dominant-axis DDA, proving a whole particle cell rather than sampling center rays. */
 public final class ParticleCellOcclusion {
     private static final double EPSILON = 1.0e-7;
+    /** L-infinity camera movement radius around the epoch anchor before invalidating cached proofs. */
+    public static final double CAMERA_REUSE_RADIUS = 0.125;
+    /** Conservative squared distance from the epoch anchor so no cached hit can ever cull within 3 blocks of live eye. */
+    private static final double NEAR_ANCHOR_DIST_SQ = (3.0 + CAMERA_REUSE_RADIUS) * (3.0 + CAMERA_REUSE_RADIUS);
     private final OpaqueLayerSweep.Solidity solidity;
     // Packed cell key (26-bit x | 26-bit z | 12-bit y) + packed (epoch << 1 | hidden) = 2 cache lines vs 5.
     private final long[] keys = new long[4096];
@@ -10,7 +14,11 @@ public final class ParticleCellOcclusion {
     private long epoch = 1, frame = Long.MIN_VALUE, stamp;
     private long lastEpoch = -1L, lastKey;
     private boolean lastHidden;
+    // Fixed epoch anchor (only updated when epoch bumps; never drifted on reuse frames).
     private double cameraX, cameraY, cameraZ;
+    // Live eye position for the exact 3-block near-camera exemption.
+    private double liveCamX, liveCamY, liveCamZ;
+    private boolean anchorInitialized;
     private boolean cameraValid;
     private int frameProbeBudget = Integer.MAX_VALUE;
     private int frameProbesUsed;
@@ -32,11 +40,16 @@ public final class ParticleCellOcclusion {
             return false;
         }
         cameraValid = true;
+        liveCamX = cx; liveCamY = cy; liveCamZ = cz;
         if (this.frame != frame) {
             this.frame = frame;
             this.frameProbesUsed = 0;
         }
-        if (stamp != terrainStamp || cameraX != cx || cameraY != cy || cameraZ != cz) {
+        if (!anchorInitialized || stamp != terrainStamp
+                || Math.abs(cx - cameraX) > CAMERA_REUSE_RADIUS
+                || Math.abs(cy - cameraY) > CAMERA_REUSE_RADIUS
+                || Math.abs(cz - cameraZ) > CAMERA_REUSE_RADIUS) {
+            anchorInitialized = true;
             stamp = terrainStamp; cameraX = cx; cameraY = cy; cameraZ = cz;
             epoch++;
             lastEpoch = -1L;
@@ -48,9 +61,11 @@ public final class ParticleCellOcclusion {
     public boolean isOccludedFast(double x, double y, double z, double radius) {
         if (!cameraValid || !(radius >= 0 && radius <= .5)
                 || Math.abs(x) >= 30_000_064 || Math.abs(y) >= 2048 || Math.abs(z) >= 30_000_064) return false;
+        double ldx = x - liveCamX, ldy = y - liveCamY, ldz = z - liveCamZ;
+        if (ldx * ldx + ldy * ldy + ldz * ldz < 9.0) return false;
         double cx = cameraX, cy = cameraY, cz = cameraZ;
         double dx = x - cx, dy = y - cy, dz = z - cz;
-        if (dx * dx + dy * dy + dz * dz < 9) return false;
+        if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return false;
         int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
         long key = (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
         if (lastEpoch == epoch && lastKey == key) {
@@ -103,21 +118,26 @@ public final class ParticleCellOcclusion {
         };
     }
 
-    /** X-dominant probe: {@code layer} scans X and {@code (ia, ib)} address (y, z). */
+    /** X-dominant probe over the anchor-centered camera box {@code [c-R, c+R] x [ca-R, ca+R] x [cb-R, cb+R]}. */
     private boolean probeDominant(double c, double ca, double cb, int target, int a, int b) {
+        double cMin = c - CAMERA_REUSE_RADIUS, cMax = c + CAMERA_REUSE_RADIUS;
         double t0 = target - .75, t1 = target + 1.75;
-        if (!(c < t0 || c > t1)) return false;
-        int step = c < t0 ? -1 : 1;
+        if (!(cMax < t0 || cMin > t1)) return false;
+        int step = cMax < t0 ? -1 : 1;
         int layer = step < 0 ? (int) Math.ceil(t0) - 2 : (int) Math.floor(t1) + 1;
+        double caLo = ca - CAMERA_REUSE_RADIUS, caHi = ca + CAMERA_REUSE_RADIUS;
+        double cbLo = cb - CAMERA_REUSE_RADIUS, cbHi = cb + CAMERA_REUSE_RADIUS;
+        double aLo = a - .75, aHi = a + 1.75;
+        double bLo = b - .75, bHi = b + 1.75;
         for (int n = 0; n < 16; n++, layer += step) {
-            // A complete solid cell lies between camera and all possible target points.
-            if (!(c < layer && layer + 1 < t0 || t1 < layer && layer + 1 < c)) break;
+            // A complete solid slab must lie strictly between the entire camera box and target box.
+            if (!(cMax < layer && layer + 1 < t0 || t1 < layer && layer + 1 < cMin)) break;
             double p = layer + .5;
-            double u = (p - c) / (t0 - c), v = (p - c) / (t1 - c);
-            int a0 = fastFloor(Math.min(ca + (a - .75 - ca) * u, ca + (a - .75 - ca) * v) - EPSILON);
-            int a1 = fastFloor(Math.max(ca + (a + 1.75 - ca) * u, ca + (a + 1.75 - ca) * v) + EPSILON);
-            int b0 = fastFloor(Math.min(cb + (b - .75 - cb) * u, cb + (b - .75 - cb) * v) - EPSILON);
-            int b1 = fastFloor(Math.max(cb + (b + 1.75 - cb) * u, cb + (b + 1.75 - cb) * v) + EPSILON);
+            double u = (p - cMin) / (t0 - cMin), v = (p - cMax) / (t1 - cMax);
+            int a0 = fastFloor(Math.min(caLo + (aLo - caLo) * u, caLo + (aLo - caLo) * v) - EPSILON);
+            int a1 = fastFloor(Math.max(caHi + (aHi - caHi) * u, caHi + (aHi - caHi) * v) + EPSILON);
+            int b0 = fastFloor(Math.min(cbLo + (bLo - cbLo) * u, cbLo + (bLo - cbLo) * v) - EPSILON);
+            int b1 = fastFloor(Math.max(cbHi + (bHi - cbHi) * u, cbHi + (bHi - cbHi) * v) + EPSILON);
             if (a1 - a0 > 3 || b1 - b0 > 3) continue; // <= 16 cells/step, <= 256 total.
             boolean full = true;
             outer: for (int ia = a0; ia <= a1; ia++) for (int ib = b0; ib <= b1; ib++) {
@@ -128,20 +148,25 @@ public final class ParticleCellOcclusion {
         return false;
     }
 
-    /** Y-dominant probe: {@code layer} scans Y and {@code (ia, ib)} address (x, z). */
+    /** Y-dominant probe over the anchor-centered camera box. */
     private boolean probeDominantY(double c, double ca, double cb, int target, int a, int b) {
+        double cMin = c - CAMERA_REUSE_RADIUS, cMax = c + CAMERA_REUSE_RADIUS;
         double t0 = target - .75, t1 = target + 1.75;
-        if (!(c < t0 || c > t1)) return false;
-        int step = c < t0 ? -1 : 1;
+        if (!(cMax < t0 || cMin > t1)) return false;
+        int step = cMax < t0 ? -1 : 1;
         int layer = step < 0 ? (int) Math.ceil(t0) - 2 : (int) Math.floor(t1) + 1;
+        double caLo = ca - CAMERA_REUSE_RADIUS, caHi = ca + CAMERA_REUSE_RADIUS;
+        double cbLo = cb - CAMERA_REUSE_RADIUS, cbHi = cb + CAMERA_REUSE_RADIUS;
+        double aLo = a - .75, aHi = a + 1.75;
+        double bLo = b - .75, bHi = b + 1.75;
         for (int n = 0; n < 16; n++, layer += step) {
-            if (!(c < layer && layer + 1 < t0 || t1 < layer && layer + 1 < c)) break;
+            if (!(cMax < layer && layer + 1 < t0 || t1 < layer && layer + 1 < cMin)) break;
             double p = layer + .5;
-            double u = (p - c) / (t0 - c), v = (p - c) / (t1 - c);
-            int a0 = fastFloor(Math.min(ca + (a - .75 - ca) * u, ca + (a - .75 - ca) * v) - EPSILON);
-            int a1 = fastFloor(Math.max(ca + (a + 1.75 - ca) * u, ca + (a + 1.75 - ca) * v) + EPSILON);
-            int b0 = fastFloor(Math.min(cb + (b - .75 - cb) * u, cb + (b - .75 - cb) * v) - EPSILON);
-            int b1 = fastFloor(Math.max(cb + (b + 1.75 - cb) * u, cb + (b + 1.75 - cb) * v) + EPSILON);
+            double u = (p - cMin) / (t0 - cMin), v = (p - cMax) / (t1 - cMax);
+            int a0 = fastFloor(Math.min(caLo + (aLo - caLo) * u, caLo + (aLo - caLo) * v) - EPSILON);
+            int a1 = fastFloor(Math.max(caHi + (aHi - caHi) * u, caHi + (aHi - caHi) * v) + EPSILON);
+            int b0 = fastFloor(Math.min(cbLo + (bLo - cbLo) * u, cbLo + (bLo - cbLo) * v) - EPSILON);
+            int b1 = fastFloor(Math.max(cbHi + (bHi - cbHi) * u, cbHi + (bHi - cbHi) * v) + EPSILON);
             if (a1 - a0 > 3 || b1 - b0 > 3) continue;
             boolean full = true;
             outer: for (int ia = a0; ia <= a1; ia++) for (int ib = b0; ib <= b1; ib++) {
@@ -152,20 +177,25 @@ public final class ParticleCellOcclusion {
         return false;
     }
 
-    /** Z-dominant probe: {@code layer} scans Z and {@code (ia, ib)} address (x, y). */
+    /** Z-dominant probe over the anchor-centered camera box. */
     private boolean probeDominantZ(double c, double ca, double cb, int target, int a, int b) {
+        double cMin = c - CAMERA_REUSE_RADIUS, cMax = c + CAMERA_REUSE_RADIUS;
         double t0 = target - .75, t1 = target + 1.75;
-        if (!(c < t0 || c > t1)) return false;
-        int step = c < t0 ? -1 : 1;
+        if (!(cMax < t0 || cMin > t1)) return false;
+        int step = cMax < t0 ? -1 : 1;
         int layer = step < 0 ? (int) Math.ceil(t0) - 2 : (int) Math.floor(t1) + 1;
+        double caLo = ca - CAMERA_REUSE_RADIUS, caHi = ca + CAMERA_REUSE_RADIUS;
+        double cbLo = cb - CAMERA_REUSE_RADIUS, cbHi = cb + CAMERA_REUSE_RADIUS;
+        double aLo = a - .75, aHi = a + 1.75;
+        double bLo = b - .75, bHi = b + 1.75;
         for (int n = 0; n < 16; n++, layer += step) {
-            if (!(c < layer && layer + 1 < t0 || t1 < layer && layer + 1 < c)) break;
+            if (!(cMax < layer && layer + 1 < t0 || t1 < layer && layer + 1 < cMin)) break;
             double p = layer + .5;
-            double u = (p - c) / (t0 - c), v = (p - c) / (t1 - c);
-            int a0 = fastFloor(Math.min(ca + (a - .75 - ca) * u, ca + (a - .75 - ca) * v) - EPSILON);
-            int a1 = fastFloor(Math.max(ca + (a + 1.75 - ca) * u, ca + (a + 1.75 - ca) * v) + EPSILON);
-            int b0 = fastFloor(Math.min(cb + (b - .75 - cb) * u, cb + (b - .75 - cb) * v) - EPSILON);
-            int b1 = fastFloor(Math.max(cb + (b + 1.75 - cb) * u, cb + (b + 1.75 - cb) * v) + EPSILON);
+            double u = (p - cMin) / (t0 - cMin), v = (p - cMax) / (t1 - cMax);
+            int a0 = fastFloor(Math.min(caLo + (aLo - caLo) * u, caLo + (aLo - caLo) * v) - EPSILON);
+            int a1 = fastFloor(Math.max(caHi + (aHi - caHi) * u, caHi + (aHi - caHi) * v) + EPSILON);
+            int b0 = fastFloor(Math.min(cbLo + (bLo - cbLo) * u, cbLo + (bLo - cbLo) * v) - EPSILON);
+            int b1 = fastFloor(Math.max(cbHi + (bHi - cbHi) * u, cbHi + (bHi - cbHi) * v) + EPSILON);
             if (a1 - a0 > 3 || b1 - b0 > 3) continue;
             boolean full = true;
             outer: for (int ia = a0; ia <= a1; ia++) for (int ib = b0; ib <= b1; ib++) {

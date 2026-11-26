@@ -205,4 +205,30 @@ final class FrameBudgetPacerTest {
 		budget.resolveStreamingDeadlineNs(8, true, 4_000_000L, System.nanoTime());
 		assertFalse(budget.allowStreamingWork(1), "post-reseed expired deadline must deny");
 	}
+
+	@Test
+	void snapshotBudgetExhaustedLatchMatchesPriorityFloorsAndResetsNextFrame() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		budget.beginFrameWork(1_000_000L);
+		budget.resolveStreamingDeadlineNs(2, true, 2_000_000L, 1_000_000L);
+		// Spend >= 75% snapshot cap on 2 items (below nearPriorityFloor = 4).
+		budget.recordStreamingWork(900_000L);
+		budget.recordStreamingWork(900_000L);
+		// Far floor (1) is denied, but near floor (4) is still open -> must NOT latch exhausted yet.
+		assertFalse(budget.allowSnapshotStreamingWork(1, true));
+		assertFalse(budget.isSnapshotBudgetExhausted(4, true));
+		assertTrue(budget.allowSnapshotStreamingWork(4, true));
+		budget.recordStreamingWork(100_000L);
+		budget.recordStreamingWork(100_000L);
+		// Now itemsDone == 4 >= nearFloor and spent >= cap -> exhausted latches true.
+		assertFalse(budget.allowSnapshotStreamingWork(4, true));
+		assertTrue(budget.isSnapshotBudgetExhausted(4, true));
+		long before = budget.throttledUploadCount();
+		budget.recordSnapshotThrottled();
+		assertEquals(before + 1L, budget.throttledUploadCount());
+		// Fresh frame resets exhausted state.
+		budget.beginFrameWork(5_000_000L);
+		budget.resolveStreamingDeadlineNs(2, true, 2_000_000L, 5_000_000L);
+		assertFalse(budget.isSnapshotBudgetExhausted(4, true));
+	}
 }

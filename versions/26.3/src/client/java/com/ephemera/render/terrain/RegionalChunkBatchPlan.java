@@ -73,6 +73,9 @@ public final class RegionalChunkBatchPlan {
 		final Long2ObjectOpenHashMap<Batch> byKey = new Long2ObjectOpenHashMap<>();
 		long lastKey = -1L;
 		@Nullable Batch lastBatch;
+		// Per-layer sequential memo: prevents SOLID/CUTOUT/TRANSLUCENT heap ping-pong in bufferId().
+		@Nullable GpuBuffer lastSeqVertex;
+		@Nullable Batch lastSeqBatch;
 		// Ordered layers stage draws in visible order and form back-to-front runs on finish().
 		final IndirectCommandList staged = new IndirectCommandList(256);
 		GpuBuffer[] stagedVertex = new GpuBuffer[256];
@@ -99,6 +102,8 @@ public final class RegionalChunkBatchPlan {
 			}
 			lastKey = -1L;
 			lastBatch = null;
+			lastSeqVertex = null;
+			lastSeqBatch = null;
 			int n = staged.size();
 			java.util.Arrays.fill(stagedVertex, 0, n, null);
 			java.util.Arrays.fill(stagedIndex, 0, n, null);
@@ -251,17 +256,24 @@ public final class RegionalChunkBatchPlan {
 	}
 
 	private Batch sequentialBatch(Layer layer, GpuBuffer vertexBuffer) {
+		if (layer.lastSeqVertex == vertexBuffer && layer.lastSeqBatch != null) {
+			return layer.lastSeqBatch;
+		}
 		int vertexId = bufferId(vertexBuffer);
+		Batch b;
 		if (vertexId < FAST_HEAPS) {
-			Batch b = layer.fast[vertexId];
+			b = layer.fast[vertexId];
 			if (b == null) {
 				b = layer.newBatch(vertexBuffer, bufferSlices[vertexId], null, null);
 				layer.fast[vertexId] = b;
 				layer.touch(vertexId);
 			}
-			return b;
+		} else {
+			b = keyedBatch(layer, vertexId, vertexBuffer, null, null);
 		}
-		return keyedBatch(layer, vertexId, vertexBuffer, null, null);
+		layer.lastSeqVertex = vertexBuffer;
+		layer.lastSeqBatch = b;
+		return b;
 	}
 
 	private Batch keyedBatch(Layer layer, int vertexId, GpuBuffer vertexBuffer,

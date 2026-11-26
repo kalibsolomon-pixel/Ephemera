@@ -101,13 +101,16 @@ public final class ChunkRenderBatcher {
 	private static final int GL_MDI_TRANSLUCENT = 1 << TRANSLUCENT;
 	/** Groups are keyed by heap buffer identity; drop stale keys once heaps have churned. */
 	private static final int MAX_GROUPS_BEFORE_RESET = 64;
-	/** Block models may extend one block outside their cell. */
-	private static final double FOG_PADDING = 1.0;
+	/** Anchored L-infinity camera radius within which a regional plan stays conservatively valid. */
+	private static final double REUSE_MOVE_RADIUS = 0.25;
+	/** Block models may extend one block outside their cell; padded by reuse radius for conservative fog culling. */
+	private static final double FOG_PADDING = 1.0 + REUSE_MOVE_RADIUS;
 	/**
 	 * Slack on measured bucket planes: covers eye offsets applied after the camera position
-	 * (view bobbing translates the projection by up to ~0.1 block) and float rounding.
+	 * (view bobbing translates the projection by up to ~0.1 block), float rounding, and the
+	 * anchored camera-move reuse radius.
 	 */
-	private static final double CULL_MARGIN = 0.5;
+	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS;
 	private static final GpuBufferSlice[] NO_SLICES = new GpuBufferSlice[0];
 	/** Bound on cached region uniform records (regions ever seen); cleared when exceeded. */
 	private static final int MAX_REGION_INFOS = 4096;
@@ -186,8 +189,15 @@ public final class ChunkRenderBatcher {
 	private int[] fadingUbos = new int[32];
 	private int fadingCount;
 
-	// OpenGL single multi-draw: batch entry per region (rebuilt with the plan) and fading entries.
-	private final Long2IntOpenHashMap regionBatchEntries = new Long2IntOpenHashMap();
+	// OpenGL single multi-draw: zero-clear generation-stamped 32-slot direct-mapped region probe
+	// (matching 26.3's flat table instead of clearing/hashing Long2IntOpenHashMap every rebuild).
+	private final long[] mdiRegionProbeKeys = new long[32];
+	private final int[] mdiRegionProbeEntries = new int[32];
+	private final int[] mdiRegionProbeGens = new int[32];
+	private int mdiRegionGen = 1;
+	private long[] mdiRegionKeys = new long[32];
+	private int[] mdiRegionEntries = new int[32];
+	private int mdiRegionCount;
 	private SectionRenderDispatcher.RenderSection[] glMdiFadingSections = new SectionRenderDispatcher.RenderSection[32];
 	private int[] glMdiFadingEntries = new int[32];
 	private float[] glMdiVisScratch = new float[32];
@@ -251,7 +261,6 @@ public final class ChunkRenderBatcher {
 			drawGroups.put(layer, map);
 		}
 		regionUbos.defaultReturnValue(-1);
-		regionBatchEntries.defaultReturnValue(-1);
 	}
 
 	public static ChunkRenderBatcher get() {
@@ -315,8 +324,15 @@ public final class ChunkRenderBatcher {
 			glMdiFadingEntries = new int[32];
 			glMdiVisScratch = new float[32];
 		}
-		regionBatchEntries.clear();
-		regionBatchEntries.trim(256);
+		mdiRegionCount = 0;
+		if (mdiRegionKeys.length > 256) {
+			mdiRegionKeys = new long[32];
+			mdiRegionEntries = new int[32];
+		}
+		if (++mdiRegionGen == 0) {
+			java.util.Arrays.fill(mdiRegionProbeGens, 0);
+			mdiRegionGen = 1;
+		}
 		glSingleMdiFrameInfo = null;
 		planGlSingleMdi = false;
 		meshSolidTaskCount = 0;
@@ -544,7 +560,9 @@ public final class ChunkRenderBatcher {
 			|| dispatcher != planDispatcher || epoch != planEpoch
 			|| planTopology != TerrainTopology.topology()
 			|| hasCamera != planHasCamera
-			|| (!planCamIndependent && (camX != planCamX || camY != planCamY || camZ != planCamZ))
+			|| (!planCamIndependent && !(Math.abs(camX - planCamX) <= REUSE_MOVE_RADIUS
+				&& Math.abs(camY - planCamY) <= REUSE_MOVE_RADIUS
+				&& Math.abs(camZ - planCamZ) <= REUSE_MOVE_RADIUS))
 			|| fogCull != planFogCull || Float.compare(envEnd, planEnvEnd) != 0 || Float.compare(rdEnd, planRdEnd) != 0
 			|| cullMask != planCullMask || atlasWidth != planAtlasWidth || atlasHeight != planAtlasHeight
 			|| trackSprites != planTrackSprites || direct != planDirect || meshActive != planMeshActive
@@ -561,10 +579,11 @@ public final class ChunkRenderBatcher {
 		// section nodes the plan captured, so a matching snapshot proves this frame's refilled
 		// list is the plan's list (nodes are position-unique, so identical nodes+order implies
 		// identical section references). The element walk stays as the digest-inactive fallback.
-		if (planDigestSize == size
-			&& planDigest1 == TerrainTopology.visibleSectionsDigest1
-			&& planDigest2 == TerrainTopology.visibleSectionsDigest2) {
-			return true;
+		if (planDigestSize >= 0) {
+			return planDigestSize == size
+				&& TerrainTopology.visibleSectionsDigestSize == size
+				&& planDigest1 == TerrainTopology.visibleSectionsDigest1
+				&& planDigest2 == TerrainTopology.visibleSectionsDigest2;
 		}
 		Object[] elements = visibleSections.elements();
 		Object[] last = planSections;
@@ -817,7 +836,11 @@ public final class ChunkRenderBatcher {
 		int lastRegionUbo = -1;
 		int prevGlMdiFadingCount = glMdiFadingCount;
 		glMdiFadingCount = 0;
-		regionBatchEntries.clear();
+		mdiRegionCount = 0;
+		if (++mdiRegionGen == 0) {
+			java.util.Arrays.fill(mdiRegionProbeGens, 0);
+			mdiRegionGen = 1;
+		}
 		GlSingleMdiTerrain singleMdi = glSingleMdi ? GlSingleMdiTerrain.get() : null;
 		boolean translucentEntries = singleMdi != null && singleMdi.supportsTranslucent();
 		long lastEntryKey = Long.MIN_VALUE;
@@ -990,7 +1013,9 @@ public final class ChunkRenderBatcher {
 					}
 				}
 
-				float visibility = visibility(section, now);
+				float visibility = useSwapHook
+					? ((SectionMeshSwapHook) section).ephemera$visibility(now, frameSmoothFade)
+					: visibility(section, now);
 				SectionLayout layout = null;
 
 				// Vulkan VK_EXT_mesh_shader fast path: SOLID & CUTOUT render in 1 GPU-driven draw call
@@ -1091,13 +1116,7 @@ public final class ChunkRenderBatcher {
 								if (key == lastEntryKey) {
 									entry = lastEntry;
 								} else {
-									entry = regionBatchEntries.get(key);
-									if (entry < 0) {
-										entry = singleMdi.addEntry(layout.originX, layout.originY, layout.originZ, 1.0f);
-										if (entry >= 0) {
-											regionBatchEntries.put(key, entry);
-										}
-									}
+									entry = findOrAddMdiRegionEntry(singleMdi, key, layout.originX, layout.originY, layout.originZ);
 									lastEntryKey = key;
 									lastEntry = entry;
 								}
@@ -1150,7 +1169,7 @@ public final class ChunkRenderBatcher {
 						}
 					}
 
-					if (cullMask != 0 && (cx != state.lastCamX || cy != state.lastCamY || cz != state.lastCamZ)) {
+					if ((mask & cullMask) != 0 && (cx != state.lastCamX || cy != state.lastCamY || cz != state.lastCamZ)) {
 						state.lastCamX = cx;
 						state.lastCamY = cy;
 						state.lastCamZ = cz;
@@ -1188,7 +1207,11 @@ public final class ChunkRenderBatcher {
 								state.validCamLayers |= bit;
 								n = state.cachedSpanCount[l];
 							}
-							if (n != 0) {
+							if (n == 1) {
+								int start = state.cachedSpans[spanOff];
+								plan.addSequential(l, layerUbo, vertexBuffer, baseVertex + (start << 2),
+									(state.cachedSpans[spanOff + 1] - start) * 6, layerInstance);
+							} else if (n > 1) {
 								plan.addQuadSpans(l, layerUbo, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, layerInstance);
 							}
 						} else {
@@ -1267,12 +1290,18 @@ public final class ChunkRenderBatcher {
 		plan.bind(result);
 
 		// Remember what this plan was built from.
-		if (planSections.length < size) {
-			planSections = new Object[Math.max(size, planSections.length + (planSections.length >> 1))];
-		}
-		System.arraycopy(elements, 0, planSections, 0, size);
-		if (planSectionCount > size) {
-			java.util.Arrays.fill(planSections, size, planSectionCount, null);
+		boolean digestActive = ephemera$planDigestActive();
+		if (!digestActive) {
+			if (planSections.length < size) {
+				planSections = new Object[Math.max(size, planSections.length + (planSections.length >> 1))];
+			}
+			System.arraycopy(elements, 0, planSections, 0, size);
+			int clearEnd = Math.min(planSectionCount, planSections.length);
+			if (clearEnd > size) {
+				java.util.Arrays.fill(planSections, size, clearEnd, null);
+			}
+		} else if (planSectionCount > 0 && planSections.length > 0) {
+			java.util.Arrays.fill(planSections, 0, Math.min(planSectionCount, planSections.length), null);
 		}
 		planSectionCount = size;
 		planDispatcher = dispatcher;
@@ -1282,7 +1311,7 @@ public final class ChunkRenderBatcher {
 		// packed section nodes, so a matching snapshot proves this frame's list is the plan's list.
 		planDigest1 = TerrainTopology.visibleSectionsDigest1;
 		planDigest2 = TerrainTopology.visibleSectionsDigest2;
-		planDigestSize = ephemera$planDigestActive() ? size : -1;
+		planDigestSize = digestActive ? size : -1;
 		planHasCamera = hasCamera;
 		planCamX = camX;
 		planCamY = camY;
@@ -1417,6 +1446,41 @@ public final class ChunkRenderBatcher {
 		}
 		pendingPromotedCount += uploaded;
 		return promotedNear || (nearPendingCount | farPendingCount) == 0 || pendingPromotedCount >= DISTANT_PROMOTE_BATCH;
+	}
+
+	private int findOrAddMdiRegionEntry(GlSingleMdiTerrain singleMdi, long key, int originX, int originY, int originZ) {
+		int gen = mdiRegionGen;
+		int slot = (int) (key ^ (key >>> 17) ^ (key >>> 34)) & 31;
+		if (mdiRegionProbeGens[slot] == gen && mdiRegionProbeKeys[slot] == key) {
+			return mdiRegionProbeEntries[slot];
+		}
+		long[] keys = mdiRegionKeys;
+		int count = mdiRegionCount;
+		for (int i = 0; i < count; i++) {
+			if (keys[i] == key) {
+				int entry = mdiRegionEntries[i];
+				mdiRegionProbeKeys[slot] = key;
+				mdiRegionProbeEntries[slot] = entry;
+				mdiRegionProbeGens[slot] = gen;
+				return entry;
+			}
+		}
+		int entry = singleMdi.addEntry(originX, originY, originZ, 1.0f);
+		if (entry < 0) {
+			return -1;
+		}
+		if (count == keys.length) {
+			int next = count << 1;
+			mdiRegionKeys = keys = java.util.Arrays.copyOf(keys, next);
+			mdiRegionEntries = java.util.Arrays.copyOf(mdiRegionEntries, next);
+		}
+		keys[count] = key;
+		mdiRegionEntries[count] = entry;
+		mdiRegionCount = count + 1;
+		mdiRegionProbeKeys[slot] = key;
+		mdiRegionProbeEntries[slot] = entry;
+		mdiRegionProbeGens[slot] = gen;
+		return entry;
 	}
 
 	/** UBO slot shared by every settled region-baked section of a region; its info record is reused across frames. */

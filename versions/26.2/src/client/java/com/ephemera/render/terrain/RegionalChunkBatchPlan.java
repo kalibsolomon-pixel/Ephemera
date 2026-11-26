@@ -116,6 +116,10 @@ public final class RegionalChunkBatchPlan {
 		// Consecutive visible sections mostly share a region, so the last key usually hits.
 		long lastKey = -1L;
 		@Nullable Batch lastBatch;
+		// Per-layer sequential memo: prevents SOLID/CUTOUT/TRANSLUCENT heap ping-pong in bufferId().
+		int lastSeqUbo = -1;
+		@Nullable GpuBuffer lastSeqVertex;
+		@Nullable Batch lastSeqBatch;
 		// Ordered layers stage draws in visible order and form runs once the frame is complete.
 		final IndirectCommandList staged = new IndirectCommandList(64);
 		int[] stagedUbo = new int[64];
@@ -147,6 +151,9 @@ public final class RegionalChunkBatchPlan {
 			}
 			lastKey = -1L;
 			lastBatch = null;
+			lastSeqUbo = -1;
+			lastSeqVertex = null;
+			lastSeqBatch = null;
 			int n = staged.size();
 			java.util.Arrays.fill(stagedVertex, 0, n, null);
 			java.util.Arrays.fill(stagedIndex, 0, n, null);
@@ -302,20 +309,28 @@ public final class RegionalChunkBatchPlan {
 		target.staged.add(indexCount, 1, firstIndex, baseVertex, firstInstance);
 	}
 
-	/** Batch for sequential-index draws: one array read for the common case, no hashing. */
+	/** Batch for sequential-index draws: per-layer 1-slot memo, then flat array read, no hashing. */
 	private Batch sequentialBatch(Layer layer, int ubo, GpuBuffer vertexBuffer) {
+		if (layer.lastSeqVertex == vertexBuffer && layer.lastSeqUbo == ubo && layer.lastSeqBatch != null) {
+			return layer.lastSeqBatch;
+		}
 		int vertexId = bufferId(vertexBuffer);
+		Batch b;
 		if (ubo < FAST_UBOS && vertexId < FAST_HEAPS) {
 			int slot = (ubo << FAST_HEAP_BITS) | vertexId;
-			Batch b = layer.fast[slot];
+			b = layer.fast[slot];
 			if (b == null) {
 				b = layer.newBatch(ubo, vertexBuffer, bufferSlices[vertexId], null, null);
 				layer.fast[slot] = b;
 				layer.touch(slot);
 			}
-			return b;
+		} else {
+			b = keyedBatch(layer, ubo, vertexId, vertexBuffer, null, null);
 		}
-		return keyedBatch(layer, ubo, vertexId, vertexBuffer, null, null);
+		layer.lastSeqUbo = ubo;
+		layer.lastSeqVertex = vertexBuffer;
+		layer.lastSeqBatch = b;
+		return b;
 	}
 
 	private Batch groupedBatch(Layer layer, int ubo, GpuBuffer vertexBuffer,

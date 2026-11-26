@@ -75,6 +75,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private int ephemera$visSizeBefore;
 	@Unique private boolean ephemera$sawDirty;
 	@Unique private boolean ephemera$streamingBudgetActive;
+	@Unique private boolean ephemera$nonPlayerBudgetExhausted;
+	@Unique private @Nullable FrameBudgetPacer ephemera$frameBudget;
 	@Unique private boolean ephemera$reserveVulkanUploadSlice;
 	@Unique private int ephemera$nearPriorityFloor;
 	@Unique private int ephemera$camSectionX;
@@ -110,6 +112,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$visEpochBefore = vEpoch;
 		this.ephemera$visSizeBefore = vSize;
 		this.ephemera$sawDirty = false;
+		this.ephemera$nonPlayerBudgetExhausted = false;
 		// The cache is per-extract-call state (section copy snapshots); drop last call's instance.
 		this.ephemera$realRegionCache = null;
 
@@ -127,6 +130,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			&& cleanList) {
 			this.ephemera$skipScan = true;
 			this.ephemera$streamingBudgetActive = false;
+			this.ephemera$frameBudget = null;
 			return EPHEMERA$EMPTY_CACHE;
 		}
 		this.ephemera$skipScan = false;
@@ -140,11 +144,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$camSectionZ = SectionPos.blockToSectionCoord(camPos.getZ());
 
 		if (EphemeraPacerRuntime.beginFrameStreamingBudget()) {
+			FrameBudgetPacer pacer = EphemeraPacerRuntime.budget();
+			this.ephemera$frameBudget = pacer;
 			this.ephemera$streamingBudgetActive = true;
 			this.ephemera$reserveVulkanUploadSlice = VulkanMeshTerrainEngine.get().isAvailable();
-			int cappedFps = EphemeraPacerRuntime.budget().effectiveTargetFps();
+			int cappedFps = pacer.effectiveTargetFps();
 			this.ephemera$nearPriorityFloor = cappedFps > 0 ? EPHEMERA$NEAR_FLOOR_CAPPED : EPHEMERA$NEAR_FLOOR_UNCAPPED;
 		} else {
+			this.ephemera$frameBudget = null;
 			this.ephemera$streamingBudgetActive = false;
 			this.ephemera$reserveVulkanUploadSlice = false;
 			this.ephemera$nearPriorityFloor = EPHEMERA$NEAR_FLOOR_UNCAPPED;
@@ -193,7 +200,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		}
 		long t0 = System.nanoTime();
 		RenderSectionRegion region = original.call(cache, level, sectionNode);
-		EphemeraPacerRuntime.budget().recordStreamingWork(System.nanoTime() - t0);
+		FrameBudgetPacer pacer = this.ephemera$frameBudget;
+		(pacer != null ? pacer : EphemeraPacerRuntime.budget()).recordStreamingWork(System.nanoTime() - t0);
 		return region;
 	}
 
@@ -213,7 +221,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		if (!this.ephemera$streamingBudgetActive || state.isDirtyFromPlayer()) {
 			return true;
 		}
-		FrameBudgetPacer pacer = EphemeraPacerRuntime.budget();
+		FrameBudgetPacer pacer = this.ephemera$frameBudget;
+		if (pacer == null) {
+			pacer = this.ephemera$frameBudget = EphemeraPacerRuntime.budget();
+		}
+		if (this.ephemera$nonPlayerBudgetExhausted) {
+			pacer.recordSnapshotThrottled();
+			return false;
+		}
 		if (pacer.hasSnapshotStreamingHeadroom(this.ephemera$reserveVulkanUploadSlice)) {
 			return true;
 		}
@@ -222,7 +237,11 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			&& Math.abs(SectionPos.y(node) - this.ephemera$camSectionY) <= EPHEMERA$NEAR_SECTION_RADIUS
 			&& Math.abs(SectionPos.z(node) - this.ephemera$camSectionZ) <= EPHEMERA$NEAR_SECTION_RADIUS;
 		int floor = nearby ? this.ephemera$nearPriorityFloor : 1;
-		return pacer.allowSnapshotStreamingWork(floor, this.ephemera$reserveVulkanUploadSlice);
+		boolean allowed = pacer.allowSnapshotStreamingWork(floor, this.ephemera$reserveVulkanUploadSlice);
+		if (!allowed && pacer.isSnapshotBudgetExhausted(this.ephemera$nearPriorityFloor, this.ephemera$reserveVulkanUploadSlice)) {
+			this.ephemera$nonPlayerBudgetExhausted = true;
+		}
+		return allowed;
 	}
 
 	@Inject(

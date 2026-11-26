@@ -1,5 +1,7 @@
 package com.ephemera.engine.worldgen;
 
+import com.ephemera.EphemeraCommon;
+import it.unimi.dsi.fastutil.doubles.DoubleList;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -8,7 +10,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.List;
 import net.minecraft.world.level.levelgen.DensityFunction;
-import it.unimi.dsi.fastutil.doubles.DoubleList;
 
 /**
  * Cached reflective constructors for the density-graph nodes whose classes are not referencable
@@ -19,10 +20,10 @@ import it.unimi.dsi.fastutil.doubles.DoubleList;
  * identity mixins. A null handle means the reflection setup failed; callers then return without
  * injecting, which is plain vanilla single-visit behavior (the correct failure mode).
  *
- * <p>Handles are widened with {@code asType} to {@code Object} parameters (reference widening —
- * the inaccessible types upcast cleanly) so the call sites can use the signature-polymorphic
- * {@code invoke} with primitive {@code double}/{@code int} arguments: no per-call boxing and no
- * varargs {@code Object[]} allocation on the worldgen workers.
+ * <p>Handles are adapted once via {@code asType} to the exact call-site erased parameter and return
+ * types (widening only inaccessible nested classes to {@code Object}) so every call site executes
+ * via {@link MethodHandle#invokeExact} with zero dynamic {@code asType} adaptation, zero boxing,
+ * and zero varargs {@code Object[]} allocation on worldgen workers.
  */
 public final class DensityGraphReconstruction {
 	private static final Class<?> MAPPED = forName("net.minecraft.world.level.levelgen.DensityFunctions$Mapped");
@@ -33,7 +34,7 @@ public final class DensityGraphReconstruction {
 	private static final Class<?> FIND_TOP_SURFACE = forName("net.minecraft.world.level.levelgen.DensityFunctions$FindTopSurface");
 	private static final Class<?> INTERVAL_SELECT = forName("net.minecraft.world.level.levelgen.DensityFunctions$IntervalSelect");
 
-	/** Widens reference parameters/return to {@code Object} so {@code invoke} stays alloc-free. */
+	/** Adapts a handle once to the exact call-site {@code invokeExact} signature. */
 	private static MethodHandle widen(MethodHandle handle, Class<?> returnType, Class<?>... parameters) {
 		if (handle == null) {
 			return null;
@@ -49,26 +50,38 @@ public final class DensityGraphReconstruction {
 	private static final MethodHandle MAPPED_CREATE = widen(staticMethod(MAPPED, "create", MAPPED_TYPE, DensityFunction.class),
 		DensityFunction.class, Object.class, DensityFunction.class);
 	/** {@code Mapped.type} field getter (the field's type is not referencable here). */
-	private static final MethodHandle MAPPED_TYPE_GETTER = widen(fieldGetter(MAPPED, "type"), Object.class);
+	private static final MethodHandle MAPPED_TYPE_GETTER = widen(fieldGetter(MAPPED, "type"), Object.class, Object.class);
 	/** {@code new ShiftedNoise(DF, DF, DF, double, double, NoiseHolder)}. */
 	private static final MethodHandle SHIFTED_NOISE_CTOR = widen(ctor(SHIFTED_NOISE,
 		DensityFunction.class, DensityFunction.class, DensityFunction.class,
 		double.class, double.class, DensityFunction.NoiseHolder.class),
-		DensityFunction.class, Object.class, Object.class, Object.class, double.class, double.class, Object.class);
+		DensityFunction.class, DensityFunction.class, DensityFunction.class, DensityFunction.class,
+		double.class, double.class, DensityFunction.NoiseHolder.class);
 	/** {@code new MulOrAdd(MulOrAdd$Type, DF, double minValue, double maxValue, double argument)}. */
 	private static final MethodHandle MUL_OR_ADD_CTOR = widen(ctor(MUL_OR_ADD,
 		MUL_OR_ADD_TYPE, DensityFunction.class, double.class, double.class, double.class),
-		DensityFunction.class, Object.class, Object.class, double.class, double.class, double.class);
+		DensityFunction.class, Object.class, DensityFunction.class, double.class, double.class, double.class);
 	/** {@code MulOrAdd.specificType} field getter. */
-	private static final MethodHandle MUL_OR_ADD_TYPE_GETTER = widen(fieldGetter(MUL_OR_ADD, "specificType"), Object.class);
+	private static final MethodHandle MUL_OR_ADD_TYPE_GETTER = widen(fieldGetter(MUL_OR_ADD, "specificType"), Object.class, Object.class);
+	/** {@code MulOrAdd$Type.ADD} enum constant for vanilla range-bound recomputation. */
+	private static final Object MUL_OR_ADD_TYPE_ADD = staticField(MUL_OR_ADD_TYPE, "ADD");
 	/** {@code new FindTopSurface(DF, DF, int lowerBound, int cellHeight)}. */
 	private static final MethodHandle FIND_TOP_SURFACE_CTOR = widen(ctor(FIND_TOP_SURFACE,
 		DensityFunction.class, DensityFunction.class, int.class, int.class),
-		DensityFunction.class, Object.class, Object.class, int.class, int.class);
+		DensityFunction.class, DensityFunction.class, DensityFunction.class, int.class, int.class);
 	/** {@code new IntervalSelect(DF, DoubleList, List<DF>)}. */
 	private static final MethodHandle INTERVAL_SELECT_CTOR = widen(ctor(INTERVAL_SELECT,
 		DensityFunction.class, DoubleList.class, List.class),
-		DensityFunction.class, Object.class, Object.class, Object.class);
+		DensityFunction.class, DensityFunction.class, DoubleList.class, List.class);
+
+	static {
+		if (!mappedReady() || !shiftedNoiseReady() || !mulOrAddReady()
+				|| !findTopSurfaceReady() || !intervalSelectReady()) {
+			EphemeraCommon.LOGGER.warn(
+				"DensityGraphReconstruction partially unavailable (mapped={}, shiftedNoise={}, mulOrAdd={}, findTopSurface={}, intervalSelect={})",
+				mappedReady(), shiftedNoiseReady(), mulOrAddReady(), findTopSurfaceReady(), intervalSelectReady());
+		}
+	}
 
 	private DensityGraphReconstruction() {}
 
@@ -81,7 +94,7 @@ public final class DensityGraphReconstruction {
 	}
 
 	public static boolean mulOrAddReady() {
-		return MUL_OR_ADD_CTOR != null && MUL_OR_ADD_TYPE_GETTER != null;
+		return MUL_OR_ADD_CTOR != null && MUL_OR_ADD_TYPE_GETTER != null && MUL_OR_ADD_TYPE_ADD != null;
 	}
 
 	public static boolean findTopSurfaceReady() {
@@ -95,11 +108,11 @@ public final class DensityGraphReconstruction {
 	/** {@code Mapped.create(node.type(), mappedInput)} for a reconstructed child. */
 	public static DensityFunction mapped(Object originalNode, DensityFunction mappedInput) {
 		try {
-			Object type = (Object) MAPPED_TYPE_GETTER.invoke(originalNode);
+			Object type = (Object) MAPPED_TYPE_GETTER.invokeExact(originalNode);
 			if (type == null) {
 				return null;
 			}
-			return (DensityFunction) MAPPED_CREATE.invoke(type, mappedInput);
+			return (DensityFunction) MAPPED_CREATE.invokeExact(type, mappedInput);
 		} catch (Throwable ignored) {
 			return null;
 		}
@@ -109,21 +122,39 @@ public final class DensityGraphReconstruction {
 			DensityFunction shiftX, DensityFunction shiftY, DensityFunction shiftZ,
 			double xzScale, double yScale, DensityFunction.NoiseHolder noise) {
 		try {
-			return (DensityFunction) SHIFTED_NOISE_CTOR.invoke(shiftX, shiftY, shiftZ, xzScale, yScale, noise);
+			return (DensityFunction) SHIFTED_NOISE_CTOR.invokeExact(shiftX, shiftY, shiftZ, xzScale, yScale, noise);
 		} catch (Throwable ignored) {
 			return null;
 		}
 	}
 
-	/** {@code MulOrAdd(node.specificType, mappedInput, mappedInput.minValue(), maxValue, node.argument)}. */
+	/**
+	 * Reconstructs {@code MulOrAdd} with vanilla's exact transformed range bounds:
+	 * {@code ADD -> (min + arg, max + arg)}, {@code MUL (arg >= 0) -> (min * arg, max * arg)},
+	 * {@code MUL (arg < 0) -> (max * arg, min * arg)}.
+	 */
 	public static DensityFunction mulOrAdd(Object originalNode, DensityFunction mappedInput, double argument) {
 		try {
-			Object type = (Object) MUL_OR_ADD_TYPE_GETTER.invoke(originalNode);
+			Object type = (Object) MUL_OR_ADD_TYPE_GETTER.invokeExact(originalNode);
 			if (type == null) {
 				return null;
 			}
-			return (DensityFunction) MUL_OR_ADD_CTOR.invoke(
-				type, mappedInput, mappedInput.minValue(), mappedInput.maxValue(), argument);
+			double inMin = mappedInput.minValue();
+			double inMax = mappedInput.maxValue();
+			double outMin;
+			double outMax;
+			if (type == MUL_OR_ADD_TYPE_ADD) {
+				outMin = inMin + argument;
+				outMax = inMax + argument;
+			} else if (argument >= 0.0) {
+				outMin = inMin * argument;
+				outMax = inMax * argument;
+			} else {
+				outMin = inMax * argument;
+				outMax = inMin * argument;
+			}
+			return (DensityFunction) MUL_OR_ADD_CTOR.invokeExact(
+				type, mappedInput, outMin, outMax, argument);
 		} catch (Throwable ignored) {
 			return null;
 		}
@@ -132,7 +163,7 @@ public final class DensityGraphReconstruction {
 	public static DensityFunction findTopSurface(
 			DensityFunction density, DensityFunction upperBound, int lowerBound, int cellHeight) {
 		try {
-			return (DensityFunction) FIND_TOP_SURFACE_CTOR.invoke(density, upperBound, lowerBound, cellHeight);
+			return (DensityFunction) FIND_TOP_SURFACE_CTOR.invokeExact(density, upperBound, lowerBound, cellHeight);
 		} catch (Throwable ignored) {
 			return null;
 		}
@@ -141,7 +172,7 @@ public final class DensityGraphReconstruction {
 	public static DensityFunction intervalSelect(
 			DensityFunction input, DoubleList thresholds, List<DensityFunction> functions) {
 		try {
-			return (DensityFunction) INTERVAL_SELECT_CTOR.invoke(input, thresholds, functions);
+			return (DensityFunction) INTERVAL_SELECT_CTOR.invokeExact(input, thresholds, functions);
 		} catch (Throwable ignored) {
 			return null;
 		}
@@ -149,8 +180,9 @@ public final class DensityGraphReconstruction {
 
 	private static Class<?> forName(String name) {
 		try {
-			return Class.forName(name);
+			return Class.forName(name, false, DensityGraphReconstruction.class.getClassLoader());
 		} catch (Throwable t) {
+			EphemeraCommon.LOGGER.warn("DensityGraphReconstruction.forName({}) failed: {}", name, t.toString());
 			return null;
 		}
 	}
@@ -164,6 +196,7 @@ public final class DensityGraphReconstruction {
 			method.setAccessible(true);
 			return MethodHandles.lookup().unreflect(method);
 		} catch (Throwable t) {
+			EphemeraCommon.LOGGER.warn("DensityGraphReconstruction.staticMethod({}.{}) failed: {}", owner.getSimpleName(), name, t.toString());
 			return null;
 		}
 	}
@@ -177,6 +210,7 @@ public final class DensityGraphReconstruction {
 			constructor.setAccessible(true);
 			return MethodHandles.lookup().unreflectConstructor(constructor);
 		} catch (Throwable t) {
+			EphemeraCommon.LOGGER.warn("DensityGraphReconstruction.ctor({}) failed: {}", owner.getSimpleName(), t.toString());
 			return null;
 		}
 	}
@@ -190,6 +224,21 @@ public final class DensityGraphReconstruction {
 			field.setAccessible(true);
 			return MethodHandles.lookup().unreflectGetter(field);
 		} catch (Throwable t) {
+			EphemeraCommon.LOGGER.warn("DensityGraphReconstruction.fieldGetter({}.{}) failed: {}", owner.getSimpleName(), name, t.toString());
+			return null;
+		}
+	}
+
+	private static Object staticField(Class<?> owner, String name) {
+		if (owner == null) {
+			return null;
+		}
+		try {
+			Field field = owner.getDeclaredField(name);
+			field.setAccessible(true);
+			return field.get(null);
+		} catch (Throwable t) {
+			EphemeraCommon.LOGGER.warn("DensityGraphReconstruction.staticField({}.{}) failed: {}", owner.getSimpleName(), name, t.toString());
 			return null;
 		}
 	}

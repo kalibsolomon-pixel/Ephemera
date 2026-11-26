@@ -41,7 +41,7 @@ repositories {
 
 loom {
 	splitEnvironmentSourceSets()
-	['main', 'client'].each { name ->
+	['main', 'client', 'test'].each { name ->
 		def set = sourceSets.getByName(name)
 		set.java.srcDir(new File(versionOverlay, "${name}/java"))
 		set.resources.srcDir(new File(versionOverlay, "${name}/resources"))

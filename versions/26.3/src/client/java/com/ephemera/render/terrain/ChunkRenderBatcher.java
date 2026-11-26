@@ -60,8 +60,10 @@ public final class ChunkRenderBatcher {
 	private static final ChunkSectionLayer[] LAYERS = ChunkSectionLayer.values();
 	private static final int LAYER_COUNT = LAYERS.length;
 	private static final int TRANSLUCENT = ChunkSectionLayer.TRANSLUCENT.ordinal();
-	private static final double FOG_PADDING = 1.0;
-	private static final double CULL_MARGIN = 0.5;
+	/** Anchored L-infinity camera radius within which a regional plan stays conservatively valid. */
+	private static final double REUSE_MOVE_RADIUS = 0.25;
+	private static final double FOG_PADDING = 1.0 + REUSE_MOVE_RADIUS;
+	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS;
 	private static final long SPRITE_RESTAMP_MS = 50L;
 	private static final boolean FADE_ACCESSOR =
 		TerrainRenderSectionFadeAccessor.class.isAssignableFrom(SectionRenderDispatcher.RenderSection.class);
@@ -433,7 +435,9 @@ public final class ChunkRenderBatcher {
 			|| dispatcher != planDispatcher || epoch != planEpoch
 			|| planTopology != TerrainTopology.topology()
 			|| hasCamera != planHasCamera
-			|| (!planCamIndependent && (camX != planCamX || camY != planCamY || camZ != planCamZ))
+			|| (!planCamIndependent && !(Math.abs(camX - planCamX) <= REUSE_MOVE_RADIUS
+				&& Math.abs(camY - planCamY) <= REUSE_MOVE_RADIUS
+				&& Math.abs(camZ - planCamZ) <= REUSE_MOVE_RADIUS))
 			|| fogCull != planFogCull || Float.compare(envEnd, planEnvEnd) != 0 || Float.compare(rdEnd, planRdEnd) != 0
 			|| cullMask != planCullMask || atlasWidth != planAtlasWidth || atlasHeight != planAtlasHeight
 			|| trackSprites != planTrackSprites || meshActive != planMeshActive
@@ -449,10 +453,11 @@ public final class ChunkRenderBatcher {
 		// O(1) fast path: the wave-3 rolling digest is order-sensitive over the same packed
 		// section nodes the plan captured, so a matching snapshot proves this frame's refilled
 		// list is the plan's list. The element walk stays as the digest-inactive fallback.
-		if (planDigestSize == size
-			&& planDigest1 == TerrainTopology.visibleSectionsDigest1
-			&& planDigest2 == TerrainTopology.visibleSectionsDigest2) {
-			return true;
+		if (planDigestSize >= 0) {
+			return planDigestSize == size
+				&& TerrainTopology.visibleSectionsDigestSize == size
+				&& planDigest1 == TerrainTopology.visibleSectionsDigest1
+				&& planDigest2 == TerrainTopology.visibleSectionsDigest2;
 		}
 		Object[] elements = visibleSections.elements();
 		Object[] last = planSections;
@@ -894,7 +899,11 @@ public final class ChunkRenderBatcher {
 								state.validCamLayers |= bit;
 								n = state.cachedSpanCount[l];
 							}
-							if (n != 0) {
+							if (n == 1) {
+								int start = state.cachedSpans[spanOff];
+								plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
+									(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+							} else if (n > 1) {
 								plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
 							}
 						} else {
@@ -971,12 +980,18 @@ public final class ChunkRenderBatcher {
 			terrainTransformUbo, EMPTY_DRAW_GROUPS, maxIndices, instSlice);
 		plan.bind(result);
 
-		if (planSections.length < size) {
-			planSections = new Object[Math.max(size, planSections.length + (planSections.length >> 1))];
-		}
-		System.arraycopy(elements, 0, planSections, 0, size);
-		if (planSectionCount > size) {
-			java.util.Arrays.fill(planSections, size, planSectionCount, null);
+		boolean digestActive = planDigestActive();
+		if (!digestActive) {
+			if (planSections.length < size) {
+				planSections = new Object[Math.max(size, planSections.length + (planSections.length >> 1))];
+			}
+			System.arraycopy(elements, 0, planSections, 0, size);
+			int clearEnd = Math.min(planSectionCount, planSections.length);
+			if (clearEnd > size) {
+				java.util.Arrays.fill(planSections, size, clearEnd, null);
+			}
+		} else if (planSectionCount > 0 && planSections.length > 0) {
+			java.util.Arrays.fill(planSections, 0, Math.min(planSectionCount, planSections.length), null);
 		}
 		planSectionCount = size;
 		planDispatcher = dispatcher;
@@ -984,7 +999,7 @@ public final class ChunkRenderBatcher {
 		planTopology = topology;
 		planDigest1 = TerrainTopology.visibleSectionsDigest1;
 		planDigest2 = TerrainTopology.visibleSectionsDigest2;
-		planDigestSize = planDigestActive() ? size : -1;
+		planDigestSize = digestActive ? size : -1;
 		planHasCamera = hasCamera;
 		planCamX = camX;
 		planCamY = camY;
