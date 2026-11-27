@@ -277,6 +277,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "LevelRendererTranslucentResortFastMixin",
 				 "EntityRendererFrustumFastMixin", "SectionCopyFastMixin", "RenderSectionRegionFastMixin" -> cfg.terrainFastFrustumAndGrid;
 			case "SectionOcclusionGraphExecutorMixin" -> cfg.terrainAsyncGraphUpdates;
+			case "GuiRendererRetainedFrameMixin", "GuiRendererDrawAccessMixin",
+				 "StagedVertexBufferRetainMixin", "StagedVertexBufferPoolEndFrameMixin" -> cfg.guiHudFrameCache;
 
 			// Keep terrain, culling, gui, visuals & UI mixins live-toggleable at runtime!
 			default -> true;

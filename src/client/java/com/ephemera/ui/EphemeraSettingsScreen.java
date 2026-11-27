@@ -4,6 +4,7 @@ import com.ephemera.EphemeraClient;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.ConfigStore;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -51,6 +52,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		"guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
 	private static final Set<String> SHADER_FIELDS = Set.of(
 		"visualSmoothFog", "visualGradientDithering", "visualDitherStrength", "visualAtmosphericHorizon");
+	private static final String[] HUD_CACHE_CONFLICT_MODS = {
+		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
 	private static final String VERSION = FabricLoader.getInstance().getModContainer(EphemeraCommon.MOD_ID)
 		.map(mod -> mod.getMetadata().getVersion().getFriendlyString()).orElse("");
 	private static final int BRAND_H = 36;
@@ -521,7 +524,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 		Component status;
 		int color;
-		if (vanilla.options.isRestartRequiredToApplyVideoSettings()) {
+		boolean hudCacheNeedsRestart = cfg.guiHudFrameCache
+			&& "config".equals(MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin"))
+			&& !isHudCacheBlockedByMod();
+		if (vanilla.options.isRestartRequiredToApplyVideoSettings() || hudCacheNeedsRestart) {
 			status = Component.translatable("options.restartRequired");
 			color = UiTheme.WARN;
 		} else if (shadersDirty) {
@@ -539,6 +545,16 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			String text = UiTheme.fit(font, status.getString(), leftmost - sx - 10);
 			g.text(font, text, sx, UiTheme.centerY(font, by, BUTTON_H), color, false);
 		}
+	}
+
+	private static boolean isHudCacheBlockedByMod() {
+		FabricLoader loader = FabricLoader.getInstance();
+		for (String modId : HUD_CACHE_CONFLICT_MODS) {
+			if (loader.isModLoaded(modId)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	// --- row geometry ---

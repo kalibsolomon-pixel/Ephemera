@@ -21,6 +21,7 @@ public final class GuiFeatures {
 	public final boolean glintRateLimit;
 	public final long glintPeriodNanos;
 	public final boolean skipTextSortWork;
+	public final boolean hudFrameCache;
 	public final boolean itemStateCache;
 	public final boolean unfocusedFpsLimit;
 	public final int unfocusedFps;
@@ -35,6 +36,7 @@ public final class GuiFeatures {
 		glintRateLimit = cfg.guiGlintRateLimit;
 		glintPeriodNanos = 1_000_000_000L / Math.clamp(cfg.guiGlintFps, 1, 1000);
 		skipTextSortWork = cfg.guiSkipTextTranslucencySort;
+		hudFrameCache = cfg.guiHudFrameCache;
 		itemStateCache = cfg.guiAnimatedItemBaking || cfg.guiHudFrameCache;
 		unfocusedFpsLimit = cfg.unfocusedFpsLimitEnabled;
 		unfocusedFps = Math.clamp(cfg.unfocusedFpsLimit, 1, 260);

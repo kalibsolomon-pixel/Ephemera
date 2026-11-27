@@ -83,7 +83,16 @@ abstract class MinecraftTaskPacingMixin {
 		this.ephemera$packetsDeferredThisFrame = false;
 		this.ephemera$escalatedThisFrame = false;
 		this.ephemera$taskDeadlineNs = Long.MAX_VALUE;
+		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
+		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
+		if (cappedFps <= 0) {
+			// Uncapped frames have no display-period deadline to protect: draining in one pass
+			// avoids multi-frame deferral spikes on p99/1% low and eliminates per-frame budget checks.
+			packetBudget.clearBacklog();
+			original.call(processor);
+			return;
+		}
 		if (!(processor instanceof PacketProcessorBudgetAccess budgeted) || !ephemera$canBudgetClientQueue()) {
 			packetBudget.clearBacklog();
 			original.call(processor);
@@ -94,9 +103,7 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		long nowNs = System.nanoTime();
-		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
-		int cappedFps = frameBudget.effectiveTargetFps();
-		long headroomNs = cappedFps > 0 ? frameBudget.remainingCappedPeriodHeadroomNs(nowNs) : 0L;
+		long headroomNs = frameBudget.remainingCappedPeriodHeadroomNs(nowNs);
 		long budgetNs = packetBudget.computeBudgetNs(cappedFps, headroomNs, nowNs);
 		if (budgetNs == Long.MAX_VALUE) {
 			this.ephemera$escalatedThisFrame = true;
@@ -121,7 +128,14 @@ abstract class MinecraftTaskPacingMixin {
 		)
 	)
 	private void ephemera$paceRunAllTasks(Minecraft instance, Operation<Void> original) {
+		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
+		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
+		if (cappedFps <= 0) {
+			packetBudget.clearBacklog();
+			original.call(instance);
+			return;
+		}
 		if (!ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
 			packetBudget.clearBacklog();
 			original.call(instance);
@@ -147,9 +161,7 @@ abstract class MinecraftTaskPacingMixin {
 				return;
 			}
 			long nowNs = System.nanoTime();
-			FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
-			int cappedFps = frameBudget.effectiveTargetFps();
-			long headroomNs = cappedFps > 0 ? frameBudget.remainingCappedPeriodHeadroomNs(nowNs) : 0L;
+			long headroomNs = frameBudget.remainingCappedPeriodHeadroomNs(nowNs);
 			long budgetNs = packetBudget.computeBudgetNs(cappedFps, headroomNs, nowNs);
 			if (budgetNs == Long.MAX_VALUE) {
 				packetBudget.recordEscalationDrain();
@@ -160,7 +172,7 @@ abstract class MinecraftTaskPacingMixin {
 		} else {
 			long nowNs = System.nanoTime();
 			if (nowNs >= deadlineNs) {
-				if (instance.getPendingTasksCount() > 0) {
+				if (!loop.ephemera$pendingRunnables().isEmpty()) {
 					packetBudget.observeDrainResult(true, nowNs);
 				} else {
 					packetBudget.observeDrainResult(false, 0L);
@@ -169,20 +181,23 @@ abstract class MinecraftTaskPacingMixin {
 			}
 		}
 
+		int polled = 0;
 		while (loop.ephemera$pollTask()) {
 			if (!ephemera$canBudgetClientQueue()) {
 				packetBudget.clearBacklog();
 				original.call(instance);
 				return;
 			}
-			long nowNs = System.nanoTime();
-			if (nowNs >= deadlineNs) {
-				if (instance.getPendingTasksCount() > 0) {
-					packetBudget.observeDrainResult(true, nowNs);
-				} else {
-					packetBudget.observeDrainResult(false, 0L);
+			if ((++polled & 3) == 0) {
+				long nowNs = System.nanoTime();
+				if (nowNs >= deadlineNs) {
+					if (!loop.ephemera$pendingRunnables().isEmpty()) {
+						packetBudget.observeDrainResult(true, nowNs);
+					} else {
+						packetBudget.observeDrainResult(false, 0L);
+					}
+					return;
 				}
-				return;
 			}
 		}
 		packetBudget.observeDrainResult(false, 0L);

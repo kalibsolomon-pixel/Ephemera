@@ -69,7 +69,8 @@ abstract class GuiRendererRetainedFrameMixin {
 		this.ephemera$hitThisFrame = false;
 		this.ephemera$retainThisFrame = false;
 		GuiFeatures features = GuiFeatures.get();
-		boolean enabled = features.layerIndexing
+		boolean enabled = features.hudFrameCache
+			&& features.layerIndexing
 			&& this.vertexBuffer instanceof StagedVertexBufferRetainAccess
 			&& RenderSystem.isOnRenderThread()
 			&& !SharedConstants.DEBUG_SHUFFLE_UI_RENDERING_ORDER

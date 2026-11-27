@@ -45,9 +45,14 @@ public final class DispatchSettings {
 		EphemeraClient.ShaderHookSnapshot hookSnap = EphemeraClient.currentShaderHookSnapshot();
 		boolean active = EphemeraCommon.config().backendGlDispatchCache
 			&& !EphemeraClient.isExternalShaderPackActiveLive(apiReg, hookSnap);
+		long apiGen = apiReg.generation();
+		long hookGen = hookSnap.generation();
+		if (glDispatchInitialized && glDispatchLatched == active && glDispatchApiGen == apiGen && glDispatchHookGen == hookGen) {
+			return active;
+		}
 		glDispatchLatched = active;
-		glDispatchApiGen = apiReg.generation();
-		glDispatchHookGen = hookSnap.generation();
+		glDispatchApiGen = apiGen;
+		glDispatchHookGen = hookGen;
 		glDispatchInitialized = true;
 		return active;
 	}
