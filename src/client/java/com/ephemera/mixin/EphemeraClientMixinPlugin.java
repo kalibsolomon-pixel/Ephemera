@@ -77,7 +77,12 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("FrontendRenderPassMixin", "sodium", "vulkanmod");
 		registerYield("FrontendRenderPipelineMixin", "sodium", "vulkanmod");
 		registerYield("GlCommandEncoderMixin", "sodium", "vulkanmod");
+		registerYield("GlDirectBufferFlushMixin", "sodium", "vulkanmod");
 		registerYield("GlRenderPassMixin", "sodium", "vulkanmod");
+		registerYield("StagedVertexBufferPoolMixin", "vulkanmod");
+		registerYield("StagedVertexBufferDrawMixin", "vulkanmod");
+		registerYield("StagedVertexBufferEndDrawMixin", "vulkanmod");
+		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlSurfaceMixin", "vulkanmod");
@@ -213,10 +218,15 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			// Backend
 			case "FrontendRenderPassMixin", "FrontendRenderPipelineMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
-			case "GlCommandEncoderMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
+			case "GlCommandEncoderMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
 				 "GlStateManagerCacheMixin", "GlTextureBindingAccess",
 				 "GlTextureMixin", "FrameBufferCacheMixin", "SeparateVertexArrayCacheMixin",
 				 "VertexArrayIdAccess" -> cfg.backendGlDispatchCache;
+			case "ByteBufferBuilderResultMixin", "ByteBufferBuilderValidInvoker",
+				 "StagedVertexBufferPoolMixin", "StagedVertexBufferDrawMixin", "StagedVertexBufferEndDrawMixin" ->
+				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
+			case "TransientBlockAllocatorMixin" ->
+				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "GlDeviceNoErrorMixin", "MinecraftGlDebugOptionsMixin", "WindowGlNoErrorMixin" -> cfg.backendGlNoErrorContext;
 			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess" -> cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin",

@@ -15,14 +15,19 @@ import com.ephemera.visuals.IrisCompatService;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class EphemeraClient implements ClientModInitializer {
 	public static final Logger LOGGER = LoggerFactory.getLogger("EphemeraClient");
 
+	public record ShaderHookSnapshot(EphemeraShaderHooks hooks, long generation) {}
+
 	private static volatile EphemeraVisibilityProvider visibilityProvider = NoopVisibilityProvider.INSTANCE;
-	private static volatile EphemeraShaderHooks shaderHooks = DefaultShaderHooks.INSTANCE;
+	private static final AtomicReference<ShaderHookSnapshot> SHADER_HOOKS =
+		new AtomicReference<>(new ShaderHookSnapshot(DefaultShaderHooks.INSTANCE, 0L));
+	private static volatile EphemeraApi.Service ownApiService;
 	private static volatile String activeBackend = "UNKNOWN";
 
 	@Override
@@ -35,7 +40,7 @@ public final class EphemeraClient implements ClientModInitializer {
 
 		EphemeraSettingsBridge settingsBridge = EphemeraClientBridge.register(version, EphemeraClient::resolveBackend);
 
-		EphemeraApi.register(new EphemeraApi.Service() {
+		EphemeraApi.Service service = new EphemeraApi.Service() {
 			@Override
 			public String version() {
 				return version;
@@ -52,9 +57,9 @@ public final class EphemeraClient implements ClientModInitializer {
 					cfg.particleCulling,
 					cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache,
 					cfg.engineFastLighting,
-					cfg.visualSmoothFog && !shaderHooks.isExternalShaderPackActive(),
-					cfg.visualGradientDithering && !shaderHooks.isExternalShaderPackActive(),
-					cfg.visualDynamicLights && !shaderHooks.isExternalShaderPackActive(),
+					cfg.visualSmoothFog && !SHADER_HOOKS.get().hooks().isExternalShaderPackActive(),
+					cfg.visualGradientDithering && !SHADER_HOOKS.get().hooks().isExternalShaderPackActive(),
+					cfg.visualDynamicLights && !SHADER_HOOKS.get().hooks().isExternalShaderPackActive(),
 					resolveBackend()
 				);
 			}
@@ -66,14 +71,16 @@ public final class EphemeraClient implements ClientModInitializer {
 
 			@Override
 			public EphemeraShaderHooks shaders() {
-				return shaderHooks;
+				return SHADER_HOOKS.get().hooks();
 			}
 
 			@Override
 			public EphemeraSettingsBridge settings() {
 				return settingsBridge;
 			}
-		});
+		};
+		ownApiService = service;
+		EphemeraApi.register(service);
 
 		IrisCompatService.init();
 		EphemeraVisibilityService.init();
@@ -113,7 +120,35 @@ public final class EphemeraClient implements ClientModInitializer {
 	}
 
 	public static void setShaderHooks(EphemeraShaderHooks hooks) {
-		shaderHooks = hooks != null ? hooks : DefaultShaderHooks.INSTANCE;
+		EphemeraShaderHooks resolved = hooks != null ? hooks : DefaultShaderHooks.INSTANCE;
+		SHADER_HOOKS.updateAndGet(prev -> new ShaderHookSnapshot(resolved, prev.generation() + 1L));
+	}
+
+	public static ShaderHookSnapshot currentShaderHookSnapshot() {
+		return SHADER_HOOKS.get();
+	}
+
+	/**
+	 * Live, allocation-free shader-pack active check using atomic API and shader-hook snapshots.
+	 * Resolves the active {@link EphemeraShaderHooks} first so even a custom service delegating
+	 * to {@link IrisCompatService#INSTANCE} queries Iris live rather than the 250 ms poll cache.
+	 */
+	public static boolean isExternalShaderPackActiveLive(EphemeraApi.Registration apiReg, ShaderHookSnapshot hookSnap) {
+		EphemeraApi.Service svc = apiReg != null ? apiReg.service() : null;
+		EphemeraShaderHooks hooks = (svc != null && svc != ownApiService)
+			? svc.shaders()
+			: (hookSnap != null ? hookSnap.hooks() : DefaultShaderHooks.INSTANCE);
+		if (hooks == null || hooks == DefaultShaderHooks.INSTANCE) {
+			return false;
+		}
+		if (hooks == IrisCompatService.INSTANCE) {
+			return IrisCompatService.INSTANCE.isExternalShaderPackActiveLive();
+		}
+		return hooks.isExternalShaderPackActive();
+	}
+
+	public static boolean isExternalShaderPackActiveLive() {
+		return isExternalShaderPackActiveLive(EphemeraApi.currentRegistration(), SHADER_HOOKS.get());
 	}
 
 	public static void setActiveBackend(String backend) {

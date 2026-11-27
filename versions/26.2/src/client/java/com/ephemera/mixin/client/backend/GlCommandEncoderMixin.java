@@ -4,12 +4,8 @@ import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import org.lwjgl.opengl.GL30C;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
-import com.llamalad7.mixinextras.sugar.Share;
-import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
-import com.llamalad7.mixinextras.sugar.ref.LocalRef;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.opengl.Uniform;
@@ -18,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.SharedConstants;
+import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL33C;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -49,20 +46,27 @@ abstract class GlCommandEncoderMixin {
 	@Unique private int ephemera$drawFramebuffer;
 	@Unique private Map<String, Uniform> ephemera$lastUniforms;
 	@Unique private Set<Map.Entry<String, Uniform>> ephemera$textureUniforms;
+	@Unique private boolean ephemera$setupDispatch;
+	@Unique private Object ephemera$setupPass;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
 		GlStateCache.invalidateAll();
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	@Inject(method = "trySetup", at = @At("HEAD"))
 	private void ephemera$checkDispatch(@Coerce Object pass, Collection<String> dynamicUniforms,
-			CallbackInfoReturnable<Boolean> ci, @Share("dispatch") LocalBooleanRef dispatch,
-			@Share("pass") LocalRef<Object> currentPass) {
+			CallbackInfoReturnable<Boolean> ci) {
 		boolean enabled = DispatchSettings.glDispatch();
-		dispatch.set(enabled);
-		currentPass.set(pass);
+		ephemera$setupDispatch = enabled;
+		ephemera$setupPass = pass;
 		ephemera$observeDispatch(enabled);
+	}
+
+	@Inject(method = "trySetup", at = @At("RETURN"))
+	private void ephemera$clearSetupPass(CallbackInfoReturnable<Boolean> cir) {
+		ephemera$setupPass = null;
 	}
 
 	@Inject(method = "submit", at = @At("HEAD"))
@@ -70,19 +74,20 @@ abstract class GlCommandEncoderMixin {
 		ephemera$zeroPollChecked[0] = -1L;
 		ephemera$zeroPollChecked[1] = -1L;
 		ephemera$drawBuffersPass = null;
+		ephemera$setupPass = null;
 		// Reset per-frame so any raw GL calls made by third-party mods between frames never linger.
 		GlStateCache.invalidateAll();
-		ephemera$observeDispatch(DispatchSettings.glDispatch());
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	/**
-	 * Also reset per pass: mods that set raw GL scissor/polygon/sampler state between passes
-	 * (UI libraries, wireframe toggles) must not have vanilla's next identical call skipped.
-	 * Redundant binds happen within a pass, so this keeps nearly all of the savings.
+	 * Also reset and refresh live shader ownership per pass: mods that set raw GL state or
+	 * activate an Iris shader pack between passes take effect before the first draw.
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
 		GlStateCache.invalidateAll();
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)
@@ -139,10 +144,9 @@ abstract class GlCommandEncoderMixin {
 	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE", ordinal = 1,
 		target = "Ljava/util/Map;entrySet()Ljava/util/Set;"))
 	private Set<Map.Entry<String, Uniform>> ephemera$skipCleanUniformBuffers(Map<String, Uniform> uniforms,
-			Operation<Set<Map.Entry<String, Uniform>>> original, @Local(index = 5) boolean programChanged,
-			@Share("pass") LocalRef<Object> currentPass, @Share("dispatch") LocalBooleanRef dispatch) {
-		if (!dispatch.get() || SharedConstants.IS_RUNNING_IN_IDE || programChanged
-				|| !(currentPass.get() instanceof DispatchSettings.GlUniformState state) || state.ephemera$hasDirtyUniforms()) {
+			Operation<Set<Map.Entry<String, Uniform>>> original, @Local(index = 5) boolean programChanged) {
+		if (!ephemera$setupDispatch || SharedConstants.IS_RUNNING_IN_IDE || programChanged
+				|| !(ephemera$setupPass instanceof DispatchSettings.GlUniformState state) || state.ephemera$hasDirtyUniforms()) {
 			return original.call(uniforms);
 		}
 		if (ephemera$lastUniforms != uniforms) {
@@ -162,8 +166,8 @@ abstract class GlCommandEncoderMixin {
 	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE",
 		target = "Lcom/mojang/blaze3d/opengl/GlStateManager;_texParameter(III)V"), require = 2)
 	private void ephemera$setMipParameter(int target, int parameter, int level, Operation<Void> original,
-			@Local(index = 24) GlTexture texture, @Share("dispatch") LocalBooleanRef dispatch) {
-		if (dispatch.get() && texture instanceof GlTextureMipState state) {
+			@Local(index = 24) GlTexture texture) {
+		if (ephemera$setupDispatch && texture instanceof GlTextureMipState state) {
 			long generation = ephemera$mipGeneration;
 			if (!state.ephemera$hasMipParameter(parameter, level, generation)) {
 				original.call(target, parameter, level);
@@ -176,9 +180,8 @@ abstract class GlCommandEncoderMixin {
 
 	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE",
 		target = "Lorg/lwjgl/opengl/GL33C;glBindSampler(II)V"))
-	private void ephemera$bindSampler(int unit, int sampler, Operation<Void> original,
-			@Share("dispatch") LocalBooleanRef dispatch) {
-		if (dispatch.get()) {
+	private void ephemera$bindSampler(int unit, int sampler, Operation<Void> original) {
+		if (ephemera$setupDispatch) {
 			GlStateCache.bindSampler(unit, sampler);
 		} else {
 			original.call(unit, sampler);
@@ -188,8 +191,8 @@ abstract class GlCommandEncoderMixin {
 	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE",
 		target = "Lorg/lwjgl/opengl/GL33C;glBindBufferRange(IIIJJ)V"))
 	private void ephemera$bindSetupUniformBuffer(int target, int binding, int handle, long offset, long length,
-			Operation<Void> original, @Share("dispatch") LocalBooleanRef dispatch) {
-		ephemera$bindUniformBufferRange(target, binding, handle, offset, length, original, dispatch.get());
+			Operation<Void> original) {
+		ephemera$bindUniformBufferRange(target, binding, handle, offset, length, original, ephemera$setupDispatch);
 	}
 
 	@WrapOperation(method = "lambda$executeDrawMultiple$0", at = @At(value = "INVOKE",
@@ -241,8 +244,8 @@ abstract class GlCommandEncoderMixin {
 	@Inject(method = "trySetup", at = @At(value = "INVOKE",
 		target = "Ljava/util/Set;clear()V", shift = At.Shift.AFTER), cancellable = true)
 	private void ephemera$setDrawBuffers(@Coerce Object pass, Collection<String> dynamicUniforms,
-			CallbackInfoReturnable<Boolean> cir, @Share("dispatch") LocalBooleanRef dispatch) {
-		if (!dispatch.get() || !(pass instanceof GlStateCache.RenderPassState state)) {
+			CallbackInfoReturnable<Boolean> cir) {
+		if (!ephemera$setupDispatch || !(pass instanceof GlStateCache.RenderPassState state)) {
 			return;
 		}
 		int[] buffers = GlStateCache.drawBuffers(state.ephemera$colorAttachmentCount());
@@ -259,7 +262,13 @@ abstract class GlCommandEncoderMixin {
 		cir.setReturnValue(true);
 	}
 
-	@Inject(method = {"submitRenderPass", "clearDepthTexture"}, at = @At("HEAD"))
+	@Inject(method = "submitRenderPass", at = @At("HEAD"))
+	private void ephemera$onSubmitRenderPass(CallbackInfo ci) {
+		ephemera$drawBuffersPass = null;
+		ephemera$setupPass = null;
+	}
+
+	@Inject(method = "clearDepthTexture", at = @At("HEAD"))
 	private void ephemera$invalidateDrawBuffers(CallbackInfo ci) {
 		ephemera$drawBuffersPass = null;
 	}

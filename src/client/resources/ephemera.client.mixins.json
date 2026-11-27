@@ -5,6 +5,10 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.ByteBufferBuilderResultMixin",
+    "backend.ByteBufferBuilderValidInvoker",
+    "backend.StagedVertexBufferDrawMixin",
+    "backend.StagedVertexBufferEndDrawMixin",
     "culling.BlockEntityOcclusionMixin",
     "culling.BlockEntityRendererCacheMixin",
     "culling.ClientLevelCullingMixin",
@@ -109,6 +113,7 @@
     "ui.VideoSettingsScreenMixin",
     "visuals.BlockModelLighterAoMixin",
     "visuals.EntityRendererLightMixin",
+    "visuals.ItemDynamicLightCacheMixin",
     "visuals.WaterFogEnvironmentMixin"
   ],
   "injectors": {

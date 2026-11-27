@@ -65,6 +65,26 @@ public final class IrisCompatService implements EphemeraShaderHooks {
 		return false;
 	}
 
+	/**
+	 * Live render-thread check bypassing the 250 ms poll cache so shader-pack activations take
+	 * effect immediately at pass/frame boundaries. Constant {@code false} when neither Iris nor
+	 * Oculus is installed.
+	 */
+	public boolean isExternalShaderPackActiveLive() {
+		if (isShaderPackInUse == null) {
+			return false;
+		}
+		boolean active;
+		try {
+			active = (boolean) isShaderPackInUse.invoke(getInstance.invoke());
+		} catch (Throwable t) {
+			active = false;
+		}
+		cachedActive = active;
+		cachedAtNs = System.nanoTime();
+		return active;
+	}
+
 	@Override
 	public boolean isExternalShaderPackActive() {
 		if (isShaderPackInUse == null) {

@@ -6,8 +6,6 @@ import com.ephemera.render.backend.GlTextureMipState;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
-import com.llamalad7.mixinextras.sugar.Share;
-import com.llamalad7.mixinextras.sugar.ref.LocalBooleanRef;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import org.lwjgl.opengl.GL33C;
@@ -42,17 +40,18 @@ abstract class GlCommandEncoderMixin {
 	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L};
 	@Unique private static long ephemera$mipGeneration;
 	@Unique private static boolean ephemera$previouslyEnabled;
+	@Unique private boolean ephemera$setupDispatch;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
 		GlStateCache.invalidateAll();
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	@Inject(method = "setupDraw", at = @At("HEAD"))
-	private void ephemera$checkDispatch(@Coerce Object pass, CallbackInfo ci,
-			@Share("dispatch") LocalBooleanRef dispatch) {
+	private void ephemera$checkDispatch(@Coerce Object pass, CallbackInfo ci) {
 		boolean enabled = DispatchSettings.glDispatch();
-		dispatch.set(enabled);
+		ephemera$setupDispatch = enabled;
 		ephemera$observeDispatch(enabled);
 	}
 
@@ -61,12 +60,13 @@ abstract class GlCommandEncoderMixin {
 		ephemera$zeroPollChecked[0] = -1L;
 		ephemera$zeroPollChecked[1] = -1L;
 		GlStateCache.invalidateAll();
-		ephemera$observeDispatch(DispatchSettings.glDispatch());
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
 		GlStateCache.invalidateAll();
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)
@@ -120,9 +120,9 @@ abstract class GlCommandEncoderMixin {
 	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
 		target = "Lorg/lwjgl/opengl/GL33C;glBindBufferRange(IIIJJ)V"))
 	private void ephemera$bindSetupUniformBuffer(int target, int binding, int handle, long offset, long length,
-			Operation<Void> original, @Share("dispatch") LocalBooleanRef dispatch) {
+			Operation<Void> original) {
 		if (target == GL_UNIFORM_BUFFER) {
-			if (dispatch.get()) {
+			if (ephemera$setupDispatch) {
 				GlStateCache.bindUniformBufferRange(binding, handle, offset, length);
 				return;
 			}
@@ -133,9 +133,8 @@ abstract class GlCommandEncoderMixin {
 
 	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
 		target = "Lorg/lwjgl/opengl/GL33C;glBindSampler(II)V"))
-	private void ephemera$bindSampler(int unit, int sampler, Operation<Void> original,
-			@Share("dispatch") LocalBooleanRef dispatch) {
-		if (dispatch.get()) {
+	private void ephemera$bindSampler(int unit, int sampler, Operation<Void> original) {
+		if (ephemera$setupDispatch) {
 			GlStateCache.bindSampler(unit, sampler);
 		} else {
 			original.call(unit, sampler);
@@ -145,8 +144,8 @@ abstract class GlCommandEncoderMixin {
 	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
 		target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_texParameter(III)V"), require = 2)
 	private void ephemera$setMipParameter(int target, int parameter, int level, Operation<Void> original,
-			@Local GlTexture texture, @Share("dispatch") LocalBooleanRef dispatch) {
-		if (dispatch.get() && texture instanceof GlTextureMipState state) {
+			@Local GlTexture texture) {
+		if (ephemera$setupDispatch && texture instanceof GlTextureMipState state) {
 			long generation = ephemera$mipGeneration;
 			if (!state.ephemera$hasMipParameter(parameter, level, generation)) {
 				original.call(target, parameter, level);

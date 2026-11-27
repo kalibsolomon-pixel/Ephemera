@@ -2,6 +2,7 @@ package com.ephemera.render.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.culling.ShadowGroundCacheCore;
+import com.ephemera.core.culling.ShadowPieceHash;
 import java.util.Arrays;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Lightmap;
@@ -17,27 +18,38 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraft.world.phys.AABB;
 
 /**
- * Caches static invisible/full-cube ground blocks and reuses bit-exact immutable
- * {@link EntityRenderState.ShadowPiece} records across frames between 20 Hz ticks.
+ * Caches static invisible/full-cube ground blocks and reuses pixel-exact immutable
+ * {@link EntityRenderState.ShadowPiece} records across frames.
+ *
+ * <p>Keys on {@code Mth.floor(alpha * 255f)} (exact precision consumed by {@code ARGB.white} in
+ * both vanilla {@code ShadowFeatureRenderer} and {@code FastShadowWriter}) with a full-avalanche
+ * 2-way set-associative table so symmetric {@code ±0.5f} corners and moving cameras do not thrash.
  */
 public final class FastShadowCache {
     private static final ShadowGroundCacheCore CACHE = new ShadowGroundCacheCore(4096);
-    private static final int PIECE_SLOTS = 2048;
-    private static final int PIECE_MASK = PIECE_SLOTS - 1;
+    private static final int PIECE_SETS = 2048;
+    private static final int PIECE_SET_MASK = PIECE_SETS - 1;
+    private static final int PIECE_SLOTS = PIECE_SETS * 2;
     private static final int[] PIECE_RX = new int[PIECE_SLOTS];
     private static final int[] PIECE_RY = new int[PIECE_SLOTS];
     private static final int[] PIECE_RZ = new int[PIECE_SLOTS];
-    private static final int[] PIECE_ALPHA = new int[PIECE_SLOTS];
+    private static final int[] PIECE_ALPHA_BYTE = new int[PIECE_SLOTS];
     private static final EntityRenderState.ShadowPiece[] PIECE_VAL = new EntityRenderState.ShadowPiece[PIECE_SLOTS];
+    private static final byte[] PIECE_VICTIM = new byte[PIECE_SETS];
     private static final BlockPos.MutableBlockPos BELOW = new BlockPos.MutableBlockPos();
     private static final long FULL_CUBE = 1, INVISIBLE = 2, FALLBACK = 3;
     private static final AABB UNIT_BOUNDS = new AABB(0, 0, 0, 1, 1, 1);
+
+    static {
+        Arrays.fill(PIECE_ALPHA_BYTE, -1);
+    }
 
     private FastShadowCache() { }
 
     public static void invalidate() {
         CACHE.clear();
         Arrays.fill(PIECE_VAL, null);
+        Arrays.fill(PIECE_ALPHA_BYTE, -1);
     }
 
     public static AABB bounds(VoxelShape shape) {
@@ -77,23 +89,35 @@ public final class FastShadowCache {
             int ix = Float.floatToRawIntBits(rx);
             int iy = Float.floatToRawIntBits(ry);
             int iz = Float.floatToRawIntBits(rz);
-            int ia = Float.floatToRawIntBits(alpha);
-            int h = ix * 0x9E3779B1 ^ iy * 0x85EBCA77 ^ iz * 0xC2B2AE3D ^ ia * 0x27D4EB2D;
-            int slot = (h ^ (h >>> 16)) & PIECE_MASK;
-            EntityRenderState.ShadowPiece piece = PIECE_VAL[slot];
-            if (PIECE_RX[slot] == ix && PIECE_RY[slot] == iy && PIECE_RZ[slot] == iz && PIECE_ALPHA[slot] == ia) {
+            int alphaByte = Mth.floor(alpha * 255.0f);
+            int set = ShadowPieceHash.mix(ix, iy, iz, alphaByte) & PIECE_SET_MASK;
+            int s0 = set << 1;
+            int s1 = s0 + 1;
+
+            EntityRenderState.ShadowPiece piece;
+            if (PIECE_RX[s0] == ix && PIECE_RY[s0] == iy && PIECE_RZ[s0] == iz && PIECE_ALPHA_BYTE[s0] == alphaByte) {
+                piece = PIECE_VAL[s0];
                 if (piece == null) {
-                    // 2-hit promotion filter: only retain ShadowPiece in the long-lived array once
-                    // seen twice unchanged (stationary entity between 20 Hz ticks). Moving mobs stay
-                    // purely young-gen and never pollute G1 old-gen remembered sets.
+                    // 2-hit promotion filter keeps moving mobs purely young-gen.
                     piece = new EntityRenderState.ShadowPiece(rx, ry, rz, Shapes.block(), alpha);
-                    PIECE_VAL[slot] = piece;
+                    PIECE_VAL[s0] = piece;
                 }
+                PIECE_VICTIM[set] = 1;
+            } else if (PIECE_RX[s1] == ix && PIECE_RY[s1] == iy && PIECE_RZ[s1] == iz && PIECE_ALPHA_BYTE[s1] == alphaByte) {
+                piece = PIECE_VAL[s1];
+                if (piece == null) {
+                    piece = new EntityRenderState.ShadowPiece(rx, ry, rz, Shapes.block(), alpha);
+                    PIECE_VAL[s1] = piece;
+                }
+                PIECE_VICTIM[set] = 0;
             } else {
+                int victim = PIECE_VICTIM[set] & 1;
+                int slot = s0 + victim;
+                PIECE_VICTIM[set] = (byte) (victim ^ 1);
                 PIECE_RX[slot] = ix;
                 PIECE_RY[slot] = iy;
                 PIECE_RZ[slot] = iz;
-                PIECE_ALPHA[slot] = ia;
+                PIECE_ALPHA_BYTE[slot] = alphaByte;
                 PIECE_VAL[slot] = null;
                 piece = new EntityRenderState.ShadowPiece(rx, ry, rz, Shapes.block(), alpha);
             }

@@ -20,6 +20,8 @@
     "backend.GlTextureMixin",
     "backend.RenderPassBackendAccessor",
     "backend.SeparateVertexArrayCacheMixin",
+    "backend.StagedVertexBufferPoolMixin",
+    "backend.TransientBlockAllocatorMixin",
     "backend.VertexArrayIdAccess",
     "backend.VulkanBackendMixin",
     "backend.VulkanBufferViewMixin",

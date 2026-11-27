@@ -26,8 +26,11 @@ import com.mojang.blaze3d.vulkan.VulkanRenderPass;
 import com.mojang.blaze3d.vulkan.VulkanRenderPipeline;
 import java.util.HashMap;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkRect2D;
+import org.lwjgl.vulkan.VkViewport;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -51,6 +54,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
 
 	@Unique private static final int EPHEMERA_TRACKED_VERTEX_SLOTS = 16;
+	@Unique private static VkViewport.Buffer ephemera$rtViewport;
+	@Unique private static VkRect2D.Buffer ephemera$rtScissor;
+	@Unique private static long ephemera$rtScissorAddr;
 	@Unique private boolean ephemera$cacheEnabled;
 	@Unique private boolean ephemera$descriptorCacheEnabled;
 	@Unique private boolean ephemera$pooledMaps;
@@ -275,15 +281,80 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		}
 	}
 
-	@WrapMethod(method = "enableScissor")
-	private void ephemera$setScissor(int x, int y, int width, int height, Operation<Void> original) {
-		if (!ephemera$cacheEnabled || !ephemera$scissorKnown
-				|| x != ephemera$scissorX || y != ephemera$scissorY
-				|| width != ephemera$scissorWidth || height != ephemera$scissorHeight) {
-			ephemera$scissorKnown = false;
-			original.call(x, y, width, height);
-			ephemera$rememberScissor(x, y, width, height);
+	@Redirect(method = "<init>", at = @At(value = "INVOKE",
+		target = "Lorg/lwjgl/vulkan/VkViewport;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkViewport$Buffer;"))
+	private VkViewport.Buffer ephemera$reuseViewportBuffer(int capacity, MemoryStack stack) {
+		if (capacity == 1 && RenderSystem.isOnRenderThread()) {
+			VkViewport.Buffer buf = ephemera$rtViewport;
+			if (buf == null) {
+				long addr = MemoryUtil.nmemCalloc(1, VkViewport.SIZEOF);
+				if (addr == 0L) {
+					return VkViewport.calloc(capacity, stack);
+				}
+				buf = VkViewport.create(addr, 1);
+				ephemera$rtViewport = buf;
+			}
+			return buf;
 		}
+		return VkViewport.calloc(capacity, stack);
+	}
+
+	@Redirect(method = "setScissor", at = @At(value = "INVOKE",
+		target = "Lorg/lwjgl/vulkan/VkRect2D;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRect2D$Buffer;"))
+	private static VkRect2D.Buffer ephemera$reuseScissorBuffer(int capacity, MemoryStack stack) {
+		if (capacity == 1 && RenderSystem.isOnRenderThread()) {
+			VkRect2D.Buffer buf = ephemera$getRtScissor();
+			if (buf != null) {
+				return buf;
+			}
+		}
+		return VkRect2D.calloc(capacity, stack);
+	}
+
+	@Unique
+	private static VkRect2D.Buffer ephemera$getRtScissor() {
+		VkRect2D.Buffer buf = ephemera$rtScissor;
+		if (buf == null) {
+			long addr = MemoryUtil.nmemCalloc(1, VkRect2D.SIZEOF);
+			if (addr == 0L) {
+				return null;
+			}
+			ephemera$rtScissorAddr = addr;
+			buf = VkRect2D.create(addr, 1);
+			ephemera$rtScissor = buf;
+		}
+		return buf;
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates redundant {@code vkCmdSetScissor}, {@code MemoryStack.stackPush()},
+	 *         {@code VkRect2D.Buffer}, and MixinExtras {@code Operation} allocations on scissor updates.
+	 */
+	@Overwrite
+	public void enableScissor(int x, int y, int width, int height) {
+		if (ephemera$cacheEnabled && ephemera$scissorKnown
+				&& x == ephemera$scissorX && y == ephemera$scissorY
+				&& width == ephemera$scissorWidth && height == ephemera$scissorHeight) {
+			return;
+		}
+		ephemera$scissorKnown = false;
+		if (RenderSystem.isOnRenderThread() && ephemera$getRtScissor() != null) {
+			long addr = ephemera$rtScissorAddr;
+			MemoryUtil.memPutInt(addr + VkRect2D.OFFSET, x);
+			MemoryUtil.memPutInt(addr + VkRect2D.OFFSET + 4, y);
+			MemoryUtil.memPutInt(addr + VkRect2D.EXTENT, width);
+			MemoryUtil.memPutInt(addr + VkRect2D.EXTENT + 4, height);
+			VK12.nvkCmdSetScissor(commandBuffer(), 0, 1, addr);
+		} else {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				VkRect2D.Buffer rect = VkRect2D.calloc(1, stack);
+				rect.offset().set(x, y);
+				rect.extent().set(width, height);
+				VK12.vkCmdSetScissor(commandBuffer(), 0, rect);
+			}
+		}
+		ephemera$rememberScissor(x, y, width, height);
 	}
 
 	@Unique

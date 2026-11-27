@@ -1,6 +1,8 @@
 {
   "from": "26.2",
   "exclude": [
+    "client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java",
+    "client/java/com/ephemera/mixin/client/backend/GlRenderPassCloseMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlSurfaceMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlTextureBindingAccess.java",
     "client/java/com/ephemera/mixin/client/backend/MinecraftGlDebugOptionsMixin.java",
@@ -24,6 +26,7 @@
     "client/java/com/ephemera/mixin/client/terrain/TerrainRenderSectionFadeAccessor.java",
     "client/java/com/ephemera/mixin/client/terrain/TerrainRenderSectionVertexSortingMixin.java",
     "client/java/com/ephemera/mixin/client/ui/WindowBorderlessMixin.java",
+    "client/java/com/ephemera/render/backend/GlRenderPassPool.java",
     "client/java/com/ephemera/render/backend/RenderPassTextureBinding.java",
     "client/java/com/ephemera/render/backend/VulkanDescriptorBindings.java",
     "client/java/com/ephemera/render/fastwrite/FastVertexLayout.java",
