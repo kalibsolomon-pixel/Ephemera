@@ -161,6 +161,20 @@ public final class FastVertexBuffer {
 		memPutInt(address + 32, normal & 0x00FFFFFF);
 	}
 
+	/**
+	 * Little-endian 5-store full-vertex write for {@link FastVertexLayout#ENTITY} (stride 36).
+	 * Caller MUST verify {@link #LITTLE_ENDIAN}, {@code layout == FastVertexLayout.ENTITY},
+	 * and pre-mask {@code maskedNormal = normal & 0x00FFFFFF}.
+	 */
+	static void vertexEntityPacked(long address, long xy, long zColor, long packedUv,
+			long overlayAndLight, int maskedNormal) {
+		FastVertexLayout.putLongUnaligned(address, xy);
+		FastVertexLayout.putLongUnaligned(address + 8, zColor);
+		FastVertexLayout.putLongUnaligned(address + 16, packedUv);
+		FastVertexLayout.putLongUnaligned(address + 24, overlayAndLight);
+		memPutInt(address + 32, maskedNormal);
+	}
+
 	/** Branch-free attribute write for {@link FastVertexLayout#BLOCK} (stride 28). */
 	static void attributesBlock(long address, int packedColor, float u, float v, int packedLight) {
 		memPutInt(address + 12, packedColor);

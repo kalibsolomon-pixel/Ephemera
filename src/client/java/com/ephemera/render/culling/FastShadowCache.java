@@ -95,6 +95,10 @@ public final class FastShadowCache {
         final float[] rz;
         final float[] dy;
         final float[] brightness;
+        int lastPowBits;
+        boolean lastPiecesValid;
+        boolean fillingPieces;
+        EntityRenderState.ShadowPiece[] lastPieces;
 
         ShadowGeom(int count, float[] rx, float[] ry, float[] rz, float[] dy, float[] brightness) {
             this.count = count;
@@ -385,11 +389,48 @@ public final class FastShadowCache {
         if (out instanceof ArrayList<?> al) {
             al.ensureCapacity(count);
         }
+        int powBits = Float.floatToRawIntBits(pow);
+        EntityRenderState.ShadowPiece[] cached = geom.lastPieces;
+        if (geom.lastPiecesValid && !geom.fillingPieces && cached != null && geom.lastPowBits == powBits) {
+            geom.fillingPieces = true;
+            try {
+                for (int i = 0; i < count; i++) {
+                    out.add(cached[i]);
+                }
+            } finally {
+                geom.fillingPieces = false;
+            }
+            return;
+        }
         float[] rx = geom.rx, ry = geom.ry, rz = geom.rz, dy = geom.dy, bri = geom.brightness;
-        for (int i = 0; i < count; i++) {
-            float power = pow - dy[i] * 0.5f;
-            float alpha = Mth.clamp(power * 0.5f * bri[i], 0.0f, 1.0f);
-            out.add(internPiece(rx[i], ry[i], rz[i], alpha));
+        if (geom.fillingPieces) {
+            // Reentrant invocation while filling or emitting: bypass piece reuse and emit directly.
+            for (int i = 0; i < count; i++) {
+                float power = pow - dy[i] * 0.5f;
+                float alpha = Mth.clamp(power * 0.5f * bri[i], 0.0f, 1.0f);
+                out.add(internPiece(rx[i], ry[i], rz[i], alpha));
+            }
+            return;
+        }
+        if (cached == null) {
+            cached = new EntityRenderState.ShadowPiece[count];
+            geom.lastPieces = cached;
+        }
+        geom.lastPiecesValid = false;
+        geom.fillingPieces = true;
+        try {
+            for (int i = 0; i < count; i++) {
+                float power = pow - dy[i] * 0.5f;
+                float alpha = Mth.clamp(power * 0.5f * bri[i], 0.0f, 1.0f);
+                cached[i] = internPiece(rx[i], ry[i], rz[i], alpha);
+            }
+            geom.lastPowBits = powBits;
+            geom.lastPiecesValid = true;
+            for (int i = 0; i < count; i++) {
+                out.add(cached[i]);
+            }
+        } finally {
+            geom.fillingPieces = false;
         }
     }
 

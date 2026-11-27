@@ -28,6 +28,8 @@ public final class FastCuboidWriter {
 		final float[] px = new float[8];
 		final float[] py = new float[8];
 		final float[] pz = new float[8];
+		final long[] pxy = new long[8];
+		final long[] pzc = new long[8];
 		final int[] normals = new int[6];
 		CompiledCuboid[] partBuf = new CompiledCuboid[16];
 	}
@@ -184,10 +186,64 @@ public final class FastCuboidWriter {
 			eyX = m10 * c.dy; eyY = m11 * c.dy; eyZ = m12 * c.dy;
 			ezX = m20 * c.dz; ezY = m21 * c.dz; ezZ = m22 * c.dz;
 		}
-		float[] px = sc.px, py = sc.py, pz = sc.pz;
 		float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
 		float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
 		float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
+
+		int stride = layout.stride;
+		int packedColor = FastVertexBuffer.packColor(color);
+		int packedLight = FastVertexBuffer.packUv(light);
+		int packedOverlay = FastVertexBuffer.packUv(overlay);
+		int[] cornerPacks = c.cornerPacks;
+		byte[] normalCodes = c.normalCodes;
+
+		if (layout == FastVertexLayout.ENTITY && !remapUv && FastVertexBuffer.LITTLE_ENDIAN) {
+			long colorHi = ((long) packedColor) << 32;
+			long[] pxy = sc.pxy, pzc = sc.pzc;
+			pxy[0] = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
+			pzc[0] = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
+			pxy[1] = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
+			pzc[1] = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
+			pxy[2] = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
+			pzc[2] = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
+			pxy[3] = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
+			pzc[3] = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
+			pxy[4] = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
+			pzc[4] = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
+			pxy[5] = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
+			pzc[5] = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
+			pxy[6] = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
+			pzc[6] = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
+			pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
+			pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
+
+			long overlayAndLight = (packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32);
+			long[] packedUvs = c.packedUvs;
+			for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
+				int normal = normals[normalCodes[f]] & 0x00FFFFFF;
+				int pack = cornerPacks[f];
+
+				int i0 = pack & 7;
+				FastVertexBuffer.vertexEntityPacked(address, pxy[i0], pzc[i0], packedUvs[puvOff], overlayAndLight, normal);
+				address += stride;
+
+				int i1 = (pack >>> 4) & 7;
+				FastVertexBuffer.vertexEntityPacked(address, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
+				address += stride;
+
+				int i2 = (pack >>> 8) & 7;
+				FastVertexBuffer.vertexEntityPacked(address, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
+				address += stride;
+
+				int i3 = (pack >>> 12) & 7;
+				FastVertexBuffer.vertexEntityPacked(address, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
+				address += stride;
+			}
+			FastVertexBuffer.finish(builder, address - stride, vertexCount);
+			return true;
+		}
+
+		float[] px = sc.px, py = sc.py, pz = sc.pz;
 		px[0] = cx0;        py[0] = cy0;        pz[0] = cz0;
 		px[1] = p1x;        py[1] = p1y;        pz[1] = p1z;
 		px[2] = p2x;        py[2] = p2y;        pz[2] = p2z;
@@ -196,68 +252,32 @@ public final class FastCuboidWriter {
 		px[5] = p1x + ezX;  py[5] = p1y + ezY;  pz[5] = p1z + ezZ;
 		px[6] = p2x + ezX;  py[6] = p2y + ezY;  pz[6] = p2z + ezZ;
 		px[7] = p3x + ezX;  py[7] = p3y + ezY;  pz[7] = p3z + ezZ;
-
-		int stride = layout.stride;
-		int packedColor = FastVertexBuffer.packColor(color);
-		int packedLight = FastVertexBuffer.packUv(light);
-		int packedOverlay = FastVertexBuffer.packUv(overlay);
-		int[] cornerPacks = c.cornerPacks;
-		byte[] normalCodes = c.normalCodes;
 		float[] uvs = c.uvs;
 
 		if (layout == FastVertexLayout.ENTITY && !remapUv) {
-			if (FastVertexBuffer.LITTLE_ENDIAN) {
-				long overlayAndLight = (packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32);
-				long[] packedUvs = c.packedUvs;
-				for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
-					int normal = normals[normalCodes[f]];
-					int pack = cornerPacks[f];
+			for (int f = 0, uvOff = 0; f < faceCount; f++, uvOff += 8) {
+				int normal = normals[normalCodes[f]];
+				int pack = cornerPacks[f];
 
-					int i0 = pack & 7;
-					FastVertexBuffer.position(address, px[i0], py[i0], pz[i0]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff], overlayAndLight, normal);
-					address += stride;
+				int i0 = pack & 7;
+				FastVertexBuffer.position(address, px[i0], py[i0], pz[i0]);
+				FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff], uvs[uvOff + 1], packedOverlay, packedLight, normal);
+				address += stride;
 
-					int i1 = (pack >>> 4) & 7;
-					FastVertexBuffer.position(address, px[i1], py[i1], pz[i1]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 1], overlayAndLight, normal);
-					address += stride;
+				int i1 = (pack >>> 4) & 7;
+				FastVertexBuffer.position(address, px[i1], py[i1], pz[i1]);
+				FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 2], uvs[uvOff + 3], packedOverlay, packedLight, normal);
+				address += stride;
 
-					int i2 = (pack >>> 8) & 7;
-					FastVertexBuffer.position(address, px[i2], py[i2], pz[i2]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 2], overlayAndLight, normal);
-					address += stride;
+				int i2 = (pack >>> 8) & 7;
+				FastVertexBuffer.position(address, px[i2], py[i2], pz[i2]);
+				FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 4], uvs[uvOff + 5], packedOverlay, packedLight, normal);
+				address += stride;
 
-					int i3 = (pack >>> 12) & 7;
-					FastVertexBuffer.position(address, px[i3], py[i3], pz[i3]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 3], overlayAndLight, normal);
-					address += stride;
-				}
-			} else {
-				for (int f = 0, uvOff = 0; f < faceCount; f++, uvOff += 8) {
-					int normal = normals[normalCodes[f]];
-					int pack = cornerPacks[f];
-
-					int i0 = pack & 7;
-					FastVertexBuffer.position(address, px[i0], py[i0], pz[i0]);
-					FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff], uvs[uvOff + 1], packedOverlay, packedLight, normal);
-					address += stride;
-
-					int i1 = (pack >>> 4) & 7;
-					FastVertexBuffer.position(address, px[i1], py[i1], pz[i1]);
-					FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 2], uvs[uvOff + 3], packedOverlay, packedLight, normal);
-					address += stride;
-
-					int i2 = (pack >>> 8) & 7;
-					FastVertexBuffer.position(address, px[i2], py[i2], pz[i2]);
-					FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 4], uvs[uvOff + 5], packedOverlay, packedLight, normal);
-					address += stride;
-
-					int i3 = (pack >>> 12) & 7;
-					FastVertexBuffer.position(address, px[i3], py[i3], pz[i3]);
-					FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 6], uvs[uvOff + 7], packedOverlay, packedLight, normal);
-					address += stride;
-				}
+				int i3 = (pack >>> 12) & 7;
+				FastVertexBuffer.position(address, px[i3], py[i3], pz[i3]);
+				FastVertexBuffer.attributesEntity(address, packedColor, uvs[uvOff + 6], uvs[uvOff + 7], packedOverlay, packedLight, normal);
+				address += stride;
 			}
 			FastVertexBuffer.finish(builder, address - stride, vertexCount);
 			return true;
@@ -465,7 +485,9 @@ public final class FastCuboidWriter {
 		boolean isEntity = layout == FastVertexLayout.ENTITY;
 		boolean packedEntity = isEntity && !remapUv && FastVertexBuffer.LITTLE_ENDIAN;
 		long overlayAndLight = packedEntity ? ((packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32)) : 0L;
+		long colorHi = packedEntity ? (((long) packedColor) << 32) : 0L;
 		float[] px = sc.px, py = sc.py, pz = sc.pz;
+		long[] pxy = sc.pxy, pzc = sc.pzc;
 
 		for (int ci = 0; ci < cubeCount; ci++) {
 			CompiledCuboid c;
@@ -497,46 +519,59 @@ public final class FastCuboidWriter {
 			float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
 			float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
 			float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
-			px[0] = cx0;        py[0] = cy0;        pz[0] = cz0;
-			px[1] = p1x;        py[1] = p1y;        pz[1] = p1z;
-			px[2] = p2x;        py[2] = p2y;        pz[2] = p2z;
-			px[3] = p3x;        py[3] = p3y;        pz[3] = p3z;
-			px[4] = cx0 + ezX;  py[4] = cy0 + ezY;  pz[4] = cz0 + ezZ;
-			px[5] = p1x + ezX;  py[5] = p1y + ezY;  pz[5] = p1z + ezZ;
-			px[6] = p2x + ezX;  py[6] = p2y + ezY;  pz[6] = p2z + ezZ;
-			px[7] = p3x + ezX;  py[7] = p3y + ezY;  pz[7] = p3z + ezZ;
 
 			int faceCount = c.faceCount;
 			int[] cornerPacks = c.cornerPacks;
 			byte[] normalCodes = c.normalCodes;
 
 			if (packedEntity) {
+				pxy[0] = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
+				pzc[0] = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
+				pxy[1] = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
+				pzc[1] = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
+				pxy[2] = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
+				pzc[2] = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
+				pxy[3] = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
+				pzc[3] = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
+				pxy[4] = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
+				pzc[4] = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
+				pxy[5] = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
+				pzc[5] = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
+				pxy[6] = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
+				pzc[6] = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
+				pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
+				pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
+
 				long[] packedUvs = c.packedUvs;
 				for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
-					int normal = normals[normalCodes[f]];
+					int normal = normals[normalCodes[f]] & 0x00FFFFFF;
 					int pack = cornerPacks[f];
 
 					int i0 = pack & 7;
-					FastVertexBuffer.position(address, px[i0], py[i0], pz[i0]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff], overlayAndLight, normal);
+					FastVertexBuffer.vertexEntityPacked(address, pxy[i0], pzc[i0], packedUvs[puvOff], overlayAndLight, normal);
 					address += stride;
 
 					int i1 = (pack >>> 4) & 7;
-					FastVertexBuffer.position(address, px[i1], py[i1], pz[i1]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 1], overlayAndLight, normal);
+					FastVertexBuffer.vertexEntityPacked(address, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
 					address += stride;
 
 					int i2 = (pack >>> 8) & 7;
-					FastVertexBuffer.position(address, px[i2], py[i2], pz[i2]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 2], overlayAndLight, normal);
+					FastVertexBuffer.vertexEntityPacked(address, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
 					address += stride;
 
 					int i3 = (pack >>> 12) & 7;
-					FastVertexBuffer.position(address, px[i3], py[i3], pz[i3]);
-					FastVertexBuffer.attributesEntityPacked(address, packedColor, packedUvs[puvOff + 3], overlayAndLight, normal);
+					FastVertexBuffer.vertexEntityPacked(address, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
 					address += stride;
 				}
 			} else {
+				px[0] = cx0;        py[0] = cy0;        pz[0] = cz0;
+				px[1] = p1x;        py[1] = p1y;        pz[1] = p1z;
+				px[2] = p2x;        py[2] = p2y;        pz[2] = p2z;
+				px[3] = p3x;        py[3] = p3y;        pz[3] = p3z;
+				px[4] = cx0 + ezX;  py[4] = cy0 + ezY;  pz[4] = cz0 + ezZ;
+				px[5] = p1x + ezX;  py[5] = p1y + ezY;  pz[5] = p1z + ezZ;
+				px[6] = p2x + ezX;  py[6] = p2y + ezY;  pz[6] = p2z + ezZ;
+				px[7] = p3x + ezX;  py[7] = p3y + ezY;  pz[7] = p3z + ezZ;
 				float[] uvs = c.uvs;
 				for (int f = 0, uvOff = 0; f < faceCount; f++, uvOff += 8) {
 					int normal = normals[normalCodes[f]];

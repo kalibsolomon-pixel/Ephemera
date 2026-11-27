@@ -112,6 +112,19 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 	}
 
 	@Override
+	public void ephemera$copyPlanes(double[] camOut3, float[] planesOut30) {
+		camOut3[0] = this.camX;
+		camOut3[1] = this.camY;
+		camOut3[2] = this.camZ;
+		planesOut30[0] = this.ep$nzX;  planesOut30[1] = this.ep$nzY;  planesOut30[2] = this.ep$nzZ;  planesOut30[3] = this.ep$nzW;  planesOut30[4] = this.ep$nzAbs;
+		planesOut30[5] = this.ep$nxX;  planesOut30[6] = this.ep$nxY;  planesOut30[7] = this.ep$nxZ;  planesOut30[8] = this.ep$nxW;  planesOut30[9] = this.ep$nxAbs;
+		planesOut30[10] = this.ep$pxX; planesOut30[11] = this.ep$pxY; planesOut30[12] = this.ep$pxZ; planesOut30[13] = this.ep$pxW; planesOut30[14] = this.ep$pxAbs;
+		planesOut30[15] = this.ep$nyX; planesOut30[16] = this.ep$nyY; planesOut30[17] = this.ep$nyZ; planesOut30[18] = this.ep$nyW; planesOut30[19] = this.ep$nyAbs;
+		planesOut30[20] = this.ep$pyX; planesOut30[21] = this.ep$pyY; planesOut30[22] = this.ep$pyZ; planesOut30[23] = this.ep$pyW; planesOut30[24] = this.ep$pyAbs;
+		planesOut30[25] = this.ep$pzX; planesOut30[26] = this.ep$pzY; planesOut30[27] = this.ep$pzZ; planesOut30[28] = this.ep$pzW; planesOut30[29] = this.ep$pzAbs;
+	}
+
+	@Override
 	public boolean ephemera$isVisible(double x0, double y0, double z0, double x1, double y1, double z1) {
 		float minX = (float) (x0 - this.camX);
 		float minY = (float) (y0 - this.camY);

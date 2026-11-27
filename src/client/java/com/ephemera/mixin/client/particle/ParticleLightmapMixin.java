@@ -28,7 +28,7 @@ public abstract class ParticleLightmapMixin {
         require = 1
     )
     private BlockPos ephemera$acquireLightPos(double x, double y, double z) {
-        return ParticleCullingManager.acquireLightPos(this.level, x, y, z);
+        return ParticleCullingManager.acquireLightPos((Particle) (Object) this, this.level, x, y, z);
     }
 
     @Redirect(
@@ -37,7 +37,7 @@ public abstract class ParticleLightmapMixin {
         require = 1
     )
     private boolean ephemera$hasChunkOrCacheHit(ClientLevel level, BlockPos pos) {
-        return ParticleCullingManager.hasChunkOrCacheHit(level, pos);
+        return ParticleCullingManager.hasChunkOrCacheHit((Particle) (Object) this, level, pos);
     }
 
     @Redirect(
@@ -46,6 +46,6 @@ public abstract class ParticleLightmapMixin {
         require = 1
     )
     private int ephemera$cachedLightCoords(BlockAndLightGetter level, BlockPos pos) {
-        return ParticleCullingManager.getCachedLightCoords(level, pos);
+        return ParticleCullingManager.getCachedLightCoords((Particle) (Object) this, level, pos);
     }
 }

@@ -83,7 +83,7 @@ public final class ParticleCellOcclusion {
             if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return false;
         }
         int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
-        long key = (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
+        long key = packCellKey(bx, by, bz);
         if (lastEpoch == epoch && lastKey == key) {
             return lastHidden;
         }
@@ -128,7 +128,7 @@ public final class ParticleCellOcclusion {
             if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return 0;
         }
         int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
-        long key = (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
+        long key = packCellKey(bx, by, bz);
         long ep = epoch;
         if ((prevState >>> 1) == ep && prevKey == key) {
             return (int) (prevState & 1L);
@@ -156,6 +156,22 @@ public final class ParticleCellOcclusion {
         table[slot + 1] = (ep << 1) | (result ? 1L : 0L);
         lastEpoch = ep; lastKey = key; lastHidden = result;
         return result ? 3 : 2;
+    }
+
+    public static long packCellKey(int bx, int by, int bz) {
+        return (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
+    }
+
+    public long currentEpoch() {
+        return epoch;
+    }
+
+    public boolean isCameraValid() {
+        return cameraValid;
+    }
+
+    public long currentTerrainStamp() {
+        return stamp;
     }
 
     public long lastResolvedKey() {

@@ -16,4 +16,11 @@ public interface FrustumFastCube {
 	 * specified by primitive coordinates.
 	 */
 	boolean ephemera$isVisible(double minX, double minY, double minZ, double maxX, double maxY, double maxZ);
+
+	/**
+	 * Snapshots this frustum's own origin ({@code camX, camY, camZ}) into {@code camOut3[0..2]}
+	 * and its 6 Gribb-Hartmann planes (near, -X, +X, -Y, +Y, +Z, each as {@code x, y, z, w, abs})
+	 * into {@code planesOut30[0..29]} so tight loops can evaluate {@code intersectsCube} in registers.
+	 */
+	void ephemera$copyPlanes(double[] camOut3, float[] planesOut30);
 }

@@ -311,8 +311,9 @@ public final class EntityOcclusionManager {
         }
         if (maxX - minX > 8 || maxY - minY > 8 || maxZ - minZ > 8) return false;
         double dx = entity.xOld - entity.getX(), dy = entity.yOld - entity.getY(), dz = entity.zOld - entity.getZ();
-        BOUNDS.entity(minX, minY, minZ, maxX, maxY, maxZ,
-                dx, dy, dz, entity instanceof Mob mob ? mob.getScale() : 1);
+        Mob mob = entity instanceof Mob m ? m : null;
+        float mobScale = mob != null ? mob.getScale() : 1.0f;
+        BOUNDS.entity(minX, minY, minZ, maxX, maxY, maxZ, dx, dy, dz, mobScale);
         if (frameActive ? entityShadowsEnabled : Minecraft.getInstance().options.entityShadows().get()) {
             // Vanilla EntityRenderer/MobRenderer contracts, inspected from 26.2 bytecode. Unknown
             // radius overrides use the engine's absolute 32-block cap instead of an estimate.
@@ -322,7 +323,7 @@ public final class EntityOcclusionManager {
                 radius = rs != null ? Math.min(32, Math.max(0, rs.shadowRadius().get(1.0f))) : 0f;
             } else if (hasStandardShadow(renderer)) {
                 radius = ((EntityRendererAccessor) renderer).ephemera$shadowRadius();
-                if (entity instanceof Mob mob) radius = radius * mob.getScale() * mob.getAgeScale();
+                if (mob != null) radius = radius * mobScale * mob.getAgeScale();
                 radius = Math.min(32, radius);
             } else {
                 radius = 32;
@@ -455,7 +456,7 @@ public final class EntityOcclusionManager {
     private static boolean isOpaqueUnchecked(int x, int y, int z) {
         return SECTIONS.isOpaque(level, x, y, z, sectionResetStamp, frame);
     }
-    private static final double PARTICLE_OCCLUSION_MAX_HORIZ_SQ = 288.0 * 288.0;
+    static final double PARTICLE_OCCLUSION_MAX_HORIZ_SQ = 288.0 * 288.0;
     public static boolean particleOccluded(double x, double y, double z, double radius) {
         if (!ready()) return false;
         double dx = x - cameraX, dz = z - cameraZ;
@@ -470,6 +471,15 @@ public final class EntityOcclusionManager {
         if (cameraX != pos.x || cameraY != pos.y || cameraZ != pos.z) return false;
         return PARTICLES.prepareFrame(cameraX, cameraY, cameraZ, frame, terrainStamp);
     }
+    public static long particleOccEpoch() { return PARTICLES.currentEpoch(); }
+    public static double particleOccCamX() { return cameraX; }
+    public static double particleOccCamZ() { return cameraZ; }
+    public static boolean isParticleOccSnapshotValid(long expectedEpoch, double expectedCamX, double expectedCamZ) {
+        return frameActive && cameraValid && PARTICLES.isCameraValid()
+                && PARTICLES.currentEpoch() == expectedEpoch
+                && PARTICLES.currentTerrainStamp() == terrainStamp
+                && cameraX == expectedCamX && cameraZ == expectedCamZ;
+    }
     /** Fast unchecked particle occlusion probe; caller must have verified {@link #isReadyForParticles} this frame. */
     public static boolean particleOccludedFast(double x, double y, double z, double radius) {
         return particleOccludedFast(x, y, z, radius, Double.NaN);
@@ -477,6 +487,7 @@ public final class EntityOcclusionManager {
 
     /** Fast unchecked particle occlusion probe with optional camera forward depth for distance-check elision. */
     public static boolean particleOccludedFast(double x, double y, double z, double radius, double forwardDepth) {
+        if (!frameActive || !cameraValid || PARTICLES.currentTerrainStamp() != terrainStamp) return false;
         // Bound occlusion proofs strictly within the 320-block chunk invalidation radius (with 32-block slack)
         // so chunk edits affecting any intervening blocker always bump terrainStamp.
         double dx = x - cameraX, dz = z - cameraZ;
@@ -488,6 +499,7 @@ public final class EntityOcclusionManager {
     public static boolean particleOccludedFast(
             net.minecraft.client.particle.Particle particle,
             double x, double y, double z, double radius, double forwardDepth) {
+        if (!frameActive || !cameraValid || PARTICLES.currentTerrainStamp() != terrainStamp) return false;
         double dx = x - cameraX, dz = z - cameraZ;
         if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
         if (particle instanceof ParticleOcclusionCacheAccess cache) {

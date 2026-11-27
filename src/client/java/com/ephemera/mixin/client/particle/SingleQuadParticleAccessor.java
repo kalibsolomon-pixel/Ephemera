@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.particle;
 
 import net.minecraft.client.particle.SingleQuadParticle;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
@@ -12,6 +13,7 @@ public interface SingleQuadParticleAccessor {
     @Invoker("getU1") float ephemera$u1();
     @Invoker("getV0") float ephemera$v0();
     @Invoker("getV1") float ephemera$v1();
+    @Accessor("sprite") TextureAtlasSprite ephemera$sprite();
     @Accessor("rCol") float ephemera$rCol();
     @Accessor("gCol") float ephemera$gCol();
     @Accessor("bCol") float ephemera$bCol();

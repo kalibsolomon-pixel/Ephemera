@@ -66,6 +66,7 @@ public abstract class ClientLevelCullingMixin {
 	private void ephemera$chunkLoaded(ChunkPos pos, CallbackInfo ci) {
 		FastShadowCache.bumpTerrainEpoch();
 		FastShadowCache.bumpLightEpoch();
+		ParticleCullingManager.invalidateLight();
 		EntityOcclusionManager.chunkChanged(pos.x(), pos.z());
 	}
 
@@ -73,6 +74,7 @@ public abstract class ClientLevelCullingMixin {
 	private void ephemera$chunkUnloaded(LevelChunk chunk, CallbackInfo ci) {
 		FastShadowCache.bumpTerrainEpoch();
 		FastShadowCache.bumpLightEpoch();
+		ParticleCullingManager.invalidateLight();
 		ChunkPos pos = chunk.getPos();
 		EntityOcclusionManager.chunkChanged(pos.x(), pos.z());
 	}
