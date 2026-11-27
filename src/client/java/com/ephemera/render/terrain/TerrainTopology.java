@@ -1,5 +1,6 @@
 package com.ephemera.render.terrain;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -19,6 +20,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class TerrainTopology {
 	private static final AtomicLong TOPOLOGY = new AtomicLong();
 	private static final AtomicLong DIRTY_SECTIONS = new AtomicLong(1L);
+	private static final AtomicLong BLOCK_ENTITY_MESHES = new AtomicLong(1L);
+	private static final AtomicInteger BLOCK_ENTITY_PUBLISH_IN_FLIGHT = new AtomicInteger();
 	private static volatile long visibleSections;
 
 	// Content digest of the freshly refilled visibleSections list, maintained incrementally by
@@ -60,5 +63,25 @@ public final class TerrainTopology {
 
 	public static void bumpDirtySections() {
 		DIRTY_SECTIONS.incrementAndGet();
+	}
+
+	public static long blockEntityMeshes() {
+		return BLOCK_ENTITY_MESHES.get();
+	}
+
+	public static void bumpBlockEntityMeshes() {
+		BLOCK_ENTITY_MESHES.incrementAndGet();
+	}
+
+	public static void beginBlockEntityPublish() {
+		BLOCK_ENTITY_PUBLISH_IN_FLIGHT.incrementAndGet();
+	}
+
+	public static void endBlockEntityPublish() {
+		BLOCK_ENTITY_PUBLISH_IN_FLIGHT.decrementAndGet();
+	}
+
+	public static int blockEntityPublishInFlight() {
+		return BLOCK_ENTITY_PUBLISH_IN_FLIGHT.get();
 	}
 }

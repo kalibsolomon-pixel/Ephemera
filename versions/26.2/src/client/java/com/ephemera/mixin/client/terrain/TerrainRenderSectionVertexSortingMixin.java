@@ -44,39 +44,65 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initFadeEnd(CallbackInfo ci) {
 		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
-		ephemera$syncCompiledMirror();
+		synchronized (this.sectionMesh) {
+			SectionMesh cur = this.sectionMesh.get();
+			this.ephemera$compiledCache = cur instanceof SectionMeshRenderCache cache ? cache : null;
+			this.ephemera$hasBlockEntities = cur != null && !cur.getRenderableBlockEntities().isEmpty();
+		}
+	}
+
+	/**
+	 * Serializes {@code sectionMesh.getAndSet(...)} with mirror publication across both
+	 * {@code setSectionMesh} (compile workers) and {@code reset} (render thread) so a stale
+	 * reset can never overwrite a newer block-entity flag, while bracketing the publish with
+	 * {@link TerrainTopology#beginBlockEntityPublish()} so concurrent extractors fall back to
+	 * live mesh scans until the epoch bump completes.
+	 */
+	@WrapOperation(
+		method = {"setSectionMesh", "reset"},
+		at = @At(
+			value = "INVOKE",
+			target = "Ljava/util/concurrent/atomic/AtomicReference;getAndSet(Ljava/lang/Object;)Ljava/lang/Object;"
+		)
+	)
+	private Object ephemera$publishSectionMesh(
+		AtomicReference<SectionMesh> ref,
+		Object newMeshObj,
+		Operation<Object> original
+	) {
+		if (ref != this.sectionMesh) {
+			return original.call(ref, newMeshObj);
+		}
+		SectionMesh newMesh = (SectionMesh) newMeshObj;
+		SectionMeshRenderCache newCache = newMesh instanceof SectionMeshRenderCache cache ? cache : null;
+		boolean newHasBe = newMesh != null && !newMesh.getRenderableBlockEntities().isEmpty();
+		TerrainTopology.beginBlockEntityPublish();
+		try {
+			SectionMesh prev;
+			synchronized (this.sectionMesh) {
+				prev = (SectionMesh) original.call(ref, newMeshObj);
+				this.ephemera$compiledCache = newCache;
+				this.ephemera$hasBlockEntities = newHasBe;
+			}
+			boolean prevHasBe = prev != null && !prev.getRenderableBlockEntities().isEmpty();
+			if (prevHasBe || newHasBe) {
+				TerrainTopology.bumpBlockEntityMeshes();
+			}
+			TerrainTopology.bumpTopology();
+			return prev;
+		} finally {
+			TerrainTopology.endBlockEntityPublish();
+		}
 	}
 
 	@Inject(method = "setSectionMesh", at = @At("RETURN"))
-	private void ephemera$meshSwapped(SectionMesh mesh, CallbackInfoReturnable<SectionMesh> cir) {
-		ephemera$syncCompiledMirror();
-		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
-		TerrainTopology.bumpTopology();
-	}
-
-	@Inject(method = "reset", at = @At("TAIL"))
-	private void ephemera$meshReset(CallbackInfo ci) {
-		this.ephemera$compiledCache = null;
-		this.ephemera$hasBlockEntities = false;
-		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
-		TerrainTopology.bumpTopology();
-	}
-
-	@Inject(method = "setFadeDuration", at = @At("TAIL"))
-	private void ephemera$fadeDurationChanged(long duration, CallbackInfo ci) {
+	private void ephemera$refreshFadeEndOnSwap(SectionMesh mesh, CallbackInfoReturnable<SectionMesh> cir) {
 		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
 	}
 
-	@Unique
-	private void ephemera$syncCompiledMirror() {
-		SectionMesh cur = this.sectionMesh.get();
-		if (cur instanceof SectionMeshRenderCache cache) {
-			this.ephemera$compiledCache = cache;
-			this.ephemera$hasBlockEntities = !cur.getRenderableBlockEntities().isEmpty();
-		} else {
-			this.ephemera$compiledCache = null;
-			this.ephemera$hasBlockEntities = false;
-		}
+	@Inject(method = {"reset", "setFadeDuration"}, at = @At("RETURN"))
+	private void ephemera$refreshFadeEnd(CallbackInfo ci) {
+		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
 	}
 
 	@Override

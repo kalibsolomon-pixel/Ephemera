@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.gui.UnfocusedFpsController;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.blaze3d.platform.FramerateLimitTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Util;
@@ -10,7 +11,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(FramerateLimitTracker.class)
 abstract class FramerateLimitTrackerMixin {
@@ -24,8 +24,8 @@ abstract class FramerateLimitTrackerMixin {
 		this.latestInputTime = Util.getMillis();
 	}
 
-	@Inject(method = "getFramerateLimit", at = @At("RETURN"), cancellable = true)
-	private void ephemera$unfocusedLimit(CallbackInfoReturnable<Integer> cir) {
-		cir.setReturnValue(UnfocusedFpsController.limit(cir.getReturnValue(), minecraft));
+	@ModifyReturnValue(method = "getFramerateLimit", at = @At("RETURN"))
+	private int ephemera$unfocusedLimit(int original) {
+		return UnfocusedFpsController.limit(original, minecraft);
 	}
 }

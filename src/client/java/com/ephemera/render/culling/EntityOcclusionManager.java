@@ -89,7 +89,56 @@ public final class EntityOcclusionManager {
             return true;
         }
     };
+    // Positive-only single-reference caches for BlockEntityRenderer / BlockEntity (atomic ref read, zero tearing).
+    private static Class<?> lastVanillaBeRendererClass;
+    private static Class<?> lastVanillaBeClass;
     private EntityOcclusionManager() { }
+
+    private static boolean isVanillaEntityRenderer(EntityRenderer<?, ?> renderer) {
+        if (renderer instanceof EntityOcclusionClassFlags flags) {
+            byte v = flags.ephemera$vanillaFlag();
+            if (v != EntityOcclusionClassFlags.UNKNOWN) {
+                return v == EntityOcclusionClassFlags.TRUE;
+            }
+            boolean ok = VANILLA_CLASS.get(renderer.getClass());
+            flags.ephemera$setVanillaFlag(ok ? EntityOcclusionClassFlags.TRUE : EntityOcclusionClassFlags.FALSE);
+            return ok;
+        }
+        return VANILLA_CLASS.get(renderer.getClass());
+    }
+
+    private static boolean hasStandardShadow(EntityRenderer<?, ?> renderer) {
+        if (renderer instanceof EntityOcclusionClassFlags flags) {
+            byte v = flags.ephemera$stdShadowFlag();
+            if (v != EntityOcclusionClassFlags.UNKNOWN) {
+                return v == EntityOcclusionClassFlags.TRUE;
+            }
+            boolean ok = STANDARD_SHADOW.get(renderer.getClass());
+            flags.ephemera$setStdShadowFlag(ok ? EntityOcclusionClassFlags.TRUE : EntityOcclusionClassFlags.FALSE);
+            return ok;
+        }
+        return STANDARD_SHADOW.get(renderer.getClass());
+    }
+
+    private static boolean isVanillaBeRenderer(BlockEntityRenderer<?, ?> renderer) {
+        Class<?> cls = renderer.getClass();
+        if (cls == lastVanillaBeRendererClass) return true;
+        if (VANILLA_CLASS.get(cls)) {
+            lastVanillaBeRendererClass = cls;
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isVanillaBe(BlockEntity entity) {
+        Class<?> cls = entity.getClass();
+        if (cls == lastVanillaBeClass) return true;
+        if (VANILLA_CLASS.get(cls)) {
+            lastVanillaBeClass = cls;
+            return true;
+        }
+        return false;
+    }
 
     public static void beginFrame(Camera camera) {
         Minecraft minecraft = Minecraft.getInstance();
@@ -172,6 +221,7 @@ public final class EntityOcclusionManager {
         FastShadowCache.invalidate();
         WorldPreparedTextCache.invalidate();
         LEASH_HOLDERS.clear(); PACKET_HOLDERS.clear();
+        lastVanillaBeRendererClass = null; lastVanillaBeClass = null;
         occludedEntities = occludedBlockEntities = visibleSections = 0;
     }
     public static void trackLeashes(ClientLevel current) {
@@ -215,7 +265,7 @@ public final class EntityOcclusionManager {
                 || entity instanceof Painting || entity instanceof FallingBlockEntity)) {
             return false;
         }
-        if (excluded(entity) || !VANILLA_CLASS.get(renderer.getClass())) return false;
+        if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (isDisplay) {
             Display display = (Display) entity;
@@ -268,7 +318,7 @@ public final class EntityOcclusionManager {
             if (isDisplay) {
                 Display.RenderState rs = ((Display) entity).renderState();
                 radius = rs != null ? Math.min(32, Math.max(0, rs.shadowRadius().get(1.0f))) : 0f;
-            } else if (STANDARD_SHADOW.get(renderer.getClass())) {
+            } else if (hasStandardShadow(renderer)) {
                 radius = ((EntityRendererAccessor) renderer).ephemera$shadowRadius();
                 if (entity instanceof Mob mob) radius = radius * mob.getScale() * mob.getAgeScale();
                 radius = Math.min(32, radius);
@@ -291,7 +341,7 @@ public final class EntityOcclusionManager {
                 || entity.getLevel() != level || entity instanceof BeaconBlockEntity
                 || (hasGlobalBlockEntities && level.getGloballyRenderedBlockEntities().contains(entity))
                 || renderer == null || renderer.shouldRenderOffScreen()
-                || !VANILLA_CLASS.get(renderer.getClass())) return false;
+                || !isVanillaBeRenderer(renderer)) return false;
         // Type-specific envelopes cover moving lids, attached chest halves, hanging geometry, and hub props.
         if (!(entity instanceof ChestBlockEntity || entity instanceof EnderChestBlockEntity
                 || entity instanceof SignBlockEntity || entity instanceof ShulkerBoxBlockEntity
@@ -300,7 +350,7 @@ public final class EntityOcclusionManager {
                 || entity instanceof LecternBlockEntity || entity instanceof CampfireBlockEntity
                 || entity instanceof BrushableBlockEntity || entity instanceof SpawnerBlockEntity
                 || entity instanceof ShelfBlockEntity)
-                || !VANILLA_CLASS.get(entity.getClass())) return false;
+                || !isVanillaBe(entity)) return false;
         BlockPos p = entity.getBlockPos();
         BOUNDS.block(p.getX(), p.getY(), p.getZ());
         BlockState state = entity.getBlockState();

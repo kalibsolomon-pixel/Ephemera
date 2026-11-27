@@ -7,6 +7,7 @@ import net.minecraft.client.particle.SingleQuadParticle;
 import org.joml.Quaternionf;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(SingleQuadParticle.class)
 public abstract class SingleQuadParticleRotationMixin {
@@ -14,5 +15,15 @@ public abstract class SingleQuadParticleRotationMixin {
     private Quaternionf ephemera$rotation(Operation<Quaternionf> original) {
         Quaternionf reused = ParticleCullingManager.tryReuseRotation((SingleQuadParticle) (Object) this);
         return reused != null ? reused : original.call();
+    }
+
+    @Redirect(
+        method = "extractRotatedQuad(Lnet/minecraft/client/renderer/state/level/QuadParticleRenderState;Lorg/joml/Quaternionf;FFFF)V",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/particle/SingleQuadParticle;getQuadSize(F)F"),
+        require = 1
+    )
+    private float ephemera$reuseCulledQuadSize(SingleQuadParticle self, float tick) {
+        float cached = ParticleCullingManager.tryReuseQuadSize(self, tick);
+        return !Float.isNaN(cached) ? cached : self.getQuadSize(tick);
     }
 }

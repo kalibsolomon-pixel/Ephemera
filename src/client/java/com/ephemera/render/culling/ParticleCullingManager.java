@@ -32,6 +32,9 @@ public final class ParticleCullingManager {
     private static long lightEpoch = 1;
     private static long lastLightEpochNs;
     private static ClientLevel lastLightLevel;
+    // Render-thread 1-entry MRU for clustered particles sharing a block cell (e.g. flames/smoke/splashes).
+    private static long lastLightMruEpoch;
+    private static int lastLightMruBx, lastLightMruBy, lastLightMruBz, lastLightMruValue;
     private static boolean extracting;
     private static boolean frameCulling;
     private static boolean frameOcclusion;
@@ -46,8 +49,25 @@ public final class ParticleCullingManager {
     private static float frameFwdX, frameFwdY, frameFwdZ;
     private static boolean frameDepthCheck;
     private static float frameDepthFar;
-    private static Class<?> lastQuadClass;
-    private static boolean lastQuadStandard;
+    // Per-QuadParticleGroup hoisted culling context (render-thread only, guarded by groupDepth == 1).
+    private static int groupDepth;
+    private static boolean groupFastActive;
+    private static Frustum groupFrustum;
+    private static FrustumFastCube groupFastFrustum;
+    private static Camera groupCamera;
+    private static double groupCamX, groupCamY, groupCamZ;
+    private static float groupFwdX, groupFwdY, groupFwdZ;
+    private static boolean groupDepthCheck;
+    private static float groupDepthFar;
+    private static boolean groupOcclusionReady;
+    private static int groupMaxPerSheet;
+    // Per-particle handoff from shouldExtract -> SingleQuadParticle.extract/extractRotatedQuad (render-thread only).
+    private static SingleQuadParticle lastExtractedParticle;
+    private static float lastExtractedTick;
+    private static float lastExtractedQuadSize;
+    // 2-entry MRU so alternating particle classes (e.g. Flame + Smoke) avoid ClassValue lookups.
+    private static Class<?> lastQuadClass0, lastQuadClass1;
+    private static boolean lastQuadStandard0, lastQuadStandard1;
     /** Single-reference positive-only rotation reuse cache (atomic reference read, zero off-thread tearing). */
     private static Class<?> lastSafeRotClass;
     private static SingleQuadParticle.Layer lastSheetLayer;
@@ -69,6 +89,10 @@ public final class ParticleCullingManager {
     public static void beginFrame() { beginFrame(null); }
     public static void beginFrame(Camera camera) {
         extracting = true;
+        renderThread = Thread.currentThread();
+        groupDepth = 0;
+        groupFastActive = false;
+        lastExtractedParticle = null;
         Arrays.fill(SHEET_COUNTS, 0);
         lastSheetLayer = null;
         lastSheetIdx = -1;
@@ -82,6 +106,7 @@ public final class ParticleCullingManager {
         long nowNs = EntityOcclusionManager.frameTimeNs();
         if (lvl != lastLightLevel || nowNs - lastLightEpochNs >= LIGHT_CACHE_TTL_NS) {
             lightEpoch++;
+            lastLightMruEpoch = 0L;
             lastLightLevel = lvl;
             lastLightEpochNs = nowNs;
         }
@@ -104,8 +129,81 @@ public final class ParticleCullingManager {
             frameOcclusionReady = false;
         }
     }
+    public static boolean beginGroup(Frustum frustum, Camera camera) {
+        if (Thread.currentThread() != renderThread) {
+            return false;
+        }
+        if (groupDepth != 0) {
+            groupDepth++;
+            groupFastActive = false;
+            lastExtractedParticle = null;
+            return true;
+        }
+        lastExtractedParticle = null;
+        if (!extracting || !frameCulling || camera == null) {
+            groupDepth = 1;
+            groupFastActive = false;
+            return true;
+        }
+        double camX, camY, camZ;
+        float fwdX, fwdY, fwdZ;
+        boolean depthCheck;
+        float depthFar;
+        boolean occlusionReady;
+        FrustumFastCube fastFrustum;
+        if (camera == frameCamera) {
+            camX = frameCamX; camY = frameCamY; camZ = frameCamZ;
+            fwdX = frameFwdX; fwdY = frameFwdY; fwdZ = frameFwdZ;
+            depthCheck = frameDepthCheck;
+            depthFar = frameDepthFar;
+            occlusionReady = frameOcclusionReady;
+            fastFrustum = (frustum == frameFrustum)
+                ? frameFastFrustum
+                : (frustum instanceof FrustumFastCube fc ? fc : null);
+        } else {
+            // Read all camera state into locals before mutating groupDepth/groupFastActive so throws never leak scope.
+            var pos = camera.position();
+            camX = pos.x; camY = pos.y; camZ = pos.z;
+            var fwd = camera.forwardVector();
+            fwdX = fwd.x(); fwdY = fwd.y(); fwdZ = fwd.z();
+            depthCheck = camera.getCapturedFrustum() == null && !camera.isPanoramicMode();
+            depthFar = depthCheck ? ((CameraDepthAccessor) camera).ephemera$depthFar() : 0f;
+            occlusionReady = frameOcclusion && EntityOcclusionManager.isReadyForParticles(camera);
+            fastFrustum = frustum instanceof FrustumFastCube fc ? fc : null;
+        }
+        groupFrustum = frustum;
+        groupFastFrustum = fastFrustum;
+        groupCamera = camera;
+        groupCamX = camX; groupCamY = camY; groupCamZ = camZ;
+        groupFwdX = fwdX; groupFwdY = fwdY; groupFwdZ = fwdZ;
+        groupDepthCheck = depthCheck;
+        groupDepthFar = depthFar;
+        groupOcclusionReady = occlusionReady;
+        groupMaxPerSheet = frameMaxPerSheet;
+        groupDepth = 1;
+        groupFastActive = true;
+        return true;
+    }
+    public static void endGroup() {
+        if (Thread.currentThread() != renderThread) {
+            return;
+        }
+        lastExtractedParticle = null;
+        if (groupDepth > 0 && --groupDepth == 0) {
+            groupFastActive = false;
+            groupFrustum = null;
+            groupFastFrustum = null;
+            groupCamera = null;
+        }
+    }
     public static void endFrame() {
         extracting = false;
+        groupDepth = 0;
+        groupFastActive = false;
+        groupFrustum = null;
+        groupFastFrustum = null;
+        groupCamera = null;
+        lastExtractedParticle = null;
         frameCamera = null;
         frameLevel = null;
         frameFrustum = null;
@@ -116,24 +214,48 @@ public final class ParticleCullingManager {
     public static void reset() {
         endFrame();
         lightEpoch++;
+        lastLightMruEpoch = 0L;
         lastLightLevel = null;
         lastLightEpochNs = 0L;
         Arrays.fill(SHEET_COUNTS, 0);
-        lastQuadClass = null;
-        lastQuadStandard = false;
+        lastQuadClass0 = null;
+        lastQuadClass1 = null;
+        lastQuadStandard0 = false;
+        lastQuadStandard1 = false;
         lastSafeRotClass = null;
         lastSheetLayer = null;
         lastSheetIdx = -1;
     }
-    public static void invalidateLight() { lightEpoch++; }
+    public static void invalidateLight() {
+        lightEpoch++;
+        lastLightMruEpoch = 0L;
+    }
     public static boolean isCullingEnabled() {
         return extracting ? frameCulling : EphemeraCommon.config().particleCulling;
     }
-    private static boolean isStandardQuad(Class<?> cls) {
-        if (cls == lastQuadClass) return lastQuadStandard;
+    /**
+     * Defer vanilla's {@code Frustum.pointInFrustum} only for standard quad particles that will be
+     * envelope-culled by {@link #shouldExtract}; custom/non-standard particles always keep vanilla's
+     * own frustum check across every path (active group, nested, fallback, and off-thread).
+     */
+    public static boolean shouldDeferPointTest(SingleQuadParticle particle) {
+        if (Thread.currentThread() == renderThread) {
+            if (extracting ? !frameCulling : !EphemeraCommon.config().particleCulling) {
+                return false;
+            }
+            return isStandardQuadRenderThread(particle.getClass());
+        }
+        return EphemeraCommon.config().particleCulling && STANDARD_QUAD.get(particle.getClass());
+    }
+    /** Render-thread-only 2-entry MRU; off-thread callers query {@link #STANDARD_QUAD} directly. */
+    private static boolean isStandardQuadRenderThread(Class<?> cls) {
+        if (cls == lastQuadClass0) return lastQuadStandard0;
+        if (cls == lastQuadClass1) return lastQuadStandard1;
         boolean standard = STANDARD_QUAD.get(cls);
-        lastQuadClass = cls;
-        lastQuadStandard = standard;
+        lastQuadClass1 = lastQuadClass0;
+        lastQuadStandard1 = lastQuadStandard0;
+        lastQuadClass0 = cls;
+        lastQuadStandard0 = standard;
         return standard;
     }
     /**
@@ -156,13 +278,11 @@ public final class ParticleCullingManager {
         }
     };
     public static Quaternionf tryReuseRotation(SingleQuadParticle particle) {
-        // Rotation reuse needs only the absence of an extractRotatedQuad override: vanilla fills
-        // the handed quaternion via FacingCameraMode.setRotation (a SET contract) and consumes it
-        // within extract, and every handout re-identities first — so even an incrementally
-        // mutating mode starts from identity exactly like a fresh instance. A subclass that
-        // overrides extractRotatedQuad could stash the reference beyond that window, so it keeps
-        // a private instance. Deliberately independent of the isStandardQuad culling-envelope
-        // gate, which guards particle size assumptions instead.
+        Thread cur = Thread.currentThread();
+        if (cur == renderThread && particle == lastExtractedParticle) {
+            // Standard quad already validated on render thread in shouldExtract (no extractRotatedQuad override).
+            return RENDER_ROTATION.identity();
+        }
         Class<?> cls = particle.getClass();
         if (cls != lastSafeRotClass) {
             if (!SAFE_ROTATION_REUSE.get(cls)) {
@@ -170,7 +290,6 @@ public final class ParticleCullingManager {
             }
             lastSafeRotClass = cls;
         }
-        Thread cur = Thread.currentThread();
         if (cur == renderThread) {
             return RENDER_ROTATION.identity();
         }
@@ -180,18 +299,76 @@ public final class ParticleCullingManager {
         }
         return ROTATION.get().identity();
     }
+    /**
+     * One-shot handoff returning the quad size already computed during {@link #shouldExtract}
+     * for the active standard particle on the render thread, or {@link Float#NaN} to invoke
+     * {@code getQuadSize}. Clears the active particle slot on consumption.
+     */
+    public static float tryReuseQuadSize(SingleQuadParticle particle, float tick) {
+        if (particle == lastExtractedParticle && tick == lastExtractedTick && Thread.currentThread() == renderThread) {
+            lastExtractedParticle = null;
+            return lastExtractedQuadSize;
+        }
+        return Float.NaN;
+    }
     public static boolean shouldExtract(SingleQuadParticle particle, Frustum frustum, Camera camera, float tick) {
-        boolean fastFrame = extracting && camera == frameCamera;
-        if (fastFrame) {
-            if (!frameCulling || !isStandardQuad(particle.getClass())) return true;
-        } else if (!EphemeraCommon.config().particleCulling || !isStandardQuad(particle.getClass())) {
+        boolean onRenderThread = Thread.currentThread() == renderThread;
+        if (onRenderThread) {
+            lastExtractedParticle = null;
+        }
+        if (groupFastActive && frustum == groupFrustum && camera == groupCamera && onRenderThread) {
+            if (!isStandardQuadRenderThread(particle.getClass())) {
+                // Non-standard particles already ran vanilla's Frustum.pointInFrustum in deferPointTest.
+                lastExtractedParticle = null;
+                return true;
+            }
+            ParticleAccessor p = (ParticleAccessor) particle;
+            double xo = p.ephemera$xo();
+            double yo = p.ephemera$yo();
+            double zo = p.ephemera$zo();
+            double x = xo + (p.ephemera$x() - xo) * tick;
+            double y = yo + (p.ephemera$y() - yo) * tick;
+            double z = zo + (p.ephemera$z() - zo) * tick;
+            float quadSize = particle.getQuadSize(tick);
+            double radius = Math.abs(quadSize) * 1.415 + .125;
+            if (!Double.isFinite(x + y + z + radius)) {
+                lastExtractedParticle = null;
+                return true;
+            }
+            if (groupDepthCheck) {
+                double depth = (x - groupCamX) * groupFwdX + (y - groupCamY) * groupFwdY + (z - groupCamZ) * groupFwdZ;
+                if (depth < -radius || depth > groupDepthFar + radius * 3 + 16) return false;
+            }
+            FrustumFastCube fastCube = groupFastFrustum;
+            if (fastCube != null) {
+                if (!fastCube.ephemera$intersectsCube(x, y, z, radius)) return false;
+            } else if (!frustum.pointInFrustum(x, y, z)) {
+                int result = ((FrustumAccessor) frustum).ephemera$cube(x - radius, y - radius, z - radius, x + radius, y + radius, z + radius);
+                if (result != -1 && result != -2) return false;
+            }
+            if (groupOcclusionReady && EntityOcclusionManager.particleOccludedFast(x, y, z, radius)) return false;
+            if (!admit(((SingleQuadParticleAccessor) particle).ephemera$layer(), groupMaxPerSheet)) return false;
+            lastExtractedParticle = particle;
+            lastExtractedTick = tick;
+            lastExtractedQuadSize = quadSize;
             return true;
+        }
+        boolean fastFrame = extracting && camera == frameCamera && onRenderThread;
+        if (fastFrame) {
+            if (!frameCulling || !isStandardQuadRenderThread(particle.getClass())) return true;
+        } else {
+            if (!EphemeraCommon.config().particleCulling) return true;
+            boolean std = onRenderThread
+                ? isStandardQuadRenderThread(particle.getClass())
+                : STANDARD_QUAD.get(particle.getClass());
+            if (!std) return true;
         }
         ParticleAccessor p = (ParticleAccessor) particle;
         double x = p.ephemera$xo() + (p.ephemera$x() - p.ephemera$xo()) * tick;
         double y = p.ephemera$yo() + (p.ephemera$y() - p.ephemera$yo()) * tick;
         double z = p.ephemera$zo() + (p.ephemera$z() - p.ephemera$zo()) * tick;
-        double radius = Math.abs(particle.getQuadSize(tick)) * 1.415 + .125;
+        float quadSize = particle.getQuadSize(tick);
+        double radius = Math.abs(quadSize) * 1.415 + .125;
         if (!Double.isFinite(x + y + z + radius)) return true;
         // A depth-distance rejection uses the actual camera near/far planes, never an arbitrary range.
         if (fastFrame) {
@@ -217,7 +394,11 @@ public final class ParticleCullingManager {
         }
         if (fastFrame) {
             if (frameOcclusionReady && EntityOcclusionManager.particleOccludedFast(x, y, z, radius)) return false;
-            return admit(((SingleQuadParticleAccessor) particle).ephemera$layer(), frameMaxPerSheet);
+            if (!admit(((SingleQuadParticleAccessor) particle).ephemera$layer(), frameMaxPerSheet)) return false;
+            lastExtractedParticle = particle;
+            lastExtractedTick = tick;
+            lastExtractedQuadSize = quadSize;
+            return true;
         }
         if (EphemeraCommon.config().particleOcclusionCulling
                 && EntityOcclusionManager.particleOccluded(x, y, z, radius)) return false;
@@ -239,20 +420,33 @@ public final class ParticleCullingManager {
         return true; // Unknown sheets beyond the fixed table retain vanilla behavior.
     }
     public static int light(ClientLevel level, double x, double y, double z) {
-        if (extracting && level == frameLevel) {
+        if (extracting && level == frameLevel && Thread.currentThread() == renderThread) {
             if (!frameLightmapCache) {
                 BlockPos pos = BlockPos.containing(x, y, z);
                 return level.hasChunkAt(pos) ? LightCoordsUtil.getLightCoords(level, pos) : 15728640;
             }
             int bx = (int) Math.floor(x), by = (int) Math.floor(y), bz = (int) Math.floor(z);
+            long epoch = lightEpoch;
+            if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
+                return lastLightMruValue;
+            }
             long key = BlockPos.asLong(bx, by, bz);
             int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
-            if (LIGHT_EPOCHS[s] == lightEpoch && LIGHT_KEYS[s] == key
-                    && LIGHT_XS[s] == bx && LIGHT_YS[s] == by && LIGHT_ZS[s] == bz) return LIGHT_VALUES[s];
-            LIGHT_POS.set(bx, by, bz);
-            int value = level.hasChunkAt(LIGHT_POS) ? LightCoordsUtil.getLightCoords(level, LIGHT_POS) : 15728640;
-            LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = lightEpoch; LIGHT_VALUES[s] = value;
-            LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+            int value;
+            if (LIGHT_EPOCHS[s] == epoch && LIGHT_KEYS[s] == key
+                    && LIGHT_XS[s] == bx && LIGHT_YS[s] == by && LIGHT_ZS[s] == bz) {
+                value = LIGHT_VALUES[s];
+            } else {
+                LIGHT_POS.set(bx, by, bz);
+                value = level.hasChunkAt(LIGHT_POS) ? LightCoordsUtil.getLightCoords(level, LIGHT_POS) : 15728640;
+                LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = epoch; LIGHT_VALUES[s] = value;
+                LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+            }
+            lastLightMruEpoch = epoch;
+            lastLightMruBx = bx;
+            lastLightMruBy = by;
+            lastLightMruBz = bz;
+            lastLightMruValue = value;
             return value;
         }
         if (!EphemeraCommon.config().particleLightmapCache || !Minecraft.getInstance().isSameThread()) {
