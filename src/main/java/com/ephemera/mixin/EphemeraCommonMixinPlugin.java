@@ -66,10 +66,12 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "LegacyRandomSourceAccessor", "ServerChunkCacheFastMixin" -> cfg.engineFastChunkLookup;
 			case "CubeVoxelShapeFastMixin", "BlockCollisionsFastMixin", "BlockGetterFastMixin", "CollisionGetterFastMixin", "EntityFastTickMixin" -> cfg.engineFastCollisions;
 			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
-			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin" -> cfg.engineFastPalettedStorage;
+			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin",
+				 "PalettedContainerDataCowMixin" -> cfg.engineFastPalettedStorage;
 			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "CubicSplineFastMixin",
 				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin", "MaterialRuleContextPoolMixin",
-				 "MaterialSystemFastMixin", "OreVeinifierFastMixin", "PerlinNoiseFastMixin", "RandomStatePoolMixin", "SmearedPerlinNoiseFastMixin",
+				 "MaterialSystemFastMixin", "OreFeatureFastMixin", "OreVeinifierFastMixin", "PerlinNoiseFastMixin",
+				 "RandomStatePoolMixin", "SmearedPerlinNoiseFastMixin",
 				 "VerticalGradientFastMixin", "XoroshiroPositionalFastMixin",
 				 "DensityShiftAIdentityMixin", "DensityShiftBIdentityMixin", "DensityShiftIdentityMixin",
 				 "DensityHolderHolderIdentityMixin", "DensityMappedIdentityMixin",
@@ -78,6 +80,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensityFindTopSurfaceIdentityMixin", "DensityIntervalSelectIdentityMixin",
 				 "DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
 				 "FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor",
+				 "HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker",
 				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
@@ -124,13 +127,15 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			"DensityShiftedNoiseIdentityMixin",
 			"DensityFindTopSurfaceIdentityMixin", "DensityIntervalSelectIdentityMixin",
 			"DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
-			"FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor"
+			"FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor",
+			"HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker"
 		}) {
 			registerYield(m, "c2me", "noisium");
 		}
 		registerYield("SimpleBitStorageFastMixin", "lithium", "radium", "canary", "c2me");
 		registerYield("LinearPaletteFastMixin", "lithium", "radium", "canary", "c2me");
-		registerYield("PalettedContainerFastMixin", "lithium", "radium", "canary", "c2me");
+		registerYield("PalettedContainerFastMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
+		registerYield("PalettedContainerDataCowMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("AquiferFastMixin", "c2me", "noisium");
 		registerYield("BlenderFastMixin", "c2me", "noisium");
 		registerYield("BlendingDataFastMixin", "c2me", "noisium");
@@ -140,6 +145,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("ImprovedNoiseFastMixin", "c2me", "noisium");
 		registerYield("MaterialRuleContextPoolMixin", "c2me", "noisium");
 		registerYield("MaterialSystemFastMixin", "c2me", "noisium");
+		registerYield("OreFeatureFastMixin", "c2me", "noisium");
 		registerYield("OreVeinifierFastMixin", "c2me", "noisium");
 		registerYield("PerlinNoiseFastMixin", "c2me", "noisium");
 		registerYield("RandomStatePoolMixin", "c2me", "noisium");

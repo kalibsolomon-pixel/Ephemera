@@ -1,5 +1,11 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.engine.chunk.PalettedContainerDataCowAccess;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.util.ZeroBitStorage;
@@ -8,17 +14,23 @@ import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.PaletteResize;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.SingleValuePalette;
+import net.minecraft.world.level.chunk.Strategy;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 /**
  * Devirtualizes the megamorphic {@code Palette.valueFor} and bimorphic {@code BitStorage.get}
  * interface call sites in {@link PalettedContainer#get(int)}, avoids redundant volatile
- * {@code this.data} re-reads in {@link PalettedContainer#getAndSet(int, Object)}, and pools the
- * temporary {@code int[]} scratch buffer inside {@code reencodeContents} (eliminating ~100 MB/s
- * of worker {@code int[4096]} allocations during chunk serialization/deserialization).
+ * {@code this.data} re-reads in {@link PalettedContainer#getAndSet(int, Object)}, pools the
+ * temporary {@code int[]} scratch buffer inside {@code reencodeContents}, and enables
+ * copy-on-write sharing of non-singleton {@link PalettedContainer.Data} snapshots so
+ * {@code SectionCopy} and {@code SerializableChunkData} avoid copying {@code SimpleBitStorage}
+ * arrays unless a section is subsequently mutated.
  */
 @Mixin(PalettedContainer.class)
 abstract class PalettedContainerFastMixin<T> {
@@ -28,6 +40,111 @@ abstract class PalettedContainerFastMixin<T> {
 	private static final ThreadLocal<int[]> EPHEMERA$REENCODE_64 = new ThreadLocal<>();
 
 	@Shadow private volatile PalettedContainer.Data<T> data;
+	@Shadow @Final private Strategy<T> strategy;
+
+	@Shadow public abstract void acquire();
+	@Shadow public abstract void release();
+
+	@Shadow
+	private PalettedContainer.Data<T> createOrReuseData(PalettedContainer.Data<T> previousData, int bits) {
+		throw new AssertionError();
+	}
+
+	/**
+	 * Serializes {@link PalettedContainer#copy()} against in-flight mutations on this container
+	 * so an off-thread copier can never share a {@code Data} instance while a writer is mid-mutation.
+	 */
+	@WrapMethod(method = "copy")
+	private PalettedContainer<T> ephemera$synchronizedCopy(Operation<PalettedContainer<T>> original) {
+		synchronized (this) {
+			return original.call();
+		}
+	}
+
+	/**
+	 * Shares non-singleton {@link PalettedContainer.Data} on {@link PalettedContainer#copy()} by
+	 * setting the monotonic {@code ephemera$shared} flag on {@code srcData}. {@link SingleValuePalette}
+	 * and {@link ZeroBitStorage} are excluded because {@code SingleValuePalette.copy()} returns
+	 * {@code this} while {@code read()} mutates its value in place.
+	 */
+	@WrapOperation(
+		method = "<init>(Lnet/minecraft/world/level/chunk/PalettedContainer;)V",
+		at = @At(
+			value = "INVOKE",
+			target = "Lnet/minecraft/world/level/chunk/PalettedContainer$Data;copy()Lnet/minecraft/world/level/chunk/PalettedContainer$Data;"
+		)
+	)
+	private PalettedContainer.Data<T> ephemera$shareDataOnCopy(PalettedContainer.Data<T> srcData,
+															   Operation<PalettedContainer.Data<T>> original) {
+		if (!EphemeraCommon.config().engineFastPalettedStorage
+			|| srcData.palette() instanceof SingleValuePalette<?>
+			|| srcData.storage() instanceof ZeroBitStorage
+			|| !((Object) srcData instanceof PalettedContainerDataCowAccess cow)) {
+			return original.call(srcData);
+		}
+		cow.ephemera$markShared();
+		return srcData;
+	}
+
+	@Unique
+	private PalettedContainer.Data<T> ephemera$ensureUnshared() {
+		PalettedContainer.Data<T> d = this.data;
+		if ((Object) d instanceof PalettedContainerDataCowAccess cow && cow.ephemera$isShared()) {
+			d = d.copy();
+			this.data = d;
+		}
+		return d;
+	}
+
+	@WrapMethod(method = "set(ILjava/lang/Object;)V")
+	private void ephemera$detachAndSet(int index, T value, Operation<Void> original) {
+		synchronized (this) {
+			ephemera$ensureUnshared();
+			original.call(index, value);
+		}
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Preserves strict {@code ThreadingDetector -> synchronized(this)} lock order across
+	 * all mutators while serializing deserialization against concurrent {@link #copy()} snapshots.
+	 */
+	@Overwrite
+	public void read(FriendlyByteBuf buffer) {
+		this.acquire();
+		try {
+			synchronized (this) {
+				int bits = buffer.readByte();
+				PalettedContainer.Data<T> next = this.createOrReuseData(this.data, bits);
+				next.palette().read(buffer, this.strategy.globalMap());
+				buffer.readFixedSizeLongArray(next.storage().getRaw());
+				this.data = next;
+			}
+		} finally {
+			this.release();
+		}
+	}
+
+	@WrapMethod(method = "onResize")
+	private int ephemera$synchronizedResize(int bits, T value, Operation<Integer> original) {
+		synchronized (this) {
+			return original.call(bits, value);
+		}
+	}
+
+	/**
+	 * Prevents {@code read(FriendlyByteBuf)} and {@code onResize(int, T)} from reusing a shared
+	 * {@link PalettedContainer.Data} in place. Because newly constructed {@code Data} is born
+	 * unshared and {@code this.data} is only replaced after deserialization succeeds, mid-packet
+	 * failures leave existing snapshots intact.
+	 */
+	@ModifyVariable(method = "createOrReuseData", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+	private PalettedContainer.Data<T> ephemera$neverReuseSharedData(PalettedContainer.Data<T> previousData) {
+		if ((Object) previousData instanceof PalettedContainerDataCowAccess cow && cow.ephemera$isShared()) {
+			return null;
+		}
+		return previousData;
+	}
 
 	/**
 	 * @author Ephemera
@@ -57,22 +174,26 @@ abstract class PalettedContainerFastMixin<T> {
 
 	/**
 	 * @author Ephemera
-	 * @reason Avoids redundant 3rd volatile data load and devirtualizes common SimpleBitStorage/LinearPalette writes.
+	 * @reason Serializes against CoW copy, detaches shared Data before palette/storage mutation,
+	 * avoids redundant 3rd volatile data load, and devirtualizes common SimpleBitStorage/LinearPalette writes.
 	 */
 	@Overwrite
 	public T getAndSet(int index, T value) {
-		@SuppressWarnings("unchecked")
-		PalettedContainer<T> self = (PalettedContainer<T>) (Object) this;
-		int id = this.data.palette().idFor(value, self);
-		// Re-read once after idFor in case onResize swapped this.data.
-		PalettedContainer.Data<T> d = this.data;
-		BitStorage stor = d.storage();
-		int prevId = (stor instanceof SimpleBitStorage sbs) ? sbs.getAndSet(index, id) : stor.getAndSet(index, id);
-		Palette<T> pal = d.palette();
-		if (pal instanceof LinearPalette<T> lp) {
-			return lp.valueFor(prevId);
+		synchronized (this) {
+			@SuppressWarnings("unchecked")
+			PalettedContainer<T> self = (PalettedContainer<T>) (Object) this;
+			PalettedContainer.Data<T> d = ephemera$ensureUnshared();
+			int id = d.palette().idFor(value, self);
+			// Re-read once after idFor in case onResize swapped this.data.
+			d = this.data;
+			BitStorage stor = d.storage();
+			int prevId = (stor instanceof SimpleBitStorage sbs) ? sbs.getAndSet(index, id) : stor.getAndSet(index, id);
+			Palette<T> pal = d.palette();
+			if (pal instanceof LinearPalette<T> lp) {
+				return lp.valueFor(prevId);
+			}
+			return pal.valueFor(prevId);
 		}
-		return pal.valueFor(prevId);
 	}
 
 	/**

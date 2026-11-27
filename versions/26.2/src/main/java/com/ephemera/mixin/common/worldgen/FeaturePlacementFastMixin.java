@@ -5,11 +5,16 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.placement.CountPlacement;
+import net.minecraft.world.level.levelgen.placement.HeightRangePlacement;
 import net.minecraft.world.level.levelgen.placement.InSquarePlacement;
+import net.minecraft.world.level.levelgen.placement.NoiseBasedCountPlacement;
+import net.minecraft.world.level.levelgen.placement.NoiseThresholdCountPlacement;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementContext;
 import net.minecraft.world.level.levelgen.placement.PlacementFilter;
 import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import net.minecraft.world.level.levelgen.placement.RandomOffsetPlacement;
 import org.apache.commons.lang3.mutable.MutableBoolean;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -23,8 +28,11 @@ import java.util.stream.Stream;
 
 /**
  * Replaces the lazy {@code Stream.of(origin).flatMap(m0).flatMap(m1)...forEach} feature-placement
- * pipeline with an equivalent depth-first recursion plus zero-allocation fast paths for the two
- * hottest placement modifiers. Ordering is bit-identical: vanilla's {@code flatMap} chain is
+ * pipeline with an equivalent depth-first recursion plus zero-allocation fast paths for the
+ * hottest vanilla placement modifiers (exact-class checks for {@code InSquarePlacement},
+ * {@code HeightRangePlacement}, {@code RandomOffsetPlacement}, {@code CountPlacement},
+ * {@code NoiseBasedCountPlacement}, and {@code NoiseThresholdCountPlacement}, plus
+ * {@code instanceof PlacementFilter} whose {@code getPositions} is final). Ordering is bit-identical: vanilla's {@code flatMap} chain is
  * depth-first (each modifier fully expands a position, interleaving RNG draws and world mutation
  * downstream), and the recursion preserves that exact interleaving, so placement and seeds are
  * unchanged. Unknown (modded) modifiers fall back to vanilla's lazy stream consumed via iterator.
@@ -63,11 +71,36 @@ public abstract class FeaturePlacementFastMixin {
 			return;
 		}
 		PlacementModifier modifier = placement.get(index);
-		if (modifier instanceof InSquarePlacement) {
+		Class<?> cls = modifier.getClass();
+		if (cls == InSquarePlacement.class) {
 			// Exact replication of InSquarePlacement.getPositions: x draw, then z draw.
 			int x = random.nextInt(16) + pos.getX();
 			int z = random.nextInt(16) + pos.getZ();
 			this.ephemera$placeStep(placement, index + 1, ctx, random, new BlockPos(x, pos.getY(), z), placed);
+			return;
+		}
+		if (cls == HeightRangePlacement.class) {
+			int y = ((HeightRangePlacementAccessor) modifier).ephemera$height().sample(random, ctx);
+			this.ephemera$placeStep(placement, index + 1, ctx, random, pos.atY(y), placed);
+			return;
+		}
+		if (cls == RandomOffsetPlacement.class) {
+			// Exact replication of RandomOffsetPlacement.getPositions: x, then y, then z.
+			RandomOffsetPlacementAccessor rop = (RandomOffsetPlacementAccessor) modifier;
+			int x = pos.getX() + rop.ephemera$xzSpread().sample(random);
+			int y = pos.getY() + rop.ephemera$ySpread().sample(random);
+			int z = pos.getZ() + rop.ephemera$xzSpread().sample(random);
+			this.ephemera$placeStep(placement, index + 1, ctx, random, new BlockPos(x, y, z), placed);
+			return;
+		}
+		if (cls == CountPlacement.class
+			|| cls == NoiseBasedCountPlacement.class
+			|| cls == NoiseThresholdCountPlacement.class) {
+			// Exact replication of RepeatingPlacement.getPositions: one eager count(), then n emits of pos.
+			int count = ((RepeatingPlacementInvoker) modifier).ephemera$count(random, pos);
+			for (int i = 0; i < count; i++) {
+				this.ephemera$placeStep(placement, index + 1, ctx, random, pos, placed);
+			}
 			return;
 		}
 		if (modifier instanceof PlacementFilter filter) {

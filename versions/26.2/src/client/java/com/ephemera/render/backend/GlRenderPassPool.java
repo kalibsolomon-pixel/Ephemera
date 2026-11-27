@@ -5,10 +5,12 @@ import com.ephemera.core.render.SmallStringMap;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.opengl.GlTextureView;
+import com.mojang.blaze3d.systems.RenderSystem;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.Arrays;
 import java.util.HashMap;
 
 /**
@@ -32,6 +34,15 @@ public final class GlRenderPassPool {
 	private static final SmallNameSet[] DIRTY_POOL = new SmallNameSet[MAX_POOL];
 	private static int dirtyCount;
 
+	// Render-thread-only 16-slot direct-mapped identity cache for immutable
+	// GlRenderPass$TextureViewAndSampler records. Cleared on world unload, resource reload, and
+	// encoder init; closed views are never returned.
+	private static final int TEX_CACHE_SIZE = 16;
+	private static final int TEX_CACHE_MASK = TEX_CACHE_SIZE - 1;
+	private static final GlTextureView[] TEX_CACHE_VIEWS = new GlTextureView[TEX_CACHE_SIZE];
+	private static final GlSampler[] TEX_CACHE_SAMPLERS = new GlSampler[TEX_CACHE_SIZE];
+	private static final Object[] TEX_CACHE_BINDINGS = new Object[TEX_CACHE_SIZE];
+
 	private static final MethodHandle TEXTURE_BINDING_CTOR = resolveTextureBindingCtor();
 
 	private GlRenderPassPool() {}
@@ -50,7 +61,7 @@ public final class GlRenderPassPool {
 		}
 	}
 
-	public static Object createTextureBinding(GlTextureView view, GlSampler sampler) {
+	private static Object allocateTextureBinding(GlTextureView view, GlSampler sampler) {
 		try {
 			return TEXTURE_BINDING_CTOR.invokeExact(view, sampler);
 		} catch (RuntimeException | Error e) {
@@ -58,6 +69,36 @@ public final class GlRenderPassPool {
 		} catch (Throwable t) {
 			throw new AssertionError(t);
 		}
+	}
+
+	public static Object createTextureBinding(GlTextureView view, GlSampler sampler) {
+		if (view == null || sampler == null || !RenderSystem.isOnRenderThread()
+			|| view.isClosed() || sampler.isClosed()) {
+			return allocateTextureBinding(view, sampler);
+		}
+		int h = System.identityHashCode(view) * 31 ^ System.identityHashCode(sampler);
+		int slot = (h ^ (h >>> 16)) & TEX_CACHE_MASK;
+		if (TEX_CACHE_VIEWS[slot] == view && TEX_CACHE_SAMPLERS[slot] == sampler) {
+			Object cached = TEX_CACHE_BINDINGS[slot];
+			if (cached != null) {
+				return cached;
+			}
+		}
+		Object created = allocateTextureBinding(view, sampler);
+		TEX_CACHE_VIEWS[slot] = view;
+		TEX_CACHE_SAMPLERS[slot] = sampler;
+		TEX_CACHE_BINDINGS[slot] = created;
+		return created;
+	}
+
+	/** Drops cached texture-binding records so closed textures are never retained across reloads/unloads. */
+	public static void clearTextureCache() {
+		if (!RenderSystem.isOnRenderThread()) {
+			return;
+		}
+		Arrays.fill(TEX_CACHE_VIEWS, null);
+		Arrays.fill(TEX_CACHE_SAMPLERS, null);
+		Arrays.fill(TEX_CACHE_BINDINGS, null);
 	}
 
 	public interface Releasable {

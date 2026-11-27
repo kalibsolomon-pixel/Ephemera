@@ -2,6 +2,7 @@ package com.ephemera.platform;
 
 import com.ephemera.EphemeraClient;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
+import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
@@ -40,12 +41,14 @@ public final class RenderPlatform {
 	/** Leaving a world: drop GPU-side caches tied to its render data. */
 	public static void onWorldUnload() {
 		TextureSetupCache.clear();
+		GlRenderPassPool.clearTextureCache();
 		ChunkRenderBatcher.get().release();
 	}
 
 	/** Resource reload finished: textures and samplers were recreated. */
 	public static void onResourceReloadComplete() {
 		TextureSetupCache.clear();
+		GlRenderPassPool.clearTextureCache();
 		AnisotropyService.clearCache();
 		VulkanMeshTerrainEngine.get().prewarm();
 	}

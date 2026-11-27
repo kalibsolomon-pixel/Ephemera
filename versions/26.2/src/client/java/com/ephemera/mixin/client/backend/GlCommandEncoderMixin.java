@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.ephemera.render.backend.GlUniformEntrySet;
@@ -54,6 +55,7 @@ abstract class GlCommandEncoderMixin {
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
 		GlStateCache.invalidateAll();
+		GlRenderPassPool.clearTextureCache();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 

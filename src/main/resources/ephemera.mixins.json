@@ -36,6 +36,7 @@
     "LightWorkMixin",
     "LinearPaletteFastMixin",
     "PaletteIndexAccessor",
+    "PalettedContainerDataCowMixin",
     "PalettedContainerFastMixin",
     "ProfilerFastMixin",
     "SectionStateMixin",

@@ -65,7 +65,6 @@
     "engine.TutorialIdleMixin",
     "fastwrite.BakedSheetGlyphAccess",
     "fastwrite.GlyphEffectAccess",
-    "fastwrite.PoseStackMulPoseMixin",
     "fastwrite.SubmitNodeCollectionPoolMixin",
     "gui.AtlasSlotMixin",
     "gui.DynamicAtlasAllocatorMixin",
