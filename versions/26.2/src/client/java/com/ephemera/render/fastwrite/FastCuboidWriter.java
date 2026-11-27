@@ -35,6 +35,50 @@ public final class FastCuboidWriter {
 	private static final CuboidScratch RENDER_SCRATCH = new CuboidScratch();
 	private static final ThreadLocal<CuboidScratch> SCRATCH = ThreadLocal.withInitial(CuboidScratch::new);
 	private static volatile Thread renderThread;
+	// Render-thread-only per-frame validation stamp for pure vanilla ModelFeatureRenderer scopes (never 0).
+	private static long vanillaModelFrameCounter = 1L;
+	private static long activeVanillaModelFrameId;
+
+	public static void beginFrame() {
+		long next = vanillaModelFrameCounter + 1L;
+		vanillaModelFrameCounter = next == 0L ? 1L : next;
+	}
+
+	public static boolean isOnRenderThread() {
+		Thread cur = Thread.currentThread();
+		if (cur == renderThread) {
+			return true;
+		}
+		if (renderThread == null && com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread()) {
+			renderThread = cur;
+			return true;
+		}
+		return false;
+	}
+
+	public static long enterVanillaModelScope() {
+		if (!isOnRenderThread()) {
+			return 0L;
+		}
+		long prev = activeVanillaModelFrameId;
+		activeVanillaModelFrameId = vanillaModelFrameCounter;
+		return prev;
+	}
+
+	public static long clearVanillaModelScope() {
+		if (!isOnRenderThread()) {
+			return 0L;
+		}
+		long prev = activeVanillaModelFrameId;
+		activeVanillaModelFrameId = 0L;
+		return prev;
+	}
+
+	public static void exitVanillaModelScope(long prev) {
+		if (Thread.currentThread() == renderThread) {
+			activeVanillaModelFrameId = prev;
+		}
+	}
 
 	private static CuboidScratch scratch() {
 		Thread cur = Thread.currentThread();
@@ -56,7 +100,8 @@ public final class FastCuboidWriter {
 	 */
 	public static boolean writeCompiled(VertexConsumer consumer, PoseStack.Pose pose, CompiledCuboid c,
 			ModelPart.Polygon[] polygons, int light, int overlay, int color) {
-		if (!c.matches(polygons)) {
+		long frameId = (Thread.currentThread() == renderThread) ? activeVanillaModelFrameId : 0L;
+		if (!c.matchesFast(polygons, frameId)) {
 			return false;
 		}
 		float u0 = 0.0f, du = 1.0f, v0 = 0.0f, dv = 1.0f;
@@ -251,6 +296,21 @@ public final class FastCuboidWriter {
 	 */
 	public static boolean writeCompiledPart(VertexConsumer consumer, PoseStack.Pose pose,
 			List<ModelPart.Cube> cubes, int light, int overlay, int color) {
+		return writeCompiledPartImpl(consumer, pose, cubes, false, 0.0f, 0.0f, 0.0f, light, overlay, color);
+	}
+
+	/**
+	 * Zero-push leaf {@link ModelPart} emission applying exact {@code Matrix4f.translate(offX, offY, offZ)}
+	 * FMA math on top of {@code pose} without mutating or pushing/popping the {@link PoseStack}.
+	 */
+	public static boolean writeCompiledPartOffset(VertexConsumer consumer, PoseStack.Pose pose,
+			List<ModelPart.Cube> cubes, float offX, float offY, float offZ, int light, int overlay, int color) {
+		return writeCompiledPartImpl(consumer, pose, cubes, true, offX, offY, offZ, light, overlay, color);
+	}
+
+	private static boolean writeCompiledPartImpl(VertexConsumer consumer, PoseStack.Pose pose,
+			List<ModelPart.Cube> cubes, boolean hasOffset, float offX, float offY, float offZ,
+			int light, int overlay, int color) {
 		if (!(cubes instanceof RandomAccess)) {
 			return false;
 		}
@@ -281,41 +341,67 @@ public final class FastCuboidWriter {
 			return false;
 		}
 		CuboidScratch sc = scratch();
-		CompiledCuboid[] partBuf = sc.partBuf;
-		if (partBuf.length < cubeCount) {
-			partBuf = new CompiledCuboid[cubeCount];
-			sc.partBuf = partBuf;
-		}
-		int totalVertices = 0;
-		int combinedAxisMask = 0;
-		for (int i = 0; i < cubeCount; i++) {
-			ModelPart.Cube cube = cubes.get(i);
+		long frameId = (Thread.currentThread() == renderThread) ? activeVanillaModelFrameId : 0L;
+		CompiledCuboid singleCube = null;
+		CompiledCuboid[] partBuf = null;
+		int totalVertices;
+		int combinedAxisMask;
+		if (cubeCount == 1) {
+			ModelPart.Cube cube = cubes.get(0);
 			if (cube == null || cube.getClass() != ModelPart.Cube.class
 					|| !(cube instanceof CompiledCubeAccess access)) {
-				clearPartBuf(partBuf, i);
 				return false;
 			}
 			CompiledCuboid c = access.ephemera$compiledCuboid();
-			if (c == null || !c.matches(access.ephemera$polygons())) {
-				clearPartBuf(partBuf, i);
+			if (c == null || !c.matchesFast(access.ephemera$polygons(), frameId)) {
 				return false;
 			}
 			int verts = c.faceCount * 4;
-			if (verts <= 0 || totalVertices > FastVertexBuffer.MAX_VERTICES - verts) {
-				clearPartBuf(partBuf, i);
+			if (verts <= 0 || verts > FastVertexBuffer.MAX_VERTICES) {
 				return false;
 			}
-			totalVertices += verts;
-			combinedAxisMask |= c.axisMask;
-			partBuf[i] = c;
-		}
-		if (totalVertices <= 0) {
-			clearPartBuf(partBuf, cubeCount);
-			return false;
+			singleCube = c;
+			totalVertices = verts;
+			combinedAxisMask = c.axisMask;
+		} else {
+			partBuf = sc.partBuf;
+			if (partBuf.length < cubeCount) {
+				partBuf = new CompiledCuboid[cubeCount];
+				sc.partBuf = partBuf;
+			}
+			totalVertices = 0;
+			combinedAxisMask = 0;
+			for (int i = 0; i < cubeCount; i++) {
+				ModelPart.Cube cube = cubes.get(i);
+				if (cube == null || cube.getClass() != ModelPart.Cube.class
+						|| !(cube instanceof CompiledCubeAccess access)) {
+					clearPartBuf(partBuf, i);
+					return false;
+				}
+				CompiledCuboid c = access.ephemera$compiledCuboid();
+				if (c == null || !c.matchesFast(access.ephemera$polygons(), frameId)) {
+					clearPartBuf(partBuf, i);
+					return false;
+				}
+				int verts = c.faceCount * 4;
+				if (verts <= 0 || totalVertices > FastVertexBuffer.MAX_VERTICES - verts) {
+					clearPartBuf(partBuf, i);
+					return false;
+				}
+				totalVertices += verts;
+				combinedAxisMask |= c.axisMask;
+				partBuf[i] = c;
+			}
+			if (totalVertices <= 0) {
+				clearPartBuf(partBuf, cubeCount);
+				return false;
+			}
 		}
 		long address = FastVertexBuffer.reserve(builder, layout, totalVertices);
 		if (address == 0) {
-			clearPartBuf(partBuf, cubeCount);
+			if (partBuf != null) {
+				clearPartBuf(partBuf, cubeCount);
+			}
 			return false;
 		}
 
@@ -351,10 +437,24 @@ public final class FastCuboidWriter {
 		float m30 = 0, m31 = 0, m32 = 0;
 		if (!identity) {
 			m30 = m.m30(); m31 = m.m31(); m32 = m.m32();
-			if (!translation) {
+			if (!translation || hasOffset) {
 				m00 = m.m00(); m01 = m.m01(); m02 = m.m02();
 				m10 = m.m10(); m11 = m.m11(); m12 = m.m12();
 				m20 = m.m20(); m21 = m.m21(); m22 = m.m22();
+			}
+		}
+		if (hasOffset) {
+			// Match Matrix4f.translate(offX, offY, offZ) bit-for-bit using nested org.joml.Math.fma
+			// for every non-identity parent (including translation-only parents with signed zero or
+			// non-finite offsets) so EQUAL-depth glint/overlay passes never z-fight.
+			if (identity) {
+				identity = false;
+				translation = true;
+				m30 = offX; m31 = offY; m32 = offZ;
+			} else {
+				m30 = fma(m00, offX, fma(m10, offY, fma(m20, offZ, m30)));
+				m31 = fma(m01, offX, fma(m11, offY, fma(m21, offZ, m31)));
+				m32 = fma(m02, offX, fma(m12, offY, fma(m22, offZ, m32)));
 			}
 		}
 
@@ -368,8 +468,13 @@ public final class FastCuboidWriter {
 		float[] px = sc.px, py = sc.py, pz = sc.pz;
 
 		for (int ci = 0; ci < cubeCount; ci++) {
-			CompiledCuboid c = partBuf[ci];
-			partBuf[ci] = null;
+			CompiledCuboid c;
+			if (singleCube != null) {
+				c = singleCube;
+			} else {
+				c = partBuf[ci];
+				partBuf[ci] = null;
+			}
 			float cx0, cy0, cz0, exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ;
 			if (identity) {
 				cx0 = c.x0; cy0 = c.y0; cz0 = c.z0;

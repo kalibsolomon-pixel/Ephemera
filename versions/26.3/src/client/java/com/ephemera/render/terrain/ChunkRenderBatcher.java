@@ -62,8 +62,10 @@ public final class ChunkRenderBatcher {
 	private static final int TRANSLUCENT = ChunkSectionLayer.TRANSLUCENT.ordinal();
 	/** Anchored L-infinity camera radius within which a regional plan stays conservatively valid. */
 	private static final double REUSE_MOVE_RADIUS = 0.25;
+	/** Anchored L-infinity camera radius within which per-section directional bucket spans stay valid. */
+	private static final double DIR_CULL_REUSE_RADIUS = 0.25;
 	private static final double FOG_PADDING = 1.0 + REUSE_MOVE_RADIUS;
-	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS;
+	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS + DIR_CULL_REUSE_RADIUS;
 	private static final long SPRITE_RESTAMP_MS = 50L;
 	private static final boolean FADE_ACCESSOR =
 		TerrainRenderSectionFadeAccessor.class.isAssignableFrom(SectionRenderDispatcher.RenderSection.class);
@@ -421,10 +423,19 @@ public final class ChunkRenderBatcher {
 		return section.getVisibility(now, frameVanillaFadeMs);
 	}
 
+	private static volatile boolean planDigestConfirmed;
+
 	private static boolean planDigestActive() {
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
+		if (planDigestConfirmed) {
+			return !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		}
+		boolean ready = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
 			&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin")
 			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (ready) {
+			planDigestConfirmed = true;
+		}
+		return ready;
 	}
 
 	private boolean canReusePlan(SectionRenderDispatcher dispatcher, int epoch,
@@ -864,7 +875,9 @@ public final class ChunkRenderBatcher {
 						}
 					}
 
-					if ((mask & cullMask) != 0 && (cx != state.lastCamX || cy != state.lastCamY || cz != state.lastCamZ)) {
+					if ((mask & cullMask) != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
+						&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
+						&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
 						state.lastCamX = cx;
 						state.lastCamY = cy;
 						state.lastCamZ = cz;

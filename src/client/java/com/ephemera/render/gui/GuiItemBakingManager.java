@@ -96,7 +96,7 @@ public final class GuiItemBakingManager {
 			^ Double.doubleToLongBits(strength) ^ Long.rotateLeft(Double.doubleToLongBits(speed), 23);
 	}
 
-	private static boolean hasFoil(ItemStackRenderState state) {
+	public static boolean hasFoil(ItemStackRenderState state) {
 		ItemStackRenderStateAccessor accessor = (ItemStackRenderStateAccessor) state;
 		ItemStackRenderState.LayerRenderState[] layers = accessor.ephemera$layers();
 		int active = accessor.ephemera$activeLayerCount();

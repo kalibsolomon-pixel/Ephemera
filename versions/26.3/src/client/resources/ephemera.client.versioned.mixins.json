@@ -52,6 +52,7 @@
     "fastwrite.ByteBufferBuilderAccess",
     "fastwrite.ItemFeatureRendererFastMixin",
     "fastwrite.ItemStackRenderStateLazyLayersMixin",
+    "fastwrite.ModelFeatureRendererScopeMixin",
     "fastwrite.ModelPartCubeFastWriteMixin",
     "fastwrite.PoseStackPoseAccess",
     "fastwrite.QuadParticleFastWriteMixin",

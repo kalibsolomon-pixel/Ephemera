@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.core.terrain.RotatingGridMath;
+import com.ephemera.render.terrain.RotatingSectionStorageFastAccess;
 import net.minecraft.client.RotatingSectionStorage;
 import net.minecraft.core.SectionPos;
 import org.jspecify.annotations.Nullable;
@@ -26,7 +27,7 @@ import java.util.function.Consumer;
  * </ul>
  */
 @Mixin(RotatingSectionStorage.class)
-abstract class RotatingSectionStorageFastMixin<T extends RotatingSectionStorage.Value> {
+abstract class RotatingSectionStorageFastMixin<T extends RotatingSectionStorage.Value> implements RotatingSectionStorageFastAccess {
 	@Shadow @Final private int radius;
 	@Shadow @Final private int minY;
 	@Shadow @Final private int sectionGridSizeY;
@@ -184,5 +185,30 @@ abstract class RotatingSectionStorageFastMixin<T extends RotatingSectionStorage.
 			gz -= gridXZ;
 		}
 		return (T) this.ephemera$values[(gz * gridY + dy) * gridXZ + gx];
+	}
+
+	@Override
+	public RotatingSectionStorage.Value @Nullable [] ephemera$values() {
+		return this.ephemera$values;
+	}
+
+	@Override
+	public RotatingGridMath.@Nullable WindowState ephemera$window() {
+		return this.ephemera$window;
+	}
+
+	@Override
+	public int ephemera$minY() {
+		return this.minY;
+	}
+
+	@Override
+	public int ephemera$gridY() {
+		return this.sectionGridSizeY;
+	}
+
+	@Override
+	public int ephemera$gridXZ() {
+		return this.sectionGridSizeXZ;
 	}
 }

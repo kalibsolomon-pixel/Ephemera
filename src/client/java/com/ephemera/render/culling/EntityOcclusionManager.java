@@ -9,6 +9,7 @@ import com.ephemera.core.culling.CullingBounds;
 import com.ephemera.core.culling.ParticleCellOcclusion;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.mixin.client.culling.LeashDataAccessor;
 import com.ephemera.mixin.client.particle.FrustumAccessor;
@@ -154,6 +155,7 @@ public final class EntityOcclusionManager {
         frustum = camera.getCullFrustum();
         frameActive = true; cameraValid = current != null;
         frame++; now = System.nanoTime();
+        FastCuboidWriter.beginFrame();
         WorldPreparedTextCache.beginFrame();
         VisualsRuntime.tickFrame(now);
         DynamicLightTracker.tickFrame(current, now);
@@ -479,6 +481,23 @@ public final class EntityOcclusionManager {
         // so chunk edits affecting any intervening blocker always bump terrainStamp.
         double dx = x - cameraX, dz = z - cameraZ;
         if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
+        return PARTICLES.isOccludedFast(x, y, z, radius, forwardDepth);
+    }
+
+    /** Per-particle-cached unchecked occlusion probe avoiding cell-table hashing while a particle stays in one cell. */
+    public static boolean particleOccludedFast(
+            net.minecraft.client.particle.Particle particle,
+            double x, double y, double z, double radius, double forwardDepth) {
+        double dx = x - cameraX, dz = z - cameraZ;
+        if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
+        if (particle instanceof ParticleOcclusionCacheAccess cache) {
+            int res = PARTICLES.queryFastWithCache(x, y, z, radius, forwardDepth,
+                    cache.ephemera$occKey(), cache.ephemera$occState());
+            if ((res & 2) != 0) {
+                cache.ephemera$setOccCache(PARTICLES.lastResolvedKey(), PARTICLES.lastResolvedState());
+            }
+            return (res & 1) != 0;
+        }
         return PARTICLES.isOccludedFast(x, y, z, radius, forwardDepth);
     }
     public static long terrainStamp() { return terrainStamp; }

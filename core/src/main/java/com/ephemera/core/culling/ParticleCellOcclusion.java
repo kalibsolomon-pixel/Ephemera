@@ -13,9 +13,9 @@ public final class ParticleCellOcclusion {
      */
     public static final double SAFE_DEPTH_SKIP_THRESHOLD = 3.35;
     private final OpaqueLayerSweep.Solidity solidity;
-    // Packed cell key (26-bit x | 26-bit z | 12-bit y) + packed (epoch << 1 | hidden) = 2 cache lines vs 5.
-    private final long[] keys = new long[4096];
-    private final long[] states = new long[4096];
+    // Interleaved 4096-slot table: [slot*2] = packed cell key (26-bit x | 26-bit z | 12-bit y),
+    // [slot*2 + 1] = packed (epoch << 1 | hidden) -> single L1/L2 cache line per probe at full capacity.
+    private final long[] table = new long[4096 * 2];
     private long epoch = 1, frame = Long.MIN_VALUE, stamp;
     private long lastEpoch = -1L, lastKey;
     private boolean lastHidden;
@@ -87,9 +87,9 @@ public final class ParticleCellOcclusion {
         if (lastEpoch == epoch && lastKey == key) {
             return lastHidden;
         }
-        int slot = (bx * 73428767 ^ by * 912931 ^ bz * 438289) & 4095;
-        long st = states[slot];
-        if ((st >>> 1) == epoch && keys[slot] == key) {
+        int slot = ((bx * 73428767 ^ by * 912931 ^ bz * 438289) & 4095) << 1;
+        long st = table[slot + 1];
+        if ((st >>> 1) == epoch && table[slot] == key) {
             boolean h = (st & 1L) != 0L;
             lastEpoch = epoch; lastKey = key; lastHidden = h;
             return h;
@@ -104,10 +104,66 @@ public final class ParticleCellOcclusion {
         if (ax >= ay && ax >= az) result = probe(0, cx, cy, cz, bx, by, bz);
         else if (ay >= az) result = probe(1, cy, cx, cz, by, bx, bz);
         else result = probe(2, cz, cx, cy, bz, bx, by);
-        keys[slot] = key;
-        states[slot] = (epoch << 1) | (result ? 1L : 0L);
+        table[slot] = key;
+        table[slot + 1] = (epoch << 1) | (result ? 1L : 0L);
         lastEpoch = epoch; lastKey = key; lastHidden = result;
         return result;
+    }
+
+    /**
+     * Fast per-particle probe with a caller-owned 2-long cache ({@code prevKey}, {@code prevState}).
+     * Returns bit 0 = occluded, bit 1 = caller should write back ({@link #lastResolvedKey()},
+     * {@link #lastResolvedState()}) to the particle. Budget-exhausted fail-open and near-eye/invalid
+     * exits always return {@code 0} without polluting either the cell table or the particle cache.
+     */
+    public int queryFastWithCache(double x, double y, double z, double radius, double forwardDepth,
+                                  long prevKey, long prevState) {
+        if (!cameraValid || !(radius >= 0 && radius <= .5)
+                || Math.abs(x) >= 30_000_064 || Math.abs(y) >= 2048 || Math.abs(z) >= 30_000_064) return 0;
+        double cx = cameraX, cy = cameraY, cz = cameraZ;
+        if (!(forwardDepth >= SAFE_DEPTH_SKIP_THRESHOLD)) {
+            double ldx = x - liveCamX, ldy = y - liveCamY, ldz = z - liveCamZ;
+            if (ldx * ldx + ldy * ldy + ldz * ldz < 9.0) return 0;
+            double dx = x - cx, dy = y - cy, dz = z - cz;
+            if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return 0;
+        }
+        int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
+        long key = (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
+        long ep = epoch;
+        if ((prevState >>> 1) == ep && prevKey == key) {
+            return (int) (prevState & 1L);
+        }
+        if (lastEpoch == ep && lastKey == key) {
+            return lastHidden ? 3 : 2;
+        }
+        int slot = ((bx * 73428767 ^ by * 912931 ^ bz * 438289) & 4095) << 1;
+        long st = table[slot + 1];
+        if ((st >>> 1) == ep && table[slot] == key) {
+            boolean h = (st & 1L) != 0L;
+            lastEpoch = ep; lastKey = key; lastHidden = h;
+            return h ? 3 : 2;
+        }
+        if (frameProbesUsed >= frameProbeBudget) {
+            return 0;
+        }
+        frameProbesUsed++;
+        double ax = Math.abs(bx + .5 - cx), ay = Math.abs(by + .5 - cy), az = Math.abs(bz + .5 - cz);
+        boolean result;
+        if (ax >= ay && ax >= az) result = probe(0, cx, cy, cz, bx, by, bz);
+        else if (ay >= az) result = probe(1, cy, cx, cz, by, bx, bz);
+        else result = probe(2, cz, cx, cy, bz, bx, by);
+        table[slot] = key;
+        table[slot + 1] = (ep << 1) | (result ? 1L : 0L);
+        lastEpoch = ep; lastKey = key; lastHidden = result;
+        return result ? 3 : 2;
+    }
+
+    public long lastResolvedKey() {
+        return lastKey;
+    }
+
+    public long lastResolvedState() {
+        return (lastEpoch << 1) | (lastHidden ? 1L : 0L);
     }
 
     private static int fastFloor(double v) {

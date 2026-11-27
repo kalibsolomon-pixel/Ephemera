@@ -87,14 +87,23 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	// whose walk still runs) need no allocation at all. Lives exactly one extract call.
 	@Unique private @Nullable RenderRegionCache ephemera$realRegionCache;
 
+	@Unique private static volatile boolean ephemera$digestConfirmed;
+
 	@Unique
 	private static boolean ephemera$digestActive() {
 		// Both contributors must be applied: the digest mixin maintains the rolling hashes and
-		// TerrainLevelRendererChunkBatchMixin resets them at every clearVisibleSections. Zero
-		// allocation (MixinHealth.applied() wraps a fresh unmodifiable set per call).
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
+		// TerrainLevelRendererChunkBatchMixin resets them at every clearVisibleSections. Once
+		// confirmed applied, avoid repeated map lookups while preserving failure checks.
+		if (ephemera$digestConfirmed) {
+			return !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		}
+		boolean ready = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
 			&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin")
 			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (ready) {
+			ephemera$digestConfirmed = true;
+		}
+		return ready;
 	}
 
 	@WrapOperation(
@@ -107,7 +116,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	) {
 		long dEpoch = TerrainTopology.dirtySections();
 		long vEpoch = TerrainTopology.visibleSections();
-		int vSize = this.levelRenderer.visibleSections().size();
+		ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleList = this.levelRenderer.visibleSections();
+		int vSize = visibleList.size();
 		this.ephemera$dirtyEpochBefore = dEpoch;
 		this.ephemera$visEpochBefore = vEpoch;
 		this.ephemera$visSizeBefore = vSize;
@@ -123,15 +133,36 @@ abstract class LevelExtractorSectionUpdatesMixin {
 				&& TerrainTopology.visibleSectionsDigestSize == this.ephemera$lastCleanDigestSize
 				&& TerrainTopology.visibleSectionsDigestSize == vSize
 			: vEpoch == this.ephemera$lastCleanVisEpoch && vSize == this.ephemera$lastCleanVisSize;
-		if (EphemeraCommon.config().terrainFastFrustumAndGrid
-			&& this.sectionUpdateTracker != null
-			&& this.sectionUpdateTracker == this.ephemera$lastCleanTracker
-			&& dEpoch == this.ephemera$lastCleanDirtyEpoch
-			&& cleanList) {
-			this.ephemera$skipScan = true;
-			this.ephemera$streamingBudgetActive = false;
-			this.ephemera$frameBudget = null;
-			return EPHEMERA$EMPTY_CACHE;
+		if (EphemeraCommon.config().terrainFastFrustumAndGrid && this.sectionUpdateTracker != null) {
+			if (this.sectionUpdateTracker == this.ephemera$lastCleanTracker
+				&& dEpoch == this.ephemera$lastCleanDirtyEpoch
+				&& cleanList) {
+				this.ephemera$skipScan = true;
+				this.ephemera$streamingBudgetActive = false;
+				this.ephemera$frameBudget = null;
+				return EPHEMERA$EMPTY_CACHE;
+			}
+			// Camera-rotation / movement frames where visibleSections changed: run a tight
+			// register-hoisted pre-scan over visibleSections.elements() before entering vanilla's
+			// iterator + per-section budgetNonPlayerSectionSnapshots loop.
+			if (this.sectionUpdateTracker instanceof SectionUpdateTrackerFrameCache fc
+				&& !fc.ephemera$hasAnyDirtyVisible(visibleList.elements(), vSize)) {
+				this.ephemera$skipScan = true;
+				this.ephemera$streamingBudgetActive = false;
+				this.ephemera$frameBudget = null;
+				if (TerrainTopology.dirtySections() == dEpoch) {
+					this.ephemera$lastCleanTracker = this.sectionUpdateTracker;
+					this.ephemera$lastCleanDirtyEpoch = dEpoch;
+					this.ephemera$lastCleanVisEpoch = vEpoch;
+					this.ephemera$lastCleanVisSize = vSize;
+					this.ephemera$lastCleanDigest1 = TerrainTopology.visibleSectionsDigest1;
+					this.ephemera$lastCleanDigest2 = TerrainTopology.visibleSectionsDigest2;
+					this.ephemera$lastCleanDigestSize = TerrainTopology.visibleSectionsDigestSize;
+				} else {
+					this.ephemera$lastCleanTracker = null;
+				}
+				return EPHEMERA$EMPTY_CACHE;
+			}
 		}
 		this.ephemera$skipScan = false;
 		if (this.sectionUpdateTracker instanceof SectionUpdateTrackerFrameCache frameCache) {

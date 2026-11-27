@@ -141,6 +141,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("DecorationCullingMixin", "entityculling", "moreculling");
 		registerYield("WeatherCullingMixin", "moreculling");
 		registerYield("CloudFaceCullingMixin", "moreculling");
+		registerYield("ModelFeatureRendererScopeMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "polytone",
+			"sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		registerYield("ParticleOcclusionCacheMixin", "particle_core", "badoptimizations");
 		registerYield("QuadParticleCullingMixin", "particle_core", "badoptimizations");
 		registerYield("SingleQuadParticleRotationMixin", "particle_core", "badoptimizations");
 		registerYield("ParticleLightmapMixin", "particle_core", "badoptimizations");
@@ -243,7 +247,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
-				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess",
+				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess",
 				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 				 "BakedSheetGlyphAccess", "GlyphEffectAccess", "BakedSheetGlyphFastWriteMixin",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->

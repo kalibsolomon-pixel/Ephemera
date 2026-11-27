@@ -1,5 +1,7 @@
 package com.ephemera.render.gui;
 
+import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.mixin.client.gui.GuiTextRenderStateAccess;
 import com.ephemera.mixin.client.gui.TrackingItemStackRenderStateAccess;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -11,6 +13,7 @@ import java.util.Objects;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
+import net.minecraft.client.gui.render.DynamicAtlasAllocator;
 import net.minecraft.client.gui.render.GuiItemAtlas;
 import net.minecraft.client.gui.render.TextureSetup;
 import net.minecraft.client.renderer.state.WindowRenderState;
@@ -87,9 +90,26 @@ public final class GuiRetainedFrameCache {
 	private int[] itemIdLength = new int[32];
 	private int itemIdTotal;
 	private Object[] itemIdElements = new Object[128];
-	// Recorded SlotViews from prepareItemElements (verified via itemAtlas.getOrUpdate on every hit!)
+	// Cached check that both atlas invalidation mixins applied (DynamicAtlasAllocatorMixin yields to polytone).
+	private static volatile int staticAtlasSkipEligible = -1;
+
+	private static boolean canSkipStaticAtlasLookup() {
+		int s = staticAtlasSkipEligible;
+		if (s >= 0) {
+			return s == 1;
+		}
+		boolean ok = MixinHealth.isApplied("DynamicAtlasAllocatorMixin")
+				&& MixinHealth.isApplied("GuiItemAtlasMixin")
+				&& !ClientMixinIntrospection.hasForeignMixins(GuiItemAtlas.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(DynamicAtlasAllocator.class);
+		staticAtlasSkipEligible = ok ? 1 : 0;
+		return ok;
+	}
+
+	// Recorded SlotViews from prepareItemElements (verified via itemAtlas.getOrUpdate on every hit for animated/foil items!)
 	private int recordedSlotCount;
 	private boolean slotOverflow;
+	private boolean[] itemNeedsRefresh = new boolean[32];
 	private GpuTextureView[] itemSlotView = new GpuTextureView[32];
 	private int[] itemSlotUvs = new int[32 * 4];
 
@@ -159,7 +179,7 @@ public final class GuiRetainedFrameCache {
 	}
 
 	private void recordAtlasSlot(GuiItemAtlas.SlotView sv) {
-		if (sv == null || recordedSlotCount >= itemCount) {
+		if (sv == null || sv.textureView() == null || recordedSlotCount >= itemCount) {
 			slotOverflow = true;
 			return;
 		}
@@ -326,12 +346,15 @@ public final class GuiRetainedFrameCache {
 				}
 			}
 		}
-		// Refresh and verify every item's atlas SlotView so Aurora glint & Ephemera foil redraws stay live
-		// and any atlas slot reallocation triggers an immediate rebuild.
+		// Refresh and verify animated/foil item atlas SlotViews so Aurora glint (which leaves
+		// isAnimated() == false on glint-only items) & Ephemera foil redraws stay live, while
+		// purely static items verify open texture liveness without allocating SlotView or hashing
+		// DynamicAtlasAllocator (any reclaim/invalidate bumps GuiRetainedFrameInvalidator.epoch()).
 		if (itemCount > 0) {
 			if (currentAtlas == null) {
 				return false;
 			}
+			boolean skipStatic = canSkipStaticAtlasLookup();
 			int slotIdx = 0;
 			for (int s = 0, sc = strata.size(); s < sc; s++) {
 				Object nodeObj = strata.get(s);
@@ -340,8 +363,17 @@ public final class GuiRetainedFrameCache {
 					List<GuiItemRenderState> items = node.ephemera$itemStates();
 					if (items != null) {
 						for (int j = 0, ic = items.size(); j < ic; j++) {
+							if (!itemNeedsRefresh[slotIdx] && skipStatic) {
+								GpuTextureView view = itemSlotView[slotIdx];
+								if (view == null || !isTextureOpen(view)) {
+									return false;
+								}
+								slotIdx++;
+								continue;
+							}
 							GuiItemAtlas.SlotView sv = currentAtlas.getOrUpdate(items.get(j).itemStackRenderState());
-							if (sv == null || sv.textureView() != itemSlotView[slotIdx]
+							if (sv == null || sv.textureView() == null
+									|| sv.textureView() != itemSlotView[slotIdx]
 									|| !isTextureOpen(sv.textureView())) {
 								return false;
 							}
@@ -643,6 +675,7 @@ public final class GuiRetainedFrameCache {
 		}
 		int idx = itemCount;
 		ensureItemCap(idx + 1);
+		itemNeedsRefresh[idx] = stackState.isAnimated() || GuiItemBakingManager.hasFoil(stackState);
 		int off = idx * 18;
 		writePose(itemInts, off, item.pose());
 		itemInts[off + 6] = item.x();
@@ -667,6 +700,9 @@ public final class GuiRetainedFrameCache {
 		var stackState = item.itemStackRenderState();
 		if (stackState == null || stackState.isOversizedInGui()
 				|| !(stackState instanceof TrackingItemStackRenderStateAccess access)) {
+			return false;
+		}
+		if ((stackState.isAnimated() || GuiItemBakingManager.hasFoil(stackState)) != itemNeedsRefresh[idx]) {
 			return false;
 		}
 		int off = idx * 18;
@@ -831,6 +867,7 @@ public final class GuiRetainedFrameCache {
 			itemIdOffset = Arrays.copyOf(itemIdOffset, n);
 			itemIdLength = Arrays.copyOf(itemIdLength, n);
 			itemInts = Arrays.copyOf(itemInts, n * 18);
+			itemNeedsRefresh = Arrays.copyOf(itemNeedsRefresh, n);
 			itemSlotView = Arrays.copyOf(itemSlotView, n);
 			itemSlotUvs = Arrays.copyOf(itemSlotUvs, n * 4);
 		}

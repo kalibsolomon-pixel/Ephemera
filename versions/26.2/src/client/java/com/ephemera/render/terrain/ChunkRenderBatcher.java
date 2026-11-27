@@ -103,14 +103,16 @@ public final class ChunkRenderBatcher {
 	private static final int MAX_GROUPS_BEFORE_RESET = 64;
 	/** Anchored L-infinity camera radius within which a regional plan stays conservatively valid. */
 	private static final double REUSE_MOVE_RADIUS = 0.25;
+	/** Anchored L-infinity camera radius within which per-section directional bucket spans stay valid. */
+	private static final double DIR_CULL_REUSE_RADIUS = 0.25;
 	/** Block models may extend one block outside their cell; padded by reuse radius for conservative fog culling. */
 	private static final double FOG_PADDING = 1.0 + REUSE_MOVE_RADIUS;
 	/**
 	 * Slack on measured bucket planes: covers eye offsets applied after the camera position
 	 * (view bobbing translates the projection by up to ~0.1 block), float rounding, and the
-	 * anchored camera-move reuse radius.
+	 * sum of both anchored camera-move reuse radii (regional plan + per-section dir-cull).
 	 */
-	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS;
+	private static final double CULL_MARGIN = 0.5 + REUSE_MOVE_RADIUS + DIR_CULL_REUSE_RADIUS;
 	private static final GpuBufferSlice[] NO_SLICES = new GpuBufferSlice[0];
 	/** Bound on cached region uniform records (regions ever seen); cleared when exceeded. */
 	private static final int MAX_REGION_INFOS = 4096;
@@ -547,10 +549,19 @@ public final class ChunkRenderBatcher {
 	 * list), same camera position, fog, culling, atlas size, sprite tracking and draw mode, and
 	 * no section was still fading in when it was built.
 	 */
+	private static volatile boolean planDigestConfirmed;
+
 	private static boolean ephemera$planDigestActive() {
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
+		if (planDigestConfirmed) {
+			return !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		}
+		boolean ready = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
 			&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin")
 			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (ready) {
+			planDigestConfirmed = true;
+		}
+		return ready;
 	}
 
 	private boolean canReusePlan(SectionRenderDispatcher dispatcher, int epoch,								 ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections,
@@ -1169,7 +1180,9 @@ public final class ChunkRenderBatcher {
 						}
 					}
 
-					if ((mask & cullMask) != 0 && (cx != state.lastCamX || cy != state.lastCamY || cz != state.lastCamZ)) {
+					if ((mask & cullMask) != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
+						&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
+						&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
 						state.lastCamX = cx;
 						state.lastCamY = cy;
 						state.lastCamZ = cz;

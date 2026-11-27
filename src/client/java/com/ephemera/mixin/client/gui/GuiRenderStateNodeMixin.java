@@ -7,6 +7,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
@@ -37,7 +38,9 @@ abstract class GuiRenderStateNodeMixin implements GuiRenderStateNodeAccess {
 	private static MethodHandle ephemera$resolveUpGetter() {
 		try {
 			Class<?> nodeClass = Class.forName("net.minecraft.client.renderer.state.gui.GuiRenderState$Node");
-			return MethodHandles.lookup().findGetter(nodeClass, "up", nodeClass);
+			return MethodHandles.lookup()
+				.findGetter(nodeClass, "up", nodeClass)
+				.asType(MethodType.methodType(Object.class, Object.class));
 		} catch (ReflectiveOperationException e) {
 			throw new ExceptionInInitializerError(e);
 		}
@@ -58,7 +61,7 @@ abstract class GuiRenderStateNodeMixin implements GuiRenderStateNodeAccess {
 	@Override
 	public Object ephemera$up() {
 		try {
-			return EPHEMERA$UP_GETTER.invoke(this);
+			return EPHEMERA$UP_GETTER.invokeExact((Object) this);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		}

@@ -187,4 +187,35 @@ class ParticleCellOcclusionTest {
         assertTrue(wall.prepareFrame(0.5, 0.5, 0.5, 1, 1));
         assertTrue(wall.isOccludedFast(0.5, 0.5, 6.5, 0.2, 6.0));
     }
+
+    @Test void perParticleCacheHitsWithoutReadsAndRespectsRadiusBudgetAndEpoch() {
+        int[] reads = {0};
+        ParticleCellOcclusion p = new ParticleCellOcclusion((x, y, z) -> { reads[0]++; return arena(x, y, z); });
+        p.setFrameProbeBudget(1);
+        assertTrue(p.prepareFrame(.5, 131.6, .5, 1, 1));
+
+        // First query resolves hidden cell and requests writeback (bit 1 set, bit 0 = occluded).
+        int r1 = p.queryFastWithCache(.5, 130.5, 12.5, .2, 12.0, 0L, 0L);
+        assertEquals(3, r1);
+        long key1 = p.lastResolvedKey(), st1 = p.lastResolvedState();
+        int afterFirst = reads[0];
+        assertTrue(afterFirst > 0);
+
+        // Same cell + same epoch hits per-particle cache directly (returns 1 = occluded, no writeback, zero reads).
+        assertEquals(1, p.queryFastWithCache(.6, 130.6, 12.6, .2, 12.1, key1, st1));
+        assertEquals(afterFirst, reads[0]);
+
+        // Dynamic radius growth > 0.5 MUST fail open (return 0) even with cached occluded key/state!
+        assertEquals(0, p.queryFastWithCache(.6, 130.6, 12.6, .6, 12.1, key1, st1));
+
+        // Second distinct cell exceeds frame 1 budget -> fails open (0, NO writeback so particle cache stays unpolluted).
+        assertEquals(0, p.queryFastWithCache(2.5, 130.5, 12.5, .2, 12.0, 0L, 0L));
+        assertEquals(afterFirst, reads[0]);
+
+        // Terrain stamp bump increments epoch -> old per-particle cache misses and re-probes.
+        assertTrue(p.prepareFrame(.5, 131.6, .5, 2, 2));
+        int r2 = p.queryFastWithCache(.5, 130.5, 12.5, .2, 12.0, key1, st1);
+        assertEquals(3, r2);
+        assertTrue(reads[0] > afterFirst);
+    }
 }

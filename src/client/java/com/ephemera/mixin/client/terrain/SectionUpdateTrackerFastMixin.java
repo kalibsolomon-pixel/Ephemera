@@ -1,15 +1,20 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.terrain.RotatingGridMath;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
+import com.ephemera.render.terrain.RotatingSectionStorageFastAccess;
 import com.ephemera.render.terrain.SectionUpdateTrackerFrameCache;
 import java.util.Arrays;
+import net.minecraft.client.RotatingSectionStorage;
 import net.minecraft.client.SectionUpdateTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.lighting.LevelLightEngine;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
@@ -25,6 +30,8 @@ import org.spongepowered.asm.mixin.Unique;
 @Mixin(SectionUpdateTracker.class)
 abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFrameCache {
 	@Unique private static final int EPHEMERA$COL_CACHE_SIZE = 64;
+
+	@Shadow @Final private RotatingSectionStorage<SectionUpdateTracker.SectionDirtyState> storage;
 
 	@Shadow
 	private boolean doesChunkExistAt(ClientLevel level, long sectionNode) {
@@ -51,6 +58,57 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 	@Override
 	public void ephemera$endExtractFrame() {
 		this.ephemera$inExtractFrame = false;
+	}
+
+	@Override
+	public boolean ephemera$hasAnyDirtyVisible(Object[] visibleElements, int size) {
+		if (size <= 0) {
+			return false;
+		}
+		if (!(this.storage instanceof RotatingSectionStorageFastAccess fast)) {
+			return true;
+		}
+		RotatingGridMath.WindowState w = fast.ephemera$window();
+		RotatingSectionStorage.Value[] vals = fast.ephemera$values();
+		if (w == null || vals == null) {
+			return true;
+		}
+		int minY = fast.ephemera$minY();
+		int gridY = fast.ephemera$gridY();
+		int gridXZ = fast.ephemera$gridXZ();
+		int minX = w.minX();
+		int minZ = w.minZ();
+		int baseX = w.baseXMod();
+		int baseZ = w.baseZMod();
+		for (int i = 0; i < size; i++) {
+			long node = ((SectionRenderDispatcher.RenderSection) visibleElements[i]).getSectionNode();
+			int dy = SectionPos.y(node) - minY;
+			if (Integer.compareUnsigned(dy, gridY) >= 0) {
+				continue;
+			}
+			int dx = SectionPos.x(node) - minX;
+			if (Integer.compareUnsigned(dx, gridXZ) >= 0) {
+				continue;
+			}
+			int dz = SectionPos.z(node) - minZ;
+			if (Integer.compareUnsigned(dz, gridXZ) >= 0) {
+				continue;
+			}
+			int gx = baseX + dx;
+			if (gx >= gridXZ) {
+				gx -= gridXZ;
+			}
+			int gz = baseZ + dz;
+			if (gz >= gridXZ) {
+				gz -= gridXZ;
+			}
+			SectionUpdateTracker.SectionDirtyState state =
+				(SectionUpdateTracker.SectionDirtyState) vals[(gz * gridY + dy) * gridXZ + gx];
+			if (state != null && state.isDirty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	@Unique

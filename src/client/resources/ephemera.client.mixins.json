@@ -89,6 +89,7 @@
     "particle.ParticleEngineCullingMixin",
     "particle.ParticleLightmapMixin",
     "particle.ParticleMoveFastMixin",
+    "particle.ParticleOcclusionCacheMixin",
     "particle.QuadParticleCullingMixin",
     "particle.QuadParticleRenderStateLayerCacheMixin",
     "particle.SingleQuadParticleAccessor",

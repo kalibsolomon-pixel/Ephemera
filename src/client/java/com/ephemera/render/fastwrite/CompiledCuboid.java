@@ -27,18 +27,21 @@ public final class CompiledCuboid {
 	final float[] uvs;
 	/** Little-endian packed UV pairs (4 longs per face: (vBits << 32) | (uBits & 0xFFFFFFFFL)). */
 	final long[] packedUvs;
-	/** Original polygon, vertex-array, immutable vertex record, and normal values for full mutation detection. */
+	/** Original polygon array identity + snapshot fields for full mutation detection. */
+	private final ModelPart.Polygon[] sourcePolygons;
 	private final ModelPart.Polygon[] snapPolygons;
 	private final ModelPart.Vertex[][] snapVertices;
 	private final ModelPart.Vertex[] snapVertsFlat;
 	private final float[] snapNormX;
 	private final float[] snapNormY;
 	private final float[] snapNormZ;
+	/** Render-thread-only frame stamp for per-frame validation reuse inside vanilla ModelFeatureRenderer scopes. */
+	private long validatedFrame;
 
 	private CompiledCuboid(float x0, float y0, float z0, float dx, float dy, float dz,
 			int faceCount, int axisMask, int[] cornerPacks, byte[] normalCodes, float[] uvs, long[] packedUvs,
-			ModelPart.Polygon[] snapPolygons, ModelPart.Vertex[][] snapVertices, ModelPart.Vertex[] snapVertsFlat,
-			float[] snapNormX, float[] snapNormY, float[] snapNormZ) {
+			ModelPart.Polygon[] sourcePolygons, ModelPart.Polygon[] snapPolygons, ModelPart.Vertex[][] snapVertices,
+			ModelPart.Vertex[] snapVertsFlat, float[] snapNormX, float[] snapNormY, float[] snapNormZ) {
 		this.x0 = x0;
 		this.y0 = y0;
 		this.z0 = z0;
@@ -51,6 +54,7 @@ public final class CompiledCuboid {
 		this.normalCodes = normalCodes;
 		this.uvs = uvs;
 		this.packedUvs = packedUvs;
+		this.sourcePolygons = sourcePolygons;
 		this.snapPolygons = snapPolygons;
 		this.snapVertices = snapVertices;
 		this.snapVertsFlat = snapVertsFlat;
@@ -162,7 +166,27 @@ public final class CompiledCuboid {
 			cornerPacks[f] = pack;
 		}
 		return new CompiledCuboid(minX, minY, minZ, dx, dy, dz, n, axisMask, cornerPacks, normalCodes, uvs, packedUvs,
-			polygons.clone(), snapVertices, snapVertsFlat, snapNormX, snapNormY, snapNormZ);
+			polygons, polygons.clone(), snapVertices, snapVertsFlat, snapNormX, snapNormY, snapNormZ);
+	}
+
+	/**
+	 * Render-thread validation helper: inside a vanilla {@code ModelFeatureRenderer} scope
+	 * ({@code frameId != 0}), validates every cube once per frame and reuses the proof across
+	 * repeated submissions of shared vanilla models (e.g. 40 pigs / 32 chests) while confirming
+	 * the polygon array reference is unchanged. External and modded callers pass {@code frameId == 0}
+	 * and always run full validation.
+	 */
+	boolean matchesFast(ModelPart.Polygon[] polygons, long frameId) {
+		if (frameId != 0L && polygons == sourcePolygons && validatedFrame == frameId) {
+			return true;
+		}
+		if (!matches(polygons)) {
+			return false;
+		}
+		if (frameId != 0L && polygons == sourcePolygons) {
+			validatedFrame = frameId;
+		}
+		return true;
 	}
 
 	boolean matches(ModelPart.Polygon[] polygons) {

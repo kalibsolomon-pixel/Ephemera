@@ -10,6 +10,7 @@ import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
@@ -155,6 +156,7 @@ public final class EphemeraPacerRuntime {
 	 */
 	public static void onFrameHead(Minecraft mc) {
 		GuiItemBakingManager.beginFrame();
+		FastCuboidWriter.beginFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
