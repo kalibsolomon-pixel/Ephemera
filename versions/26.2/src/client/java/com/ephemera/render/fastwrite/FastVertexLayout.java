@@ -93,4 +93,21 @@ public enum FastVertexLayout {
 	private static boolean matches(VertexFormatElement element, GpuFormat type, int offset) {
 		return offset < 0 ? element == null : element != null && element.format() == type && element.offset() == offset;
 	}
+
+	/**
+	 * Little-endian unaligned 64-bit native memory store for 4-byte-aligned vertex addresses.
+	 * LWJGL 3.4.1's Java 25 MRJAR uses aligned FFM {@code JAVA_LONG} in {@code memPutLong} when
+	 * {@code org.lwjgl.util.Debug=true} ({@link org.lwjgl.system.Checks#DEBUG}), so split misaligned
+	 * addresses into two 4-byte-aligned little-endian int stores under debug mode; in normal runs
+	 * {@code Checks.DEBUG} is a {@code static final false} constant and C2 folds directly to
+	 * {@code memPutLong}. MC 26.3 overrides this with LWJGL 3.4.3's {@code memPutLongUnaligned}.
+	 */
+	static void putLongUnaligned(long address, long value) {
+		if (!org.lwjgl.system.Checks.DEBUG || (address & 7L) == 0L) {
+			org.lwjgl.system.MemoryUtil.memPutLong(address, value);
+		} else {
+			org.lwjgl.system.MemoryUtil.memPutInt(address, (int) value);
+			org.lwjgl.system.MemoryUtil.memPutInt(address + 4L, (int) (value >>> 32));
+		}
+	}
 }

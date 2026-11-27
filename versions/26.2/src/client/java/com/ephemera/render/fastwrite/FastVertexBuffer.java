@@ -16,7 +16,6 @@ import org.joml.Matrix4f;
 import static org.lwjgl.system.MemoryUtil.memPutByte;
 import static org.lwjgl.system.MemoryUtil.memPutFloat;
 import static org.lwjgl.system.MemoryUtil.memPutInt;
-import static org.lwjgl.system.MemoryUtil.memPutLong;
 
 public final class FastVertexBuffer {
 	static final int MAX_VERTICES = 0xff_ffff;
@@ -157,8 +156,8 @@ public final class FastVertexBuffer {
 	static void attributesEntityPacked(long address, int packedColor, long packedUv,
 			long overlayAndLight, int normal) {
 		memPutInt(address + 12, packedColor);
-		memPutLong(address + 16, packedUv);
-		memPutLong(address + 24, overlayAndLight);
+		FastVertexLayout.putLongUnaligned(address + 16, packedUv);
+		FastVertexLayout.putLongUnaligned(address + 24, overlayAndLight);
 		memPutInt(address + 32, normal & 0x00FFFFFF);
 	}
 

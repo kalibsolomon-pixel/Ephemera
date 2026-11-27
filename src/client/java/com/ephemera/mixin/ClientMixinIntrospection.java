@@ -16,11 +16,16 @@ public final class ClientMixinIntrospection {
 			return true;
 		}
 		try {
+			String targetName = target.getName();
 			for (Method m : target.getDeclaredMethods()) {
 				MixinMerged merged = m.getAnnotation(MixinMerged.class);
 				if (merged != null) {
-					String name = merged.mixin();
-					if (name == null || !name.startsWith("com.ephemera.")) {
+					String mixinName = merged.mixin();
+					if (mixinName == null) {
+						return true;
+					}
+					if (!mixinName.startsWith("com.ephemera.")
+							&& !isAllowedFabricMixinMethod(targetName, mixinName, m.getName())) {
 						return true;
 					}
 				}
@@ -29,5 +34,36 @@ public final class ClientMixinIntrospection {
 		} catch (Throwable t) {
 			return true;
 		}
+	}
+
+	/**
+	 * Strictly target- and method-scoped allowlist for verified harmless Fabric API mixins so that
+	 * standard Fabric launches do not disable Ephemera's direct model/texture fast paths, while
+	 * still failing closed if Fabric adds any new hook method to these classes in a future release.
+	 */
+	private static boolean isAllowedFabricMixinMethod(String targetName, String mixinName, String methodName) {
+		if ("net.minecraft.client.model.Model".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.client.rendering.ModelMixin".equals(mixinName)) {
+			// ModelMixin (fabric-rendering-v1) only populates childPartMap at <init> TAIL and
+			// adds getChildPart/copyTransforms helpers; never hooks renderToBuffer or Cube.polygons.
+			return "getChildPart".equals(methodName)
+				|| "copyTransforms".equals(methodName)
+				|| methodName.endsWith("$copyTransforms")
+				|| "fabric$calculateChildParts".equals(methodName)
+				|| "fillChildPartMap".equals(methodName)
+				|| methodName.endsWith("$fillChildPartMap")
+				|| methodName.contains("lambda$copyTransforms$");
+		}
+		if ("net.minecraft.client.model.geom.ModelPart".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.client.rendering.ModelPartAccessor".equals(mixinName)) {
+			// ModelPartAccessor (fabric-rendering-v1) only declares @Invoker("addAllChildren").
+			return "fabric$callAddAllChildren".equals(methodName);
+		}
+		if ("net.minecraft.client.renderer.texture.TextureManager".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.resource.client.KeyedClientResourceReloadListenerMixin".equals(mixinName)) {
+			// KeyedClientResourceReloadListenerMixin (fabric-resource-loader-v1) only adds fabric$getId().
+			return "fabric$getId".equals(methodName);
+		}
+		return false;
 	}
 }

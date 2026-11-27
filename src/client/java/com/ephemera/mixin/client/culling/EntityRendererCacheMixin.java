@@ -101,6 +101,9 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
     public <T extends Entity> EntityRenderer<? super T, ?> getRenderer(T entity) {
         Objects.requireNonNull(entity);
         boolean fast = EphemeraCommon.config().entityRendererDirectCache;
+        if (fast && ephemera$inExtractPass && entity == ephemera$lastEntity && ephemera$lastRenderer != null) {
+            return (EntityRenderer<? super T, ?>) ephemera$lastRenderer;
+        }
         if (entity instanceof AbstractClientPlayer player) {
             if (fast) {
                 if (!ephemera$avatarCachePopulated) {
@@ -110,10 +113,19 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
                         ? ephemera$slimPlayerRenderer
                         : ephemera$widePlayerRenderer;
                 if (r != null) {
+                    if (ephemera$inExtractPass) {
+                        ephemera$lastEntity = entity;
+                        ephemera$lastRenderer = r;
+                    }
                     return (EntityRenderer<? super T, ?>) r;
                 }
             }
-            return (EntityRenderer<? super T, ?>) this.getAvatarRenderer(this.playerRenderers, player);
+            AvatarRenderer<AbstractClientPlayer> fallback = this.getAvatarRenderer(this.playerRenderers, player);
+            if (fast && ephemera$inExtractPass && fallback != null) {
+                ephemera$lastEntity = entity;
+                ephemera$lastRenderer = fallback;
+            }
+            return (EntityRenderer<? super T, ?>) fallback;
         }
         if (entity instanceof ClientMannequin mannequin) {
             if (fast) {
@@ -124,21 +136,25 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
                         ? ephemera$slimMannequinRenderer
                         : ephemera$wideMannequinRenderer;
                 if (r != null) {
+                    if (ephemera$inExtractPass) {
+                        ephemera$lastEntity = entity;
+                        ephemera$lastRenderer = r;
+                    }
                     return (EntityRenderer<? super T, ?>) r;
                 }
             }
-            return (EntityRenderer<? super T, ?>) this.getAvatarRenderer(this.mannequinRenderers, mannequin);
+            AvatarRenderer<ClientMannequin> fallback = this.getAvatarRenderer(this.mannequinRenderers, mannequin);
+            if (fast && ephemera$inExtractPass && fallback != null) {
+                ephemera$lastEntity = entity;
+                ephemera$lastRenderer = fallback;
+            }
+            return (EntityRenderer<? super T, ?>) fallback;
         }
         EntityType<?> type = entity.getType();
-        if (fast) {
-            if (type instanceof RendererTypeCache cache) {
-                Object renderer = cache.ephemera$renderer(this, ephemera$generation);
-                if (renderer != null) {
-                    return (EntityRenderer<? super T, ?>) renderer;
-                }
-            }
-            if (ephemera$inExtractPass && entity == ephemera$lastEntity && ephemera$lastRenderer != null) {
-                return (EntityRenderer<? super T, ?>) ephemera$lastRenderer;
+        if (fast && type instanceof RendererTypeCache cache) {
+            Object renderer = cache.ephemera$renderer(this, ephemera$generation);
+            if (renderer != null) {
+                return (EntityRenderer<? super T, ?>) renderer;
             }
         }
         EntityRenderer<? super T, ?> resolved = (EntityRenderer<? super T, ?>) this.renderers.get(type);

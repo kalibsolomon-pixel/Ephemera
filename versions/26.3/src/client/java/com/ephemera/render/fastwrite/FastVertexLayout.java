@@ -101,4 +101,13 @@ public enum FastVertexLayout {
 	private static boolean matches(VertexFormatElement element, GpuFormat type, int offset) {
 		return offset < 0 ? element == null : element != null && element.format() == type && element.offset() == offset;
 	}
+
+	/**
+	 * Unaligned 64-bit native memory store for LWJGL 3.4.3 (MC 26.3), whose FFM backend enforces
+	 * 8-byte alignment on {@code memPutLong} when debug checks are enabled (strides 36 and 20 are
+	 * 4 mod 8).
+	 */
+	static void putLongUnaligned(long address, long value) {
+		org.lwjgl.system.MemoryUtil.memPutLongUnaligned(address, value);
+	}
 }

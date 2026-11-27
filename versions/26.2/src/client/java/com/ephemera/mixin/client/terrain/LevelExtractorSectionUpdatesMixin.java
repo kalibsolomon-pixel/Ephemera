@@ -86,6 +86,11 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	// first dirty section's createRegion ever uses it, so clean frames (including rotation frames
 	// whose walk still runs) need no allocation at all. Lives exactly one extract call.
 	@Unique private @Nullable RenderRegionCache ephemera$realRegionCache;
+	// Single-pass dirty-only scratch list collected during checkCleanAndSkipCacheAlloc so vanilla's
+	// visibleSections loop iterates only the dirty subset (never double-walking clean sections).
+	@Unique private final ObjectArrayList<SectionRenderDispatcher.RenderSection> ephemera$dirtyScratch =
+		new ObjectArrayList<>();
+	@Unique private boolean ephemera$useDirtyScratch;
 
 	@Unique private static volatile boolean ephemera$digestConfirmed;
 
@@ -123,8 +128,10 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$visSizeBefore = vSize;
 		this.ephemera$sawDirty = false;
 		this.ephemera$nonPlayerBudgetExhausted = false;
-		// The cache is per-extract-call state (section copy snapshots); drop last call's instance.
+		// The cache and dirty scratch list are per-extract-call state; drop last call's references.
 		this.ephemera$realRegionCache = null;
+		this.ephemera$dirtyScratch.clear();
+		this.ephemera$useDirtyScratch = false;
 
 		boolean digestActive = ephemera$digestActive();
 		boolean cleanList = digestActive
@@ -142,26 +149,30 @@ abstract class LevelExtractorSectionUpdatesMixin {
 				this.ephemera$frameBudget = null;
 				return EPHEMERA$EMPTY_CACHE;
 			}
-			// Camera-rotation / movement frames where visibleSections changed: run a tight
-			// register-hoisted pre-scan over visibleSections.elements() before entering vanilla's
-			// iterator + per-section budgetNonPlayerSectionSnapshots loop.
+			// Single-pass register-hoisted scan over visibleSections.elements(): collects only
+			// dirty sections in exact visibleSections order. If empty, skips beginExtractFrame,
+			// streaming budget setup, and vanilla's loop entirely; if non-empty, vanilla's loop
+			// iterates only the dirty subset (eliminating the double-walk on dirty/border frames).
 			if (this.sectionUpdateTracker instanceof SectionUpdateTrackerFrameCache fc
-				&& !fc.ephemera$hasAnyDirtyVisible(visibleList.elements(), vSize)) {
-				this.ephemera$skipScan = true;
-				this.ephemera$streamingBudgetActive = false;
-				this.ephemera$frameBudget = null;
-				if (TerrainTopology.dirtySections() == dEpoch) {
-					this.ephemera$lastCleanTracker = this.sectionUpdateTracker;
-					this.ephemera$lastCleanDirtyEpoch = dEpoch;
-					this.ephemera$lastCleanVisEpoch = vEpoch;
-					this.ephemera$lastCleanVisSize = vSize;
-					this.ephemera$lastCleanDigest1 = TerrainTopology.visibleSectionsDigest1;
-					this.ephemera$lastCleanDigest2 = TerrainTopology.visibleSectionsDigest2;
-					this.ephemera$lastCleanDigestSize = TerrainTopology.visibleSectionsDigestSize;
-				} else {
-					this.ephemera$lastCleanTracker = null;
+				&& fc.ephemera$collectDirtyVisible(visibleList.elements(), vSize, this.ephemera$dirtyScratch)) {
+				if (this.ephemera$dirtyScratch.isEmpty()) {
+					this.ephemera$skipScan = true;
+					this.ephemera$streamingBudgetActive = false;
+					this.ephemera$frameBudget = null;
+					if (TerrainTopology.dirtySections() == dEpoch) {
+						this.ephemera$lastCleanTracker = this.sectionUpdateTracker;
+						this.ephemera$lastCleanDirtyEpoch = dEpoch;
+						this.ephemera$lastCleanVisEpoch = vEpoch;
+						this.ephemera$lastCleanVisSize = vSize;
+						this.ephemera$lastCleanDigest1 = TerrainTopology.visibleSectionsDigest1;
+						this.ephemera$lastCleanDigest2 = TerrainTopology.visibleSectionsDigest2;
+						this.ephemera$lastCleanDigestSize = TerrainTopology.visibleSectionsDigestSize;
+					} else {
+						this.ephemera$lastCleanTracker = null;
+					}
+					return EPHEMERA$EMPTY_CACHE;
 				}
-				return EPHEMERA$EMPTY_CACHE;
+				this.ephemera$useDirtyScratch = true;
 			}
 		}
 		this.ephemera$skipScan = false;
@@ -202,6 +213,9 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	private ObjectListIterator ephemera$skipCleanVisibleWalk(ObjectArrayList list, Operation<ObjectListIterator> original) {
 		if (this.ephemera$skipScan) {
 			return ObjectIterators.EMPTY_ITERATOR;
+		}
+		if (this.ephemera$useDirtyScratch && list == this.levelRenderer.visibleSections()) {
+			return this.ephemera$dirtyScratch.iterator();
 		}
 		return original.call(list);
 	}
@@ -285,6 +299,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		// extract return, and unconditionally (even on skip frames or after disconnect when the
 		// sectionUpdates block never ran), so nothing pins the section-copy map.
 		this.ephemera$realRegionCache = null;
+		this.ephemera$dirtyScratch.clear();
+		this.ephemera$useDirtyScratch = false;
 		if (this.ephemera$skipScan) {
 			return;
 		}

@@ -6,6 +6,7 @@ import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
 import com.ephemera.render.terrain.RotatingSectionStorageFastAccess;
 import com.ephemera.render.terrain.SectionUpdateTrackerFrameCache;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.Arrays;
 import net.minecraft.client.RotatingSectionStorage;
 import net.minecraft.client.SectionUpdateTracker;
@@ -61,17 +62,22 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 	}
 
 	@Override
-	public boolean ephemera$hasAnyDirtyVisible(Object[] visibleElements, int size) {
+	public boolean ephemera$collectDirtyVisible(
+		Object[] visibleElements,
+		int size,
+		ObjectArrayList<SectionRenderDispatcher.RenderSection> out
+	) {
+		out.clear();
 		if (size <= 0) {
-			return false;
+			return true;
 		}
 		if (!(this.storage instanceof RotatingSectionStorageFastAccess fast)) {
-			return true;
+			return false;
 		}
 		RotatingGridMath.WindowState w = fast.ephemera$window();
 		RotatingSectionStorage.Value[] vals = fast.ephemera$values();
 		if (w == null || vals == null) {
-			return true;
+			return false;
 		}
 		int minY = fast.ephemera$minY();
 		int gridY = fast.ephemera$gridY();
@@ -81,7 +87,9 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		int baseX = w.baseXMod();
 		int baseZ = w.baseZMod();
 		for (int i = 0; i < size; i++) {
-			long node = ((SectionRenderDispatcher.RenderSection) visibleElements[i]).getSectionNode();
+			SectionRenderDispatcher.RenderSection section =
+				(SectionRenderDispatcher.RenderSection) visibleElements[i];
+			long node = section.getSectionNode();
 			int dy = SectionPos.y(node) - minY;
 			if (Integer.compareUnsigned(dy, gridY) >= 0) {
 				continue;
@@ -105,10 +113,10 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 			SectionUpdateTracker.SectionDirtyState state =
 				(SectionUpdateTracker.SectionDirtyState) vals[(gz * gridY + dy) * gridXZ + gx];
 			if (state != null && state.isDirty()) {
-				return true;
+				out.add(section);
 			}
 		}
-		return false;
+		return true;
 	}
 
 	@Unique
