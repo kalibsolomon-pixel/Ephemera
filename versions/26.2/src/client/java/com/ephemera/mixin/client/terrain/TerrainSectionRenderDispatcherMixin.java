@@ -58,9 +58,12 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	@Unique private static final AtomicLong EPHEMERA$CHUNK_BUILD_THREAD = new AtomicLong();
 	// Reusable rotated layer order for the paced upload (<= 4 layers; render-thread confined).
 	@Unique private static final Object[] EPHEMERA$ROTATED_LAYERS = new Object[8];
-	// 65% of vanilla's 102,760,448-byte "Chunk" staging arena: past this the next paced upload
-	// bypasses per-layer caps and drains everything so the bump-pointer arena can rotate.
-	@Unique private static final int EPHEMERA$STAGING_WATERMARK_BYTES = 102_760_448 * 65 / 100;
+	// Graduated watermarks of vanilla's 102,760,448-byte "Chunk" staging arena (long arithmetic
+	// prevents 32-bit int overflow): 35% -> 2x admission cap, 50% -> 4x admission cap, 65% ->
+	// emergency unbounded drain so the bump-pointer arena rotates without cliff-edge flush spikes.
+	@Unique private static final int EPHEMERA$STAGING_SOFT_BYTES = (int) (102_760_448L * 35L / 100L);
+	@Unique private static final int EPHEMERA$STAGING_HIGH_BYTES = (int) (102_760_448L * 50L / 100L);
+	@Unique private static final int EPHEMERA$STAGING_WATERMARK_BYTES = (int) (102_760_448L * 65L / 100L);
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void ephemera$tagUberBuffers(TracingExecutor executor, RenderBuffers renderBuffers, SectionCompiler sectionCompiler,
@@ -155,14 +158,14 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	}
 
 	@Unique
-	private static int ephemera$headroomLadder(long remNs, int hi, int mid, int low) {
-		if (remNs >= 1_200_000L) {
+	private static int ephemera$headroomLadder(long remNs, long hiNs, long midNs, long lowNs, int hi, int mid, int low) {
+		if (remNs >= hiNs) {
 			return hi;
 		}
-		if (remNs >= 500_000L) {
+		if (remNs >= midNs) {
 			return mid;
 		}
-		if (remNs >= 150_000L) {
+		if (remNs >= lowNs) {
 			return low;
 		}
 		return 1;
@@ -174,22 +177,28 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		FrameBudgetPacer budget = EphemeraPacerRuntime.budget();
 		boolean capped = budget.effectiveTargetFps() > 0;
 		long remNs = budget.remainingStreamingHeadroomNs(System.nanoTime());
-		// Budget enforcement now applies on UNCAPPED frames too: previously an uncapped frame
-		// admitted up to 24 sections x 3 layers (2-6 ms of copies) with no headroom check at all
-		// (the benchmarks run uncapped — exactly the measured chunk_flight_load /
-		// chunk_rebuild_burst 1%-low regime). Ladders are re-derived per layer from live headroom
-		// and every non-empty layer keeps a floor of 1 admission, guaranteeing vanilla's
-		// render-thread compileSync retry loop always makes progress.
+		// Split capped vs uncapped headroom ladders: capped frames keep tight per-layer caps to
+		// protect the target present deadline, while uncapped frames admit larger batches (24/12/6)
+		// so normal streaming bursts finish quickly and preserve ChunkRenderBatcher plan reuse
+		// while still bounding giant multi-millisecond upload avalanches.
 		int remainingBudget = capped
-			? ephemera$headroomLadder(remNs, 12, 6, 3)
-			: ephemera$headroomLadder(remNs, 10, 5, 2);
+			? ephemera$headroomLadder(remNs, 1_200_000L, 500_000L, 150_000L, 12, 6, 3)
+			: ephemera$headroomLadder(remNs, 1_200_000L, 500_000L, 150_000L, 24, 12, 6);
 		int totalAdmitted = 0;
-		// Emergency / watermark drain: when a worker-side append failed (staging full) or the
-		// arena's write offset crossed its watermark, bypass per-layer caps entirely so
-		// usedBufferCount can reach zero and the bump-pointer staging arena can rotate.
+		int stagingOffset = ((StagingBufferUsageAccessor) (Object) this.stagingBuffer).ephemera$nextWriteOffset();
+		// Graduated staging pressure: ramp admission smoothly at 35% (2x) and 50% (4x) before
+		// falling back to an emergency unbounded drain at 65% or worker-side append failure.
 		boolean emergency = StagingFlushState.isEmergencyFlush()
-			|| ((StagingBufferUsageAccessor) (Object) this.stagingBuffer).ephemera$nextWriteOffset()
-				>= EPHEMERA$STAGING_WATERMARK_BYTES;
+			|| stagingOffset >= EPHEMERA$STAGING_WATERMARK_BYTES;
+		if (!emergency) {
+			int softCap = capped ? 16 : 36;
+			int highCap = capped ? 24 : 64;
+			if (stagingOffset >= EPHEMERA$STAGING_HIGH_BYTES) {
+				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 4, highCap));
+			} else if (stagingOffset >= EPHEMERA$STAGING_SOFT_BYTES) {
+				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 2, softCap));
+			}
+		}
 		// Cross-layer fairness: a section only swaps its compiled mesh once EVERY layer with
 		// staged draws has uploaded, so rotate which layer is admitted first each frame instead
 		// of always draining SOLID first (which would pin staging handles on CUTOUT/TRANSLUCENT).
@@ -235,11 +244,15 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 						iCtrl.ephemera$deferKeys(deferredKeys);
 						deferred = true;
 					}
-				} else if (vStaged == 0 && iStaged > layerCap) {
+				}
+				// Also cap any remaining index-only excess (e.g. translucent resorts when
+				// iStaged > layerCap even after deferring matching vertex overflow keys).
+				if (iCtrl.ephemera$stagedCount() > layerCap) {
 					deferredKeys.clear();
 					iCtrl.ephemera$pickOverflowKeys(layerCap, deferredKeys);
 					if (!deferredKeys.isEmpty()) {
 						iCtrl.ephemera$deferKeys(deferredKeys);
+						vCtrl.ephemera$deferKeys(deferredKeys);
 						deferred = true;
 					}
 				}

@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common.worldgen;
 
+import com.ephemera.engine.worldgen.BlenderDensityAccumulator;
 import com.ephemera.engine.worldgen.BlendingDataFastAccess;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
@@ -20,18 +21,81 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
- * Eliminates the per-call {@code MutableFloat}, {@code MutableObject}, and two nested capturing
- * lambda allocations (~1.05 GB / 60s on {@code Worker-Main} during chunk upgrading/flight) inside
- * {@link Blender#blendBiome}, and skips {@code Math.sqrt} unless a cell beats the current best
- * squared distance within {@code HEIGHT_BLENDING_RANGE_CELLS}.
+ * Eliminates the per-call {@code MutableFloat}, {@code MutableDouble}, {@code MutableObject}, and
+ * capturing lambda allocations inside {@link Blender#blendBiome} and {@link Blender#blendDensity},
+ * while preserving vanilla 26.3's exact cell lookup, border tie-breaking, and blending math.
  */
 @Mixin(Blender.class)
 abstract class BlenderFastMixin {
 	@Shadow @Final private static Noise SHIFT_NOISE;
 	@Shadow @Final private static int HEIGHT_BLENDING_RANGE_CELLS;
 	@Shadow @Final private Long2ObjectOpenHashMap<BlendingData> heightAndBiomeBlendingData;
+	@Shadow @Final private Long2ObjectOpenHashMap<BlendingData> densityBlendingData;
+
+	@Unique
+	private float ephemera$getDensityAtChunk(int chunkX, int chunkZ, int quartX, int cellY, int quartZ) {
+		BlendingData data = this.heightAndBiomeBlendingData.get(ChunkPos.pack(chunkX, chunkZ));
+		if (data != null) {
+			return ((BlendingDataFastAccess) (Object) data).ephemera$getDensity(
+				quartX - QuartPos.fromSection(chunkX), cellY, quartZ - QuartPos.fromSection(chunkZ));
+		}
+		return Float.MAX_VALUE;
+	}
+
+	@Unique
+	private float ephemera$getDirectDensity(int quartX, int cellY, int quartZ) {
+		int chunkX = QuartPos.toSection(quartX);
+		int chunkZ = QuartPos.toSection(quartZ);
+		boolean xOnBorder = (quartX & 3) == 0;
+		boolean zOnBorder = (quartZ & 3) == 0;
+		float value = ephemera$getDensityAtChunk(chunkX, chunkZ, quartX, cellY, quartZ);
+		if (value == Float.MAX_VALUE) {
+			if (xOnBorder && zOnBorder) {
+				value = ephemera$getDensityAtChunk(chunkX - 1, chunkZ - 1, quartX, cellY, quartZ);
+			}
+			if (value == Float.MAX_VALUE) {
+				if (xOnBorder) {
+					value = ephemera$getDensityAtChunk(chunkX - 1, chunkZ, quartX, cellY, quartZ);
+				}
+				if (value == Float.MAX_VALUE && zOnBorder) {
+					value = ephemera$getDensityAtChunk(chunkX, chunkZ - 1, quartX, cellY, quartZ);
+				}
+			}
+		}
+		return value;
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation ThreadLocal accumulator + coarse chunk AABB pruning for density blending.
+	 */
+	@Overwrite
+	public float blendDensity(int blockX, int blockY, int blockZ, float initialDensity) {
+		int quartX = QuartPos.fromBlock(blockX);
+		int cellY = blockY / 8;
+		int quartZ = QuartPos.fromBlock(blockZ);
+		// Exact-cell lookup reads heightAndBiomeBlendingData, so it must run before checking densityBlendingData.
+		if (!this.heightAndBiomeBlendingData.isEmpty()) {
+			float direct = ephemera$getDirectDensity(quartX, cellY, quartZ);
+			if (direct != Float.MAX_VALUE) {
+				return direct;
+			}
+		}
+		if (this.densityBlendingData.isEmpty()) {
+			return initialDensity;
+		}
+		BlenderDensityAccumulator acc = BlenderDensityAccumulator.resetFor(quartX, cellY, quartZ);
+		this.densityBlendingData.forEach(acc);
+		if (acc.closestDist == Double.POSITIVE_INFINITY) {
+			return initialDensity;
+		}
+		double avgDensity = acc.weightedDensity / acc.totalWeight;
+		double alpha = Mth.clamp(acc.closestDist / 3.0, 0.0, 1.0);
+		return (float) Mth.lerp(alpha, avgDensity, (double) initialDensity);
+	}
 
 	/**
 	 * @author Ephemera

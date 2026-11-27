@@ -6,11 +6,13 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.CapturePacingPolicy;
 import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
+import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
+import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
@@ -52,6 +54,7 @@ public final class EphemeraPacerRuntime {
 		@Override public boolean preciseWakeSource() { return Win32DisplayRuntime.isHighResWaitTimerActive(); }
 	});
 	private static final FrameBudgetPacer BUDGET = new FrameBudgetPacer();
+	private static final FramePacketBudget PACKET_BUDGET = new FramePacketBudget();
 
 	private static volatile boolean externalBeforeWaitActive;
 	private static volatile AuroraLimits auroraLimits;
@@ -84,6 +87,10 @@ public final class EphemeraPacerRuntime {
 
 	public static FrameBudgetPacer budget() {
 		return BUDGET;
+	}
+
+	public static FramePacketBudget packetBudget() {
+		return PACKET_BUDGET;
 	}
 
 	public static void setAuroraLimits(IntUnaryOperator cap, BooleanSupplier forceVsyncOff) {
@@ -157,6 +164,7 @@ public final class EphemeraPacerRuntime {
 	public static void onFrameHead(Minecraft mc) {
 		GuiItemBakingManager.beginFrame();
 		FastCuboidWriter.beginFrame();
+		FrameSubmitMatrixPool.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
@@ -273,6 +281,7 @@ public final class EphemeraPacerRuntime {
 
 	/** Called at {@code Minecraft.renderFrame} RETURN to measure pure CPU frame work and run any deferred cap. */
 	public static void onRenderFrameEnd() {
+		FrameSubmitMatrixPool.resetFrame();
 		long now = System.nanoTime();
 		finishCpuWork(now);
 		externalBeforeWaitActive = false;

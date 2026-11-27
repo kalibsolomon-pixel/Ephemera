@@ -3,14 +3,15 @@ package com.ephemera.mixin.client.backend;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
+import com.ephemera.render.backend.GlUniformEntrySet;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.opengl.Uniform;
+import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.SharedConstants;
@@ -46,6 +47,7 @@ abstract class GlCommandEncoderMixin {
 	@Unique private int ephemera$drawFramebuffer;
 	@Unique private Map<String, Uniform> ephemera$lastUniforms;
 	@Unique private Set<Map.Entry<String, Uniform>> ephemera$textureUniforms;
+	@Unique private GlUniformEntrySet<Map.Entry<String, Uniform>> ephemera$textureUniformArraySet;
 	@Unique private boolean ephemera$setupDispatch;
 	@Unique private Object ephemera$setupPass;
 
@@ -67,6 +69,9 @@ abstract class GlCommandEncoderMixin {
 	@Inject(method = "trySetup", at = @At("RETURN"))
 	private void ephemera$clearSetupPass(CallbackInfoReturnable<Boolean> cir) {
 		ephemera$setupPass = null;
+		if (ephemera$textureUniformArraySet != null) {
+			ephemera$textureUniformArraySet.resetReusable();
+		}
 	}
 
 	@Inject(method = "submit", at = @At("HEAD"))
@@ -151,13 +156,22 @@ abstract class GlCommandEncoderMixin {
 		}
 		if (ephemera$lastUniforms != uniforms) {
 			// Clean UBO entries do no work. Sampler and texel-buffer entries replay texture state every draw.
-			Set<Map.Entry<String, Uniform>> textures = new LinkedHashSet<>();
+			ArrayList<Map.Entry<String, Uniform>> textures = new ArrayList<>();
 			for (Map.Entry<String, Uniform> entry : original.call(uniforms)) {
 				if (!(entry.getValue() instanceof Uniform.Ubo)) {
 					textures.add(entry);
 				}
 			}
-			ephemera$textureUniforms = textures.isEmpty() ? Set.of() : textures;
+			if (textures.isEmpty()) {
+				ephemera$textureUniformArraySet = null;
+				ephemera$textureUniforms = Set.of();
+			} else {
+				@SuppressWarnings("unchecked")
+				Map.Entry<String, Uniform>[] arr = textures.toArray(new Map.Entry[0]);
+				GlUniformEntrySet<Map.Entry<String, Uniform>> set = new GlUniformEntrySet<>(arr);
+				ephemera$textureUniformArraySet = set;
+				ephemera$textureUniforms = set;
+			}
 			ephemera$lastUniforms = uniforms;
 		}
 		return ephemera$textureUniforms;

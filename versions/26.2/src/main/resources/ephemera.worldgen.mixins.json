@@ -16,6 +16,7 @@
     "DensityHolderHolderIdentityMixin",
     "DensityIntervalSelectIdentityMixin",
     "DensityMappedIdentityMixin",
+    "DensityMarkerIdentityMixin",
     "DensityMulOrAddIdentityMixin",
     "DensityNoiseIdentityMixin",
     "DensityShiftAIdentityMixin",

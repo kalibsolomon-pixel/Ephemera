@@ -306,6 +306,7 @@ public final class ChunkRenderBatcher {
 		GlSingleMdiTerrain.get().release();
 		VulkanMeshTerrainEngine.get().resetSections();
 		com.ephemera.core.terrain.MeshletBaker.clearPool();
+		com.ephemera.render.fastwrite.FrameSubmitMatrixPool.release();
 		resetGroups();
 		planValid = false;
 		planCamIndependent = false;
@@ -627,7 +628,13 @@ public final class ChunkRenderBatcher {
 				anySettled = true;
 			}
 			int ubo = fadingUbos[i];
-			exactInfos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
+			DynamicUniforms.ChunkSectionInfo existing = exactInfos[ubo];
+			if (existing == null || existing.modelView() != frameModelView
+				|| Float.compare(existing.visibility(), vis) != 0
+				|| existing.textureAtlasWidth() != atlasWidth
+				|| existing.textureAtlasHeight() != atlasHeight) {
+				exactInfos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
+			}
 		}
 		if (anySettled) {
 			// Rebuild on the next frame so newly settled sections merge into their shared region UBO / entry.

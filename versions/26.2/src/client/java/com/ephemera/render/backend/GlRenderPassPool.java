@@ -1,6 +1,7 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.core.render.SmallNameSet;
+import com.ephemera.core.render.SmallStringMap;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.opengl.GlTextureView;
@@ -11,12 +12,14 @@ import java.lang.invoke.MethodType;
 import java.util.HashMap;
 
 /**
- * Render-thread-only pool for MC 26.2 {@code GlRenderPass} backing storage: pre-sized
- * {@code uniforms} and {@code samplers} maps (eliminating {@code HashMap.resize()}) plus a
- * node-free array-backed {@link SmallNameSet} for {@code dirtyUniforms}.
+ * Render-thread-only pool for MC 26.2 {@code GlRenderPass} backing storage: node-free flat-array
+ * {@link SmallStringMap} instances for {@code uniforms} and {@code samplers} (eliminating
+ * {@code HashMap$Node} churn on every pass) plus a node-free array-backed {@link SmallNameSet}
+ * for {@code dirtyUniforms}.
  */
 public final class GlRenderPassPool {
 	private static final int MAX_POOL = 4;
+	private static final int MAX_POOLED_MAP_CAPACITY = 128;
 
 	@SuppressWarnings("unchecked")
 	private static final HashMap<String, GpuBufferSlice>[] UNIFORM_POOL = new HashMap[MAX_POOL];
@@ -67,7 +70,7 @@ public final class GlRenderPassPool {
 			UNIFORM_POOL[uniformCount] = null;
 			return map;
 		}
-		return new HashMap<>(32, 0.5f);
+		return new SmallStringMap<>(32);
 	}
 
 	public static void releaseUniformMap(HashMap<String, GpuBufferSlice> map) {
@@ -75,7 +78,8 @@ public final class GlRenderPassPool {
 			return;
 		}
 		map.clear();
-		if (uniformCount < MAX_POOL) {
+		if (uniformCount < MAX_POOL && map instanceof SmallStringMap<?> small
+			&& small.capacity() <= MAX_POOLED_MAP_CAPACITY) {
 			UNIFORM_POOL[uniformCount++] = map;
 		}
 	}
@@ -86,7 +90,7 @@ public final class GlRenderPassPool {
 			SAMPLER_POOL[samplerCount] = null;
 			return map;
 		}
-		return new HashMap<>(16, 0.5f);
+		return new SmallStringMap<>(16);
 	}
 
 	@SuppressWarnings("unchecked")
@@ -95,7 +99,8 @@ public final class GlRenderPassPool {
 			return;
 		}
 		map.clear();
-		if (samplerCount < MAX_POOL) {
+		if (samplerCount < MAX_POOL && map instanceof SmallStringMap<?> small
+			&& small.capacity() <= MAX_POOLED_MAP_CAPACITY) {
 			SAMPLER_POOL[samplerCount++] = (HashMap<String, Object>) map;
 		}
 	}

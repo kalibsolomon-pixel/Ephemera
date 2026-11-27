@@ -23,6 +23,7 @@ class DensityGraphReconstructionTest {
 		assertTrue(DensityGraphReconstruction.mulOrAddReady(), "mulOrAddReady");
 		assertTrue(DensityGraphReconstruction.findTopSurfaceReady(), "findTopSurfaceReady");
 		assertTrue(DensityGraphReconstruction.intervalSelectReady(), "intervalSelectReady");
+		assertTrue(DensityGraphReconstruction.markerReady(), "markerReady");
 
 		SharedConstants.tryDetectVersion();
 		Bootstrap.bootStrap();
@@ -75,5 +76,14 @@ class DensityGraphReconstructionTest {
 		DensityFunction rebuiltInterval = DensityGraphReconstruction.intervalSelect(
 			base, new DoubleArrayList(new double[] {0.0}), List.of(base, replacement));
 		assertNotNull(rebuiltInterval);
+
+		// 6. Marker
+		DensityFunction origMarker = DensityFunctions.flatCache(base);
+		DensityFunction rebuiltMarker = DensityGraphReconstruction.marker(origMarker, replacement);
+		assertNotNull(rebuiltMarker);
+		assertEquals(origMarker.getClass(), rebuiltMarker.getClass());
+		assertEquals(replacement.compute(ctx), rebuiltMarker.compute(ctx), 1e-9);
+		assertEquals(replacement.minValue(), rebuiltMarker.minValue(), 1e-9);
+		assertEquals(replacement.maxValue(), rebuiltMarker.maxValue(), 1e-9);
 	}
 }

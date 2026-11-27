@@ -14,4 +14,8 @@ public interface BlendingDataFastAccess {
 	int ephemera$cellX(int index);
 
 	int ephemera$cellZ(int index);
+
+	double ephemera$getDensity(int cellX, int cellY, int cellZ);
+
+	void ephemera$accumulateDensities(int baseQX, int baseQZ, int minCellY, int maxCellY, BlenderDensityAccumulator acc);
 }

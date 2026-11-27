@@ -237,6 +237,7 @@ public final class ChunkRenderBatcher {
 		instanceRing.close();
 		VulkanMeshTerrainEngine.get().resetSections();
 		com.ephemera.core.terrain.MeshletBaker.clearPool();
+		com.ephemera.render.fastwrite.FrameSubmitMatrixPool.release();
 		planValid = false;
 		planCamIndependent = false;
 		lastMeshScanTopology = Long.MIN_VALUE;

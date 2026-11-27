@@ -2,8 +2,6 @@ package com.ephemera.mixin.client.fastwrite;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.model.Model;
@@ -12,6 +10,7 @@ import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Establishes a reentrant, exception-safe render-thread validation scope around
@@ -71,7 +70,7 @@ abstract class ModelFeatureRendererScopeMixin {
 		return ok;
 	}
 
-	@WrapOperation(
+	@Redirect(
 		method = "prepareModel",
 		at = @At(
 			value = "INVOKE",
@@ -84,18 +83,17 @@ abstract class ModelFeatureRendererScopeMixin {
 		VertexConsumer consumer,
 		int packedLight,
 		int packedOverlay,
-		int color,
-		Operation<Void> original
+		int color
 	) {
 		if (!FastCuboidWriter.isOnRenderThread()) {
-			original.call(model, poseStack, consumer, packedLight, packedOverlay, color);
+			model.renderToBuffer(poseStack, consumer, packedLight, packedOverlay, color);
 			return;
 		}
 		long prev = ephemera$isVanillaModelRenderThread(model)
 			? FastCuboidWriter.enterVanillaModelScope()
 			: FastCuboidWriter.clearVanillaModelScope();
 		try {
-			original.call(model, poseStack, consumer, packedLight, packedOverlay, color);
+			model.renderToBuffer(poseStack, consumer, packedLight, packedOverlay, color);
 		} finally {
 			FastCuboidWriter.exitVanillaModelScope(prev);
 		}

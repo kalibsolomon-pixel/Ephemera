@@ -14,6 +14,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
 
@@ -88,11 +90,61 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 		}
 	}
 
+	@Unique
+	private static void ephemera$closeEntry(Object entry) {
+		if (entry instanceof AutoCloseable closeable) {
+			try {
+				closeable.close();
+			} catch (Exception ignored) {
+			}
+		}
+	}
+
+	/**
+	 * If an upload callback inside {@code uploadStagedAllocations} swaps in a newer mesh and
+	 * releases an older mesh via {@code removeAllocation(oldMesh)} while {@code oldMesh} is held
+	 * in {@link #ephemera$deferred}, drop and close its deferred entry immediately. Otherwise
+	 * {@code uploadStagedAllocations} would clear {@code skippedStagedAllocations} before
+	 * {@link #ephemera$restoreDeferred()} ran, resurrecting a closed {@code CompiledSectionMesh}.
+	 */
+	@Inject(method = "removeAllocation", at = @At("HEAD"))
+	private void ephemera$dropDeferredOnRemove(Object key, CallbackInfo ci) {
+		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
+		if (def != null && !def.isEmpty()) {
+			Object entry = def.remove(key);
+			if (entry != null) {
+				ephemera$closeEntry(entry);
+			}
+		}
+	}
+
+	@Inject(method = "close", at = @At("HEAD"))
+	private void ephemera$closeDeferredEntries(CallbackInfo ci) {
+		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
+		if (def != null && !def.isEmpty()) {
+			for (Object entry : def.values()) {
+				ephemera$closeEntry(entry);
+			}
+			def.clear();
+		}
+	}
+
 	@Override
 	public void ephemera$restoreDeferred() {
 		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
 		if (def != null && !def.isEmpty()) {
-			this.stagedAllocations.putAll(def);
+			for (Map.Entry<Object, Object> e : def.entrySet()) {
+				Object key = e.getKey();
+				Object entry = e.getValue();
+				if (this.skippedStagedAllocations.contains(key)) {
+					ephemera$closeEntry(entry);
+				} else {
+					Object prev = this.stagedAllocations.put(key, entry);
+					if (prev != null && prev != entry) {
+						ephemera$closeEntry(prev);
+					}
+				}
+			}
 			def.clear();
 		}
 	}

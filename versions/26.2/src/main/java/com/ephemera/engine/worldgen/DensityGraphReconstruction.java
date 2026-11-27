@@ -33,6 +33,8 @@ public final class DensityGraphReconstruction {
 	private static final Class<?> MUL_OR_ADD_TYPE = forName("net.minecraft.world.level.levelgen.DensityFunctions$MulOrAdd$Type");
 	private static final Class<?> FIND_TOP_SURFACE = forName("net.minecraft.world.level.levelgen.DensityFunctions$FindTopSurface");
 	private static final Class<?> INTERVAL_SELECT = forName("net.minecraft.world.level.levelgen.DensityFunctions$IntervalSelect");
+	private static final Class<?> MARKER = forName("net.minecraft.world.level.levelgen.DensityFunctions$Marker");
+	private static final Class<?> MARKER_TYPE = forName("net.minecraft.world.level.levelgen.DensityFunctions$Marker$Type");
 
 	/** Adapts a handle once to the exact call-site {@code invokeExact} signature. */
 	private static MethodHandle widen(MethodHandle handle, Class<?> returnType, Class<?>... parameters) {
@@ -73,13 +75,19 @@ public final class DensityGraphReconstruction {
 	private static final MethodHandle INTERVAL_SELECT_CTOR = widen(ctor(INTERVAL_SELECT,
 		DensityFunction.class, DoubleList.class, List.class),
 		DensityFunction.class, DensityFunction.class, DoubleList.class, List.class);
+	/** {@code new Marker(Marker$Type, DensityFunction)}. */
+	private static final MethodHandle MARKER_CTOR = widen(ctor(MARKER,
+		MARKER_TYPE, DensityFunction.class),
+		DensityFunction.class, Object.class, DensityFunction.class);
+	/** {@code Marker.type} field getter. */
+	private static final MethodHandle MARKER_TYPE_GETTER = widen(fieldGetter(MARKER, "type"), Object.class, Object.class);
 
 	static {
 		if (!mappedReady() || !shiftedNoiseReady() || !mulOrAddReady()
-				|| !findTopSurfaceReady() || !intervalSelectReady()) {
+				|| !findTopSurfaceReady() || !intervalSelectReady() || !markerReady()) {
 			EphemeraCommon.LOGGER.warn(
-				"DensityGraphReconstruction partially unavailable (mapped={}, shiftedNoise={}, mulOrAdd={}, findTopSurface={}, intervalSelect={})",
-				mappedReady(), shiftedNoiseReady(), mulOrAddReady(), findTopSurfaceReady(), intervalSelectReady());
+				"DensityGraphReconstruction partially unavailable (mapped={}, shiftedNoise={}, mulOrAdd={}, findTopSurface={}, intervalSelect={}, marker={})",
+				mappedReady(), shiftedNoiseReady(), mulOrAddReady(), findTopSurfaceReady(), intervalSelectReady(), markerReady());
 		}
 	}
 
@@ -103,6 +111,10 @@ public final class DensityGraphReconstruction {
 
 	public static boolean intervalSelectReady() {
 		return INTERVAL_SELECT_CTOR != null;
+	}
+
+	public static boolean markerReady() {
+		return MARKER_CTOR != null && MARKER_TYPE_GETTER != null;
 	}
 
 	/** {@code Mapped.create(node.type(), mappedInput)} for a reconstructed child. */
@@ -176,6 +188,24 @@ public final class DensityGraphReconstruction {
 		} catch (Throwable ignored) {
 			return null;
 		}
+	}
+
+	/** {@code new Marker(node.type(), mappedWrapped)} for a reconstructed child. */
+	public static DensityFunction marker(Object originalNode, DensityFunction mappedWrapped) {
+		try {
+			Object type = (Object) MARKER_TYPE_GETTER.invokeExact(originalNode);
+			if (type == null) {
+				return null;
+			}
+			return (DensityFunction) MARKER_CTOR.invokeExact(type, mappedWrapped);
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
+	/** Cold-path visitor returning an already-mapped child without double-visiting the caller's visitor. */
+	public static DensityFunction.Visitor constantVisitor(DensityFunction mapped) {
+		return ignored -> mapped;
 	}
 
 	private static Class<?> forName(String name) {

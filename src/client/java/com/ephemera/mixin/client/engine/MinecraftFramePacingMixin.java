@@ -9,7 +9,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Coordinates Ephemera's two-stage frame pacer (Stage 1 at {@code runTick} HEAD, 20 Hz game-tick
- * tracking at {@code tick} HEAD, and fallback/end-of-frame tracking at {@code renderFrame} RETURN).
+ * tracking at {@code tick} HEAD, and fallback/end-of-frame tracking at {@code renderFrame} TAIL).
  * Paired Aurora clients provide their FPS cap before frame hooks read it.
  */
 @Mixin(value = Minecraft.class, priority = 10500)
@@ -24,7 +24,7 @@ abstract class MinecraftFramePacingMixin {
 		EphemeraPacerRuntime.onGameTickRan();
 	}
 
-	@Inject(method = "renderFrame", at = @At("RETURN"))
+	@Inject(method = "renderFrame", at = @At("TAIL"))
 	private void ephemera$onRenderFrameEnd(boolean advanceGameTime, CallbackInfo ci) {
 		EphemeraPacerRuntime.onRenderFrameEnd();
 	}

@@ -98,22 +98,52 @@ final class FrameBudgetPacerTest {
 		budget.beginFrameWork(f2);
 		long d1 = budget.resolveStreamingDeadlineNs(4, true, 4_000_000L, f2);
 		assertEquals(Long.MAX_VALUE, d1);
-		// Sub-ms uncapped frame should NOT receive a 3.0 ms floor spike; budget clamps cleanly to 1.0 ms.
+		// Sub-ms uncapped frame clamps cleanly to the 1.0 ms floor so bursts finish without plan-reuse thrash.
 		assertEquals(1_000_000L, budget.frameStreamingBudgetNs());
 
-		// Stage 1 spends 0.8 ms on snapshots (exceeds 75% snapshot reserve of 0.75 ms out of 1.0 ms).
+		// Stage 1 spends 0.80 ms on snapshots (exceeds 75% snapshot reserve of 0.75 ms out of 1.0 ms).
 		assertTrue(budget.allowSnapshotStreamingWork(1, true));
 		budget.recordStreamingWork(800_000L);
 		assertFalse(budget.allowSnapshotStreamingWork(1, true));
 
 		// Even if 10 ms of unrelated entity/world work happened before stage 2, GPU uploads still
-		// have the reserved 0.2 ms slice of the shared 1.0 ms budget.
+		// have the reserved 0.20 ms slice of the shared 1.0 ms budget.
 		assertTrue(budget.allowStreamingWork(f2 + 10_000_000L, d1, 1));
-		budget.recordStreamingWork(300_000L);
+		budget.recordStreamingWork(250_000L);
 
-		// Now shared spent time (1.1 ms) exceeds the 1.0 ms budget -> stops cleanly.
+		// Now shared spent time (1.05 ms) exceeds the 1.0 ms budget -> stops cleanly.
 		assertFalse(budget.allowStreamingWork(1));
 		assertEquals(2, budget.frameStreamingThrottled());
+	}
+
+	@Test
+	void uncappedJitterTighteningIsStrictlyMonotonicAndSlowPcsScaleUp() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		// Drive high jitter (> 0.8 ms MAD) with fast sub-ms frames: must stay at 1.0 ms floor, never inflate.
+		long t = 10_000_000_000L;
+		for (int i = 0; i < 20; i++) {
+			budget.beginFrameWork(t);
+			budget.endFrameWork(t + 300_000L);
+			t += (i & 1) == 0 ? 300_000L : 5_000_000L;
+		}
+		assertTrue(budget.jitterMs() > 0.8);
+		budget.beginFrameWork(t);
+		budget.resolveStreamingDeadlineNs(4, true, 4_000_000L, t);
+		assertEquals(1_000_000L, budget.frameStreamingBudgetNs(), "Jitter tightening must never inflate 1.0 ms floor");
+
+		// Slow PC (16 ms frame work, calm jitter) scales ceiling up to 3.5 ms so streaming keeps up.
+		FrameBudgetPacer slow = new FrameBudgetPacer();
+		slow.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		long ts = 20_000_000_000L;
+		for (int i = 0; i < 8; i++) {
+			slow.beginFrameWork(ts);
+			slow.endFrameWork(ts + 16_000_000L);
+			ts += 16_000_000L;
+		}
+		slow.beginFrameWork(ts);
+		slow.resolveStreamingDeadlineNs(4, true, 4_000_000L, ts);
+		assertEquals(3_500_000L, slow.frameStreamingBudgetNs());
 	}
 
 	@Test

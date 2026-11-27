@@ -41,8 +41,11 @@ public final class FrameBudgetPacer {
 	// Unified per-frame chunk-streaming budget shared across section snapshots and Vulkan mesh uploads.
 	// Uncapped frames budget ACTUAL streaming work spent (so unrelated CPU work between stages never
 	// starves Vulkan mesh uploads); capped frames ALSO enforce a hard display-period wall-clock deadline.
-	private static final long UNCAPPED_STREAMING_MIN_BUDGET_NS = 1_000_000L; // 1.0 ms floor so chunk loading stays crisp
-	private static final long UNCAPPED_STREAMING_MAX_BUDGET_NS = 2_500_000L; // 2.5 ms ceiling to protect 1%/0.1% lows
+	private static final long UNCAPPED_STREAMING_MIN_BUDGET_NS = 1_000_000L;    // 1.0 ms floor so bursts finish without breaking plan reuse
+	private static final long UNCAPPED_STREAMING_MAX_BUDGET_NS = 2_500_000L;    // 2.5 ms ceiling to bound giant avalanches
+	private static final long UNCAPPED_STREAMING_SLOW_CEIL_NS = 3_500_000L;     // slow-PC (<250 FPS) scaling ceiling
+	private static final double UNCAPPED_SLOW_WORK_THRESHOLD_NS = 4_000_000.0;  // 4.0 ms typical frame work
+	private static final double UNCAPPED_JITTER_TIGHTEN_NS = 800_000.0;         // tighten above 0.8 ms MAD
 	private boolean frameStreamingDeadlineSet;
 	private long frameStreamingBudgetNs;
 	private long frameStreamingSpentNs;
@@ -129,6 +132,30 @@ public final class FrameBudgetPacer {
 			return bySpent;
 		}
 		return Math.min(bySpent, Math.max(0L, frameStreamingDeadlineNs - nowNs));
+	}
+
+	/**
+	 * Estimated remaining frame-period headroom for pre-render work (such as {@code runTick}
+	 * packet pacing) before {@code resolveStreamingDeadlineNs} runs later in the frame.
+	 * Returns {@code Long.MAX_VALUE} when uncapped.
+	 */
+	public long remainingCappedPeriodHeadroomNs(long nowNs) {
+		int targetFps = effectiveTargetFps;
+		if (targetFps <= 0) {
+			return Long.MAX_VALUE;
+		}
+		long periodNs = 1_000_000_000L / targetFps;
+		long safetyCushionNs = Math.min(1_500_000L, Math.max(400_000L, periodNs / 6L));
+		long reserveWorkNs = Math.max(0L, Math.round(ewmaWorkNs));
+		long remainingPeriodNs;
+		if (frameLatchedPresentTargetNs > 0L) {
+			remainingPeriodNs = Math.max(0L, frameLatchedPresentTargetNs - nowNs);
+		} else if (currentFrameWorkStartNs != 0L) {
+			remainingPeriodNs = Math.max(0L, (currentFrameWorkStartNs + periodNs) - nowNs);
+		} else {
+			remainingPeriodNs = periodNs;
+		}
+		return Math.max(0L, remainingPeriodNs - reserveWorkNs - safetyCushionNs);
 	}
 
 	/** Called by Aurora Client via the {@code ephemera:frame_pacer} ObjectShare bridge at frame head. */
@@ -284,14 +311,21 @@ public final class FrameBudgetPacer {
 				computed = computeUploadBudgetNs(configuredMaxMs, true, nowNs);
 			} else {
 				long configuredNs = Math.max(1, configuredMaxMs) * 1_000_000L;
-				// Scale smoothly with typical frame work instead of forcing a 3 ms floor on sub-ms frames.
+				// Scale smoothly with typical frame work (1.0 ms floor, 2.5 ms ceiling) so chunk bursts
+				// finish without breaking regional plan reuse. Slow PCs (> 4 ms typical work) get a gently
+				// wider ceiling up to 3.5 ms so chunk streaming keeps pace with lower frame rates.
+				long ceiling = UNCAPPED_STREAMING_MAX_BUDGET_NS;
+				if (ewmaWorkNs > UNCAPPED_SLOW_WORK_THRESHOLD_NS) {
+					ceiling = Math.max(ceiling, Math.min(UNCAPPED_STREAMING_SLOW_CEIL_NS, Math.round(ewmaWorkNs * 0.25)));
+				}
 				long scaled = ewmaWorkNs > 0.0
 					? Math.max(UNCAPPED_STREAMING_MIN_BUDGET_NS,
-						Math.min(UNCAPPED_STREAMING_MAX_BUDGET_NS, Math.round(ewmaWorkNs * 0.50)))
+						Math.min(ceiling, Math.round(ewmaWorkNs * 0.45)))
 					: Math.min(configuredNs, UNCAPPED_STREAMING_MAX_BUDGET_NS);
 				computed = Math.min(configuredNs, scaled);
-				if (ewmaJitterNs > 1_200_000.0) {
-					computed = Math.max(MIN_UPLOAD_BUDGET_NS, (computed * 65L) / 100L);
+				if (ewmaJitterNs > UNCAPPED_JITTER_TIGHTEN_NS) {
+					long tightened = Math.max(UNCAPPED_STREAMING_MIN_BUDGET_NS, (computed * 65L) / 100L);
+					computed = Math.min(computed, tightened);
 				}
 			}
 			long clamped = Math.max(0L, Math.min(computed, maxBudgetNs));

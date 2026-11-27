@@ -1,0 +1,69 @@
+package com.ephemera.engine.worldgen;
+
+import it.unimi.dsi.fastutil.longs.LongObjectBiConsumer;
+import net.minecraft.core.QuartPos;
+import net.minecraft.util.Mth;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.levelgen.blending.BlendingData;
+
+/**
+ * Reusable per-thread accumulator for MC 26.3 {@code Blender.blendDensity}, eliminating the three
+ * {@code MutableDouble}s and two capturing lambdas allocated on every {@code blendDensity} call.
+ *
+ * <p>Matches vanilla 26.3's exact float-length -> double-weight blending math and
+ * {@code [baseQX - 2, baseQX + 6]} chunk bounds pruning.
+ */
+public final class BlenderDensityAccumulator implements LongObjectBiConsumer<BlendingData> {
+	private static final ThreadLocal<BlenderDensityAccumulator> THREAD_LOCAL =
+		ThreadLocal.withInitial(BlenderDensityAccumulator::new);
+
+	private int quartX;
+	private int cellY;
+	private int quartZ;
+	public double totalWeight;
+	public double weightedDensity;
+	public double closestDist;
+
+	public static BlenderDensityAccumulator resetFor(int quartX, int cellY, int quartZ) {
+		BlenderDensityAccumulator acc = THREAD_LOCAL.get();
+		acc.quartX = quartX;
+		acc.cellY = cellY;
+		acc.quartZ = quartZ;
+		acc.totalWeight = 0.0;
+		acc.weightedDensity = 0.0;
+		acc.closestDist = Double.POSITIVE_INFINITY;
+		return acc;
+	}
+
+	@Override
+	public void accept(long chunkKey, BlendingData data) {
+		if (data == null) {
+			return;
+		}
+		int baseQX = QuartPos.fromSection(ChunkPos.getX(chunkKey));
+		int baseQZ = QuartPos.fromSection(ChunkPos.getZ(chunkKey));
+		// Coarse chunk AABB reject: all cell offsets lie in [0, 4] and density radius is 2.0.
+		if (this.quartX < baseQX - 2 || this.quartX > baseQX + 6
+			|| this.quartZ < baseQZ - 2 || this.quartZ > baseQZ + 6) {
+			return;
+		}
+		((BlendingDataFastAccess) (Object) data).ephemera$accumulateDensities(
+			baseQX, baseQZ, this.cellY - 1, this.cellY + 1, this);
+	}
+
+	public void consume(int x, int y, int z, float density) {
+		double dist = (double) Mth.length(
+			(float) (this.quartX - x),
+			(float) ((this.cellY - y) * 2),
+			(float) (this.quartZ - z));
+		if (dist > 2.0) {
+			return;
+		}
+		if (dist < this.closestDist) {
+			this.closestDist = dist;
+		}
+		double weight = 1.0 / (dist * dist * dist * dist);
+		this.weightedDensity += (double) density * weight;
+		this.totalWeight += weight;
+	}
+}
