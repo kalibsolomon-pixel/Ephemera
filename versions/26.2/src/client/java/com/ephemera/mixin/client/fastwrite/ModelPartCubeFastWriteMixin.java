@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.fastwrite;
 
+import com.ephemera.render.fastwrite.CompiledCubeAccess;
 import com.ephemera.render.fastwrite.CompiledCuboid;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -15,10 +16,20 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ModelPart.Cube.class)
-abstract class ModelPartCubeFastWriteMixin {
+abstract class ModelPartCubeFastWriteMixin implements CompiledCubeAccess {
 	@Shadow @Final public ModelPart.Polygon[] polygons;
 	@Unique private boolean ephemera$mirrored;
 	@Unique private CompiledCuboid ephemera$compiled;
+
+	@Override
+	public CompiledCuboid ephemera$compiledCuboid() {
+		return ephemera$compiled;
+	}
+
+	@Override
+	public ModelPart.Polygon[] ephemera$polygons() {
+		return polygons;
+	}
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void ephemera$rememberMirror(CallbackInfo ci, @Local(argsOnly = true) boolean mirror) {

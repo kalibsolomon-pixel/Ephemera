@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.gui.GuiAtlasSlotState;
+import com.ephemera.render.gui.GuiRetainedFrameInvalidator;
 import com.ephemera.render.gui.GuiSlotLookup;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -9,6 +10,8 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.BitSet;
 import java.util.Map;
@@ -45,5 +48,10 @@ abstract class DynamicAtlasAllocatorMixin implements GuiSlotLookup {
 		}
 		state.ephemera$touch(discardAfterFrame);
 		return slot;
+	}
+
+	@Inject(method = "reclaimSpaceFor", at = @At("RETURN"))
+	private void ephemera$invalidateGuiRetainedOnReclaim(CallbackInfoReturnable<Boolean> cir) {
+		GuiRetainedFrameInvalidator.bump();
 	}
 }

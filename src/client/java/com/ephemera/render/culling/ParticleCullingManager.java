@@ -8,13 +8,20 @@ import com.ephemera.mixin.client.particle.SingleQuadParticleAccessor;
 import com.ephemera.render.terrain.FrustumFastCube;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.Arrays;
+import java.util.Queue;
+import net.minecraft.CrashReport;
+import net.minecraft.CrashReportCategory;
+import net.minecraft.ReportedException;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.particle.ParticleRenderType;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.world.level.BlockAndLightGetter;
 import org.joml.Quaternionf;
 
 /** Primitive coordinates throughout the hot path: no streams, boxed doubles, or temporary boxes. */
@@ -425,7 +432,7 @@ public final class ParticleCullingManager {
                 BlockPos pos = BlockPos.containing(x, y, z);
                 return level.hasChunkAt(pos) ? LightCoordsUtil.getLightCoords(level, pos) : 15728640;
             }
-            int bx = (int) Math.floor(x), by = (int) Math.floor(y), bz = (int) Math.floor(z);
+            int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
             long epoch = lightEpoch;
             if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
                 return lastLightMruValue;
@@ -453,8 +460,232 @@ public final class ParticleCullingManager {
             BlockPos pos = BlockPos.containing(x, y, z);
             return level.hasChunkAt(pos) ? LightCoordsUtil.getLightCoords(level, pos) : 15728640;
         }
-        int bx = (int) Math.floor(x), by = (int) Math.floor(y), bz = (int) Math.floor(z);
+        int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
         LIGHT_POS.set(bx, by, bz);
         return level.hasChunkAt(LIGHT_POS) ? LightCoordsUtil.getLightCoords(level, LIGHT_POS) : 15728640;
+    }
+
+    /** Zero-alloc redirect target for {@code BlockPos.containing(DDD)} inside {@code Particle.getLightCoords}. */
+    public static BlockPos acquireLightPos(ClientLevel level, double x, double y, double z) {
+        if (extracting && level == frameLevel && frameLightmapCache && Thread.currentThread() == renderThread) {
+            LIGHT_POS.set(fastFloor(x), fastFloor(y), fastFloor(z));
+            return LIGHT_POS;
+        }
+        return BlockPos.containing(x, y, z);
+    }
+
+    /**
+     * Zero-alloc redirect target for {@code ClientLevel.hasChunkAt(BlockPos)} inside
+     * {@code Particle.getLightCoords}. On a light-cache hit, updates the 1-entry MRU and returns
+     * {@code true} so {@link #getCachedLightCoords} returns the cached packed value directly (including
+     * {@code 15728640} for unloaded chunks). On a miss where the chunk is unloaded, caches {@code 15728640}
+     * immediately before vanilla jumps to its unloaded-chunk constant.
+     */
+    public static boolean hasChunkOrCacheHit(ClientLevel level, BlockPos pos) {
+        if (pos == LIGHT_POS && extracting && level == frameLevel && frameLightmapCache
+                && Thread.currentThread() == renderThread) {
+            int bx = LIGHT_POS.getX(), by = LIGHT_POS.getY(), bz = LIGHT_POS.getZ();
+            long epoch = lightEpoch;
+            if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
+                return true;
+            }
+            long key = BlockPos.asLong(bx, by, bz);
+            int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
+            if (LIGHT_EPOCHS[s] == epoch && LIGHT_KEYS[s] == key
+                    && LIGHT_XS[s] == bx && LIGHT_YS[s] == by && LIGHT_ZS[s] == bz) {
+                lastLightMruEpoch = epoch;
+                lastLightMruBx = bx;
+                lastLightMruBy = by;
+                lastLightMruBz = bz;
+                lastLightMruValue = LIGHT_VALUES[s];
+                return true;
+            }
+            if (!level.hasChunkAt(LIGHT_POS)) {
+                LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = epoch; LIGHT_VALUES[s] = 15728640;
+                LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+                lastLightMruEpoch = epoch;
+                lastLightMruBx = bx;
+                lastLightMruBy = by;
+                lastLightMruBz = bz;
+                lastLightMruValue = 15728640;
+                return false;
+            }
+            return true;
+        }
+        return level.hasChunkAt(pos);
+    }
+
+    /** Zero-alloc redirect target for {@code LightCoordsUtil.getLightCoords} inside {@code Particle.getLightCoords}. */
+    public static int getCachedLightCoords(BlockAndLightGetter level, BlockPos pos) {
+        if (pos == LIGHT_POS && extracting && level == frameLevel && frameLightmapCache
+                && Thread.currentThread() == renderThread) {
+            int bx = LIGHT_POS.getX(), by = LIGHT_POS.getY(), bz = LIGHT_POS.getZ();
+            long epoch = lightEpoch;
+            if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
+                return lastLightMruValue;
+            }
+            long key = BlockPos.asLong(bx, by, bz);
+            int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
+            int value = LightCoordsUtil.getLightCoords(level, LIGHT_POS);
+            LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = epoch; LIGHT_VALUES[s] = value;
+            LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+            lastLightMruEpoch = epoch;
+            lastLightMruBx = bx;
+            lastLightMruBy = by;
+            lastLightMruBz = bz;
+            lastLightMruValue = value;
+            return value;
+        }
+        return LightCoordsUtil.getLightCoords(level, pos);
+    }
+
+    /**
+     * Single-pass hoisted render-thread extraction loop for {@code QuadParticleGroup.extractRenderState}.
+     * Eliminates per-particle {@code Thread.currentThread()}, double class checks, and multiple mixin
+     * hook dispatches while preserving queue iteration order, vanilla point tests for non-standard
+     * particles, virtual {@code SingleQuadParticle.extract} (Sodium {@code sodium$tickSprite}), and
+     * vanilla's exact {@code ReportedException} crash boundary.
+     *
+     * @return {@code true} if handled, or {@code false} to delegate to vanilla (off-thread, nested, or disabled)
+     */
+    public static boolean extractQuadGroupFast(
+        Queue<SingleQuadParticle> particles,
+        QuadParticleRenderState state,
+        ParticleRenderType particleType,
+        Frustum frustum,
+        Camera camera,
+        float tick
+    ) {
+        if (Thread.currentThread() != renderThread || !extracting || !frameCulling || camera == null || groupDepth != 0) {
+            return false;
+        }
+        double camX, camY, camZ;
+        float fwdX, fwdY, fwdZ;
+        boolean depthCheck;
+        float depthFar;
+        boolean occlusionReady;
+        FrustumFastCube fastCube;
+        if (camera == frameCamera) {
+            camX = frameCamX; camY = frameCamY; camZ = frameCamZ;
+            fwdX = frameFwdX; fwdY = frameFwdY; fwdZ = frameFwdZ;
+            depthCheck = frameDepthCheck;
+            depthFar = frameDepthFar;
+            occlusionReady = frameOcclusionReady;
+            fastCube = (frustum == frameFrustum)
+                ? frameFastFrustum
+                : (frustum instanceof FrustumFastCube fc ? fc : null);
+        } else {
+            var pos = camera.position();
+            camX = pos.x; camY = pos.y; camZ = pos.z;
+            var fwd = camera.forwardVector();
+            fwdX = fwd.x(); fwdY = fwd.y(); fwdZ = fwd.z();
+            depthCheck = camera.getCapturedFrustum() == null && !camera.isPanoramicMode();
+            depthFar = depthCheck ? ((CameraDepthAccessor) camera).ephemera$depthFar() : 0f;
+            occlusionReady = frameOcclusion && EntityOcclusionManager.isReadyForParticles(camera);
+            fastCube = frustum instanceof FrustumFastCube fc ? fc : null;
+        }
+        int maxPerSheet = frameMaxPerSheet;
+        // 2-entry local class MRU in registers: handles alternating particle pairs (e.g. Flame + Smoke)
+        // with zero static writes or Thread.currentThread() calls.
+        Class<?> cls0 = lastQuadClass0, cls1 = lastQuadClass1;
+        boolean std0 = lastQuadStandard0, std1 = lastQuadStandard1;
+        groupDepth = 1;
+        groupFastActive = true;
+        lastExtractedParticle = null;
+        try {
+            for (SingleQuadParticle particle : particles) {
+                Class<?> cls = particle.getClass();
+                boolean standard;
+                if (cls == cls0) {
+                    standard = std0;
+                } else if (cls == cls1) {
+                    standard = std1;
+                } else {
+                    standard = STANDARD_QUAD.get(cls);
+                    cls1 = cls0; std1 = std0;
+                    cls0 = cls; std0 = standard;
+                }
+                ParticleAccessor p = (ParticleAccessor) particle;
+                if (!standard) {
+                    lastExtractedParticle = null;
+                    if (!frustum.pointInFrustum(p.ephemera$x(), p.ephemera$y(), p.ephemera$z())) {
+                        continue;
+                    }
+                    try {
+                        particle.extract(state, camera, tick);
+                    } catch (Throwable t) {
+                        CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
+                        CrashReportCategory cat = report.addCategory("Particle being rendered");
+                        cat.setDetail("Particle", particle::toString);
+                        cat.setDetail("Particle Type", particleType::toString);
+                        throw new ReportedException(report);
+                    }
+                    lastExtractedParticle = null;
+                } else {
+                    try {
+                        double xo = p.ephemera$xo();
+                        double yo = p.ephemera$yo();
+                        double zo = p.ephemera$zo();
+                        double x = xo + (p.ephemera$x() - xo) * tick;
+                        double y = yo + (p.ephemera$y() - yo) * tick;
+                        double z = zo + (p.ephemera$z() - zo) * tick;
+                        float quadSize = particle.getQuadSize(tick);
+                        double radius = Math.abs(quadSize) * 1.415 + 0.125;
+                        if (Double.isFinite(x + y + z + radius)) {
+                            double depthForOcc = Double.NaN;
+                            if (depthCheck) {
+                                double depth = (x - camX) * fwdX + (y - camY) * fwdY + (z - camZ) * fwdZ;
+                                if (depth < -radius || depth > depthFar + radius * 3.0 + 16.0) {
+                                    continue;
+                                }
+                                depthForOcc = depth;
+                            }
+                            if (fastCube != null) {
+                                if (!fastCube.ephemera$intersectsCube(x, y, z, radius)) {
+                                    continue;
+                                }
+                            } else if (!frustum.pointInFrustum(x, y, z)) {
+                                int res = ((FrustumAccessor) frustum).ephemera$cube(
+                                    x - radius, y - radius, z - radius, x + radius, y + radius, z + radius);
+                                if (res != -1 && res != -2) {
+                                    continue;
+                                }
+                            }
+                            if (occlusionReady && EntityOcclusionManager.particleOccludedFast(x, y, z, radius, depthForOcc)) {
+                                continue;
+                            }
+                            if (!admit(((SingleQuadParticleAccessor) particle).ephemera$layer(), maxPerSheet)) {
+                                continue;
+                            }
+                            lastExtractedParticle = particle;
+                            lastExtractedTick = tick;
+                            lastExtractedQuadSize = quadSize;
+                        } else {
+                            lastExtractedParticle = null;
+                        }
+                        particle.extract(state, camera, tick);
+                    } catch (Throwable t) {
+                        CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
+                        CrashReportCategory cat = report.addCategory("Particle being rendered");
+                        cat.setDetail("Particle", particle::toString);
+                        cat.setDetail("Particle Type", particleType::toString);
+                        throw new ReportedException(report);
+                    }
+                    lastExtractedParticle = null;
+                }
+            }
+            return true;
+        } finally {
+            lastQuadClass0 = cls0; lastQuadStandard0 = std0;
+            lastQuadClass1 = cls1; lastQuadStandard1 = std1;
+            lastExtractedParticle = null;
+            groupFastActive = false;
+            groupDepth = 0;
+        }
+    }
+
+    private static int fastFloor(double v) {
+        int i = (int) v;
+        return v < i ? i - 1 : i;
     }
 }

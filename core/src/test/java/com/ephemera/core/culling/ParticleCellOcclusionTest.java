@@ -165,4 +165,26 @@ class ParticleCellOcclusionTest {
         assertTrue(p.isOccluded(.5, 131.6, .5, 2.5, 130.5, 12.5, .2, 2, 1));
         assertTrue(reads[0] > afterFirst);
     }
+
+    @Test void depthShortcutRespectsAnchorTriangleInequality() {
+        // Counterexample: anchor at (0,0,0), live eye at (+R,+R,+R), unit forward = (-1,-1,-1)/sqrt(3).
+        // A particle at depth = 3.125 along fwd from live eye has |x - anchor| = 3.125 - sqrt(3)*0.125 = 2.9085 < 3.125.
+        int[] reads = {0};
+        ParticleCellOcclusion p = new ParticleCellOcclusion((x, y, z) -> { reads[0]++; return true; });
+        double r = ParticleCellOcclusion.CAMERA_REUSE_RADIUS;
+        assertTrue(p.prepareFrame(0.0, 0.0, 0.0, 1, 1));
+        assertTrue(p.prepareFrame(r, r, r, 2, 1));
+        double invSqrt3 = 1.0 / Math.sqrt(3.0);
+        double depth = 3.125;
+        double px = r - depth * invSqrt3;
+        double py = r - depth * invSqrt3;
+        double pz = r - depth * invSqrt3;
+        assertFalse(p.isOccludedFast(px, py, pz, 0.2, depth),
+                "depth=3.125 must NOT skip anchor distance check when live eye is offset by (+R,+R,+R)");
+        assertEquals(0, reads[0], "near-anchor particle must fail open without reading world");
+
+        ParticleCellOcclusion wall = new ParticleCellOcclusion((x, y, z) -> z == 2);
+        assertTrue(wall.prepareFrame(0.5, 0.5, 0.5, 1, 1));
+        assertTrue(wall.isOccludedFast(0.5, 0.5, 6.5, 0.2, 6.0));
+    }
 }

@@ -46,6 +46,7 @@ public final class GuiFeatures {
 
 	static void init(EphemeraConfig cfg) {
 		current = new GuiFeatures(cfg);
+		GuiRetainedFrameInvalidator.bump();
 	}
 
 	public static GuiFeatures get() {

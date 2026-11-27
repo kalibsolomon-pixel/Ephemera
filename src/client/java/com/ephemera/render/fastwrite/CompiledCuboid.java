@@ -25,12 +25,20 @@ public final class CompiledCuboid {
 	final byte[] normalCodes;
 	/** Flat UV pairs (8 floats per face: u0,v0, u1,v1, u2,v2, u3,v3). */
 	final float[] uvs;
-	/** Original polygon references for O(1) mutation detection. */
+	/** Little-endian packed UV pairs (4 longs per face: (vBits << 32) | (uBits & 0xFFFFFFFFL)). */
+	final long[] packedUvs;
+	/** Original polygon, vertex-array, immutable vertex record, and normal values for full mutation detection. */
 	private final ModelPart.Polygon[] snapPolygons;
+	private final ModelPart.Vertex[][] snapVertices;
+	private final ModelPart.Vertex[] snapVertsFlat;
+	private final float[] snapNormX;
+	private final float[] snapNormY;
+	private final float[] snapNormZ;
 
 	private CompiledCuboid(float x0, float y0, float z0, float dx, float dy, float dz,
-			int faceCount, int axisMask, int[] cornerPacks, byte[] normalCodes, float[] uvs,
-			ModelPart.Polygon[] snapPolygons) {
+			int faceCount, int axisMask, int[] cornerPacks, byte[] normalCodes, float[] uvs, long[] packedUvs,
+			ModelPart.Polygon[] snapPolygons, ModelPart.Vertex[][] snapVertices, ModelPart.Vertex[] snapVertsFlat,
+			float[] snapNormX, float[] snapNormY, float[] snapNormZ) {
 		this.x0 = x0;
 		this.y0 = y0;
 		this.z0 = z0;
@@ -42,7 +50,13 @@ public final class CompiledCuboid {
 		this.cornerPacks = cornerPacks;
 		this.normalCodes = normalCodes;
 		this.uvs = uvs;
+		this.packedUvs = packedUvs;
 		this.snapPolygons = snapPolygons;
+		this.snapVertices = snapVertices;
+		this.snapVertsFlat = snapVertsFlat;
+		this.snapNormX = snapNormX;
+		this.snapNormY = snapNormY;
+		this.snapNormZ = snapNormZ;
 	}
 
 	/**
@@ -102,11 +116,18 @@ public final class CompiledCuboid {
 		int[] cornerPacks = new int[n];
 		byte[] normalCodes = new byte[n];
 		float[] uvs = new float[n * 8];
+		long[] packedUvs = new long[n * 4];
+		ModelPart.Vertex[][] snapVertices = new ModelPart.Vertex[n][];
+		ModelPart.Vertex[] snapVertsFlat = new ModelPart.Vertex[n * 4];
+		float[] snapNormX = new float[n];
+		float[] snapNormY = new float[n];
+		float[] snapNormZ = new float[n];
 		int axisMask = 0;
 
 		for (int f = 0; f < n; f++) {
 			ModelPart.Polygon p = polygons[f];
-			int nc = axisNormalCode(p.normal());
+			Vector3fc pn = p.normal();
+			int nc = axisNormalCode(pn);
 			if (nc < 0) {
 				return null;
 			}
@@ -114,10 +135,16 @@ public final class CompiledCuboid {
 			axisMask |= 1 << (nc >>> 1);
 
 			ModelPart.Vertex[] verts = p.vertices();
+			snapVertices[f] = verts;
+			snapNormX[f] = pn.x();
+			snapNormY[f] = pn.y();
+			snapNormZ[f] = pn.z();
 			int pack = 0;
 			int uvOff = f * 8;
+			int puvOff = f * 4;
 			for (int c = 0; c < 4; c++) {
 				ModelPart.Vertex v = verts[c];
+				snapVertsFlat[puvOff + c] = v;
 				int bx = matchBound(floatToRawIntBits(v.worldX()), x0Bits, x1Bits);
 				int by = matchBound(floatToRawIntBits(v.worldY()), y0Bits, y1Bits);
 				int bz = matchBound(floatToRawIntBits(v.worldZ()), z0Bits, z1Bits);
@@ -126,21 +153,39 @@ public final class CompiledCuboid {
 				}
 				int corner = bx | (by << 1) | (bz << 2);
 				pack |= corner << (c * 4);
-				uvs[uvOff + c * 2] = v.u();
-				uvs[uvOff + c * 2 + 1] = v.v();
+				float u = v.u();
+				float vv = v.v();
+				uvs[uvOff + c * 2] = u;
+				uvs[uvOff + c * 2 + 1] = vv;
+				packedUvs[puvOff + c] = (floatToRawIntBits(u) & 0xFFFFFFFFL) | ((long) floatToRawIntBits(vv) << 32);
 			}
 			cornerPacks[f] = pack;
 		}
-		return new CompiledCuboid(minX, minY, minZ, dx, dy, dz, n, axisMask, cornerPacks, normalCodes, uvs, polygons.clone());
+		return new CompiledCuboid(minX, minY, minZ, dx, dy, dz, n, axisMask, cornerPacks, normalCodes, uvs, packedUvs,
+			polygons.clone(), snapVertices, snapVertsFlat, snapNormX, snapNormY, snapNormZ);
 	}
 
 	boolean matches(ModelPart.Polygon[] polygons) {
 		ModelPart.Polygon[] snap = snapPolygons;
-		if (polygons.length != snap.length) {
+		if (polygons == null || polygons.length != snap.length) {
 			return false;
 		}
-		for (int i = 0; i < snap.length; i++) {
-			if (polygons[i] != snap[i]) {
+		ModelPart.Vertex[] flat = snapVertsFlat;
+		for (int i = 0, vOff = 0; i < snap.length; i++, vOff += 4) {
+			ModelPart.Polygon p = polygons[i];
+			if (p != snap[i]) {
+				return false;
+			}
+			ModelPart.Vertex[] verts = p.vertices();
+			if (verts != snapVertices[i]
+					|| verts[0] != flat[vOff]
+					|| verts[1] != flat[vOff + 1]
+					|| verts[2] != flat[vOff + 2]
+					|| verts[3] != flat[vOff + 3]) {
+				return false;
+			}
+			Vector3fc pn = p.normal();
+			if (pn == null || pn.x() != snapNormX[i] || pn.y() != snapNormY[i] || pn.z() != snapNormZ[i]) {
 				return false;
 			}
 		}

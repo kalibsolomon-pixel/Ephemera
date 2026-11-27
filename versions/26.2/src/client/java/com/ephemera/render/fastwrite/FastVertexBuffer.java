@@ -16,10 +16,11 @@ import org.joml.Matrix4f;
 import static org.lwjgl.system.MemoryUtil.memPutByte;
 import static org.lwjgl.system.MemoryUtil.memPutFloat;
 import static org.lwjgl.system.MemoryUtil.memPutInt;
+import static org.lwjgl.system.MemoryUtil.memPutLong;
 
 public final class FastVertexBuffer {
-	private static final int MAX_VERTICES = 0xff_ffff;
-	private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+	static final int MAX_VERTICES = 0xff_ffff;
+	static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
 	private static volatile Backend activeBackend = new Backend(null, 0);
 	private static EphemeraConfig cachedConfig;
@@ -145,6 +146,20 @@ public final class FastVertexBuffer {
 		memPutByte(address + 32, (byte) normal);
 		memPutByte(address + 33, (byte) (normal >>> 8));
 		memPutByte(address + 34, (byte) (normal >>> 16));
+	}
+
+	/**
+	 * Little-endian 4-store packed attribute write for {@link FastVertexLayout#ENTITY} (stride 36).
+	 * Caller MUST verify {@link #LITTLE_ENDIAN} and {@code layout == FastVertexLayout.ENTITY}.
+	 * Byte +35 is the fourth component of {@code RGBA8_SNORM} Normal (unused by entity shaders);
+	 * zeroing it via {@code normal & 0x00FFFFFF} replaces 3 byte stores with 1 aligned int store.
+	 */
+	static void attributesEntityPacked(long address, int packedColor, long packedUv,
+			long overlayAndLight, int normal) {
+		memPutInt(address + 12, packedColor);
+		memPutLong(address + 16, packedUv);
+		memPutLong(address + 24, overlayAndLight);
+		memPutInt(address + 32, normal & 0x00FFFFFF);
 	}
 
 	/** Branch-free attribute write for {@link FastVertexLayout#BLOCK} (stride 28). */

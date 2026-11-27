@@ -122,7 +122,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 
 		// Culling, shadows, particles & MoreCulling block states
 		registerYield("EntityRendererCacheMixin", "badoptimizations");
-		registerYield("ModelPartFastChildrenMixin", "entity_model_features", "optifabric");
+		registerYield("ModelPartFastChildrenMixin", "entity_model_features", "entity_texture_features", "optifabric");
 		registerYield("ModelPartTransformScratchMixin", "sodium", "entity_model_features", "optifabric");
 		registerYield("RenderTypesEntityCacheMixin", "iris", "oculus");
 		registerYield("EntityRendererFrustumFastMixin", "sodium", "entityculling", "badoptimizations");
@@ -130,6 +130,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("LevelRendererTransientBlockCullMixin", "entityculling");
 		registerYield("BlockEntityRendererCacheMixin", "badoptimizations");
 		registerYield("ShadowGroundCacheMixin", "badoptimizations");
+		registerYield("ClientChunkCacheShadowEpochMixin", "badoptimizations");
+		registerYield("LevelLightEngineShadowEpochMixin", "badoptimizations");
 		registerYield("ShadowFeatureRendererMixin", "badoptimizations");
 		registerYield("EntityOcclusionMixin", "entityculling");
 		registerYield("BlockEntityOcclusionMixin", "entityculling");
@@ -148,6 +150,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GuiRenderStateMixin", "immediatelyfast", "modernui", "gnetum");
 		registerYield("GuiRenderStateNodeMixin", "immediatelyfast", "modernui", "gnetum");
 		registerYield("GuiRendererMixin", "immediatelyfast", "modernui");
+		registerYield("GuiRendererRetainedFrameMixin", "immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod");
+		registerYield("StagedVertexBufferRetainMixin", "vulkanmod");
+		registerYield("StagedVertexBufferPoolEndFrameMixin", "vulkanmod");
 		registerYield("FormattedBidiReorderMixin", "modernui", "caxton");
 		registerYield("FontPreparedTextBuilderMixin", "modernui", "caxton", "immediatelyfast");
 		registerYield("FontTextureMixin", "modernui", "caxton", "immediatelyfast");

@@ -7,6 +7,11 @@ public final class ParticleCellOcclusion {
     public static final double CAMERA_REUSE_RADIUS = 0.125;
     /** Conservative squared distance from the epoch anchor so no cached hit can ever cull within 3 blocks of live eye. */
     private static final double NEAR_ANCHOR_DIST_SQ = (3.0 + CAMERA_REUSE_RADIUS) * (3.0 + CAMERA_REUSE_RADIUS);
+    /**
+     * Conservative forward-depth bound strictly exceeding {@code 3.0 + CAMERA_REUSE_RADIUS + sqrt(3) * CAMERA_REUSE_RADIUS}
+     * (~3.341506) so a unit-forward projection at or beyond this depth proves BOTH live-eye and anchor distance bounds.
+     */
+    public static final double SAFE_DEPTH_SKIP_THRESHOLD = 3.35;
     private final OpaqueLayerSweep.Solidity solidity;
     // Packed cell key (26-bit x | 26-bit z | 12-bit y) + packed (epoch << 1 | hidden) = 2 cache lines vs 5.
     private final long[] keys = new long[4096];
@@ -59,13 +64,24 @@ public final class ParticleCellOcclusion {
 
     /** Fast per-particle probe after {@link #prepareFrame}; caller already verified finite coordinates. */
     public boolean isOccludedFast(double x, double y, double z, double radius) {
+        return isOccludedFast(x, y, z, radius, Double.NaN);
+    }
+
+    /**
+     * Fast per-particle probe accepting an optional unit-forward camera depth; when
+     * {@code forwardDepth >= SAFE_DEPTH_SKIP_THRESHOLD}, both 3D near-eye distance checks are
+     * mathematically guaranteed to pass and can be skipped. Pass {@code Double.NaN} if unavailable.
+     */
+    public boolean isOccludedFast(double x, double y, double z, double radius, double forwardDepth) {
         if (!cameraValid || !(radius >= 0 && radius <= .5)
                 || Math.abs(x) >= 30_000_064 || Math.abs(y) >= 2048 || Math.abs(z) >= 30_000_064) return false;
-        double ldx = x - liveCamX, ldy = y - liveCamY, ldz = z - liveCamZ;
-        if (ldx * ldx + ldy * ldy + ldz * ldz < 9.0) return false;
         double cx = cameraX, cy = cameraY, cz = cameraZ;
-        double dx = x - cx, dy = y - cy, dz = z - cz;
-        if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return false;
+        if (!(forwardDepth >= SAFE_DEPTH_SKIP_THRESHOLD)) {
+            double ldx = x - liveCamX, ldy = y - liveCamY, ldz = z - liveCamZ;
+            if (ldx * ldx + ldy * ldy + ldz * ldz < 9.0) return false;
+            double dx = x - cx, dy = y - cy, dz = z - cz;
+            if (dx * dx + dy * dy + dz * dz < NEAR_ANCHOR_DIST_SQ) return false;
+        }
         int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
         long key = (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
         if (lastEpoch == epoch && lastKey == key) {

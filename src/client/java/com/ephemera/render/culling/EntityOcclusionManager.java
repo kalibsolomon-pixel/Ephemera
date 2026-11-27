@@ -470,11 +470,16 @@ public final class EntityOcclusionManager {
     }
     /** Fast unchecked particle occlusion probe; caller must have verified {@link #isReadyForParticles} this frame. */
     public static boolean particleOccludedFast(double x, double y, double z, double radius) {
+        return particleOccludedFast(x, y, z, radius, Double.NaN);
+    }
+
+    /** Fast unchecked particle occlusion probe with optional camera forward depth for distance-check elision. */
+    public static boolean particleOccludedFast(double x, double y, double z, double radius, double forwardDepth) {
         // Bound occlusion proofs strictly within the 320-block chunk invalidation radius (with 32-block slack)
         // so chunk edits affecting any intervening blocker always bump terrainStamp.
         double dx = x - cameraX, dz = z - cameraZ;
         if (dx * dx + dz * dz > PARTICLE_OCCLUSION_MAX_HORIZ_SQ) return false;
-        return PARTICLES.isOccludedFast(x, y, z, radius);
+        return PARTICLES.isOccludedFast(x, y, z, radius, forwardDepth);
     }
     public static long terrainStamp() { return terrainStamp; }
     public static boolean sectionVisible(int x, int y, int z) {

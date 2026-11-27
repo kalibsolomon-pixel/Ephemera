@@ -2,7 +2,9 @@ package com.ephemera.mixin.client.gui;
 
 import com.ephemera.core.gui.ModelIdentityKey;
 import com.ephemera.render.gui.GuiItemBakingManager;
+import com.ephemera.render.gui.GuiRetainedFrameCache;
 import com.ephemera.render.gui.GuiSlotLookup;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -41,5 +43,11 @@ abstract class GuiItemAtlasMixin {
 		}
 		GuiItemBakingManager.afterLookup(plan, slot);
 		return slot;
+	}
+
+	@ModifyReturnValue(method = "getOrUpdate", at = @At("RETURN"))
+	private GuiItemAtlas.SlotView ephemera$recordSlotForRetainedGui(GuiItemAtlas.SlotView slotView) {
+		GuiRetainedFrameCache.onAtlasSlotLookup(slotView);
+		return slotView;
 	}
 }

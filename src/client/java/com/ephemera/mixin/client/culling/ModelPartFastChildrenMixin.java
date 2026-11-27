@@ -1,5 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
+import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
@@ -17,12 +19,26 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Eliminates per-part {@code Object2ObjectArrayMap$ValuesCollection$1} iterator allocations inside
  * {@link ModelPart#render} (~114 MB / 45s in mob/player scenes) by flattening immutable child maps
- * into a compact {@code ModelPart[]} array once on construction. Stands down for Entity Model
- * Features and OptiFabric.
+ * into a compact {@code ModelPart[]} array once on construction, and batches all compiled cubes of
+ * a part into a single native vertex reservation whenever {@code ModelPartCubeFastWriteMixin} is active.
+ * Stands down for Entity Model Features and OptiFabric.
  */
 @Mixin(ModelPart.class)
 abstract class ModelPartFastChildrenMixin {
     @Unique private static final ModelPart[] EPHEMERA_NO_CHILDREN = new ModelPart[0];
+    @Unique private static volatile int ephemera$cubeFastWriteActive = -1;
+
+    @Unique
+    private static boolean ephemera$canBatchCubes() {
+        int state = ephemera$cubeFastWriteActive;
+        if (state < 0) {
+            // Only bypass Cube.compile when ModelPartCubeFastWriteMixin itself applied (automatically
+            // honoring Sodium, Iris, Oculus, VulkanMod, ImmediatelyFast, and config stand-downs).
+            state = MixinHealth.isApplied("ModelPartCubeFastWriteMixin") ? 1 : 0;
+            ephemera$cubeFastWriteActive = state;
+        }
+        return state == 1;
+    }
 
     @Shadow public boolean visible;
     @Shadow public boolean skipDraw;
@@ -65,7 +81,11 @@ abstract class ModelPartFastChildrenMixin {
         poseStack.pushPose();
         this.translateAndRotate(poseStack);
         if (!this.skipDraw) {
-            this.compile(poseStack.last(), buffer, packedLight, packedOverlay, color);
+            PoseStack.Pose lastPose = poseStack.last();
+            if (!ephemera$canBatchCubes()
+                    || !FastCuboidWriter.writeCompiledPart(buffer, lastPose, this.cubes, packedLight, packedOverlay, color)) {
+                this.compile(lastPose, buffer, packedLight, packedOverlay, color);
+            }
         }
         for (int i = 0, n = childArr.length; i < n; i++) {
             childArr[i].render(poseStack, buffer, packedLight, packedOverlay, color);

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.render.culling.EntityOcclusionManager;
+import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.culling.ParticleCullingManager;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import java.util.Deque;
@@ -32,6 +33,9 @@ public abstract class ClientLevelCullingMixin {
 
 	@Inject(method = "setBlocksDirty", at = @At("HEAD"))
 	private void ephemera$blocksDirty(BlockPos pos, BlockState oldState, BlockState newState, CallbackInfo ci) {
+		if (oldState != newState) {
+			FastShadowCache.bumpTerrainEpoch();
+		}
 		if (!EntityOcclusionManager.sameOcclusionOpacity(oldState, newState)) {
 			EntityOcclusionManager.blockChanged(pos.getX(), pos.getY(), pos.getZ());
 		}
@@ -39,6 +43,9 @@ public abstract class ClientLevelCullingMixin {
 
 	@Inject(method = "sendBlockUpdated", at = @At("HEAD"))
 	private void ephemera$blockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags, CallbackInfo ci) {
+		if (oldState != newState) {
+			FastShadowCache.bumpTerrainEpoch();
+		}
 		if (!EntityOcclusionManager.sameOcclusionOpacity(oldState, newState)) {
 			EntityOcclusionManager.blockChanged(pos.getX(), pos.getY(), pos.getZ());
 		}
@@ -47,6 +54,9 @@ public abstract class ClientLevelCullingMixin {
 	@Inject(method = "setServerVerifiedBlockState", at = @At("HEAD"))
 	private void ephemera$serverBlockState(BlockPos pos, BlockState newState, int flags, CallbackInfo ci) {
 		BlockState oldState = ((ClientLevel) (Object) this).getBlockState(pos);
+		if (oldState != newState) {
+			FastShadowCache.bumpTerrainEpoch();
+		}
 		if (!EntityOcclusionManager.sameOcclusionOpacity(oldState, newState)) {
 			EntityOcclusionManager.blockChanged(pos.getX(), pos.getY(), pos.getZ());
 		}
@@ -54,11 +64,15 @@ public abstract class ClientLevelCullingMixin {
 
 	@Inject(method = "onChunkLoaded", at = @At("HEAD"))
 	private void ephemera$chunkLoaded(ChunkPos pos, CallbackInfo ci) {
+		FastShadowCache.bumpTerrainEpoch();
+		FastShadowCache.bumpLightEpoch();
 		EntityOcclusionManager.chunkChanged(pos.x(), pos.z());
 	}
 
 	@Inject(method = "unload", at = @At("HEAD"))
 	private void ephemera$chunkUnloaded(LevelChunk chunk, CallbackInfo ci) {
+		FastShadowCache.bumpTerrainEpoch();
+		FastShadowCache.bumpLightEpoch();
 		ChunkPos pos = chunk.getPos();
 		EntityOcclusionManager.chunkChanged(pos.x(), pos.z());
 	}
@@ -71,6 +85,7 @@ public abstract class ClientLevelCullingMixin {
 			return;
 		}
 		ParticleCullingManager.invalidateLight();
+		FastShadowCache.bumpLightEpoch();
 		if (!EphemeraCommon.config().framePacerAdaptiveUploadBudget || size <= 48) {
 			return;
 		}
