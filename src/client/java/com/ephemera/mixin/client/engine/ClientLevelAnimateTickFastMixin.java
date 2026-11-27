@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
 import com.ephemera.mixin.common.LegacyRandomSourceAccessor;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
@@ -19,6 +20,7 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.attribute.AmbientParticle;
 import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.attribute.EnvironmentAttributes;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
@@ -79,18 +81,62 @@ abstract class ClientLevelAnimateTickFastMixin {
 	private static final Predicate<Holder<Biome>> EPHEMERA$BIOME_HAS_AMBIENT =
 		holder -> holder != null && holder.value().getAttributes().keySet().contains(EnvironmentAttributes.AMBIENT_PARTICLES);
 
+	@Unique private static final int EPHEMERA$BIOME_CACHE_TTL_TICKS = 20;
+
 	@Unique private final LevelChunk[] ephemera$chunkGrid = new LevelChunk[25];
+	@Unique private final LevelChunk[] ephemera$prevGrid = new LevelChunk[25];
 	@Unique private final long[] ephemera$ambientSecMask = new long[25];
+	@Unique private boolean ephemera$cachedAnyAmbient;
+	@Unique private boolean ephemera$biomeCacheValid;
+	@Unique private int ephemera$prevBaseCx;
+	@Unique private int ephemera$prevBaseCz;
+	@Unique private int ephemera$prevMinAmbSec;
+	@Unique private int ephemera$prevMaxAmbSec;
+	@Unique private boolean ephemera$prevDimHasAmbient;
+	@Unique private int ephemera$biomeCacheTicks;
 	@Unique private final BlockPos.MutableBlockPos ephemera$pos = new BlockPos.MutableBlockPos();
 	@Unique private final BlockPos.MutableBlockPos ephemera$belowPos = new BlockPos.MutableBlockPos();
+
+	@Inject(method = "unload", at = @At("HEAD"))
+	private void ephemera$onChunkUnload(LevelChunk chunk, CallbackInfo ci) {
+		if (this.ephemera$biomeCacheValid) {
+			ChunkPos pos = chunk.getPos();
+			int dx = pos.x() - this.ephemera$prevBaseCx;
+			int dz = pos.z() - this.ephemera$prevBaseCz;
+			if (dx >= 0 && dx < 5 && dz >= 0 && dz < 5) {
+				Arrays.fill(this.ephemera$prevGrid, null);
+				this.ephemera$biomeCacheValid = false;
+			}
+		}
+	}
+
+	@Inject(method = "onChunkLoaded", at = @At("HEAD"))
+	private void ephemera$onChunkLoaded(ChunkPos pos, CallbackInfo ci) {
+		if (this.ephemera$biomeCacheValid) {
+			int dx = pos.x() - this.ephemera$prevBaseCx;
+			int dz = pos.z() - this.ephemera$prevBaseCz;
+			if (dx >= 0 && dx < 5 && dz >= 0 && dz < 5) {
+				Arrays.fill(this.ephemera$prevGrid, null);
+				this.ephemera$biomeCacheValid = false;
+			}
+		}
+	}
 
 	@Inject(method = "animateTick", at = @At("HEAD"), cancellable = true)
 	private void ephemera$fastAnimateTick(int centerX, int centerY, int centerZ, CallbackInfo ci) {
 		if (!EphemeraCommon.config().engineFastChunkLookup) {
+			if (this.ephemera$biomeCacheValid) {
+				Arrays.fill(this.ephemera$prevGrid, null);
+				this.ephemera$biomeCacheValid = false;
+			}
 			return;
 		}
 		ClientLevel self = (ClientLevel) (Object) this;
 		if (self.isDebug()) {
+			if (this.ephemera$biomeCacheValid) {
+				Arrays.fill(this.ephemera$prevGrid, null);
+				this.ephemera$biomeCacheValid = false;
+			}
 			return;
 		}
 		RandomSource tickRandom = self.getRandom();
@@ -103,6 +149,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 		int baseCz = (centerZ >> 4) - 2;
 
 		LevelChunk[] grid = this.ephemera$chunkGrid;
+		LevelChunk[] prevGrid = this.ephemera$prevGrid;
 		long[] ambMask = this.ephemera$ambientSecMask;
 		ClientChunkCache source = this.chunkSource;
 		ClientChunkStorageFastLookup fastLookup = source instanceof ClientChunkCacheFastAccess access
@@ -113,7 +160,14 @@ abstract class ClientLevelAnimateTickFastMixin {
 		boolean dimHasAmbient = !env.getDimensionValue(EnvironmentAttributes.AMBIENT_PARTICLES).isEmpty();
 		int minAmbSec = Math.max(0, ((centerY - 36) >> 4) - minSecY);
 		int maxAmbSec = ((centerY + 36) >> 4) - minSecY;
-		boolean anyAmbient = dimHasAmbient;
+
+		boolean allSame = this.ephemera$biomeCacheValid
+			&& baseCx == this.ephemera$prevBaseCx
+			&& baseCz == this.ephemera$prevBaseCz
+			&& minAmbSec == this.ephemera$prevMinAmbSec
+			&& maxAmbSec == this.ephemera$prevMaxAmbSec
+			&& dimHasAmbient == this.ephemera$prevDimHasAmbient
+			&& this.ephemera$biomeCacheTicks < EPHEMERA$BIOME_CACHE_TTL_TICKS;
 
 		for (int dz = 0; dz < 5; dz++) {
 			int cz = baseCz + dz;
@@ -125,6 +179,20 @@ abstract class ClientLevelAnimateTickFastMixin {
 					: source.getChunk(cx, cz, ChunkStatus.FULL, false);
 				int cell = row + dx;
 				grid[cell] = chunk;
+				if (allSame && prevGrid[cell] != chunk) {
+					allSame = false;
+				}
+			}
+		}
+
+		boolean anyAmbient;
+		if (allSame) {
+			this.ephemera$biomeCacheTicks++;
+			anyAmbient = this.ephemera$cachedAnyAmbient;
+		} else {
+			anyAmbient = dimHasAmbient;
+			for (int cell = 0; cell < 25; cell++) {
+				LevelChunk chunk = grid[cell];
 				long mask = 0L;
 				if (dimHasAmbient) {
 					mask = -1L;
@@ -141,6 +209,15 @@ abstract class ClientLevelAnimateTickFastMixin {
 				}
 				ambMask[cell] = mask;
 			}
+			System.arraycopy(grid, 0, prevGrid, 0, 25);
+			this.ephemera$cachedAnyAmbient = anyAmbient;
+			this.ephemera$prevBaseCx = baseCx;
+			this.ephemera$prevBaseCz = baseCz;
+			this.ephemera$prevMinAmbSec = minAmbSec;
+			this.ephemera$prevMaxAmbSec = maxAmbSec;
+			this.ephemera$prevDimHasAmbient = dimHasAmbient;
+			this.ephemera$biomeCacheTicks = 1;
+			this.ephemera$biomeCacheValid = true;
 		}
 
 		BlockPos.MutableBlockPos mpos = this.ephemera$pos;
@@ -240,7 +317,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 		BlockPos.MutableBlockPos mpos,
 		BlockPos.MutableBlockPos belowPos
 	) {
-		if (by < minY || by >= maxY) {
+		if (by < minY || by > maxY) {
 			if (dimHasAmbient) {
 				seedRef.set(seed);
 				mpos.set(bx, by, bz);
@@ -356,7 +433,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 		BlockPos.MutableBlockPos mpos,
 		BlockPos.MutableBlockPos belowPos
 	) {
-		if (by < minY || by >= maxY) {
+		if (by < minY || by > maxY) {
 			if (dimHasAmbient) {
 				mpos.set(bx, by, bz);
 				ephemera$spawnAmbient(self, env, tickRandom, mpos);

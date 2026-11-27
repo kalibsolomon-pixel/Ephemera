@@ -16,26 +16,36 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Retains warm fence-complete GPU buffers in {@code StagedVertexBuffer$GpuBufferPool.available}
- * across frames instead of destroying every idle buffer at {@code endFrame()}. Eliminates
- * steady-state {@code glCreateBuffers}/{@code glMapNamedBufferRange} (~5% OpenGL render CPU) and
- * {@code vmaCreateBuffer}/{@code vmaDestroyBuffer} churn while capping idle memory per pool.
+ * across frames instead of destroying every idle buffer at {@code endFrame()}. Uses 10-second
+ * wall-clock idle eviction amortized to at most one idle close per frame (while enforcing hard
+ * count and byte caps immediately) to avoid periodic GPU buffer destruction spikes.
  */
 @Mixin(targets = "net.minecraft.client.renderer.StagedVertexBuffer$GpuBufferPool")
 abstract class StagedVertexBufferPoolMixin {
 	@Unique private static final int EPHEMERA$MAX_IDLE_BUFFERS = 4;
 	@Unique private static final long EPHEMERA$MAX_IDLE_BYTES = 16L * 1024L * 1024L;
-	@Unique private static final long EPHEMERA$IDLE_EVICT_FRAMES = 180L;
+	@Unique private static final long EPHEMERA$IDLE_EVICT_NS = 10_000_000_000L;
 
 	@Shadow @Final private List<GpuBuffer> available;
 
-	@Unique private final Reference2LongOpenHashMap<GpuBuffer> ephemera$idleSince = new Reference2LongOpenHashMap<>(8);
-	@Unique private long ephemera$frame;
+	@Unique private Reference2LongOpenHashMap<GpuBuffer> ephemera$idleSince;
+
+	@Unique
+	private Reference2LongOpenHashMap<GpuBuffer> ephemera$idleMap() {
+		Reference2LongOpenHashMap<GpuBuffer> map = this.ephemera$idleSince;
+		if (map == null) {
+			map = new Reference2LongOpenHashMap<>(8);
+			map.defaultReturnValue(Long.MIN_VALUE);
+			this.ephemera$idleSince = map;
+		}
+		return map;
+	}
 
 	@Inject(method = "takeBestAvailable", at = @At("RETURN"))
 	private void ephemera$clearAgeOnTake(int minSize, int maxSize, CallbackInfoReturnable<GpuBuffer> cir) {
 		GpuBuffer taken = cir.getReturnValue();
-		if (taken != null) {
-			ephemera$idleSince.removeLong(taken);
+		if (taken != null && this.ephemera$idleSince != null) {
+			this.ephemera$idleSince.removeLong(taken);
 		}
 	}
 
@@ -45,48 +55,64 @@ abstract class StagedVertexBufferPoolMixin {
 	)
 	private boolean ephemera$retainWarmIdleBuffers(List<GpuBuffer> avail) {
 		if (!EphemeraCommon.config().backendGlDispatchCache && !EphemeraCommon.config().backendVulkanModernGpu) {
-			ephemera$idleSince.clear();
+			if (this.ephemera$idleSince != null) {
+				this.ephemera$idleSince.clear();
+			}
 			return avail.isEmpty();
 		}
-		long frame = ++ephemera$frame;
 		if (avail.isEmpty()) {
 			return true;
 		}
-		// 1. Stamp newly recycled buffers and evict buffers idle past the grace window.
+		long now = System.nanoTime();
+		if (now == Long.MIN_VALUE) {
+			now = Long.MIN_VALUE + 1L;
+		}
+		Reference2LongOpenHashMap<GpuBuffer> idleMap = ephemera$idleMap();
+		// 1. Stamp newly recycled buffers, sum live bytes, and identify the single oldest expired buffer.
 		long totalBytes = 0L;
+		int bestExpiredIdx = -1;
+		long bestExpiredAge = -1L;
 		for (int i = avail.size() - 1; i >= 0; i--) {
 			GpuBuffer buf = avail.get(i);
-			long since = ephemera$idleSince.getOrDefault(buf, -1L);
-			if (since < 0L) {
-				ephemera$idleSince.put(buf, frame);
-				totalBytes += buf.size();
-			} else if (frame - since >= EPHEMERA$IDLE_EVICT_FRAMES) {
-				avail.remove(i);
-				ephemera$idleSince.removeLong(buf);
-				buf.close();
+			long since = idleMap.getLong(buf);
+			long size = buf.size();
+			if (since == Long.MIN_VALUE) {
+				idleMap.put(buf, now);
 			} else {
-				totalBytes += buf.size();
+				long age = now - since;
+				if (age >= EPHEMERA$IDLE_EVICT_NS && age > bestExpiredAge) {
+					bestExpiredAge = age;
+					bestExpiredIdx = i;
+				}
 			}
+			totalBytes += size;
 		}
-		// 2. Enforce count and byte caps, evicting oldest (largest on tie) first.
+		// 2. Amortized idle eviction: close at most 1 age-expired buffer per frame.
+		if (bestExpiredIdx >= 0) {
+			GpuBuffer expired = avail.remove(bestExpiredIdx);
+			idleMap.removeLong(expired);
+			totalBytes -= expired.size();
+			expired.close();
+		}
+		// 3. Enforce hard count and byte caps immediately, evicting oldest (largest on tie) first.
 		while (avail.size() > EPHEMERA$MAX_IDLE_BUFFERS || (totalBytes > EPHEMERA$MAX_IDLE_BYTES && !avail.isEmpty())) {
 			int victim = 0;
 			GpuBuffer vBuf = avail.get(0);
-			long vSince = ephemera$idleSince.getOrDefault(vBuf, frame);
+			long vAge = now - idleMap.getLong(vBuf);
 			long vSize = vBuf.size();
 			for (int i = 1, n = avail.size(); i < n; i++) {
 				GpuBuffer c = avail.get(i);
-				long cSince = ephemera$idleSince.getOrDefault(c, frame);
+				long cAge = now - idleMap.getLong(c);
 				long cSize = c.size();
-				if (cSince < vSince || (cSince == vSince && cSize > vSize)) {
+				if (cAge > vAge || (cAge == vAge && cSize > vSize)) {
 					victim = i;
 					vBuf = c;
-					vSince = cSince;
+					vAge = cAge;
 					vSize = cSize;
 				}
 			}
 			avail.remove(victim);
-			ephemera$idleSince.removeLong(vBuf);
+			idleMap.removeLong(vBuf);
 			totalBytes -= vSize;
 			vBuf.close();
 		}
@@ -96,6 +122,8 @@ abstract class StagedVertexBufferPoolMixin {
 
 	@Inject(method = "close", at = @At("TAIL"))
 	private void ephemera$clearIdleMapOnClose(CallbackInfo ci) {
-		ephemera$idleSince.clear();
+		if (this.ephemera$idleSince != null) {
+			this.ephemera$idleSince.clear();
+		}
 	}
 }

@@ -14,6 +14,7 @@ public interface SingleQuadParticleAccessor {
     @Invoker("getV0") float ephemera$v0();
     @Invoker("getV1") float ephemera$v1();
     @Accessor("sprite") TextureAtlasSprite ephemera$sprite();
+    @Accessor("quadSize") float ephemera$quadSize();
     @Accessor("rCol") float ephemera$rCol();
     @Accessor("gCol") float ephemera$gCol();
     @Accessor("bCol") float ephemera$bCol();

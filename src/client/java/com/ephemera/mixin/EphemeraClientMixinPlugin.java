@@ -186,6 +186,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("LightmapMixin", "badoptimizations");
 		registerYield("LightmapShaderReloadMixin", "badoptimizations");
 		registerYield("DebugEntryMixin", "badoptimizations");
+		registerYield("SoundEngineTickMixin", "badoptimizations");
 		registerYield("SoundListenerMixin", "badoptimizations");
 		registerYield("ToastIdleMixin", "badoptimizations");
 		registerYield("TutorialIdleMixin", "badoptimizations");
@@ -266,7 +267,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "SoundListenerMixin" -> cfg.engineSoundListenerThrottle;
 			case "ToastIdleMixin", "TutorialIdleMixin", "DebugRendererIdleMixin", "FovIdleMixin",
 				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin",
-				 "RenderTypesEntityCacheMixin", "CameraFluidFastMixin" -> cfg.engineIdleShortCircuits;
+				 "RenderTypesEntityCacheMixin", "CameraFluidFastMixin",
+				 "SoundEngineTickMixin" -> cfg.engineIdleShortCircuits;
 			case "LevelLoadDelayMixin" -> cfg.loadingSkipLevelLoadDelay;
 			case "TitleFadeMixin" -> cfg.loadingSkipTitleFade;
 			case "LoadingFadeMixin" -> cfg.loadingNonBlockingReload;

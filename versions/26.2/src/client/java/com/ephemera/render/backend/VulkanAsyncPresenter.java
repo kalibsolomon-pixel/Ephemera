@@ -48,12 +48,17 @@ public final class VulkanAsyncPresenter {
 	private static final int COND_PRESENT_DONE = 2;
 	private static final int COND_RING_SPACE = 3;
 
-	/** Spin this long before parking so sub-80 us waits never pay OS wakeup jitter. */
+	/** Base spin floor before parking so sub-80 us waits never pay OS wakeup jitter. */
 	private static final long SPIN_NS = 80_000L;
+	/** Adaptive spin ceiling for COND_PRESENT_DONE on >4-core uncapped desktops (avoids WDDM park/unpark jitter). */
+	private static final long PRESENT_SPIN_MAX_NS = 250_000L;
 	/** Shorter spin window while recording/streaming so CPU time yields cleanly to encoders. */
 	private static final long CAPTURE_SPIN_NS = 15_000L;
 	/** Safety-net park bound; every job completion unparks the waiter explicitly. */
 	private static final long PARK_NS = 1_000_000L;
+	private static final boolean LOW_CORE_CPU = Runtime.getRuntime().availableProcessors() <= 4;
+	/** Render-thread-only EMA of observed COND_PRESENT_DONE wait duration (nanoseconds). */
+	private static long emaPresentWaitNs = SPIN_NS;
 
 	/** Consumer index: advanced only after the job at {@code head & RING_MASK} has completed. */
 	private static volatile long head = 0L;
@@ -250,6 +255,9 @@ public final class VulkanAsyncPresenter {
 	public static void harvest() {
 		if (!presentAcquireDone && head != tail) {
 			awaitCondition(COND_PRESENT_DONE, 0L);
+		} else if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+			// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
+			emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
 		}
 		presentAcquirePending = false;
 		presentAcquireDone = false;
@@ -293,12 +301,23 @@ public final class VulkanAsyncPresenter {
 	 */
 	private static void awaitCondition(int cond, long arg) {
 		if (conditionMet(cond, arg)) {
+			if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+				emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
+			}
 			return;
 		}
 		renderWaiter = Thread.currentThread();
 		try {
 			long start = System.nanoTime();
-			long spinBudget = CaptureOptimizationService.isCaptureActive() ? CAPTURE_SPIN_NS : SPIN_NS;
+			long spinBudget;
+			if (CaptureOptimizationService.isCaptureActive()) {
+				spinBudget = CAPTURE_SPIN_NS;
+			} else if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU && uncappedPresent) {
+				long target = (emaPresentWaitNs * 5L) >>> 2;
+				spinBudget = Math.max(SPIN_NS, Math.min(PRESENT_SPIN_MAX_NS, target));
+			} else {
+				spinBudget = SPIN_NS;
+			}
 			int spins = 0;
 			boolean park = false;
 			while (!conditionMet(cond, arg)) {
@@ -316,13 +335,20 @@ public final class VulkanAsyncPresenter {
 					}
 				}
 			}
+			if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU) {
+				long waited = System.nanoTime() - start;
+				if (waited > 0L && waited < 2_000_000L) {
+					long nextEma = (emaPresentWaitNs * 7L + waited) >>> 3;
+					emaPresentWaitNs = Math.max(SPIN_NS, Math.min(PRESENT_SPIN_MAX_NS, nextEma));
+				}
+			}
 		} finally {
 			renderWaiter = null;
 		}
 	}
 
 	/** Brief worker spin before parking so back-to-back uncapped submits skip OS unpark jitter. */
-	private static final long WORKER_SPIN_NS = 40_000L;
+	private static final long WORKER_SPIN_NS = LOW_CORE_CPU ? 40_000L : 80_000L;
 	private static final long CAPTURE_WORKER_SPIN_NS = 10_000L;
 
 	private static void runLoop() {

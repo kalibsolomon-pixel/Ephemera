@@ -58,6 +58,7 @@
     "engine.ScreenEffectRendererFastMixin",
     "engine.ServerNameResolverFastMixin",
     "engine.SimpleGizmoCollectorFastMixin",
+    "engine.SoundEngineTickMixin",
     "engine.SoundListenerMixin",
     "engine.TextureAtlasMipMixin",
     "engine.TitleFadeMixin",

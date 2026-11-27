@@ -11,6 +11,7 @@ import com.ephemera.render.terrain.FrustumFastCube;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.Arrays;
 import java.util.Queue;
+import java.util.Set;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.CrashReport;
 import net.minecraft.CrashReportCategory;
@@ -98,6 +99,59 @@ public final class ParticleCullingManager {
     private static final byte FLAG_VANILLA_FACING = 4;
     private static final byte FLAG_INLINE_CLASS_CLEAN = 8;
     private static final byte FLAG_VANILLA_UV = 16;
+    private static final byte FLAG_VANILLA_QUAD_SIZE = 32;
+    private static final byte FLAG_CONST_LAYER = 64;
+    // Bytecode-verified vanilla SingleQuadParticle subclasses whose getLayer() returns a constant
+    // SingleQuadParticle.Layer static field (union of MC 26.2 and MC 26.3). Excludes instance-dependent
+    // layers (BlockMarker, BreakingItemParticle, TerrainParticle, FlyTowardsPositionParticle).
+    private static final Set<String> CONSTANT_LAYER_CLASSES = Set.of(
+        "net.minecraft.client.particle.AttackSweepParticle",
+        "net.minecraft.client.particle.BaseAshSmokeParticle",
+        "net.minecraft.client.particle.BubbleColumnUpParticle",
+        "net.minecraft.client.particle.BubbleParticle",
+        "net.minecraft.client.particle.BubblePopParticle",
+        "net.minecraft.client.particle.CampfireSmokeParticle",
+        "net.minecraft.client.particle.CritParticle",
+        "net.minecraft.client.particle.DragonBreathParticle",
+        "net.minecraft.client.particle.DripParticle",
+        "net.minecraft.client.particle.DustParticleBase",
+        "net.minecraft.client.particle.EmissiveRisingParticle",
+        "net.minecraft.client.particle.ExplodeParticle",
+        "net.minecraft.client.particle.FallingDustParticle",
+        "net.minecraft.client.particle.FallingLeavesParticle",
+        "net.minecraft.client.particle.FallingParticle",
+        "net.minecraft.client.particle.FireflyParticle",
+        "net.minecraft.client.particle.FireworkParticles$OverlayParticle",
+        "net.minecraft.client.particle.FlameParticle",
+        "net.minecraft.client.particle.FlyStraightTowardsParticle",
+        "net.minecraft.client.particle.GeyserPlumeParticle",
+        "net.minecraft.client.particle.GlowParticle",
+        "net.minecraft.client.particle.GustParticle",
+        "net.minecraft.client.particle.HeartParticle",
+        "net.minecraft.client.particle.HugeExplosionParticle",
+        "net.minecraft.client.particle.LavaParticle",
+        "net.minecraft.client.particle.NoteParticle",
+        "net.minecraft.client.particle.NoxiousGasParticle",
+        "net.minecraft.client.particle.PlayerCloudParticle",
+        "net.minecraft.client.particle.PortalParticle",
+        "net.minecraft.client.particle.SculkChargeParticle",
+        "net.minecraft.client.particle.SculkChargePopParticle",
+        "net.minecraft.client.particle.ShriekParticle",
+        "net.minecraft.client.particle.SimpleAnimatedParticle",
+        "net.minecraft.client.particle.SimpleVerticalParticle",
+        "net.minecraft.client.particle.SnowflakeParticle",
+        "net.minecraft.client.particle.SoulParticle",
+        "net.minecraft.client.particle.SpellParticle",
+        "net.minecraft.client.particle.SulfurBubbleParticle",
+        "net.minecraft.client.particle.SuspendedParticle",
+        "net.minecraft.client.particle.SuspendedTownParticle",
+        "net.minecraft.client.particle.TrailParticle",
+        "net.minecraft.client.particle.TrialSpawnerDetectionParticle",
+        "net.minecraft.client.particle.VibrationSignalParticle",
+        "net.minecraft.client.particle.WakeParticle",
+        "net.minecraft.client.particle.WaterCurrentDownParticle",
+        "net.minecraft.client.particle.WaterDropParticle"
+    );
     // Cached runtime compatibility gates: -1 = uninitialized, 0 = disabled, 1 = allowed.
     private static volatile int inlineExtractGate = -1;
     private static volatile int directLightGate = -1;
@@ -112,6 +166,7 @@ public final class ParticleCullingManager {
                 boolean vanillaLight = true;
                 boolean vanillaUv = true;
                 boolean cleanHierarchy = true;
+                Class<?> layerDeclarer = null;
                 for (Class<?> c = type; c != null && c != SingleQuadParticle.class; c = c.getSuperclass()) {
                     if (cleanHierarchy && ClientMixinIntrospection.hasForeignMixins(c)) {
                         cleanHierarchy = false;
@@ -128,6 +183,10 @@ public final class ParticleCullingManager {
                         } else if (params == 0 && (name.equals("getU0") || name.equals("getU1")
                                 || name.equals("getV0") || name.equals("getV1"))) {
                             vanillaUv = false;
+                        } else if (layerDeclarer == null && params == 0 && name.equals("getLayer")
+                                && !method.isBridge()
+                                && method.getReturnType() == SingleQuadParticle.Layer.class) {
+                            layerDeclarer = c;
                         }
                     }
                 }
@@ -150,11 +209,16 @@ public final class ParticleCullingManager {
                     }
                 }
                 boolean vanillaFacing = type.getMethod("getFacingCameraMode").getDeclaringClass() == SingleQuadParticle.class;
+                boolean vanillaQuadSize = type.getMethod("getQuadSize", float.class).getDeclaringClass() == SingleQuadParticle.class;
                 int flags = FLAG_STANDARD;
                 if (vanillaLight) flags |= FLAG_VANILLA_LIGHT;
                 if (vanillaFacing) flags |= FLAG_VANILLA_FACING;
                 if (cleanHierarchy) flags |= FLAG_INLINE_CLASS_CLEAN;
                 if (vanillaUv) flags |= FLAG_VANILLA_UV;
+                if (cleanHierarchy && vanillaQuadSize) flags |= FLAG_VANILLA_QUAD_SIZE;
+                if (cleanHierarchy && layerDeclarer != null && CONSTANT_LAYER_CLASSES.contains(layerDeclarer.getName())) {
+                    flags |= FLAG_CONST_LAYER;
+                }
                 return (byte) flags;
             } catch (ReflectiveOperationException e) { return (byte) 0; }
         }
@@ -844,9 +908,11 @@ public final class ParticleCullingManager {
         boolean directLight = inlineExtract && frameLightmapCache && frameLevel != null && isDirectLightAllowed();
         ClientLevel cachedLevel = frameLevel;
         // 2-entry local class MRU in registers: handles alternating particle pairs (e.g. Flame + Smoke)
-        // with zero static writes or Thread.currentThread() calls.
+        // with zero static writes or Thread.currentThread() calls. Active class is always in slot 0 so
+        // constant-layer hits read layer0 directly without a megamorphic getLayer() virtual dispatch.
         Class<?> cls0 = lastQuadClass0, cls1 = lastQuadClass1;
         byte flags0 = lastQuadFlags0, flags1 = lastQuadFlags1;
+        SingleQuadParticle.Layer layer0 = null, layer1 = null;
         groupDepth = 1;
         groupFastActive = true;
         lastExtractedParticle = null;
@@ -857,11 +923,14 @@ public final class ParticleCullingManager {
                 if (cls == cls0) {
                     flags = flags0;
                 } else if (cls == cls1) {
-                    flags = flags1;
+                    Class<?> tmpC = cls0; cls0 = cls1; cls1 = tmpC;
+                    byte tmpF = flags0; flags0 = flags1; flags1 = tmpF;
+                    SingleQuadParticle.Layer tmpL = layer0; layer0 = layer1; layer1 = tmpL;
+                    flags = flags0;
                 } else {
                     flags = QUAD_FLAGS.get(cls);
-                    cls1 = cls0; flags1 = flags0;
-                    cls0 = cls; flags0 = flags;
+                    cls1 = cls0; flags1 = flags0; layer1 = layer0;
+                    cls0 = cls; flags0 = flags; layer0 = null;
                 }
                 ParticleAccessor p = (ParticleAccessor) particle;
                 if ((flags & FLAG_STANDARD) == 0) {
@@ -923,7 +992,10 @@ public final class ParticleCullingManager {
                         double x = xo + (px - xo) * tick;
                         double y = yo + (py - yo) * tick;
                         double z = zo + (pz - zo) * tick;
-                        float quadSize = particle.getQuadSize(tick);
+                        SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
+                        float quadSize = (inlineExtract && (flags & FLAG_VANILLA_QUAD_SIZE) != 0)
+                            ? sqp.ephemera$quadSize()
+                            : particle.getQuadSize(tick);
                         double radius = Math.abs(quadSize) * 1.415 + 0.125;
                         if (Double.isFinite(x + y + z + radius)) {
                             double depthForOcc = Double.NaN;
@@ -980,8 +1052,16 @@ public final class ParticleCullingManager {
                                     continue;
                                 }
                             }
-                            SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
-                            SingleQuadParticle.Layer layer = sqp.ephemera$layer();
+                            SingleQuadParticle.Layer layer;
+                            if (inlineExtract && (flags & FLAG_CONST_LAYER) != 0) {
+                                layer = layer0;
+                                if (layer == null) {
+                                    layer = sqp.ephemera$layer();
+                                    layer0 = layer;
+                                }
+                            } else {
+                                layer = sqp.ephemera$layer();
+                            }
                             if (!admit(layer, maxPerSheet)) {
                                 continue;
                             }

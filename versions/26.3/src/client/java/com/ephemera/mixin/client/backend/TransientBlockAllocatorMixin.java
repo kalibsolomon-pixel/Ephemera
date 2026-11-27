@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.backend.TransientEvictionPacer;
 import com.mojang.renderpearl.backend.util.TransientBlockAllocator;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import java.util.function.Consumer;
@@ -16,23 +17,26 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 26.3 warm block retention for {@link TransientBlockAllocator}: retains up to 2 non-suboptimal
- * warm blocks in {@code freeBlocks} across submits with idle eviction, preserving 26.3's
- * {@code suboptimal()} retirement frees and full drain on {@code close()}.
+ * warm blocks in {@code freeBlocks} across submits with 10-second wall-clock idle eviction globally
+ * amortized to at most one idle block per rendered frame, preserving 26.3's {@code suboptimal()}
+ * retirement frees and full drain on {@code close()}.
  */
 @Mixin(TransientBlockAllocator.class)
 abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Allocator.Block> {
 	@Unique private static final int EPHEMERA$MAX_WARM_BLOCKS = 2;
-	@Unique private static final int EPHEMERA$IDLE_EVICT_ROTATES = 180;
+	@Unique private static final long EPHEMERA$IDLE_EVICT_NS = 10_000_000_000L;
 
 	@Shadow @Final private TransientBlockAllocator.Allocator<T> allocator;
 	@Shadow @Final private ReferenceArrayList<T> freeBlocks;
 
 	@Unique private boolean ephemera$closed;
-	@Unique private int ephemera$idleRotates;
+	@Unique private boolean ephemera$hasIdleSince;
+	@Unique private long ephemera$idleSinceNs;
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$markClosed(CallbackInfo ci) {
 		ephemera$closed = true;
+		ephemera$hasIdleSince = false;
 	}
 
 	@Inject(method = "close", at = @At("TAIL"))
@@ -42,9 +46,7 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 
 	@Inject(method = "allocateBlock", at = @At("HEAD"))
 	private void ephemera$noteReuse(CallbackInfoReturnable<T> cir) {
-		if (!freeBlocks.isEmpty()) {
-			ephemera$idleRotates = 0;
-		}
+		ephemera$hasIdleSince = false;
 	}
 
 	@Redirect(
@@ -53,19 +55,32 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 	)
 	private void ephemera$retainWarmBlocksOnRotate(ReferenceArrayList<T> list, Consumer<? super T> action) {
 		if (ephemera$closed || !(EphemeraCommon.config().backendVulkanModernGpu || EphemeraCommon.config().terrainVulkanMeshShaders)) {
+			ephemera$hasIdleSince = false;
 			list.forEach(action);
 			return;
 		}
 		if (list.isEmpty()) {
-			return;
-		}
-		if (++ephemera$idleRotates >= EPHEMERA$IDLE_EVICT_ROTATES) {
-			ephemera$idleRotates = 0;
-			list.forEach(action);
-			list.clear();
+			ephemera$hasIdleSince = false;
 			return;
 		}
 		ephemera$trimToWarmCap();
+		if (list.isEmpty()) {
+			ephemera$hasIdleSince = false;
+			return;
+		}
+		long now = System.nanoTime();
+		if (!ephemera$hasIdleSince) {
+			ephemera$hasIdleSince = true;
+			ephemera$idleSinceNs = now;
+			return;
+		}
+		if (now - ephemera$idleSinceNs >= EPHEMERA$IDLE_EVICT_NS
+				&& TransientEvictionPacer.tryClaimFrameEviction()) {
+			allocator.free(list.pop());
+			if (list.isEmpty()) {
+				ephemera$hasIdleSince = false;
+			}
+		}
 	}
 
 	@Redirect(

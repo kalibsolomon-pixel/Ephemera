@@ -30,7 +30,8 @@ import org.spongepowered.asm.mixin.Unique;
  */
 @Mixin(SectionUpdateTracker.class)
 abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFrameCache {
-	@Unique private static final int EPHEMERA$COL_CACHE_SIZE = 64;
+	@Unique private static final int EPHEMERA$COL_CACHE_SIZE = 1024;
+	@Unique private static final int EPHEMERA$STAMP_LIMIT = 0x40000000;
 
 	@Shadow @Final private RotatingSectionStorage<SectionUpdateTracker.SectionDirtyState> storage;
 
@@ -41,24 +42,29 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 
 	@Unique private boolean ephemera$inExtractFrame;
 	@Unique private int ephemera$frameStamp = 1;
+	@Unique private ClientLevel ephemera$cachedLevel;
 	@Unique private final long[] ephemera$colKeys = new long[EPHEMERA$COL_CACHE_SIZE];
 	@Unique private final int[] ephemera$colStamps = new int[EPHEMERA$COL_CACHE_SIZE];
-	@Unique private final boolean[] ephemera$colReady = new boolean[EPHEMERA$COL_CACHE_SIZE];
+	@Unique private final long[] ephemera$unitKeys = new long[EPHEMERA$COL_CACHE_SIZE];
+	@Unique private final int[] ephemera$unitStamps = new int[EPHEMERA$COL_CACHE_SIZE];
 
 	@Override
 	public void ephemera$beginExtractFrame() {
 		int next = this.ephemera$frameStamp + 1;
-		if (next == 0) {
+		if (next >= EPHEMERA$STAMP_LIMIT || next <= 0) {
 			Arrays.fill(this.ephemera$colStamps, 0);
+			Arrays.fill(this.ephemera$unitStamps, 0);
 			next = 1;
 		}
 		this.ephemera$frameStamp = next;
+		this.ephemera$cachedLevel = null;
 		this.ephemera$inExtractFrame = true;
 	}
 
 	@Override
 	public void ephemera$endExtractFrame() {
 		this.ephemera$inExtractFrame = false;
+		this.ephemera$cachedLevel = null;
 	}
 
 	@Override
@@ -125,6 +131,27 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 			&& lightEngine.lightOnInColumn(SectionPos.getZeroNode(x, z));
 	}
 
+	@Unique
+	private boolean ephemera$cachedNeighborReady(
+		ClientChunkStorageFastLookup storage,
+		LevelLightEngine lightEngine,
+		int x,
+		int z,
+		int stamp
+	) {
+		long key = ((long) x << 32) | (z & 0xFFFFFFFFL);
+		int slot = (x & 31) | ((z & 31) << 5);
+		int st = this.ephemera$unitStamps[slot];
+		if ((st >>> 1) == stamp && this.ephemera$unitKeys[slot] == key) {
+			return (st & 1) != 0;
+		}
+		boolean ok = storage.ephemera$getChunkIfValid(x, z) != null
+			&& lightEngine.lightOnInColumn(SectionPos.getZeroNode(x, z));
+		this.ephemera$unitKeys[slot] = key;
+		this.ephemera$unitStamps[slot] = (stamp << 1) | (ok ? 1 : 0);
+		return ok;
+	}
+
 	/**
 	 * @author Ephemera
 	 * @reason Monomorphic chunk storage + light readiness check with single-frame per-column memoization and zero boxing.
@@ -149,24 +176,30 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		int cx = SectionPos.x(sectionNode);
 		int cz = SectionPos.z(sectionNode);
 		if (this.ephemera$inExtractFrame) {
+			if (this.ephemera$cachedLevel != level) {
+				if (this.ephemera$cachedLevel != null) {
+					this.ephemera$beginExtractFrame();
+				}
+				this.ephemera$cachedLevel = level;
+			}
 			long key = ((long) cx << 32) | (cz & 0xFFFFFFFFL);
-			int slot = (cx & 7) | ((cz & 7) << 3);
+			int slot = (cx & 31) | ((cz & 31) << 5);
 			int stamp = this.ephemera$frameStamp;
-			if (this.ephemera$colStamps[slot] == stamp && this.ephemera$colKeys[slot] == key) {
-				return this.ephemera$colReady[slot];
+			int st = this.ephemera$colStamps[slot];
+			if ((st >>> 1) == stamp && this.ephemera$colKeys[slot] == key) {
+				return (st & 1) != 0;
 			}
 			LevelLightEngine light = level.getLightEngine();
-			boolean ok = ephemera$neighborReady(storage, light, cx - 1, cz)
-				&& ephemera$neighborReady(storage, light, cx, cz - 1)
-				&& ephemera$neighborReady(storage, light, cx + 1, cz)
-				&& ephemera$neighborReady(storage, light, cx, cz + 1)
-				&& ephemera$neighborReady(storage, light, cx - 1, cz - 1)
-				&& ephemera$neighborReady(storage, light, cx - 1, cz + 1)
-				&& ephemera$neighborReady(storage, light, cx + 1, cz - 1)
-				&& ephemera$neighborReady(storage, light, cx + 1, cz + 1);
+			boolean ok = ephemera$cachedNeighborReady(storage, light, cx - 1, cz, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx, cz - 1, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx, cz + 1, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx - 1, cz - 1, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx - 1, cz + 1, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz - 1, stamp)
+				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz + 1, stamp);
 			this.ephemera$colKeys[slot] = key;
-			this.ephemera$colStamps[slot] = stamp;
-			this.ephemera$colReady[slot] = ok;
+			this.ephemera$colStamps[slot] = (stamp << 1) | (ok ? 1 : 0);
 			return ok;
 		}
 		LevelLightEngine light = level.getLightEngine();

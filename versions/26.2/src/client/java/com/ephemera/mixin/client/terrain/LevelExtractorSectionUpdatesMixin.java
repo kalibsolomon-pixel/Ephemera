@@ -301,11 +301,11 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$realRegionCache = null;
 		this.ephemera$dirtyScratch.clear();
 		this.ephemera$useDirtyScratch = false;
-		if (this.ephemera$skipScan) {
-			return;
-		}
 		if (this.sectionUpdateTracker instanceof SectionUpdateTrackerFrameCache frameCache) {
 			frameCache.ephemera$endExtractFrame();
+		}
+		if (this.ephemera$skipScan) {
+			return;
 		}
 		if (!this.ephemera$sawDirty && TerrainTopology.dirtySections() == this.ephemera$dirtyEpochBefore) {
 			this.ephemera$lastCleanTracker = this.sectionUpdateTracker;

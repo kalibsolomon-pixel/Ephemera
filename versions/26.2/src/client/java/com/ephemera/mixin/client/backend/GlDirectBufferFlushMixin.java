@@ -15,11 +15,13 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * MC 26.2 OpenGL {@code GlBuffer$Direct} exact-range flush: vanilla's {@code Direct$1.run()}
- * calls {@code flushMappedBufferRange(handle(), slice().offset(), slice().length(), usage())},
- * allocating two {@code GpuBufferSlice}s and flushing the entire buffer (256 KiB–4 MiB) even for
- * tiny writes or read-only maps. Flushes only the actually mapped writable {@code (offset, length)}
- * range and preserves one-shot close and {@code unmap()}.
+ * MC 26.2 OpenGL {@code GlBuffer$Direct} allocation-free unmap &amp; read-only flush skip: vanilla's
+ * {@code Direct$1.run()} calls {@code flushMappedBufferRange(handle(), slice().offset(),
+ * slice().length(), usage())}, allocating two {@code GpuBufferSlice}s per unmap and flushing even
+ * on read-only maps. Flushes the full buffer {@code (0L, this.size())} (avoiding AMD OpenGL
+ * partial-range flush stalls in {@code glClientWaitSync}/{@code submit()}) only on writable maps
+ * while eliminating both {@code GpuBufferSlice} allocations in the unmap callback and preserving
+ * one-shot close and {@code unmap()}.
  */
 @Mixin(GlBuffer.Direct.class)
 abstract class GlDirectBufferFlushMixin extends GlBuffer {
@@ -36,8 +38,9 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 
 	/**
 	 * @author Ephemera
-	 * @reason Flushes only the mapped writable {@code (offset, length)} range instead of the full
-	 *         buffer and eliminates two {@code GpuBufferSlice} allocations inside {@code Direct$1.run()}.
+	 * @reason Eliminates two {@code GpuBufferSlice} allocations inside {@code Direct$1.run()} and
+	 *         skips explicit buffer flushes on read-only maps, while keeping full-buffer
+	 *         {@code (0L, size)} flushes on writable maps for AMD OpenGL driver stability.
 	 */
 	@Overwrite
 	public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
@@ -71,15 +74,14 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 				throw new IllegalStateException("Failed to map buffer");
 			}
 		}
-		boolean exactFlush = EphemeraCommon.config().backendGlDispatchCache;
-		long flushOffset = exactFlush ? offset : 0L;
-		long flushLength = exactFlush ? length : this.size();
+		boolean optimizeFlush = EphemeraCommon.config().backendGlDispatchCache;
+		long fullSize = this.size();
 		boolean shouldFlush = (this.mappingFlags & EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT) != 0
-			&& (!exactFlush || (write && flushLength > 0L));
+			&& (!optimizeFlush || (write && fullSize > 0L));
 		return new GpuBufferSlice.MappedView(
 			this.slice(offset, length),
 			MemoryUtil.memSlice(this.mappedBuffer, (int) offset, (int) length),
-			new ExactRangeUnmap(this, this.dsa, this.handle(), this.usage(), flushOffset, flushLength, shouldFlush)
+			new FullRangeUnmap(this, this.dsa, this.handle(), this.usage(), fullSize, shouldFlush)
 		);
 	}
 
@@ -88,23 +90,21 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 		this.unmap();
 	}
 
-	private static final class ExactRangeUnmap implements Runnable {
+	private static final class FullRangeUnmap implements Runnable {
 		private final GlDirectBufferFlushMixin owner;
 		private final DirectStateAccess dsa;
 		private final int handle;
 		private final int usage;
-		private final long offset;
 		private final long length;
 		private final boolean shouldFlush;
 		private boolean closed;
 
-		ExactRangeUnmap(GlDirectBufferFlushMixin owner, DirectStateAccess dsa, int handle, int usage,
-				long offset, long length, boolean shouldFlush) {
+		FullRangeUnmap(GlDirectBufferFlushMixin owner, DirectStateAccess dsa, int handle, int usage,
+				long length, boolean shouldFlush) {
 			this.owner = owner;
 			this.dsa = dsa;
 			this.handle = handle;
 			this.usage = usage;
-			this.offset = offset;
 			this.length = length;
 			this.shouldFlush = shouldFlush;
 		}
@@ -117,7 +117,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 			closed = true;
 			try {
 				if (shouldFlush) {
-					dsa.flushMappedBufferRange(handle, offset, length, usage);
+					dsa.flushMappedBufferRange(handle, 0L, length, usage);
 				}
 			} finally {
 				owner.ephemera$unmapDirect();
