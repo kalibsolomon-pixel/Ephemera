@@ -152,6 +152,36 @@ class FastLtrDetectorTest {
 		}
 	}
 
+	@Test
+	void classifyChunkHandlesLegacySectionCodesAndSurrogates() {
+		assertEquals(FastLtrDetector.CHUNK_STRONG_LTR, FastLtrDetector.classifyChunk("Kills: 12", true));
+		assertEquals(FastLtrDetector.CHUNK_NEUTRAL, FastLtrDetector.classifyChunk("123:45", true));
+		assertEquals(
+			FastLtrDetector.CHUNK_STRONG_LTR | FastLtrDetector.FLAG_HAS_LEGACY_SECTION,
+			FastLtrDetector.classifyChunk("\u00A7aKills: \u00A7f12", true)
+		);
+		// Legacy color code letter 'a' must NOT count as strong LTR once stripped by iterateFormatted
+		assertEquals(
+			FastLtrDetector.CHUNK_NEUTRAL | FastLtrDetector.FLAG_HAS_LEGACY_SECTION,
+			FastLtrDetector.classifyChunk("\u00A7a123", true)
+		);
+		assertEquals(
+			FastLtrDetector.CHUNK_NEUTRAL | FastLtrDetector.FLAG_HAS_LEGACY_SECTION,
+			FastLtrDetector.classifyChunk("\u00A7k\u00A7l", true)
+		);
+		// Trailing lone § or § followed by surrogate must fall back conservatively
+		assertEquals(FastLtrDetector.CHUNK_REJECT, FastLtrDetector.classifyChunk("abc\u00A7", true));
+		assertEquals(FastLtrDetector.CHUNK_REJECT, FastLtrDetector.classifyChunk("\u00A7\uD83D\uDE00", true));
+		// Lone surrogates must be rejected
+		assertEquals(FastLtrDetector.CHUNK_REJECT, FastLtrDetector.classifyChunk("a\uD800b", true));
+		assertEquals(FastLtrDetector.CHUNK_REJECT, FastLtrDetector.classifyChunk("a\uDC00b", true));
+		// Valid surrogate pair emoji is neutral
+		assertEquals(FastLtrDetector.CHUNK_NEUTRAL, FastLtrDetector.classifyChunk("\uD83D\uDE00", true));
+		assertEquals(FastLtrDetector.CHUNK_STRONG_LTR, FastLtrDetector.classifyChunk("a\uD83D\uDE00", true));
+		// RTL inside legacy-styled chunk still rejects
+		assertEquals(FastLtrDetector.CHUNK_REJECT, FastLtrDetector.classifyChunk("\u00A7a\u05D0", true));
+	}
+
 	private static String escape(String text) {
 		StringBuilder builder = new StringBuilder();
 		for (int i = 0; i < text.length(); i++) {

@@ -86,6 +86,8 @@
     "gui.ItemStackRenderStateAccessor",
     "gui.LayerRenderStateAccessor",
     "gui.PatchedDataComponentMapMixin",
+    "gui.ScreenRectangleFastMixin",
+    "gui.SpriteContentsMetadataFastMixin",
     "gui.TextureManagerMixin",
     "gui.TrackingItemStackRenderStateAccess",
     "gui.TrackingItemStackRenderStateMixin",

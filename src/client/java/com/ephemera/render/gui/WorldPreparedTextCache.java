@@ -47,6 +47,22 @@ public final class WorldPreparedTextCache {
 		Arrays.fill(PREPARED, null);
 	}
 
+	private static int sequenceHash(FormattedCharSequence seq) {
+		return seq instanceof FastBidi.ValueKeyedSequence keyed
+			? keyed.valueHash()
+			: System.identityHashCode(seq);
+	}
+
+	private static boolean matchesSequence(FormattedCharSequence cached, FormattedCharSequence query) {
+		if (cached == query) {
+			return true;
+		}
+		if (cached instanceof FastBidi.ValueKeyedSequence a && query instanceof FastBidi.ValueKeyedSequence b) {
+			return a.sameContent(b);
+		}
+		return false;
+	}
+
 	public static Font.PreparedText lookup(
 		Font font,
 		FormattedCharSequence seq,
@@ -63,16 +79,16 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
-		int slot = WorldTextCachePolicy.slotIndex(System.identityHashCode(seq), xBits, yBits, color, backgroundColor, flags);
+		int slot = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
 		if (ENTRY_GEN[slot] == generation
 			&& FONTS[slot] == font
-			&& SEQS[slot] == seq
 			&& X_BITS[slot] == xBits
 			&& Y_BITS[slot] == yBits
 			&& COLORS[slot] == color
 			&& BG_COLORS[slot] == backgroundColor
 			&& FLAGS[slot] == (byte) flags
-			&& WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[slot])) {
+			&& WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[slot])
+			&& matchesSequence(SEQS[slot], seq)) {
 			ENTRY_FRAME[slot] = frameCounter;
 			return PREPARED[slot];
 		}
@@ -100,7 +116,7 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
-		int slot = WorldTextCachePolicy.slotIndex(System.identityHashCode(seq), xBits, yBits, color, backgroundColor, flags);
+		int slot = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
 		FONTS[slot] = font;
 		SEQS[slot] = seq;
 		X_BITS[slot] = xBits;

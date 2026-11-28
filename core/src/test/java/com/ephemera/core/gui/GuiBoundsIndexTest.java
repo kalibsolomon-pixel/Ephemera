@@ -176,4 +176,34 @@ class GuiBoundsIndexTest {
 		assertTrue(index.intersectsAny(9993, 0, 9996, 1));
 		assertFalse(index.intersectsAny(5, 0, 10, 5));
 	}
+
+	@Test
+	void multiBlockClusteredHudAndClearCyclesMatchVanilla() {
+		Random random = new Random(0xB10C85L);
+		GuiBoundsIndex index = new GuiBoundsIndex(4);
+		// Exercise transitions across block boundaries (<=8, 9, 16, 17, 64, 220) with clear/reuse and degenerate rects
+		int[] sizes = {7, 8, 9, 15, 16, 17, 3, 64, 65, 220, 10, 0, 1, 9};
+		for (int count : sizes) {
+			index.clear();
+			List<int[]> reference = new ArrayList<>(count);
+			for (int i = 0; i < count; i++) {
+				// 4 spatially separated HUD clusters (hotbar, scoreboard, top-left, top-right) + occasional degenerate rect
+				int cluster = (i / 8) % 4;
+				int baseX = (cluster & 1) * 900;
+				int baseY = ((cluster >>> 1) & 1) * 500;
+				int w = (i % 19 == 0) ? -4 : (i % 17 == 0 ? 0 : 10 + random.nextInt(40));
+				int h = (i % 23 == 0) ? -4 : 8 + random.nextInt(20);
+				int[] r = rect(baseX + random.nextInt(120), baseY + random.nextInt(80), w, h);
+				index.add(r[0], r[1], r[2], r[3]);
+				reference.add(r);
+			}
+			assertEquals(count, index.size());
+			for (int qIdx = 0; qIdx < 120; qIdx++) {
+				int[] q = rect(random.nextInt(1200) - 50, random.nextInt(700) - 50,
+					random.nextInt(80) - 5, random.nextInt(80) - 5);
+				assertEquals(naive(reference, q), index.intersectsAny(q[0], q[1], q[2], q[3]),
+					"count=" + count + " query=" + java.util.Arrays.toString(q));
+			}
+		}
+	}
 }
