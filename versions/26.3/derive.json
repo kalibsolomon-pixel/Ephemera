@@ -4,6 +4,7 @@
     "client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlRenderPassCloseMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlSurfaceMixin.java",
+    "client/java/com/ephemera/mixin/client/backend/GpuSurfacePresentModeMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlTextureBindingAccess.java",
     "client/java/com/ephemera/mixin/client/backend/MinecraftGlDebugOptionsMixin.java",
     "client/java/com/ephemera/mixin/client/backend/RenderPassDescriptorFastMixin.java",

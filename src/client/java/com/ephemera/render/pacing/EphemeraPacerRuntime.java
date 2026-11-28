@@ -8,6 +8,7 @@ import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
+import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -17,6 +18,8 @@ import com.ephemera.render.gui.GuiItemBakingManager;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Util;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.function.BooleanSupplier;
 import java.util.function.IntUnaryOperator;
@@ -33,6 +36,7 @@ import java.util.function.IntUnaryOperator;
  * without the 20 Hz tick-interval sawtooth that pure frame-head pacing suffers.
  */
 public final class EphemeraPacerRuntime {
+	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/FramePacer");
 	private static final int FALLBACK_REFRESH_RATE = 60;
 
 	private static final EphemeraFramePacer PACER = new EphemeraFramePacer(new EphemeraFramePacer.WaitOps() {
@@ -55,6 +59,7 @@ public final class EphemeraPacerRuntime {
 	});
 	private static final FrameBudgetPacer BUDGET = new FrameBudgetPacer();
 	private static final FramePacketBudget PACKET_BUDGET = new FramePacketBudget();
+	private static final VsyncEffectivenessMonitor VSYNC_MONITOR = new VsyncEffectivenessMonitor();
 
 	private static volatile boolean externalBeforeWaitActive;
 	private static volatile AuroraLimits auroraLimits;
@@ -67,6 +72,10 @@ public final class EphemeraPacerRuntime {
 	private static long frameWorkStartNs;
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
+	private static boolean vsyncBypassLogged;
+	private static long prePresentWallNs;
+	private static int lastRefreshHz = FALLBACK_REFRESH_RATE;
+	private static boolean lastFrameSoftwarePaced;
 
 	private static final long REFRESH_CACHE_TTL_NS = 1_000_000_000L;
 	private static int cachedRefreshRate = FALLBACK_REFRESH_RATE;
@@ -153,6 +162,19 @@ public final class EphemeraPacerRuntime {
 		return PACER.adaptiveOvershootMicros();
 	}
 
+	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
+	public static void onSurfaceConfigured() {
+		VSYNC_MONITOR.reset();
+		vsyncBypassLogged = false;
+		prePresentWallNs = 0L;
+		lastFrameSoftwarePaced = false;
+	}
+
+	/** Returns Ephemera's sanitized extended FPS cap ({@code 260..1000}), or {@code 0} when Unlimited. */
+	public static int effectiveExtendedLimitForDebug() {
+		return FrameRateLimitPolicy.sanitizeExtended(EphemeraCommon.config().extendedFpsLimit);
+	}
+
 	/** Called at {@code Minecraft.tick} HEAD to separate 20 Hz tick frames from non-tick frames. */
 	public static void onGameTickRan() {
 		frameHadGameTick = true;
@@ -174,11 +196,15 @@ public final class EphemeraPacerRuntime {
 		prePresentTarget = 0;
 		postPresentTarget = 0;
 		vanillaExtendedFallbackTarget = 0;
+		prePresentWallNs = 0L;
 		frameHadGameTick = false;
 		frameWorkEnded = false;
 
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			// Aurora owns the blocking wait; Ephemera only updates frame work & budget state.
+			VSYNC_MONITOR.reset();
+			vsyncBypassLogged = false;
+			lastFrameSoftwarePaced = false;
 			int effective = BUDGET.effectiveTargetFps(now, activeLimit);
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.AURORA, effective);
 			frameWorkStartNs = now;
@@ -187,16 +213,40 @@ public final class EphemeraPacerRuntime {
 		}
 
 		boolean vsync = usesVsync(mc, managedAurora);
+		int refresh = safeRefreshRate(mc, now);
+		lastRefreshHz = refresh;
+		boolean effectiveVsync = false;
+		if (vsync) {
+			boolean wasBypassed = VSYNC_MONITOR.isBypassed();
+			boolean bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced);
+			if (bypassed && !wasBypassed && !vsyncBypassLogged) {
+				vsyncBypassLogged = true;
+				LOGGER.info("Hardware VSync appears bypassed by driver/WSI (presenting above {} Hz with VSync On); engaging Ephemera software frame pacer", refresh);
+			}
+			effectiveVsync = !bypassed;
+		} else {
+			VSYNC_MONITOR.reset();
+			vsyncBypassLogged = false;
+		}
+		lastFrameSoftwarePaced = false;
+
 		if (!cfg.framePacerEnabled) {
 			// Adaptive Frame Pacer is disabled: yield standard caps to vanilla/VSync, while still
 			// honoring Ephemera's extended cap (>= 260 fps) via vanilla's FramerateLimiter.
 			PACER.reset();
-			if (!vsync && nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && activeLimit > 0) {
-				vanillaExtendedFallbackTarget = activeLimit;
+			int fallbackTarget = activeLimit;
+			if (vsync && !effectiveVsync && fallbackTarget <= 0) {
+				fallbackTarget = refresh;
 			}
-			int effectiveBudgetFps = vsync
-				? (activeLimit > 0 ? Math.min(activeLimit, safeRefreshRate(mc, now)) : safeRefreshRate(mc, now))
-				: activeLimit;
+			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF
+				&& fallbackTarget > 0
+				&& (!effectiveVsync || fallbackTarget < refresh)) {
+				vanillaExtendedFallbackTarget = fallbackTarget;
+				lastFrameSoftwarePaced = true;
+			}
+			int effectiveBudgetFps = effectiveVsync
+				? (activeLimit > 0 ? Math.min(activeLimit, refresh) : refresh)
+				: fallbackTarget;
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, effectiveBudgetFps);
 			frameWorkStartNs = now;
 			BUDGET.beginFrameWork(now);
@@ -206,23 +256,28 @@ public final class EphemeraPacerRuntime {
 		int target = resolveTargetFps(nativeLimit, activeLimit, managedAurora);
 		boolean captureActive = CaptureOptimizationService.isCaptureActive();
 		if (captureActive) {
-			target = CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, safeRefreshRate(mc, now), target);
+			target = CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, refresh, target);
 		}
 		int spinTailMicros = CapturePacingPolicy.effectiveSpinTailMicros(
 			cfg.framePacerSpinTailMicros, captureActive, Win32DisplayRuntime.isHighResTimerActive());
-		if (vsync) {
-			// Never sleep before render or before present under VSync: present already blocks on
-			// VBlank, so pre-frame/pre-present waits phase-lock into missed VBlanks.
-			int refresh = safeRefreshRate(mc, now);
+		if (effectiveVsync) {
+			// Never sleep before render or before present under working VSync: present already
+			// blocks on VBlank, so pre-frame/pre-present waits phase-lock into missed VBlanks.
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
 			int effectiveBudgetFps = target > 0 ? Math.min(target, refresh) : refresh;
 			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && target > 0 && target < refresh) {
 				postSwapTargetWithoutNativeLimiter = target;
+				lastFrameSoftwarePaced = true;
 			}
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, effectiveBudgetFps);
 			frameWorkStartNs = now;
 			BUDGET.beginFrameWork(now);
 			return;
+		}
+
+		if (vsync && target <= 0) {
+			// VSync is On with Unlimited cap, but hardware VSync is bypassed: cap to display refresh.
+			target = refresh;
 		}
 
 		BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, target);
@@ -233,14 +288,17 @@ public final class EphemeraPacerRuntime {
 			prePresentTarget = target;
 			prePresentSpinTailMicros = spinTailMicros;
 			prePresentCapture = captureActive;
+			lastFrameSoftwarePaced = true;
 		} else if (target > 0 && cfg.framePacerLowLatency) {
 			// Fallback if pre-present hook stood down: pure frame-head low-latency pacing.
 			PACER.paceFrameHead(target, true, spinTailMicros, captureActive);
 			now = System.nanoTime();
+			lastFrameSoftwarePaced = true;
 		} else {
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
 			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && target > 0) {
 				postSwapTargetWithoutNativeLimiter = target;
+				lastFrameSoftwarePaced = true;
 			}
 		}
 		frameWorkStartNs = now;
@@ -263,7 +321,11 @@ public final class EphemeraPacerRuntime {
 		if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
 			PACER.paceTwoStagePrePresent(target, prePresentSpinTailMicros, prePresentCapture);
 			postPresentTarget = target;
-			BUDGET.observeCadenceTimestamp(System.nanoTime());
+			long afterPaceNs = System.nanoTime();
+			prePresentWallNs = afterPaceNs;
+			BUDGET.observeCadenceTimestamp(afterPaceNs);
+		} else if (VSYNC_MONITOR.isBypassed()) {
+			prePresentWallNs = now;
 		}
 	}
 
@@ -274,8 +336,16 @@ public final class EphemeraPacerRuntime {
 	public static void onPostPresent() {
 		int target = postPresentTarget;
 		postPresentTarget = 0;
-		if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
-			PACER.observePostPresent(System.nanoTime(), target);
+		long preWall = prePresentWallNs;
+		prePresentWallNs = 0L;
+		if (target > 0 || (preWall > 0L && VSYNC_MONITOR.isBypassed())) {
+			long afterPresentNs = System.nanoTime();
+			if (preWall > 0L && VSYNC_MONITOR.isBypassed()) {
+				VSYNC_MONITOR.observePresentBlockWhileBypassed(afterPresentNs - preWall, lastRefreshHz);
+			}
+			if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
+				PACER.observePostPresent(afterPresentNs, target);
+			}
 		}
 	}
 
@@ -337,14 +407,16 @@ public final class EphemeraPacerRuntime {
 			return false;
 		}
 		boolean vsync = usesVsync(mc, managedAurora);
-		if (vsync && active >= safeRefreshRate(mc, now)) {
-			// VBlank already caps this frame; neither Ephemera nor vanilla should sleep on top of it.
+		boolean effectiveVsync = vsync && !VSYNC_MONITOR.isBypassed();
+		if (effectiveVsync && active >= safeRefreshRate(mc, now)) {
+			// Working VBlank already caps this frame; neither Ephemera nor vanilla should sleep on top of it.
 			PACER.reset();
 			return true;
 		}
 		int spinTailMicros = CapturePacingPolicy.effectiveSpinTailMicros(
 			cfg.framePacerSpinTailMicros, captureActive, Win32DisplayRuntime.isHighResTimerActive());
-		// Non-VSync, or VSync with a sub-refresh cap (e.g. 60 fps menu on a 240 Hz display).
+		// Non-VSync, bypassed VSync, or VSync with a sub-refresh cap (e.g. 60 fps menu on a 240 Hz display).
+		lastFrameSoftwarePaced = true;
 		return PACER.pacePostSwap(active, spinTailMicros, captureActive);
 	}
 

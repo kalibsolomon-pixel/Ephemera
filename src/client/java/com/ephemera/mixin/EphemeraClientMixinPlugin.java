@@ -87,6 +87,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlSurfaceMixin", "vulkanmod");
+		registerYield("GpuSurfacePresentModeMixin", "vulkanmod");
 		registerYield("GlTextureBindingAccess", "sodium", "vulkanmod");
 		registerYield("GlTextureMixin", "sodium", "vulkanmod");
 		registerYield("FrameBufferCacheMixin", "sodium", "vulkanmod");

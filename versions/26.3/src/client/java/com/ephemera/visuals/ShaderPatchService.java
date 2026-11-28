@@ -74,6 +74,11 @@ public final class ShaderPatchService {
 			return delegate;
 		}
 		VisualsRuntime.init();
+		// Terrain fragment stages must resolve the same held-light Globals members the patched
+		// vertex stage includes; OpenGL rejects programs whose Globals declarations differ across
+		// stages. Harmless when the fragment never includes globals.glsl (the include is then
+		// simply never requested).
+		boolean heldLight = isTerrainShader(shaderName) && vertexHeldLightPatchApplies(delegate);
 		EphemeraConfig cfg = VisualsRuntime.cfg();
 		ShaderSourcePatcher.Options options = new ShaderSourcePatcher.Options(
 			VisualsRuntime.smoothFog(),
@@ -81,6 +86,12 @@ public final class ShaderPatchService {
 			cfg.visualDitherStrength,
 			VisualsRuntime.atmosphericHorizon()
 		);
+		if (isTerrainShader(shaderName)) {
+			if (!options.any() && !heldLight) {
+				return delegate;
+			}
+			return new PatchedIncludeShaderSource(delegate, options.any() ? options : null, heldLight, shaderName);
+		}
 		if (!options.any()) {
 			return delegate;
 		}
@@ -111,7 +122,27 @@ public final class ShaderPatchService {
 		int colon = shaderName.indexOf(':');
 		String namespace = colon >= 0 ? shaderName.substring(0, colon) : "minecraft";
 		String path = colon >= 0 ? shaderName.substring(colon + 1) : shaderName;
-		return "minecraft".equals(namespace) && ("core/terrain".equals(path) || "core/terrain.vsh".equals(path));
+		return "minecraft".equals(namespace)
+			&& ("core/terrain".equals(path) || "core/terrain.vsh".equals(path) || "core/terrain.fsh".equals(path));
+	}
+
+	/**
+	 * Mirrors the vertex-side decision in {@link #patchStageSource}: the fragment may only add the
+	 * held-light Globals members when the vertex stage actually patched them (a resource pack that
+	 * rewrote the vanilla lightmap expression leaves the vertex Globals vanilla, and GL requires
+	 * identical UBO members across stages). Reads the vertex source through {@code delegate} so
+	 * the decision does not depend on stage compilation order.
+	 */
+	private static boolean vertexHeldLightPatchApplies(ShaderSource delegate) {
+		if (!VisualsRuntime.heldWorldLightTerrainShader()) {
+			return false;
+		}
+		try {
+			String vs = delegate.getShader(Identifier.fromNamespaceAndPath("minecraft", "core/terrain"), ShaderType.VERTEX);
+			return vs != null && ShaderSourcePatcher.patchTerrainHeldLightVertex(vs) != vs;
+		} catch (RuntimeException e) {
+			return false;
+		}
 	}
 
 	private static String resolvePatchedText(String rawText, ShaderSourcePatcher.Options options, boolean heldLightGlobals, String shaderName) {
@@ -143,6 +174,16 @@ public final class ShaderPatchService {
 		return patched;
 	}
 
+	/** Resolves the held-light Globals include patch (cache key: options = null, heldLight = true). */
+	private static String resolvePatchedGlobalsText(String rawText) {
+		return resolvePatchedText(rawText, null, true, "minecraft:core/terrain");
+	}
+
+	/** Resolves the fog include patch (cache key: options, heldLight = false). */
+	private static String resolvePatchedFogText(String rawText, ShaderSourcePatcher.Options options, String shaderName) {
+		return resolvePatchedText(rawText, options, false, shaderName);
+	}
+
 	private static final class PatchedIncludeShaderSource implements ShaderSource {
 		private final ShaderSource delegate;
 		private final ShaderSourcePatcher.Options options;
@@ -168,7 +209,9 @@ public final class ShaderPatchService {
 			if (id == null || !"minecraft".equals(id.getNamespace())) {
 				return raw;
 			}
-			boolean match = heldLightGlobals ? "globals.glsl".equals(id.getPath()) : "fog.glsl".equals(id.getPath());
+			boolean pathIsGlobals = "globals.glsl".equals(id.getPath());
+			boolean match = heldLightGlobals && pathIsGlobals
+				|| options != null && "fog.glsl".equals(id.getPath());
 			if (!match) {
 				return raw;
 			}
@@ -180,7 +223,14 @@ public final class ShaderPatchService {
 				if (rawText == null || rawText.isEmpty()) {
 					return raw;
 				}
-				String patchedText = resolvePatchedText(rawText, options, heldLightGlobals, shaderName);
+				String patchedText;
+				if (heldLightGlobals && pathIsGlobals) {
+					patchedText = resolvePatchedGlobalsText(rawText);
+				} else if (options != null && "fog.glsl".equals(id.getPath())) {
+					patchedText = resolvePatchedFogText(rawText, options, shaderName);
+				} else {
+					patchedText = null;
+				}
 				if (patchedText == null) {
 					return raw;
 				}

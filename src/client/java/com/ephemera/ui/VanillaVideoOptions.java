@@ -48,8 +48,10 @@ final class VanillaVideoOptions {
 		r.add(new SettingRow.Choice<>(new FullscreenModeBinding(minecraft), FullscreenModeBinding.MODES));
 		SettingRow resolution = row(fullscreenResolution);
 		if (resolution != null) {
-			// The video mode is only used by exclusive fullscreen; borderless keeps the desktop mode.
-			resolution.enabledWhen(() -> options.exclusiveFullscreen().get());
+			// The video mode is only used by exclusive fullscreen; borderless and windowed keep
+			// the desktop mode. Both gates are required: exclusiveFullscreen alone stays true when
+			// the mode was left Exclusive → Windowed.
+			resolution.enabledWhen(() -> options.fullscreen().get() && options.exclusiveFullscreen().get());
 			r.add(resolution);
 		}
 		if (macMenuVisibility != null) {

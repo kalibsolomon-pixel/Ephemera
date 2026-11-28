@@ -16,6 +16,7 @@
     "backend.GlSamplerCacheMixin",
     "backend.GlStateManagerCacheMixin",
     "backend.GlSurfaceMixin",
+    "backend.GpuSurfacePresentModeMixin",
     "backend.GlTextureBindingAccess",
     "backend.GlTextureMixin",
     "backend.MinecraftGlDebugOptionsMixin",

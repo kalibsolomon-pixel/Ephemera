@@ -110,7 +110,9 @@ enum SettingsTab {
 		toggles(r, c, "blockStateCulling");
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
 			m -> m.name().charAt(0) + m.name().substring(1).toLowerCase(Locale.ROOT).replace('_', ' ')));
-		r.add(slider(c, "leavesCullingDepth", 1, 4, 1, v -> v.intValue() + " blocks"));
+		SettingRow depth = slider(c, "leavesCullingDepth", 1, 4, 1, v -> v.intValue() + " blocks");
+		depth.enabledWhen(() -> c.leavesCullingMode == EphemeraConfig.LeavesCullingMode.DEPTH);
+		r.add(depth);
 		r.add(new SettingRow.Header("ephemera.section.faces"));
 		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
 	}

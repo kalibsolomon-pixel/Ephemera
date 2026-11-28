@@ -5,6 +5,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.ConfigStore;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.mixin.client.ui.OptionsStartupAccessor;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -51,7 +52,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		"guiGlintRateLimit", "guiGlintFps", "guiSkipTextTranslucencySort",
 		"guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
 	private static final Set<String> SHADER_FIELDS = Set.of(
-		"visualSmoothFog", "visualGradientDithering", "visualDitherStrength", "visualAtmosphericHorizon");
+		"visualSmoothFog", "visualGradientDithering", "visualDitherStrength", "visualAtmosphericHorizon",
+		"visualHeldWorldLight");
 	private static final String[] HUD_CACHE_CONFLICT_MODS = {
 		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
 	private static final String VERSION = FabricLoader.getInstance().getModContainer(EphemeraCommon.MOD_ID)
@@ -133,7 +135,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			rowsW = avail;
 			rowsX = sidebarW + PAD;
 			descX = rowsX;
-			descH = height >= 250 ? 46 : 0;
+			// Tall enough for a title, at least one description body line, and the Default line:
+			// 46px left the body-line check 2px short of its reserved slot, so no body text
+			// ever rendered in the narrow layout.
+			descH = height >= 250 ? 56 : 0;
 			contentBottom = footerTop - 4 - (descH > 0 ? descH + 6 : 0);
 		}
 
@@ -197,10 +202,29 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		ConfigStore.sanitize(cfg);
 		GuiFeatures.init();
 		VisualsRuntime.invalidate();
-		shadersDirty = true;
+		shadersDirty = shaderFieldsDifferFromSnapshot();
 		RenderPlatform.refreshBlockAtlasAnisotropy();
 		applyDisplayRuntime();
 		clampScroll();
+	}
+
+	/**
+	 * True when a shader-affecting config value differs from what this screen opened with. Bulk
+	 * operations (Undo, Reset Page) recompute instead of force-setting the flag, so undoing a
+	 * shader edit clears the pending-reload warning and resetting an unrelated page never raises it.
+	 */
+	private boolean shaderFieldsDifferFromSnapshot() {
+		for (String name : SHADER_FIELDS) {
+			try {
+				Field f = EphemeraConfig.class.getField(name);
+				if (!java.util.Objects.equals(f.get(cfg), f.get(snapshot))) {
+					return true;
+				}
+			} catch (ReflectiveOperationException e) {
+				// A name that no longer maps to a config field can never be shader-dirty.
+			}
+		}
+		return false;
 	}
 
 	/** Applies the display and capture options live; borderless is only re-applied when its size changes. */
@@ -258,7 +282,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			GuiFeatures.init();
 		}
 		if (SHADER_FIELDS.contains(field)) {
-			shadersDirty = true;
+			shadersDirty = shaderFieldsDifferFromSnapshot();
 		}
 		if (DISPLAY_RUNTIME_FIELDS.contains(field)) {
 			applyDisplayRuntime();
@@ -527,7 +551,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		boolean hudCacheNeedsRestart = cfg.guiHudFrameCache
 			&& "config".equals(MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin"))
 			&& !isHudCacheBlockedByMod();
-		if (vanilla.options.isRestartRequiredToApplyVideoSettings() || hudCacheNeedsRestart) {
+		if (videoRestartRequired() || hudCacheNeedsRestart) {
 			status = Component.translatable("options.restartRequired");
 			color = UiTheme.WARN;
 		} else if (shadersDirty) {
@@ -545,6 +569,27 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			String text = UiTheme.fit(font, status.getString(), leftmost - sx - 10);
 			g.text(font, text, sx, UiTheme.centerY(font, by, BUTTON_H), color, false);
 		}
+	}
+
+	/**
+	 * Vanilla treats any exclusive-fullscreen change as restart-required, but Ephemera's window
+	 * modes apply it live (FullscreenModeBinding plus the borderless flip window), so the pinned
+	 * "Restart required" vanilla computes after cycling modes would only shadow the shader-reload
+	 * warning. Only the graphics backend genuinely needs a restart; exclusive fullscreen counts
+	 * again when the live window path is not in control of the frame.
+	 */
+	private boolean videoRestartRequired() {
+		if (!vanilla.options.isRestartRequiredToApplyVideoSettings()) {
+			return false;
+		}
+		if ((Object) minecraft.getWindow() instanceof BorderlessFlipWindow
+			&& vanilla.options instanceof OptionsStartupAccessor startup) {
+			// Ephemera's window modes apply exclusive fullscreen live, so on 26.2 (where vanilla's
+			// restart check also covers the exclusive toggle) only a backend change truly needs a
+			// restart. 26.3 dropped the exclusive term from vanilla's check entirely.
+			return vanilla.options.preferredGraphicsBackend().get() != startup.ephemera$backendFromStartup();
+		}
+		return true;
 	}
 
 	private static boolean isHudCacheBlockedByMod() {

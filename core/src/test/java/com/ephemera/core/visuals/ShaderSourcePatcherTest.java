@@ -405,6 +405,80 @@ class ShaderSourcePatcherTest {
 	}
 
 	@Test
+	void heldLightGlobalsBlocksMatchAcrossStages() {
+		// GL links a program only when every uniform block is declared with identical members in
+		// each stage that declares it, so the fragment Globals patch must append exactly what the
+		// patched vertex Globals appends.
+		String vs262 = """
+			#version 330
+			layout(std140) uniform Globals {
+			    ivec3 CameraBlockPos;
+			    float GlintAlpha;
+			    vec3 CameraOffset;
+			    float GameTime;
+			    vec2 ScreenSize;
+			    int MenuBlurRadius;
+			    int UseRgss;
+			};
+			in vec3 Position;
+			in vec4 Color;
+			in ivec2 UV2;
+			void main() {
+			    vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;
+			    vertexColor = Color * sample_lightmap(Sampler2, UV2);
+			}
+			""";
+		String patchedVs = ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(vs262);
+		String fs262 = """
+			#version 330
+			layout(std140) uniform Globals {
+			    ivec3 CameraBlockPos;
+			    float GlintAlpha;
+			    vec3 CameraOffset;
+			    float GameTime;
+			    vec2 ScreenSize;
+			    int MenuBlurRadius;
+			    int UseRgss;
+			};
+			void main() {
+			    vec4 color = texture(Sampler0, UV);
+			}
+			""";
+		String patchedFs = ShaderSourcePatcher.patchGlobalsForHeldLight(fs262);
+		assertNotSame(fs262, patchedFs);
+		assertEquals(globalsBlock(patchedVs), globalsBlock(patchedFs),
+			"Globals UBO must be identical across the terrain VS and FS for OpenGL linking");
+		assertEquals(patchedFs, ShaderSourcePatcher.patchGlobalsForHeldLight(patchedFs), "idempotent");
+
+		String globalsInclude263 = """
+			#ifndef MINECRAFT_GLOBALS_GLSL
+			#define MINECRAFT_GLOBALS_GLSL
+
+			layout(std140) uniform Globals {
+			    ivec3 CameraBlockPos;
+			    float GlintAlpha;
+			    vec3 CameraOffset;
+			    float GameTime;
+			    vec2 ScreenSize;
+			    int MenuBlurRadius;
+			    int UseRgss;
+			};
+
+			#endif
+			""";
+		String patchedGlobals263 = ShaderSourcePatcher.patchGlobalsForHeldLight(globalsInclude263);
+		assertEquals(globalsBlock(patchedVs), globalsBlock(patchedGlobals263),
+			"26.3 shared globals.glsl must match the 26.2 expanded vertex block");
+	}
+
+	private static String globalsBlock(String source) {
+		int decl = source.indexOf("uniform Globals {");
+		assertTrue(decl >= 0, "Globals block missing");
+		int open = source.indexOf('{', decl);
+		return source.substring(decl, ShaderSourcePatcher.matchingBrace(source, open) + 1);
+	}
+
+	@Test
 	void matchingBraceSkipsCommentsAndNesting() {
 		String s = "{ a { b } // } \n /* } */ c }";
 		assertEquals(s.length() - 1, ShaderSourcePatcher.matchingBrace(s, 0));
