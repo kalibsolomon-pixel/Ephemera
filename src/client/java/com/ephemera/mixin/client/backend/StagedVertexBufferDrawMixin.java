@@ -1,12 +1,15 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.ByteBufferBuilderResultAccess;
+import com.ephemera.render.backend.StagedDrawExecuteInfoCache;
 import com.ephemera.render.backend.StagedDrawSlicePool;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
+import com.mojang.blaze3d.vertex.VertexSorting;
 import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.client.renderer.StagedVertexBuffer;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -27,16 +30,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *   <li>Reads {@code meshData.vertexBufferSlice().size()} directly instead of calling
  *       {@code meshData.vertexBuffer().remaining()} (which allocates a {@code DirectByteBuffer}
  *       just to query its remaining length).</li>
+ *   <li>Caches immutable {@link StagedVertexBuffer.ExecuteInfo} records across retained GUI frames.</li>
  * </ul>
  */
 @Mixin(targets = "net.minecraft.client.renderer.StagedVertexBuffer$Draw")
-abstract class StagedVertexBufferDrawMixin implements StagedDrawSlicePool.ReleasableDraw {
+abstract class StagedVertexBufferDrawMixin implements StagedDrawSlicePool.ReleasableDraw, StagedDrawExecuteInfoCache {
 	@Shadow @Final @Mutable private List<ByteBufferBuilder.Result> vertexBufferSlices;
+	@Shadow @Final private VertexSorting quadSorting;
 	@Shadow private int vertexBufferSize;
 	@Shadow private int vertexCount;
 	@Shadow private int indexCount;
 
 	@Unique private boolean ephemera$listPooled;
+	@Unique private StagedVertexBuffer.ExecuteInfo ephemera$cachedExecuteInfo;
 
 	@Redirect(method = "<init>", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
 	private ArrayList<ByteBufferBuilder.Result> ephemera$acquireSliceList() {
@@ -56,6 +62,7 @@ abstract class StagedVertexBufferDrawMixin implements StagedDrawSlicePool.Releas
 	@Overwrite
 	private void append(MeshData meshData) {
 		assert meshData.indexBuffer() == null;
+		this.ephemera$cachedExecuteInfo = null;
 		ByteBufferBuilder.Result slice = meshData.vertexBufferSlice();
 		this.vertexBufferSlices.add(slice);
 		int sliceSize = (meshData.getClass() == MeshData.class && slice instanceof ByteBufferBuilderResultAccess access)
@@ -80,5 +87,25 @@ abstract class StagedVertexBufferDrawMixin implements StagedDrawSlicePool.Releas
 				StagedDrawSlicePool.release(list);
 			}
 		}
+	}
+
+	@Override
+	public StagedVertexBuffer.ExecuteInfo ephemera$cachedExecuteInfo() {
+		return this.ephemera$cachedExecuteInfo;
+	}
+
+	@Override
+	public void ephemera$setCachedExecuteInfo(StagedVertexBuffer.ExecuteInfo info) {
+		this.ephemera$cachedExecuteInfo = info;
+	}
+
+	@Override
+	public int ephemera$indexCount() {
+		return this.indexCount;
+	}
+
+	@Override
+	public boolean ephemera$hasQuadSorting() {
+		return this.quadSorting != null;
 	}
 }

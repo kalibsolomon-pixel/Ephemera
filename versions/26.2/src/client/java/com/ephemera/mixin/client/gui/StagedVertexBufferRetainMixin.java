@@ -1,6 +1,9 @@
 package com.ephemera.mixin.client.gui;
 
+import com.ephemera.render.backend.StagedDrawExecuteInfoCache;
 import com.ephemera.render.gui.StagedVertexBufferRetainAccess;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.lang.invoke.MethodHandle;
@@ -25,6 +28,36 @@ abstract class StagedVertexBufferRetainMixin implements StagedVertexBufferRetain
 		} catch (ReflectiveOperationException e) {
 			throw new ExceptionInInitializerError(e);
 		}
+	}
+
+	@WrapMethod(method = "getExecuteInfo")
+	private StagedVertexBuffer.ExecuteInfo ephemera$cacheExecuteInfo(
+		StagedVertexBuffer.Draw draw,
+		Operation<StagedVertexBuffer.ExecuteInfo> original
+	) {
+		if (draw instanceof StagedDrawExecuteInfoCache cache) {
+			StagedVertexBuffer.ExecuteInfo cached = cache.ephemera$cachedExecuteInfo();
+			GpuBuffer vb = this.currentVertexBuffer;
+			if (cached != null
+				&& vb != null
+				&& cached.vertexBuffer() == vb
+				&& !vb.isClosed()
+				&& cached.indexCount() == cache.ephemera$indexCount()) {
+				GpuBuffer ib = cached.indexBuffer();
+				boolean ibValid = (this.currentIndexBuffer != null && cache.ephemera$hasQuadSorting())
+					? (ib == this.currentIndexBuffer && !ib.isClosed())
+					: (ib != null && !ib.isClosed());
+				if (ibValid) {
+					return cached;
+				}
+			}
+			StagedVertexBuffer.ExecuteInfo built = original.call(draw);
+			if (built != null) {
+				cache.ephemera$setCachedExecuteInfo(built);
+			}
+			return built;
+		}
+		return original.call(draw);
 	}
 
 	@Override

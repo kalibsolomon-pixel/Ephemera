@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.culling;
 
+import com.ephemera.render.culling.DormantBlockEntityFilter;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderDispatcher;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
@@ -15,7 +16,13 @@ public abstract class BlockEntityOcclusionMixin {
     @Inject(method = "tryExtractRenderState", at = @At("HEAD"), cancellable = true)
     private void ephemera$occluded(BlockEntity entity, float tick, ModelFeatureRenderer.CrumblingOverlay overlay,
                                    boolean global, CallbackInfoReturnable<BlockEntityRenderState> cir) {
-        if (EntityOcclusionManager.cullBlockEntity(entity, global,
-                ((BlockEntityRenderDispatcher) (Object) this).getRenderer(entity))) cir.setReturnValue(null);
+        BlockEntityRenderDispatcher dispatcher = (BlockEntityRenderDispatcher) (Object) this;
+        if (DormantBlockEntityFilter.isDormantVanillaBrushable(entity, dispatcher)) {
+            cir.setReturnValue(null);
+            return;
+        }
+        if (EntityOcclusionManager.cullBlockEntity(entity, global, dispatcher.getRenderer(entity))) {
+            cir.setReturnValue(null);
+        }
     }
 }

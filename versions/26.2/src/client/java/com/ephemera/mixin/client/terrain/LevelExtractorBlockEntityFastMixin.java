@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.render.culling.DormantBlockEntityFilter;
 import com.ephemera.render.terrain.SectionMeshSwapHook;
 import com.ephemera.render.terrain.TerrainTopology;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -70,6 +71,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 
 	@Inject(method = {"setLevel", "allChanged"}, at = @At("HEAD"))
 	private void ephemera$invalidateBeCacheOnReset(CallbackInfo ci) {
+		DormantBlockEntityFilter.invalidate();
 		ephemera$clearBeCache();
 	}
 
@@ -311,6 +313,9 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		}
 		for (int j = 0; j < beCount; j++) {
 			BlockEntity blockEntity = blockEntities.get(j);
+			if (DormantBlockEntityFilter.isDormantVanillaBrushable(blockEntity, dispatcher)) {
+				continue;
+			}
 			ModelFeatureRenderer.CrumblingOverlay overlay = null;
 			if (hasDestruction) {
 				BlockPos pos = blockEntity.getBlockPos();
