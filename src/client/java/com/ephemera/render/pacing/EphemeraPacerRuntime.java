@@ -207,8 +207,7 @@ public final class EphemeraPacerRuntime {
 			lastFrameSoftwarePaced = false;
 			int effective = BUDGET.effectiveTargetFps(now, activeLimit);
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.AURORA, effective);
-			frameWorkStartNs = now;
-			BUDGET.beginFrameWork(now);
+			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
 
@@ -248,8 +247,7 @@ public final class EphemeraPacerRuntime {
 				? (activeLimit > 0 ? Math.min(activeLimit, refresh) : refresh)
 				: fallbackTarget;
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, effectiveBudgetFps);
-			frameWorkStartNs = now;
-			BUDGET.beginFrameWork(now);
+			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
 
@@ -270,8 +268,7 @@ public final class EphemeraPacerRuntime {
 				lastFrameSoftwarePaced = true;
 			}
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, effectiveBudgetFps);
-			frameWorkStartNs = now;
-			BUDGET.beginFrameWork(now);
+			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
 
@@ -301,11 +298,31 @@ public final class EphemeraPacerRuntime {
 				lastFrameSoftwarePaced = true;
 			}
 		}
-		frameWorkStartNs = now;
-		BUDGET.beginFrameWork(now);
+		beginCpuWorkAfterLowLatencySync(now);
 		long latchedPresent = PACER.latchedTargetPresentNs();
 		if (latchedPresent > 0L) {
 			BUDGET.setLatchedPresentTargetNs(latchedPresent);
+		}
+	}
+
+	private static void beginCpuWorkAfterLowLatencySync(long currentNow) {
+		long start = RenderPlatform.awaitVulkanLowLatencyPreFrame() ? System.nanoTime() : currentNow;
+		frameWorkStartNs = start;
+		BUDGET.beginFrameWork(start);
+	}
+
+	/**
+	 * Called immediately BEFORE {@code MouseHandler.handleAccumulatedMovement()} inside
+	 * {@code Minecraft.runTick(boolean)}. Re-polls raw OS input while in-game with a grabbed
+	 * pointer so mouse movement arriving during Stage-1 pacing, Reflex wait, packet processing,
+	 * or 20 Hz client ticks is applied immediately to the upcoming rendered frame.
+	 */
+	public static void onBeforeMouseMovement(Minecraft mc) {
+		if (!EphemeraCommon.config().framePacerSubMsTimer || mc == null) {
+			return;
+		}
+		if (mc.gui != null && mc.gui.screen() == null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) {
+			RenderPlatform.pollInputEvents(mc);
 		}
 	}
 
@@ -445,7 +462,15 @@ public final class EphemeraPacerRuntime {
 		if (mspt <= 0.0f) {
 			return Long.MAX_VALUE;
 		}
-		long elapsedMs = Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
+		double elapsedMs;
+		if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge subMs) {
+			long lastNs = subMs.ephemera$lastGameNs();
+			elapsedMs = lastNs != 0L
+				? Math.max(0L, System.nanoTime() - lastNs) * 1.0e-6
+				: Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
+		} else {
+			elapsedMs = Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
+		}
 		double msUntilTick = (1.0 - timer.ephemera$deltaTickResidual()) * mspt - elapsedMs;
 		if (msUntilTick <= 0.0) {
 			return 0L;

@@ -24,6 +24,14 @@ abstract class MinecraftFramePacingMixin {
 		EphemeraPacerRuntime.onGameTickRan();
 	}
 
+	@Inject(
+		method = "runTick",
+		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/MouseHandler;handleAccumulatedMovement()V")
+	)
+	private void ephemera$onBeforeMouseMovement(boolean advanceGameTime, CallbackInfo ci) {
+		EphemeraPacerRuntime.onBeforeMouseMovement((Minecraft) (Object) this);
+	}
+
 	@Inject(method = "renderFrame", at = @At("TAIL"))
 	private void ephemera$onRenderFrameEnd(boolean advanceGameTime, CallbackInfo ci) {
 		EphemeraPacerRuntime.onRenderFrameEnd();

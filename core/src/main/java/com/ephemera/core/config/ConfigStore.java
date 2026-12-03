@@ -68,6 +68,7 @@ public final class ConfigStore {
 		if (c.leavesCullingMode == null) c.leavesCullingMode = EphemeraConfig.LeavesCullingMode.DEPTH;
 		if (c.captureOptimizationMode == null) c.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.AUTO;
 		if (c.captureFpsCapMode == null) c.captureFpsCapMode = EphemeraConfig.CaptureFpsCapMode.OFF;
+		if (c.backendVulkanLowLatency == null) c.backendVulkanLowLatency = EphemeraConfig.VulkanLowLatencyMode.REFLEX;
 		c.leavesCullingDepth = Math.max(1, Math.min(4, c.leavesCullingDepth));
 		c.chunkBuilderThreads = Math.max(0, Math.min(32, c.chunkBuilderThreads));
 		c.maxSectionUploadsPerFrameMs = Math.max(1, Math.min(32, c.maxSectionUploadsPerFrameMs));

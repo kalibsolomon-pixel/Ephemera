@@ -1,5 +1,6 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.core.config.EphemeraConfig;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
@@ -21,4 +22,10 @@ public interface VulkanEncoderBridge {
 
 	/** Emits a narrow barrier from compute shader SSBO/indirect writes to mesh shader + draw indirect reads. */
 	void ephemera$barrierComputeToMeshDraw();
+
+	/**
+	 * Performs pre-input Vulkan low-latency synchronization (Reflex JIT delay or Ultra 1-frame sync)
+	 * before fresh input polling and frame extraction. Returns {@code true} if the render thread waited.
+	 */
+	boolean ephemera$awaitPreFrameLowLatency(EphemeraConfig.VulkanLowLatencyMode mode);
 }

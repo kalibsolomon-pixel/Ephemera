@@ -82,6 +82,11 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.backend"));
 		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
+		r.add(choice(c, "backendVulkanLowLatency", List.of(EphemeraConfig.VulkanLowLatencyMode.values()), m -> switch (m) {
+			case OFF -> "Off (Max FPS)";
+			case REFLEX -> "Reflex (Recommended)";
+			case ULTRA -> "Ultra (1-Frame)";
+		}));
 		r.add(new SettingRow.Header("ephemera.section.gui"));
 		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiFontAtlasResizing");
 		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> v + " px"));
@@ -128,7 +133,7 @@ enum SettingsTab {
 			"engineFastEntityLookup", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
 			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
-		toggles(r, c, "framePacerEnabled", "framePacerLowLatency", "framePacerAdaptiveUploadBudget");
+		toggles(r, c, "framePacerEnabled", "framePacerLowLatency", "framePacerSubMsTimer", "framePacerAdaptiveUploadBudget");
 		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> v.intValue() + " us"));
 		toggles(r, c, "unfocusedFpsLimitEnabled");
 		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> v.intValue() + " fps"));

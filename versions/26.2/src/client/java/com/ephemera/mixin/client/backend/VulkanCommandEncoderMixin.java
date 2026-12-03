@@ -1,9 +1,13 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanDiagTracker;
 import com.ephemera.render.backend.VulkanEncoderBridge;
+import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -271,9 +275,87 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$diagSubmitStart(CallbackInfo ci) {
+		VulkanLowLatencyRuntime.registerEncoder(this);
+		long harvestWaitNs = VulkanAsyncPresenter.consumeLastHarvestWaitNs();
+		EphemeraConfig.VulkanLowLatencyMode latencyMode = EphemeraCommon.config().backendVulkanLowLatency;
+		if (latencyMode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			long prevSubmit = currentSubmitIndex - 1L;
+			boolean prevDone = prevSubmit <= 0L || ephemera$isSubmitCompleteNonBlocking(prevSubmit);
+			VulkanLowLatencyRuntime.controller().observeAtSubmit(System.nanoTime(), prevDone, harvestWaitNs);
+		}
 		if (VulkanDiagTracker.ENABLED) {
 			ephemera$submitStartNs = System.nanoTime();
 		}
+	}
+
+	@Unique
+	private boolean ephemera$isSubmitCompleteNonBlocking(long submitIndex) {
+		if (completedSubmitIndex >= submitIndex) {
+			return true;
+		}
+		if (!VulkanAsyncPresenter.isSubmitted(submitIndex)) {
+			return false;
+		}
+		long completed = ephemera$querySubmitCounter();
+		if (completed > completedSubmitIndex) {
+			completedSubmitIndex = completed;
+		}
+		return completedSubmitIndex >= submitIndex;
+	}
+
+	@Override
+	public boolean ephemera$awaitPreFrameLowLatency(EphemeraConfig.VulkanLowLatencyMode mode) {
+		long lastSubmit = currentSubmitIndex - 1L;
+		if (lastSubmit <= 0L) {
+			return false;
+		}
+		if (mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA) {
+			boolean waited = false;
+			if (!ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
+				awaitSubmitCompletion(lastSubmit, 5_000_000_000L);
+				waited = true;
+			}
+			if (VulkanAsyncPresenter.awaitPresentDone()) {
+				waited = true;
+			}
+			return waited;
+		}
+		if (mode != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			return false;
+		}
+		boolean prevDone = ephemera$isSubmitCompleteNonBlocking(lastSubmit);
+		long now = System.nanoTime();
+		long waitNs = VulkanLowLatencyRuntime.controller().computePreInputWaitNs(now, prevDone);
+		if (waitNs <= 0L) {
+			return false;
+		}
+		long deadline = now + waitNs;
+		// Park for the coarse portion on multi-ms GPU waits, then spin the final 200 us with early GPU-done exit.
+		if (waitNs > 350_000L) {
+			Win32DisplayRuntime.parkNanos(waitNs - 200_000L);
+			if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
+				return true;
+			}
+		}
+		long lastPollNs = System.nanoTime();
+		int spins = 0;
+		while (true) {
+			long cur = System.nanoTime();
+			if (cur >= deadline) {
+				break;
+			}
+			if (cur - lastPollNs >= 20_000L) {
+				lastPollNs = cur;
+				if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
+					break;
+				}
+			}
+			Thread.onSpinWait();
+			if ((++spins & 7) == 0) {
+				Thread.onSpinWait();
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -303,6 +385,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	/** {@code destroy()} closes the submission + waits the queue; {@code getTimestampNow()} submits directly. */
 	@Inject(method = "destroy", at = @At("HEAD"))
 	private void ephemera$drainAsyncQueueOnDestroy(CallbackInfo ci) {
+		VulkanLowLatencyRuntime.unregisterEncoder(this);
 		VulkanAsyncPresenter.awaitIdle();
 		VulkanAsyncPresenter.resetSubmittedIndex();
 	}

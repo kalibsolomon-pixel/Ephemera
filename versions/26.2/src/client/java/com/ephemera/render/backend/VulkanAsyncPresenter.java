@@ -59,6 +59,8 @@ public final class VulkanAsyncPresenter {
 	private static final boolean LOW_CORE_CPU = Runtime.getRuntime().availableProcessors() <= 4;
 	/** Render-thread-only EMA of observed COND_PRESENT_DONE wait duration (nanoseconds). */
 	private static long emaPresentWaitNs = SPIN_NS;
+	/** Render-thread-only duration of the most recent post-input harvest() stall (nanoseconds). */
+	private static long lastHarvestWaitNs;
 
 	/** Consumer index: advanced only after the job at {@code head & RING_MASK} has completed. */
 	private static volatile long head = 0L;
@@ -249,19 +251,45 @@ public final class VulkanAsyncPresenter {
 	}
 
 	/**
+	 * Waits for any pending async present + pre-acquire job to complete without consuming its
+	 * outputs, so a later {@link #harvest()} inside {@code blitFromTexture} returns immediately
+	 * with zero post-input stall (used by Ultra 1-frame-in-flight low-latency mode).
+	 */
+	public static boolean awaitPresentDone() {
+		if (!presentAcquirePending || presentAcquireDone || head == tail) {
+			return false;
+		}
+		awaitCondition(COND_PRESENT_DONE, 0L);
+		checkAsyncError();
+		return true;
+	}
+
+	/**
 	 * Waits only for the pending present + pre-acquire job (not for later queued submits);
 	 * outputs remain readable by the render thread afterwards.
 	 */
 	public static void harvest() {
 		if (!presentAcquireDone && head != tail) {
+			long t0 = System.nanoTime();
 			awaitCondition(COND_PRESENT_DONE, 0L);
-		} else if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
-			// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
-			emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
+			lastHarvestWaitNs = System.nanoTime() - t0;
+		} else {
+			lastHarvestWaitNs = 0L;
+			if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+				// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
+				emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
+			}
 		}
 		presentAcquirePending = false;
 		presentAcquireDone = false;
 		checkAsyncError();
+	}
+
+	/** Consumes the most recent post-input {@link #harvest()} wait duration (nanoseconds). */
+	public static long consumeLastHarvestWaitNs() {
+		long waited = lastHarvestWaitNs;
+		lastHarvestWaitNs = 0L;
+		return waited;
 	}
 
 	public static int presentResult() { return outPresentResult; }

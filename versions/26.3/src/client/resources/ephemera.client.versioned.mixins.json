@@ -46,6 +46,7 @@
     "engine.CameraFluidFastMixin",
     "engine.LightmapShaderReloadMixin",
     "engine.MinecraftPrePresentPacingMixin",
+    "engine.MinecraftSdlEventHandlerAccessor",
     "engine.SpriteContentsMixin",
     "fastwrite.BakedSheetGlyphFastWriteMixin",
     "fastwrite.BufferBuilderAccess",

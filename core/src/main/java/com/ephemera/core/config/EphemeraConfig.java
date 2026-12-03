@@ -32,6 +32,7 @@ public final class EphemeraConfig {
 	public boolean backendVulkanDispatchCache = true;
 	public boolean backendVulkanBufferViewCache = true;
 	public boolean backendVulkanModernGpu = true;
+	public VulkanLowLatencyMode backendVulkanLowLatency = VulkanLowLatencyMode.REFLEX;
 
 	// --- Entity, Block Entity & Block State Culling ---
 	public boolean entityOcclusionCulling = true;
@@ -96,6 +97,7 @@ public final class EphemeraConfig {
 	// --- Frame Pacing & Consistency (cooperates automatically with Aurora Client) ---
 	public boolean framePacerEnabled = true;
 	public boolean framePacerLowLatency = true;
+	public boolean framePacerSubMsTimer = true;
 	public boolean framePacerAdaptiveUploadBudget = true;
 	public int framePacerSpinTailMicros = 500;
 	/** Extended FPS limit for caps > 250 (260..300 step 10, 400..1000 step 100); 0 defers to vanilla option. */
@@ -155,5 +157,11 @@ public final class EphemeraConfig {
 		FPS_180,
 		FPS_120,
 		FPS_60
+	}
+
+	public enum VulkanLowLatencyMode {
+		OFF,
+		REFLEX,
+		ULTRA
 	}
 }

@@ -5,6 +5,7 @@ import com.ephemera.core.pacing.CapturePacingPolicy;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.backend.VulkanDiagTracker;
@@ -225,6 +226,7 @@ abstract class VulkanGpuSurfaceMixin {
 		GpuSurface.PresentMode mode = config.presentMode();
 		ephemera$uncappedMode = mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX;
 		VulkanAsyncPresenter.setSurfaceActive(ephemera$uncappedMode, swapchain != 0L && !swapchainOutOfDate);
+		VulkanLowLatencyRuntime.reset();
 		EphemeraPacerRuntime.onSurfaceConfigured();
 		if (VulkanDiagTracker.ENABLED) {
 			VulkanDiagTracker.notePresentMode(String.valueOf(mode), swapchainImages.size(), "supported=" + supportedPresentModes);

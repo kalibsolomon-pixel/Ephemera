@@ -62,6 +62,7 @@
     "engine.SimpleGizmoCollectorFastMixin",
     "engine.SoundEngineTickMixin",
     "engine.SoundListenerMixin",
+    "engine.SubMsDeltaTrackerMixin",
     "engine.TextureAtlasMipMixin",
     "engine.TitleFadeMixin",
     "engine.ToastIdleMixin",

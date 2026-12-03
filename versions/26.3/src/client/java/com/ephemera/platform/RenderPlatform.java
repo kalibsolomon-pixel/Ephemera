@@ -2,7 +2,9 @@ package com.ephemera.platform;
 
 import com.ephemera.EphemeraClient;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
+import com.ephemera.mixin.client.engine.MinecraftSdlEventHandlerAccessor;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
@@ -69,6 +71,18 @@ public final class RenderPlatform {
 
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
+	}
+
+	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
+	public static boolean awaitVulkanLowLatencyPreFrame() {
+		return VulkanLowLatencyRuntime.awaitPreFrame();
+	}
+
+	/** Re-polls OS input events immediately before camera movement on the render thread. */
+	public static void pollInputEvents(Minecraft mc) {
+		if ((Object) mc instanceof MinecraftSdlEventHandlerAccessor acc) {
+			RenderSystem.pollEvents(acc.ephemera$sdlEventHandler());
+		}
 	}
 
 	/** Backend name of the live device, or null before the device exists. */
