@@ -171,6 +171,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Override
 	public VkCommandBuffer ephemera$commandBuffer() {
+		ephemera$finishSuspendedPass();
 		return commandBuffer();
 	}
 
@@ -519,18 +520,23 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 		long arriveNs = VulkanAsyncPresenter.submitArrivalNs(submitIndex);
 		int slot = (int) (submitIndex & 3L);
+		boolean estimated = false;
 		if (arriveNs <= 0L) {
 			long enq = ephemera$submitEnqueueNs[slot];
 			if (enq <= 0L) {
 				return;
 			}
 			// Worker hasn't finished vkQueueSubmit2KHR yet; estimate arrival conservatively (~80 us).
+			// Upgraded in-place on the next frame once the worker publishes the measured timestamp.
 			arriveNs = enq + 80_000L;
+			estimated = true;
 		} else {
 			ephemera$lastObservedArrivalId = submitIndex;
 		}
 		VulkanLowLatencyRuntime.controller().observeSubmitArrival(
+			submitIndex,
 			arriveNs,
+			estimated,
 			ephemera$submitWaitEndNs[slot],
 			ephemera$submitWasTick[slot],
 			ephemera$lastAwaitBlockReturnNs,
@@ -663,18 +669,26 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 							long t1 = MemoryUtil.memGetLong(tsAddr + 8L);
 							if (t1 > t0) {
 								double period = (double) ephemera$timestampPeriod;
-								long gpuBusyNs = Math.round((t1 - t0) * period);
+								long startTicks = t0;
 								long gpuIdleNs = 0L;
-								if (ephemera$lastRetiredSubmitId == retiredSubmit - 1L && t0 > ephemera$lastRetiredEndTicks) {
-									gpuIdleNs = Math.round((t0 - ephemera$lastRetiredEndTicks) * period);
+								if (ephemera$lastRetiredSubmitId == retiredSubmit - 1L) {
+									if (t0 > ephemera$lastRetiredEndTicks) {
+										gpuIdleNs = Math.round((t0 - ephemera$lastRetiredEndTicks) * period);
+									} else if (ephemera$lastRetiredEndTicks > t0) {
+										// TOP_OF_PIPE can stamp before the previous frame finishes; clamp busy to non-overlapping execution.
+										startTicks = ephemera$lastRetiredEndTicks;
+									}
 								}
 								ephemera$lastRetiredEndTicks = t1;
 								ephemera$lastRetiredSubmitId = retiredSubmit;
-								VulkanReflexController ctrl = VulkanLowLatencyRuntime.controller();
-								ctrl.observeHardwareGpuSample(
-									gpuBusyNs, gpuIdleNs, ephemera$submitReflexWaited[readySlot], System.nanoTime());
-								if (VulkanDiagTracker.ENABLED) {
-									VulkanDiagTracker.recordReflexGpu(gpuBusyNs, gpuIdleNs, ctrl.marginNs());
+								if (t1 > startTicks) {
+									long gpuBusyNs = Math.round((t1 - startTicks) * period);
+									VulkanReflexController ctrl = VulkanLowLatencyRuntime.controller();
+									ctrl.observeHardwareGpuSample(
+										gpuBusyNs, gpuIdleNs, ephemera$submitReflexWaited[readySlot], System.nanoTime());
+									if (VulkanDiagTracker.ENABLED) {
+										VulkanDiagTracker.recordReflexGpu(gpuBusyNs, gpuIdleNs, ctrl.marginNs());
+									}
 								}
 							}
 						}

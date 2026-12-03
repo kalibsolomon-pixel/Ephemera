@@ -45,6 +45,13 @@ public final class VulkanReflexController {
 	private long lastArriveNs;
 	private long lastAwaitBlockReturnNs;
 	private long predictedGpuEndNs;
+	private long lastObservedSubmitId;
+	private boolean lastObservedEstimated;
+	private long preStepArriveNs;
+	private long preStepAwaitBlockReturnNs;
+	private long preStepPredictedGpuEndNs;
+	private long preStepFallbackDelayNs;
+	private int preStepNoIdleStreak;
 	private long emaGpuBusyNs;
 	private long emaCpuLeadNonTickNs = 500_000L;
 	private long emaCpuLeadTickNs = 900_000L;
@@ -64,6 +71,13 @@ public final class VulkanReflexController {
 		lastArriveNs = 0L;
 		lastAwaitBlockReturnNs = 0L;
 		predictedGpuEndNs = 0L;
+		lastObservedSubmitId = 0L;
+		lastObservedEstimated = false;
+		preStepArriveNs = 0L;
+		preStepAwaitBlockReturnNs = 0L;
+		preStepPredictedGpuEndNs = 0L;
+		preStepFallbackDelayNs = 0L;
+		preStepNoIdleStreak = 0;
 		emaGpuBusyNs = 0L;
 		emaCpuLeadNonTickNs = 500_000L;
 		emaCpuLeadTickNs = 900_000L;
@@ -146,24 +160,57 @@ public final class VulkanReflexController {
 	}
 
 	/**
-	 * Records the measured CPU-side submission arrival of a frame.
+	 * Records the measured (or conservatively estimated) CPU-side submission arrival of a frame.
 	 *
-	 * @param arriveNs           monotonic timestamp when {@code vkQueueSubmit2KHR} finished (worker or render thread)
+	 * <p>When the async submit worker has not yet finished {@code vkQueueSubmit2KHR} for
+	 * {@code submitIndex}, the caller may first pass an estimate ({@code estimated = true}) and
+	 * later pass the exact measured timestamp ({@code estimated = false}) for the same
+	 * {@code submitIndex}. The real observation replaces the estimate from the saved pre-step
+	 * state so the FIFO GPU completion predictor is never double-advanced or falsely reset.
+	 *
+	 * @param submitIndex        monotonic timeline submit id for this frame
+	 * @param arriveNs           monotonic timestamp when {@code vkQueueSubmit2KHR} finished (or conservative estimate)
+	 * @param estimated          whether {@code arriveNs} is a provisional estimate awaiting the worker timestamp
 	 * @param waitEndNs          monotonic timestamp when this frame exited its pre-input wait (before {@code pollEvents})
 	 * @param frameHadGameTick   whether a 20 Hz {@code Minecraft.tick()} ran during this frame
 	 * @param awaitBlockReturnNs timestamp when {@code awaitSubmitCompletion(S-1)} actually blocked &amp; returned, or 0 if it did not block
 	 * @param prevDoneAtSubmit   whether the previous submit had already signaled at submit time (fallback mode only)
 	 */
 	public void observeSubmitArrival(
+		long submitIndex,
 		long arriveNs,
+		boolean estimated,
 		long waitEndNs,
 		boolean frameHadGameTick,
 		long awaitBlockReturnNs,
 		boolean prevDoneAtSubmit
 	) {
-		if (arriveNs <= 0L) {
+		if (submitIndex <= 0L || arriveNs <= 0L) {
 			return;
 		}
+		if (submitIndex < lastObservedSubmitId) {
+			return;
+		}
+		if (submitIndex == lastObservedSubmitId) {
+			if (!lastObservedEstimated || estimated) {
+				return;
+			}
+			// Replace provisional estimate for this submitIndex with its measured arrival from saved pre-step state.
+			lastArriveNs = preStepArriveNs;
+			lastAwaitBlockReturnNs = preStepAwaitBlockReturnNs;
+			predictedGpuEndNs = preStepPredictedGpuEndNs;
+			fallbackDelayNs = preStepFallbackDelayNs;
+			noIdleStreak = preStepNoIdleStreak;
+		} else {
+			preStepArriveNs = lastArriveNs;
+			preStepAwaitBlockReturnNs = lastAwaitBlockReturnNs;
+			preStepPredictedGpuEndNs = predictedGpuEndNs;
+			preStepFallbackDelayNs = fallbackDelayNs;
+			preStepNoIdleStreak = noIdleStreak;
+			lastObservedSubmitId = submitIndex;
+		}
+		lastObservedEstimated = estimated;
+
 		if (lastArriveNs > 0L) {
 			long gap = arriveNs - lastArriveNs;
 			if (gap > PAUSE_GAP_NS || gap < 0L) {
@@ -186,7 +233,7 @@ public final class VulkanReflexController {
 			predictedGpuEndNs = gpuStartPredNs + emaGpuBusyNs;
 		}
 
-		if (waitEndNs > 0L) {
+		if (!estimated && waitEndNs > 0L) {
 			long cpuLeadNs = arriveNs - waitEndNs;
 			if (cpuLeadNs >= MIN_SAMPLE_NS && cpuLeadNs <= MAX_CPU_LEAD_NS) {
 				if (frameHadGameTick) {

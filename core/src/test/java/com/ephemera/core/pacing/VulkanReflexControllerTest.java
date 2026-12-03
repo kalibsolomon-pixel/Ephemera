@@ -3,6 +3,7 @@ package com.ephemera.core.pacing;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanReflexControllerTest {
@@ -32,7 +33,7 @@ final class VulkanReflexControllerTest {
 			long queueWaitNs = Math.max(0L, gpuStartNs - arriveNs);
 			long gpuEndNs = gpuStartNs + gpuNs;
 
-			ctrl.observeSubmitArrival(arriveNs, waitEndNs, false, 0L, arriveNs >= prevGpuEndNs);
+			ctrl.observeSubmitArrival(frame + 1L, arriveNs, false, waitEndNs, false, 0L, arriveNs >= prevGpuEndNs);
 			ctrl.observeHardwareGpuSample(gpuNs, gpuIdleNs, waitNs > 0L, nowNs);
 
 			prevGpuEndNs = gpuEndNs;
@@ -51,6 +52,45 @@ final class VulkanReflexControllerTest {
 	}
 
 	@Test
+	void estimateFollowedByRealArrivalMatchesSingleRealObservation() {
+		// Both cases: worker arrives later than estimate (real > est) and earlier than estimate (real < est).
+		for (long realOffsetNs : new long[] { +40_000L, -35_000L }) {
+			VulkanReflexController single = new VulkanReflexController();
+			VulkanReflexController upgraded = new VulkanReflexController();
+
+			long nowNs = 1_000_000_000L;
+			long gpuNs = 700_000L;
+			long leadNs = 450_000L;
+
+			for (int frame = 1; frame <= 50; frame++) {
+				long waitEnd = nowNs;
+				long estArrive = waitEnd + leadNs;
+				long realArrive = estArrive + realOffsetNs;
+
+				// Reference: only receives the real measured arrival once.
+				single.observeSubmitArrival(frame, realArrive, false, waitEnd, false, 0L, false);
+				// Upgraded: receives provisional estimate first, then real arrival for the same submitIndex.
+				upgraded.observeSubmitArrival(frame, estArrive, true, waitEnd, false, 0L, false);
+				upgraded.observeSubmitArrival(frame, realArrive, false, waitEnd, false, 0L, false);
+				// Duplicate real call must be an idempotent no-op.
+				upgraded.observeSubmitArrival(frame, realArrive, false, waitEnd, false, 0L, false);
+
+				single.observeHardwareGpuSample(gpuNs, 0L, frame > 1, realArrive);
+				upgraded.observeHardwareGpuSample(gpuNs, 0L, frame > 1, realArrive);
+
+				long probeNs = realArrive + 20_000L;
+				assertEquals(
+					single.computePreInputWaitNs(probeNs, false, false),
+					upgraded.computePreInputWaitNs(probeNs, false, false),
+					"Estimate->real upgrade diverged at frame " + frame + " (offset=" + realOffsetNs + ")"
+				);
+				assertFalse(upgraded.isGovernorSuspended(probeNs));
+				nowNs = realArrive + 250_000L;
+			}
+		}
+	}
+
+	@Test
 	void dropsWaitOnPredicted20HzTickFramesSoGpuNeverIdles() {
 		VulkanReflexController ctrl = new VulkanReflexController();
 		long nowNs = 1_000_000_000L;
@@ -65,7 +105,7 @@ final class VulkanReflexControllerTest {
 			long gpuStart = Math.max(prevGpuEndNs, nowNs);
 			long gpuIdle = Math.max(0L, gpuStart - prevGpuEndNs);
 			prevGpuEndNs = gpuStart + 700_000L;
-			ctrl.observeSubmitArrival(nowNs, waitEnd, tick, 0L, nowNs >= prevGpuEndNs);
+			ctrl.observeSubmitArrival(i + 1L, nowNs, false, waitEnd, tick, 0L, nowNs >= prevGpuEndNs);
 			ctrl.observeHardwareGpuSample(700_000L, gpuIdle, waitNs > 0L, nowNs);
 		}
 		long nonTickWait = ctrl.computePreInputWaitNs(nowNs, false, false);
@@ -78,7 +118,7 @@ final class VulkanReflexControllerTest {
 	void safetyGovernorSuspendsWaitWhenIdleBubblesExceedTenPercent() {
 		VulkanReflexController ctrl = new VulkanReflexController();
 		long nowNs = 1_000_000_000L;
-		ctrl.observeSubmitArrival(nowNs, nowNs - 400_000L, false, 0L, false);
+		ctrl.observeSubmitArrival(1L, nowNs, false, nowNs - 400_000L, false, 0L, false);
 		for (int i = 0; i < 35; i++) {
 			nowNs += 700_000L;
 			// Feed 10 frames with 60 us Reflex-caused GPU idle bubbles (> 6/64 threshold)
@@ -96,7 +136,7 @@ final class VulkanReflexControllerTest {
 		for (int i = 0; i < 40; i++) {
 			long waitEnd = nowNs;
 			nowNs += 650_000L;
-			ctrl.observeSubmitArrival(nowNs, waitEnd, false, 0L, true);
+			ctrl.observeSubmitArrival(i + 1L, nowNs, false, waitEnd, false, 0L, true);
 			// CPU-bound frames have natural GPU idle gaps with reflexWaited == false; must NOT trip governor or inflate margin!
 			ctrl.observeHardwareGpuSample(480_000L, 170_000L, false, nowNs);
 		}

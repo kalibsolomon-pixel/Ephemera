@@ -358,6 +358,11 @@ public final class EphemeraPacerRuntime {
 		}
 		if (mc.gui != null && mc.gui.screen() == null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) {
 			RenderPlatform.pollInputEvents(mc);
+			// Phase-lock entity interpolation (partialTick) to the exact re-poll timestamp so
+			// camera rotation and strafing PvP opponents never split across a 20 Hz tick duration.
+			if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge bridge) {
+				bridge.ephemera$syncPartialTickNow();
+			}
 		}
 	}
 

@@ -527,7 +527,7 @@ public final class VulkanAsyncPresenter {
 		outPresentResult = presRes;
 		outPresentNs = t1 - t0;
 
-		if (preAcquire && presRes == VK12.VK_SUCCESS) {
+		if (preAcquire && (presRes == VK12.VK_SUCCESS || presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR)) {
 			long pIndex = block + ACQUIRE_INDEX_OFFSET;
 			MemoryUtil.memPutInt(pIndex, -1);
 			int acqRes = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, acquireSem, 0L, pIndex);

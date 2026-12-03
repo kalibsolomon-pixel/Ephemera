@@ -97,10 +97,11 @@ final class VulkanMeshArena {
 	private final GpuBuf[] visibleMeshletsRing;
 	private final GpuBuf[] indirectCmdRing;
 
+	private static final long STAGING_SHRINK_IDLE_NS = 15_000_000_000L; // 15 s idle before shrinking staging ring
 	private int ringSlot;
 	private long stagingOffset;
 	private final long[] stagingLastUsage = new long[RING_FRAMES];
-	private final int[] stagingIdleFrames = new int[RING_FRAMES];
+	private final long[] stagingIdleSinceNs = new long[RING_FRAMES];
 	private boolean pendingStagingShrinkOnReset;
 
 	private MeshletSlabAllocator quadAlloc = new MeshletSlabAllocator(INITIAL_QUADS);
@@ -171,17 +172,22 @@ final class VulkanMeshArena {
 			GpuBuf cur = stagingRing[ringSlot];
 			if (cur != null && cur.byteSize > INITIAL_STAGING_BYTES) {
 				if (pendingStagingShrinkOnReset || stagingLastUsage[ringSlot] <= INITIAL_STAGING_BYTES / 2L) {
-					if (pendingStagingShrinkOnReset || ++stagingIdleFrames[ringSlot] >= 120) {
+					long nowNs = System.nanoTime();
+					long sinceNs = stagingIdleSinceNs[ringSlot];
+					if (sinceNs == 0L) {
+						stagingIdleSinceNs[ringSlot] = nowNs;
+					}
+					if (pendingStagingShrinkOnReset || (sinceNs != 0L && nowNs - sinceNs >= STAGING_SHRINK_IDLE_NS)) {
 						long oldBytes = cur.byteSize;
 						long oldBuf = cur.buffer;
 						long oldAlloc = cur.allocation;
 						stagingRing[ringSlot] = createStagingBuffer(INITIAL_STAGING_BYTES);
-						stagingIdleFrames[ringSlot] = 0;
+						stagingIdleSinceNs[ringSlot] = 0L;
 						encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
 						MemoryPressurePolicy.recordNativeReclaimed(oldBytes - INITIAL_STAGING_BYTES);
 					}
 				} else {
-					stagingIdleFrames[ringSlot] = 0;
+					stagingIdleSinceNs[ringSlot] = 0L;
 				}
 			}
 			if (pendingStagingShrinkOnReset) {
@@ -454,7 +460,7 @@ final class VulkanMeshArena {
 		}
 		pendingOffThreadFrees.clear();
 		Arrays.fill(ringTasksVersion, 0L);
-		Arrays.fill(stagingIdleFrames, 0);
+		Arrays.fill(stagingIdleSinceNs, 0L);
 		pendingStagingShrinkOnReset = true;
 	}
 
