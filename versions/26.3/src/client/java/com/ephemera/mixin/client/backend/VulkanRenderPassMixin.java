@@ -48,9 +48,13 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Shadow @Final private VulkanDevice device;
 	@Shadow @Final private VulkanCommandEncoder encoder;
 	@Shadow @Final private VkCommandBuffer commandBuffer;
+	@Shadow @Final private int outputWidth;
+	@Shadow @Final private int outputHeight;
 	@Shadow @Final private boolean hasDepth;
+	@Shadow protected int pushedDebugGroups;
 	@Shadow private boolean anyDescriptorDirty;
 	@Shadow @Final protected ReferenceList<Object> uniforms;
+	@Shadow public abstract void disableScissor();
 
 	@Unique private static final int EPHEMERA_TRACKED_VERTEX_SLOTS = 16;
 	// Render-thread persistent 32-byte off-heap scratch: [0..7] vkBuffer, [8..15] offset, [16..31] VkRect2D.
@@ -318,6 +322,26 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		ephemera$knownVertexSlots = 0;
 		ephemera$indexType = null;
 		ephemera$externalDrawSeq++;
+	}
+
+	@Override
+	public boolean ephemera$canSuspend() {
+		return pushedDebugGroups == 0;
+	}
+
+	@Override
+	public void ephemera$prepareForReuse() {
+		if (ephemera$scissorKnown
+			&& (ephemera$scissorX != 0 || ephemera$scissorY != 0
+				|| ephemera$scissorWidth != outputWidth || ephemera$scissorHeight != outputHeight)) {
+			disableScissor();
+		}
+		for (int i = 0, n = uniforms.size(); i < n; i++) {
+			if (uniforms.get(i) != null) {
+				uniforms.set(i, null);
+			}
+		}
+		anyDescriptorDirty = true;
 	}
 
 	@Override

@@ -19,7 +19,7 @@ abstract class MinecraftFramePacingMixin {
 		at = @At(value = "INVOKE", target = "Lcom/mojang/jtracy/DiscontinuousFrame;start()V", shift = At.Shift.AFTER)
 	)
 	private void ephemera$onBeforeRunPollEvents(CallbackInfo ci) {
-		EphemeraPacerRuntime.onBeforeInputPoll();
+		EphemeraPacerRuntime.onBeforeInputPoll((Minecraft) (Object) this);
 	}
 
 	@Inject(method = "runTick", at = @At("HEAD"))

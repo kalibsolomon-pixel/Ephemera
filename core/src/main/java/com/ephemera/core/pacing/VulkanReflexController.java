@@ -1,157 +1,271 @@
 package com.ephemera.core.pacing;
 
 /**
- * Hardware-timestamp Just-In-Time (Reflex-style) pre-input GPU queue limiter for Vulkan.
+ * Hardware-timestamp, GPU-start-anchored Reflex controller for Vulkan.
  *
- * <p>Uses exact non-blocking Vulkan GPU frame timestamps ({@code gpuBusyNs}) paired with measured
- * render-thread CPU work ({@code cpuWorkNs}) to place just enough pre-input delay before
- * {@code pollEvents()} so each frame arrives at {@code submit()} shortly before the previous GPU
- * frame completes:
+ * <p>Measures full-frame GPU execution ({@code gpuBusy = BOTTOM(S) - TOP(S)}, including swapchain
+ * blit) and direct hardware GPU idle gaps ({@code gpuIdle = max(0, TOP(S) - BOTTOM(S-1))}) in the
+ * same GPU clock domain (no clock calibration required). Combines them with measured end-of-wait
+ * to {@code vkQueueSubmit2KHR}-arrival lead time (tracked separately for 20 Hz game-tick vs
+ * non-tick frames) to anchor each frame directly onto the GPU's predicted completion:
  * <pre>
- *   targetDelay = max(0, emaGpuBusyNs - emaCpuWorkNs - headroomNs)
+ *   anchor = max(arriveNs(S), awaitBlockReturnNs(S-1))
+ *   wait   = clamp(anchor + emaGpuBusyNs - cpuLeadPred[tick?] - marginNs - nowNs, 0, emaGpuBusyNs)
  * </pre>
- * Keeping {@code headroomNs} positive guarantees the GPU never sits idle (preserving ~100% of
- * uncapped FPS) while eliminating the extra queued frame in front of the GPU.
  *
- * <p>When hardware GPU timestamps are unavailable, falls back to a strictly bounded symmetric
- * controller (capped at 250 us) that can never ratchet into CPU+GPU serialization.
+ * <p>The {@code marginNs} guard band is closed-loop regulated directly by hardware {@code gpuIdle}
+ * (fast attack if any GPU idle gap &gt; 15 us appears, gentle release when queue stays full), plus
+ * a 64-frame safety governor that suspends waits if &gt;10% of frames see GPU idle bubbles. This
+ * maintains near-100% uncapped GPU throughput while holding queue depth near ~1.05 frames with
+ * steady input-to-display latency.
  */
 public final class VulkanReflexController {
-	private static final long MIN_SAMPLE_NS = 50_000L;
-	private static final long MAX_CPU_SAMPLE_NS = 16_000_000L;
-	private static final long MAX_GPU_SAMPLE_NS = 32_000_000L;
+	private static final long MIN_SAMPLE_NS = 30_000L;
+	private static final long MAX_CPU_LEAD_NS = 16_000_000L;
+	private static final long MAX_GPU_BUSY_NS = 32_000_000L;
 	private static final long PAUSE_GAP_NS = 50_000_000L;
-	private static final long MAX_DELAY_NS = 8_000_000L;
 
-	// Headroom margin so the CPU always feeds the GPU slightly before the previous frame retires (0% GPU idle bubble).
-	private static final long MIN_HEADROOM_NS = 70_000L;
-	private static final long MAX_HEADROOM_NS = 220_000L;
+	private static final long IDLE_THRESHOLD_NS = 15_000L;
+	private static final long MIN_MARGIN_NS = 20_000L;
+	private static final long INITIAL_MARGIN_NS = 50_000L;
+	private static final long MAX_MARGIN_NS = 300_000L;
+	private static final long MARGIN_ATTACK_CAP_NS = 100_000L;
+	private static final long MARGIN_RELEASE_STEP_NS = 2_000L;
+	private static final int MARGIN_RELEASE_STREAK = 4;
 
-	// Conservative symmetric fallback when GPU timestamp queries are unsupported.
-	private static final long FALLBACK_STEP_NS = 12_000L;
-	private static final long FALLBACK_MAX_DELAY_NS = 250_000L;
+	private static final int GOVERNOR_MIN_SAMPLES = 32;
+	private static final int GOVERNOR_MAX_IDLE_HITS = 6; // > 6/64 (~10%) triggers cooldown
+	private static final long GOVERNOR_COOLDOWN_NS = 1_000_000_000L;
 
-	private long lastSubmitNs;
-	private long emaCpuWorkNs = 500_000L;
+	// Asymmetric fallback used only when a driver lacks Vulkan timestamp query support.
+	private static final long FALLBACK_UP_NS = 25_000L;
+	private static final long FALLBACK_DOWN_NS = 4_000L;
+	private static final long FALLBACK_MAX_DELAY_NS = 400_000L;
+
+	private long lastArriveNs;
+	private long lastAwaitBlockReturnNs;
+	private long predictedGpuEndNs;
 	private long emaGpuBusyNs;
-	private long preInputDelayNs;
-	private boolean initialized;
+	private long emaCpuLeadNonTickNs = 500_000L;
+	private long emaCpuLeadTickNs = 900_000L;
+	private boolean hasCpuLeadNonTick;
+	private boolean hasCpuLeadTick;
 	private boolean hasGpuTiming;
 
+	private long marginNs = INITIAL_MARGIN_NS;
+	private int noIdleStreak;
+	private long idleWindowMask;
+	private int idleWindowSamples;
+	private long governorSuspendUntilNs;
+
+	private long fallbackDelayNs;
+
 	public void reset() {
-		lastSubmitNs = 0L;
-		emaCpuWorkNs = 500_000L;
+		lastArriveNs = 0L;
+		lastAwaitBlockReturnNs = 0L;
+		predictedGpuEndNs = 0L;
 		emaGpuBusyNs = 0L;
-		preInputDelayNs = 0L;
-		initialized = false;
+		emaCpuLeadNonTickNs = 500_000L;
+		emaCpuLeadTickNs = 900_000L;
+		hasCpuLeadNonTick = false;
+		hasCpuLeadTick = false;
 		hasGpuTiming = false;
+		marginNs = INITIAL_MARGIN_NS;
+		noIdleStreak = 0;
+		idleWindowMask = 0L;
+		idleWindowSamples = 0;
+		governorSuspendUntilNs = 0L;
+		fallbackDelayNs = 0L;
 	}
 
 	/**
-	 * Records a freshly read non-blocking hardware Vulkan GPU frame duration (nanoseconds).
+	 * Records hardware Vulkan GPU timestamps for a retired frame: full-frame execution duration
+	 * (including swapchain blit) and the direct hardware idle gap since the previous frame ended.
+	 *
+	 * @param reflexWaited whether Reflex actually inserted a pre-input wait on this retired frame
+	 *                     (idle gaps on frames with zero Reflex wait are CPU-bound, not Reflex-caused)
 	 */
-	public void observeGpuDuration(long gpuBusyNs) {
-		if (gpuBusyNs < MIN_SAMPLE_NS || gpuBusyNs > MAX_GPU_SAMPLE_NS) {
+	public void observeHardwareGpuSample(long gpuBusyNs, long gpuIdleNs, boolean reflexWaited, long nowNs) {
+		if (gpuBusyNs < MIN_SAMPLE_NS || gpuBusyNs > MAX_GPU_BUSY_NS) {
 			return;
 		}
 		if (!hasGpuTiming) {
 			emaGpuBusyNs = gpuBusyNs;
 			hasGpuTiming = true;
 		} else {
-			// Clamp extreme single-frame outliers (e.g. shader/pipeline hitch) to 2x current EMA.
 			long clamped = Math.min(gpuBusyNs, Math.max(2_000_000L, emaGpuBusyNs << 1));
 			emaGpuBusyNs = (emaGpuBusyNs * 7L + clamped) >>> 3;
 		}
-	}
 
-	public boolean hasGpuTiming() {
-		return hasGpuTiming;
-	}
-
-	/**
-	 * Computes how long (in nanoseconds) to wait <em>before</em> sampling fresh input on the next
-	 * frame. Returns {@code 0} immediately when the previous GPU submission has already retired
-	 * (CPU-bound, VSync, or frame-capped) or when target delay is zero.
-	 */
-	public long computePreInputWaitNs(long nowNs, boolean prevGpuFrameDone) {
-		if (!initialized || preInputDelayNs <= 0L) {
-			return 0L;
-		}
-		if (prevGpuFrameDone) {
-			if (!hasGpuTiming) {
-				preInputDelayNs = Math.max(0L, preInputDelayNs - FALLBACK_STEP_NS);
-			}
-			return 0L;
-		}
-		long elapsed = nowNs - lastSubmitNs;
-		if (elapsed < 0L) {
-			return 0L;
-		}
-		long remaining = preInputDelayNs - elapsed;
-		return remaining > 0L ? remaining : 0L;
-	}
-
-	/**
-	 * Updates the controller right before submitting the current frame to Vulkan.
-	 *
-	 * @param nowNs            monotonic timestamp at submit
-	 * @param cpuWorkNs        pure CPU work duration from input poll to submit (nanoseconds), or &lt;= 0 if unknown
-	 * @param prevGpuFrameDone whether the previous frame's timeline semaphore has already signaled (used only in fallback mode)
-	 */
-	public void observeAtSubmit(long nowNs, long cpuWorkNs, boolean prevGpuFrameDone) {
-		if (initialized) {
-			long interval = nowNs - lastSubmitNs;
-			if (interval > PAUSE_GAP_NS || interval < 0L) {
-				preInputDelayNs = 0L;
-				lastSubmitNs = nowNs;
-				return;
-			}
-		} else {
-			initialized = true;
-		}
-		lastSubmitNs = nowNs;
-
-		if (cpuWorkNs >= MIN_SAMPLE_NS && cpuWorkNs <= MAX_CPU_SAMPLE_NS) {
-			// Clamp 20 Hz tick spike outliers so steady-state CPU baseline tracks typical non-tick frames.
-			long clampedCpu = Math.min(cpuWorkNs, Math.max(1_000_000L, emaCpuWorkNs << 1));
-			emaCpuWorkNs = (emaCpuWorkNs * 7L + clampedCpu) >>> 3;
-		}
-
-		if (hasGpuTiming) {
-			long headroomNs = Math.max(MIN_HEADROOM_NS, Math.min(MAX_HEADROOM_NS, (emaGpuBusyNs * 14L) / 100L));
-			long targetDelayNs = emaGpuBusyNs - emaCpuWorkNs - headroomNs;
-			if (targetDelayNs <= 0L) {
-				preInputDelayNs = (preInputDelayNs * 3L) >>> 2;
-				if (preInputDelayNs < 10_000L) {
-					preInputDelayNs = 0L;
-				}
-			} else {
-				// Never delay more than 75% of GPU time (impossible to serialize CPU + GPU).
-				long maxSafe = Math.min(MAX_DELAY_NS, (emaGpuBusyNs * 3L) >>> 2);
-				long clampedTarget = Math.min(targetDelayNs, maxSafe);
-				preInputDelayNs = (preInputDelayNs * 3L + clampedTarget) >>> 2;
-			}
+		// Ignore massive idle gaps from Alt-Tab / world load / frame caps (> 4x GPU frame time).
+		long maxTrackableIdle = Math.max(2_000_000L, emaGpuBusyNs << 2);
+		if (gpuIdleNs < 0L || gpuIdleNs > maxTrackableIdle) {
 			return;
 		}
 
-		// Fallback without GPU timestamps: symmetric bounded step, capped well below CPU serialization.
-		long fallbackCap = Math.min(FALLBACK_MAX_DELAY_NS, Math.max(50_000L, emaCpuWorkNs >>> 1));
-		if (!prevGpuFrameDone) {
-			preInputDelayNs = Math.min(fallbackCap, preInputDelayNs + FALLBACK_STEP_NS);
-		} else if (preInputDelayNs > 0L) {
-			preInputDelayNs = Math.max(0L, preInputDelayNs - FALLBACK_STEP_NS);
+		boolean idleHit = gpuIdleNs > IDLE_THRESHOLD_NS;
+		// Only blame margin & the safety governor for idle bubbles on frames where Reflex actually waited.
+		boolean reflexCausedIdle = idleHit && reflexWaited;
+		idleWindowMask = (idleWindowMask << 1) | (reflexCausedIdle ? 1L : 0L);
+		if (idleWindowSamples < 64) {
+			idleWindowSamples++;
+		}
+
+		if (reflexCausedIdle) {
+			noIdleStreak = 0;
+			long boost = Math.min(gpuIdleNs, MARGIN_ATTACK_CAP_NS);
+			marginNs = Math.min(MAX_MARGIN_NS, marginNs + boost);
+		} else if (!idleHit) {
+			noIdleStreak++;
+			if (noIdleStreak >= MARGIN_RELEASE_STREAK) {
+				if (marginNs > MIN_MARGIN_NS) {
+					marginNs = Math.max(MIN_MARGIN_NS, marginNs - MARGIN_RELEASE_STEP_NS);
+				}
+				// Gently drain any unmeasured initial GPU queue phase offset when GPU has zero idle gaps.
+				if (noIdleStreak >= 8 && predictedGpuEndNs > 0L && lastArriveNs > 0L) {
+					long maxEnd = lastArriveNs + (emaGpuBusyNs << 1);
+					predictedGpuEndNs = Math.min(maxEnd, predictedGpuEndNs + 10_000L);
+				}
+			}
+		} else {
+			// CPU-bound idle gap (reflexWaited == false): keep margin ready near baseline, don't ratchet up.
+			noIdleStreak = 0;
+			if (marginNs > INITIAL_MARGIN_NS) {
+				marginNs = Math.max(INITIAL_MARGIN_NS, marginNs - MARGIN_RELEASE_STEP_NS);
+			}
+		}
+
+		if (idleWindowSamples >= GOVERNOR_MIN_SAMPLES
+			&& Long.bitCount(idleWindowMask) > GOVERNOR_MAX_IDLE_HITS) {
+			governorSuspendUntilNs = nowNs + GOVERNOR_COOLDOWN_NS;
+			idleWindowMask = 0L;
+			idleWindowSamples = 0;
+			noIdleStreak = 0;
+			marginNs = Math.min(MAX_MARGIN_NS, marginNs + 50_000L);
 		}
 	}
 
-	public long preInputDelayNs() {
-		return preInputDelayNs;
+	/**
+	 * Records the measured CPU-side submission arrival of a frame.
+	 *
+	 * @param arriveNs           monotonic timestamp when {@code vkQueueSubmit2KHR} finished (worker or render thread)
+	 * @param waitEndNs          monotonic timestamp when this frame exited its pre-input wait (before {@code pollEvents})
+	 * @param frameHadGameTick   whether a 20 Hz {@code Minecraft.tick()} ran during this frame
+	 * @param awaitBlockReturnNs timestamp when {@code awaitSubmitCompletion(S-1)} actually blocked &amp; returned, or 0 if it did not block
+	 * @param prevDoneAtSubmit   whether the previous submit had already signaled at submit time (fallback mode only)
+	 */
+	public void observeSubmitArrival(
+		long arriveNs,
+		long waitEndNs,
+		boolean frameHadGameTick,
+		long awaitBlockReturnNs,
+		boolean prevDoneAtSubmit
+	) {
+		if (arriveNs <= 0L) {
+			return;
+		}
+		if (lastArriveNs > 0L) {
+			long gap = arriveNs - lastArriveNs;
+			if (gap > PAUSE_GAP_NS || gap < 0L) {
+				lastArriveNs = arriveNs;
+				lastAwaitBlockReturnNs = 0L;
+				predictedGpuEndNs = hasGpuTiming ? (arriveNs + emaGpuBusyNs) : 0L;
+				fallbackDelayNs = 0L;
+				noIdleStreak = 0;
+				return;
+			}
+		}
+		lastArriveNs = arriveNs;
+		lastAwaitBlockReturnNs = awaitBlockReturnNs;
+		if (hasGpuTiming) {
+			long floorStart = Math.max(arriveNs, awaitBlockReturnNs);
+			// FIFO GPU queue prediction: Frame S starts once both submitted AND previous GPU work retires.
+			// Clamp predicted start to at most 1 queued frame ahead of arriveNs so small EMA errors never drift.
+			long maxQueuedStart = arriveNs + emaGpuBusyNs;
+			long gpuStartPredNs = Math.max(floorStart, Math.min(predictedGpuEndNs, maxQueuedStart));
+			predictedGpuEndNs = gpuStartPredNs + emaGpuBusyNs;
+		}
+
+		if (waitEndNs > 0L) {
+			long cpuLeadNs = arriveNs - waitEndNs;
+			if (cpuLeadNs >= MIN_SAMPLE_NS && cpuLeadNs <= MAX_CPU_LEAD_NS) {
+				if (frameHadGameTick) {
+					if (!hasCpuLeadTick) {
+						emaCpuLeadTickNs = cpuLeadNs;
+						hasCpuLeadTick = true;
+					} else {
+						long clamped = Math.min(cpuLeadNs, Math.max(2_000_000L, emaCpuLeadTickNs << 1));
+						// p75-biased EMA: react faster upward (1/4) than downward (1/8) so tick frames don't under-predict CPU lead.
+						emaCpuLeadTickNs = clamped > emaCpuLeadTickNs
+							? ((emaCpuLeadTickNs * 3L + clamped) >>> 2)
+							: ((emaCpuLeadTickNs * 7L + clamped) >>> 3);
+					}
+				} else {
+					if (!hasCpuLeadNonTick) {
+						emaCpuLeadNonTickNs = cpuLeadNs;
+						hasCpuLeadNonTick = true;
+					} else {
+						long clamped = Math.min(cpuLeadNs, Math.max(1_500_000L, emaCpuLeadNonTickNs << 1));
+						emaCpuLeadNonTickNs = clamped > emaCpuLeadNonTickNs
+							? ((emaCpuLeadNonTickNs * 3L + clamped) >>> 2)
+							: ((emaCpuLeadNonTickNs * 7L + clamped) >>> 3);
+					}
+				}
+			}
+		}
+
+		if (!hasGpuTiming) {
+			long cap = Math.min(FALLBACK_MAX_DELAY_NS, Math.max(60_000L, emaCpuLeadNonTickNs >>> 1));
+			if (!prevDoneAtSubmit) {
+				fallbackDelayNs = Math.min(cap, fallbackDelayNs + FALLBACK_UP_NS);
+			} else if (fallbackDelayNs > 0L) {
+				fallbackDelayNs = Math.max(0L, fallbackDelayNs - FALLBACK_DOWN_NS);
+			}
+		}
 	}
 
-	public long emaCpuWorkNs() {
-		return emaCpuWorkNs;
+	/**
+	 * Computes how long (nanoseconds) to wait <em>before</em> {@code pollEvents()} on the upcoming
+	 * frame. Returns {@code 0} immediately when the previous GPU submission is already complete
+	 * (CPU-bound, VSync, or frame-capped) or when the idle-gap safety governor is cooling down.
+	 */
+	public long computePreInputWaitNs(long nowNs, boolean nextFrameIsTick, boolean prevGpuFrameDone) {
+		if (prevGpuFrameDone || lastArriveNs <= 0L) {
+			if (prevGpuFrameDone && predictedGpuEndNs > nowNs) {
+				// Ground truth: real GPU already finished Frame S, snap predicted end down to nowNs.
+				predictedGpuEndNs = nowNs;
+			}
+			return 0L;
+		}
+		if (governorSuspendUntilNs != 0L && nowNs < governorSuspendUntilNs) {
+			return 0L;
+		}
+		if (hasGpuTiming) {
+			long gpuEndPred = predictedGpuEndNs > lastArriveNs
+				? predictedGpuEndNs
+				: Math.max(lastArriveNs, lastAwaitBlockReturnNs) + emaGpuBusyNs;
+			long cpuLeadPred = nextFrameIsTick
+				? Math.max(emaCpuLeadTickNs, emaCpuLeadNonTickNs)
+				: emaCpuLeadNonTickNs;
+			long targetWakeNs = gpuEndPred - cpuLeadPred - marginNs;
+			long waitNs = targetWakeNs - nowNs;
+			if (waitNs <= 0L) {
+				return 0L;
+			}
+			return Math.min(waitNs, emaGpuBusyNs);
+		}
+		if (fallbackDelayNs <= 0L) {
+			return 0L;
+		}
+		long elapsed = nowNs - lastArriveNs;
+		long remaining = fallbackDelayNs - Math.max(0L, elapsed);
+		return remaining > 0L ? remaining : 0L;
 	}
 
-	public long emaGpuBusyNs() {
-		return emaGpuBusyNs;
-	}
+	public boolean hasGpuTiming() { return hasGpuTiming; }
+	public long emaGpuBusyNs() { return emaGpuBusyNs; }
+	public long emaCpuLeadNonTickNs() { return emaCpuLeadNonTickNs; }
+	public long emaCpuLeadTickNs() { return emaCpuLeadTickNs; }
+	public long marginNs() { return marginNs; }
+	public boolean isGovernorSuspended(long nowNs) { return governorSuspendUntilNs != 0L && nowNs < governorSuspendUntilNs; }
 }

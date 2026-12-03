@@ -98,6 +98,14 @@ public final class VulkanDescriptorBindings {
 		}
 	}
 
+	/** Clears all active slot bindings in place so a suspended render pass can be reused safely. */
+	public void clear() {
+		int limit = Math.min(MAX_SLOTS, NEXT_SLOT.get());
+		Arrays.fill(uniforms, 0, limit, null);
+		Arrays.fill(textureViews, 0, limit, null);
+		Arrays.fill(textureSamplers, 0, limit, null);
+	}
+
 	public VulkanDescriptorBindings(Map<String, GpuBufferSlice> uniforms, Map<String, ?> textures) {
 		seed(uniforms, textures);
 	}

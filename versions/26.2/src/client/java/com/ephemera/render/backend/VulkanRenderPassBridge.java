@@ -43,6 +43,14 @@ public interface VulkanRenderPassBridge {
 	/** Records dynamic rendering attachment formats when the render pass opens (used on 26.3). */
 	default void ephemera$setAttachmentFormats(int colorVkFormat, int depthVkFormat) {}
 
+	/** Returns true if this render pass has no open debug groups and can be lazily suspended for pass coalescing. */
+	default boolean ephemera$canSuspend() {
+		return false;
+	}
+
+	/** Resets per-pass bindings and scissor before reusing a suspended dynamic render pass. */
+	default void ephemera$prepareForReuse() {}
+
 	/** Returns pooled descriptor binding arrays when the encoder finishes this render pass. */
 	void ephemera$releaseBindings();
 }

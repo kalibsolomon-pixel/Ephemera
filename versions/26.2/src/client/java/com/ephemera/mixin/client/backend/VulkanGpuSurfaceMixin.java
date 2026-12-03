@@ -5,6 +5,7 @@ import com.ephemera.core.pacing.CapturePacingPolicy;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -33,6 +34,7 @@ import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
+import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -335,6 +337,22 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "blitFromTexture", at = @At("RETURN"))
 	private void ephemera$diagBlitEnd(CallbackInfo ci) {
 		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordBlit(System.nanoTime() - ephemera$t0);
+	}
+
+	/**
+	 * Records the Reflex end-of-frame GPU timestamp right before the swapchain blit command buffer
+	 * closes, inside the same submit batch and before the present semaphore signal.
+	 */
+	@WrapOperation(
+		method = "blitFromTexture",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VK12;vkEndCommandBuffer(Lorg/lwjgl/vulkan/VkCommandBuffer;)I")
+	)
+	private int ephemera$writeEndTimestampBeforeBlitClose(VkCommandBuffer cmd, Operation<Integer> original,
+														  @Local(argsOnly = true) CommandEncoderBackend encoderBackend) {
+		if (encoderBackend instanceof VulkanEncoderBridge bridge) {
+			bridge.ephemera$writeFrameEndTimestamp(cmd);
+		}
+		return original.call(cmd);
 	}
 
 	@Inject(method = "present", at = @At("HEAD"), cancellable = true)

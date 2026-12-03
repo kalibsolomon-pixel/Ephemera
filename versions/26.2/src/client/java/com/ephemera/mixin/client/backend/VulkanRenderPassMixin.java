@@ -47,11 +47,15 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Shadow @Final private VulkanDevice device;
 	@Shadow @Final private VulkanCommandEncoder encoder;
 	@Shadow @Final private VkCommandBuffer commandBuffer;
+	@Shadow @Final private int outputWidth;
+	@Shadow @Final private int outputHeight;
 	@Shadow @Final private boolean hasDepth;
+	@Shadow protected int pushedDebugGroups;
 	@Shadow private boolean anyDescriptorDirty;
 	@Shadow @Final protected HashMap<String, GpuBufferSlice> uniforms;
 	@Shadow @Final protected HashMap<String, ?> textures;
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
+	@Shadow public abstract void disableScissor();
 
 	@Unique private static final int EPHEMERA_TRACKED_VERTEX_SLOTS = 16;
 	@Unique private static VkViewport.Buffer ephemera$rtViewport;
@@ -390,6 +394,30 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	public void ephemera$invalidateAfterExternalDraw() {
 		ephemera$boundPipeline = null;
 		pipeline = null;
+		anyDescriptorDirty = true;
+	}
+
+	@Override
+	public boolean ephemera$canSuspend() {
+		return pushedDebugGroups == 0;
+	}
+
+	@Override
+	public void ephemera$prepareForReuse() {
+		if (ephemera$scissorKnown
+			&& (ephemera$scissorX != 0 || ephemera$scissorY != 0
+				|| ephemera$scissorWidth != outputWidth || ephemera$scissorHeight != outputHeight)) {
+			disableScissor();
+		}
+		if (!uniforms.isEmpty()) {
+			uniforms.clear();
+		}
+		if (!textures.isEmpty()) {
+			textures.clear();
+		}
+		if (ephemera$bindings != null) {
+			ephemera$bindings.clear();
+		}
 		anyDescriptorDirty = true;
 	}
 

@@ -17,6 +17,8 @@ import com.mojang.blaze3d.platform.Monitor;
 import com.mojang.blaze3d.platform.Window;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import java.lang.invoke.MethodHandle;
@@ -74,8 +76,13 @@ public final class RenderPlatform {
 	}
 
 	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
-	public static boolean awaitVulkanLowLatencyPreFrame() {
-		return VulkanLowLatencyRuntime.awaitPreFrame();
+	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick) {
+		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
+	}
+
+	/** Reads the optional {@code renderArea} from a {@code RenderPassDescriptor} (field on 26.2, getter on 26.3). */
+	public static RenderPass.RenderArea renderArea(RenderPassDescriptor descriptor) {
+		return descriptor.renderArea();
 	}
 
 	/** Re-polls OS input events immediately before camera movement on the render thread. */

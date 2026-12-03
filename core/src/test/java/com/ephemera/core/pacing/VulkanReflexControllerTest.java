@@ -7,83 +7,102 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanReflexControllerTest {
 	@Test
-	void maintainsFullGpuThroughputWhileDrainingQueueWithHardwareTimestamps() {
+	void locksOntoGpuStartWithNearZeroIdleAndShallowQueue() {
 		VulkanReflexController ctrl = new VulkanReflexController();
-		long cpuNs = 440_000L;
-		long gpuNs = 580_000L; // Slightly GPU-bound (140 us gap -> ~59 us delay, ~81 us headroom)
+		long cpuLeadNs = 460_000L; // pollEvents + render + worker submit
+		long gpuNs = 620_000L;     // GPU-bound by 160 us
 		long nowNs = 1_000_000_000L;
-		long gpuFreeAtNs = nowNs;
+		long prevGpuEndNs = nowNs;
 
-		long totalFrameNs = 0L;
-		int measuredFrames = 0;
-		for (int frame = 0; frame < 60; frame++) {
-			long frameStart = nowNs;
-			boolean prevDone = nowNs >= gpuFreeAtNs;
-			long waitNs = ctrl.computePreInputWaitNs(nowNs, prevDone);
+		long totalIdleNs = 0L;
+		long totalQueueWaitNs = 0L;
+		int measured = 0;
+
+		for (int frame = 0; frame < 80; frame++) {
+			boolean prevDone = nowNs >= prevGpuEndNs;
+			long waitNs = ctrl.computePreInputWaitNs(nowNs, false, prevDone);
 			nowNs += waitNs;
-			nowNs += cpuNs;
+			long waitEndNs = nowNs;
 
-			ctrl.observeAtSubmit(nowNs, cpuNs, nowNs >= gpuFreeAtNs);
-			ctrl.observeGpuDuration(gpuNs);
+			// CPU work + async worker vkQueueSubmit2KHR arrival
+			nowNs += cpuLeadNs;
+			long arriveNs = nowNs;
+			long gpuStartNs = Math.max(prevGpuEndNs, arriveNs);
+			long gpuIdleNs = Math.max(0L, gpuStartNs - prevGpuEndNs);
+			long queueWaitNs = Math.max(0L, gpuStartNs - arriveNs);
+			long gpuEndNs = gpuStartNs + gpuNs;
 
-			long submitStart = Math.max(gpuFreeAtNs, nowNs);
-			gpuFreeAtNs = submitStart + gpuNs;
+			ctrl.observeSubmitArrival(arriveNs, waitEndNs, false, 0L, arriveNs >= prevGpuEndNs);
+			ctrl.observeHardwareGpuSample(gpuNs, gpuIdleNs, waitNs > 0L, nowNs);
+
+			prevGpuEndNs = gpuEndNs;
 			if (frame >= 20) {
-				totalFrameNs += (nowNs - frameStart);
-				measuredFrames++;
+				totalIdleNs += gpuIdleNs;
+				totalQueueWaitNs += queueWaitNs;
+				measured++;
 			}
 		}
-		long avgFrameNs = totalFrameNs / measuredFrames;
-		// Frametime must stay right at GPU-limited speed (no CPU+GPU serialization!)
-		assertTrue(avgFrameNs <= gpuNs + 15_000L, "Expected zero GPU-idle FPS loss, avgFrameNs=" + avgFrameNs);
-		// Delay should converge smoothly around gpuNs - cpuNs - headroom (~59 us)
-		assertTrue(ctrl.preInputDelayNs() >= 35_000L && ctrl.preInputDelayNs() <= 90_000L,
-			"Expected converged delay near ~59 us, got " + ctrl.preInputDelayNs());
+
+		long avgIdleNs = totalIdleNs / measured;
+		long avgQueueWaitNs = totalQueueWaitNs / measured;
+		// GPU stays ~99%+ busy (near-zero idle bubble) while queue wait collapses to ~margin (~20-70 us)
+		assertTrue(avgIdleNs <= 10_000L, "Expected near-zero GPU idle gap, got " + avgIdleNs);
+		assertTrue(avgQueueWaitNs <= 120_000L, "Expected shallow queue wait <= 120 us, got " + avgQueueWaitNs);
 	}
 
 	@Test
-	void trimsHeavyGpuLatencyWithoutIdleBubble() {
+	void dropsWaitOnPredicted20HzTickFramesSoGpuNeverIdles() {
 		VulkanReflexController ctrl = new VulkanReflexController();
-		long cpuNs = 500_000L;
-		long gpuNs = 1_800_000L; // Heavily GPU-bound (1.3 ms gap -> ~1.08 ms delay, 220 us headroom)
 		long nowNs = 1_000_000_000L;
+		long prevGpuEndNs = nowNs;
 		for (int i = 0; i < 40; i++) {
-			ctrl.observeGpuDuration(gpuNs);
-			nowNs += gpuNs;
-			ctrl.observeAtSubmit(nowNs, cpuNs, false);
+			boolean tick = (i % 10 == 0);
+			long lead = tick ? 900_000L : 450_000L;
+			long waitNs = ctrl.computePreInputWaitNs(nowNs, tick, nowNs >= prevGpuEndNs);
+			nowNs += waitNs;
+			long waitEnd = nowNs;
+			nowNs += lead;
+			long gpuStart = Math.max(prevGpuEndNs, nowNs);
+			long gpuIdle = Math.max(0L, gpuStart - prevGpuEndNs);
+			prevGpuEndNs = gpuStart + 700_000L;
+			ctrl.observeSubmitArrival(nowNs, waitEnd, tick, 0L, nowNs >= prevGpuEndNs);
+			ctrl.observeHardwareGpuSample(700_000L, gpuIdle, waitNs > 0L, nowNs);
 		}
-		assertTrue(ctrl.preInputDelayNs() >= 950_000L && ctrl.preInputDelayNs() <= 1_150_000L,
-			"Expected ~1.08 ms Reflex delay, got " + ctrl.preInputDelayNs());
+		long nonTickWait = ctrl.computePreInputWaitNs(nowNs, false, false);
+		long tickWait = ctrl.computePreInputWaitNs(nowNs, true, false);
+		assertTrue(nonTickWait > 100_000L, "Non-tick frame should wait to trim queue, got " + nonTickWait);
+		assertEquals(0L, tickWait, "Tick frame (lead 900 us > GPU 700 us) must not add pre-input wait");
+	}
+
+	@Test
+	void safetyGovernorSuspendsWaitWhenIdleBubblesExceedTenPercent() {
+		VulkanReflexController ctrl = new VulkanReflexController();
+		long nowNs = 1_000_000_000L;
+		ctrl.observeSubmitArrival(nowNs, nowNs - 400_000L, false, 0L, false);
+		for (int i = 0; i < 35; i++) {
+			nowNs += 700_000L;
+			// Feed 10 frames with 60 us Reflex-caused GPU idle bubbles (> 6/64 threshold)
+			long idle = (i < 10) ? 60_000L : 0L;
+			ctrl.observeHardwareGpuSample(700_000L, idle, true, nowNs);
+		}
+		assertTrue(ctrl.isGovernorSuspended(nowNs), "Safety governor must engage when idle rate exceeds 10%");
+		assertEquals(0L, ctrl.computePreInputWaitNs(nowNs, false, false));
 	}
 
 	@Test
 	void staysZeroWhenCpuBoundOrCapped() {
 		VulkanReflexController ctrl = new VulkanReflexController();
-		long cpuNs = 600_000L;
-		long gpuNs = 450_000L; // CPU-bound
 		long nowNs = 1_000_000_000L;
-		for (int i = 0; i < 30; i++) {
-			ctrl.observeGpuDuration(gpuNs);
-			nowNs += cpuNs;
-			ctrl.observeAtSubmit(nowNs, cpuNs, true);
+		for (int i = 0; i < 40; i++) {
+			long waitEnd = nowNs;
+			nowNs += 650_000L;
+			ctrl.observeSubmitArrival(nowNs, waitEnd, false, 0L, true);
+			// CPU-bound frames have natural GPU idle gaps with reflexWaited == false; must NOT trip governor or inflate margin!
+			ctrl.observeHardwareGpuSample(480_000L, 170_000L, false, nowNs);
 		}
-		assertEquals(0L, ctrl.preInputDelayNs());
-		assertEquals(0L, ctrl.computePreInputWaitNs(nowNs + 50_000L, false));
-	}
-
-	@Test
-	void doesNotRatchetOnPeriodicTickSpikes() {
-		VulkanReflexController ctrl = new VulkanReflexController();
-		long nowNs = 1_000_000_000L;
-		for (int i = 0; i < 100; i++) {
-			long cpuNs = (i % 20 == 0) ? 1_500_000L : 450_000L;
-			long gpuNs = (i % 20 == 0) ? 900_000L : 560_000L;
-			ctrl.observeGpuDuration(gpuNs);
-			nowNs += Math.max(cpuNs, gpuNs);
-			ctrl.observeAtSubmit(nowNs, cpuNs, false);
-		}
-		// Must stay tightly bounded well below gpuNs (never ratcheting to 500+ us)
-		assertTrue(ctrl.preInputDelayNs() <= 150_000L,
-			"Expected no spike ratchet, got " + ctrl.preInputDelayNs());
+		assertEquals(0L, ctrl.computePreInputWaitNs(nowNs, false, false));
+		assertEquals(0L, ctrl.computePreInputWaitNs(nowNs, false, true));
+		assertTrue(!ctrl.isGovernorSuspended(nowNs), "CPU-bound idle gaps must not trip Reflex governor");
+		assertTrue(ctrl.marginNs() <= 60_000L, "CPU-bound idle gaps must not inflate margin, got " + ctrl.marginNs());
 	}
 }

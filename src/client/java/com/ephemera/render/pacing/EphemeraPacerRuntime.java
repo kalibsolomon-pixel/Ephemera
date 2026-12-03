@@ -187,8 +187,9 @@ public final class EphemeraPacerRuntime {
 	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events so mouse input is sampled
 	 * once right after any GPU wait (eliminating redundant double-polling on ~95% of frames).
 	 */
-	public static void onBeforeInputPoll() {
-		RenderPlatform.awaitVulkanLowLatencyPreFrame();
+	public static void onBeforeInputPoll(Minecraft mc) {
+		boolean nextTickSoon = nsUntilNextGameTick(mc) <= 1_200_000L;
+		RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
 		runPollInputNs = System.nanoTime();
 	}
 
@@ -332,17 +333,27 @@ public final class EphemeraPacerRuntime {
 		return frameWorkStartNs;
 	}
 
+	/** Timestamp when the current frame exited pre-input wait (immediately before {@code pollEvents}). */
+	public static long runPollInputNs() {
+		return runPollInputNs;
+	}
+
+	/** Whether a 20 Hz {@code Minecraft.tick()} ran during the current frame. */
+	public static boolean frameHadGameTick() {
+		return frameHadGameTick;
+	}
+
 	/**
 	 * Called immediately BEFORE {@code MouseHandler.handleAccumulatedMovement()} inside
-	 * {@code Minecraft.runTick(boolean)}. Re-polls OS input only when Stage-1 pacing slept,
-	 * a 20 Hz game tick ran, or packet processing took &gt;150 us since {@code Minecraft.run()}'s
-	 * {@code pollEvents()}, avoiding redundant Win32 message-pump calls on fast frames.
+	 * {@code Minecraft.runTick(boolean)}. Re-polls OS input only when &gt;100 us have elapsed since
+	 * {@code Minecraft.run()}'s {@code pollEvents()} or a 20 Hz game tick ran, keeping input
+	 * freshness bounded while skipping redundant Win32 message pumps on fast frames.
 	 */
 	public static void onBeforeMouseMovement(Minecraft mc) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer || mc == null) {
 			return;
 		}
-		if (!stage1Slept && !frameHadGameTick && (System.nanoTime() - runPollInputNs) <= 150_000L) {
+		if (!frameHadGameTick && (System.nanoTime() - runPollInputNs) <= 100_000L) {
 			return;
 		}
 		if (mc.gui != null && mc.gui.screen() == null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) {

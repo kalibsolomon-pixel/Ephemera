@@ -38,10 +38,10 @@ public final class VulkanLowLatencyRuntime {
 	}
 
 	/**
-	 * Invoked at frame head (after Stage-1 pacing, before fresh input polling and render extraction).
+	 * Invoked inside {@code Minecraft.run()} immediately before {@code RenderSystem.pollEvents(...)}.
 	 * Returns {@code true} if the render thread waited on Vulkan GPU/queue sync.
 	 */
-	public static boolean awaitPreFrame() {
+	public static boolean awaitPreFrame(boolean nextFrameIsTick) {
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {
@@ -58,6 +58,6 @@ public final class VulkanLowLatencyRuntime {
 		if (encoder == null) {
 			return false;
 		}
-		return encoder.ephemera$awaitPreFrameLowLatency(mode);
+		return encoder.ephemera$awaitPreFrameLowLatency(mode, nextFrameIsTick);
 	}
 }

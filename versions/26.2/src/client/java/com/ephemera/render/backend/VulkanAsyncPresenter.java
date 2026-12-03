@@ -68,8 +68,12 @@ public final class VulkanAsyncPresenter {
 	private static volatile long tail = 0L;
 	private static volatile Thread worker;
 	private static volatile Thread renderWaiter;
+	private static volatile boolean workerParked;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
+	// 4-slot submit arrival timestamps (published before lastSubmittedIndex release store).
+	private static final long[] submitArriveId = new long[]{-1L, -1L, -1L, -1L};
+	private static final long[] submitArriveNs = new long[4];
 	private static volatile Throwable asyncError;
 	private static volatile boolean uncappedPresent;
 	private static volatile boolean surfaceReady;
@@ -170,7 +174,10 @@ public final class VulkanAsyncPresenter {
 		slotSubmission[i] = submission;
 		slotSubmitIndex[i] = submitIndex;
 		tail = t + 1;
-		LockSupport.unpark(ensureWorker());
+		Thread w = ensureWorker();
+		if (workerParked) {
+			LockSupport.unpark(w);
+		}
 	}
 
 	/**
@@ -202,16 +209,44 @@ public final class VulkanAsyncPresenter {
 		slotPreAcquire[i] = preAcquire;
 		slotAcquireSem[i] = nextAcquireSemaphore;
 		tail = t + 1;
-		LockSupport.unpark(ensureWorker());
+		Thread w = ensureWorker();
+		if (workerParked) {
+			LockSupport.unpark(w);
+		}
 	}
 
 	public static long lastSubmittedIndex() {
 		return lastSubmittedIndex;
 	}
 
+	/** Records a direct render-thread {@code vkQueueSubmit2KHR} completion timestamp for Reflex anchoring. */
+	public static void recordDirectSubmitArrival(long submitIndex, long nowNs) {
+		int s = (int) (submitIndex & 3L);
+		submitArriveId[s] = submitIndex;
+		submitArriveNs[s] = nowNs;
+	}
+
+	/** Returns the monotonic timestamp when {@code submitIndex}'s {@code vkQueueSubmit2KHR} finished, or 0 if not yet arrived. */
+	public static long submitArrivalNs(long submitIndex) {
+		if (submitIndex < 0L) {
+			return 0L;
+		}
+		// Volatile read of lastSubmittedIndex acquires worker's submitArriveNs/Id writes.
+		long latest = lastSubmittedIndex;
+		int s = (int) (submitIndex & 3L);
+		if (submitArriveId[s] == submitIndex && (latest >= submitIndex || head == tail)) {
+			return submitArriveNs[s];
+		}
+		return 0L;
+	}
+
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
 		lastSubmittedIndex = Long.MIN_VALUE;
+		for (int i = 0; i < 4; i++) {
+			submitArriveId[i] = -1L;
+			submitArriveNs[i] = 0L;
+		}
 	}
 
 	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing is queued). */
@@ -399,7 +434,11 @@ public final class VulkanAsyncPresenter {
 				while (h == tail) {
 					Thread.onSpinWait();
 					if ((++spins & 31) == 0 && System.nanoTime() - spinStart >= workerSpin) {
-						LockSupport.park(VulkanAsyncPresenter.class);
+						workerParked = true;
+						if (head == tail) {
+							LockSupport.park(VulkanAsyncPresenter.class);
+						}
+						workerParked = false;
 						break;
 					}
 				}
@@ -435,6 +474,9 @@ public final class VulkanAsyncPresenter {
 		if (VulkanDiagTracker.ENABLED) {
 			VulkanDiagTracker.recordWorkerSubmit(System.nanoTime() - t0);
 		}
+		int s = (int) (submitIndex & 3L);
+		submitArriveId[s] = submitIndex;
+		submitArriveNs[s] = System.nanoTime();
 		lastSubmittedIndex = submitIndex;
 	}
 

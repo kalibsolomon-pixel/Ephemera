@@ -24,8 +24,14 @@ public interface VulkanEncoderBridge {
 	void ephemera$barrierComputeToMeshDraw();
 
 	/**
+	 * Writes the end-of-frame hardware GPU timestamp into {@code cmd} right before the swapchain
+	 * blit command buffer closes, capturing full-frame GPU execution including the blit.
+	 */
+	void ephemera$writeFrameEndTimestamp(VkCommandBuffer cmd);
+
+	/**
 	 * Performs pre-input Vulkan low-latency synchronization (Reflex JIT delay or Ultra 1-frame sync)
 	 * before fresh input polling and frame extraction. Returns {@code true} if the render thread waited.
 	 */
-	boolean ephemera$awaitPreFrameLowLatency(EphemeraConfig.VulkanLowLatencyMode mode);
+	boolean ephemera$awaitPreFrameLowLatency(EphemeraConfig.VulkanLowLatencyMode mode, boolean nextFrameIsTick);
 }

@@ -25,6 +25,14 @@ public final class VulkanDiagTracker {
 	private static volatile long workerJobs;
 	private static long lastReportNs;
 	private static String lastPresentMode = "?";
+	private static long reflexSamples;
+	private static long reflexGpuNs;
+	private static long reflexIdleNs;
+	private static long reflexIdleHits;
+	private static long reflexWaitNs;
+	private static long reflexMarginNs;
+	private static long passesTotal;
+	private static long passesCoalesced;
 
 	private VulkanDiagTracker() {}
 
@@ -69,6 +77,27 @@ public final class VulkanDiagTracker {
 		waitSemNs += ns;
 	}
 
+	public static void recordReflexGpu(long gpuBusyNs, long gpuIdleNs, long marginNs) {
+		reflexSamples++;
+		reflexGpuNs += gpuBusyNs;
+		reflexIdleNs += gpuIdleNs;
+		if (gpuIdleNs > 15_000L) {
+			reflexIdleHits++;
+		}
+		reflexMarginNs = marginNs;
+	}
+
+	public static void recordReflexWait(long waitedNs) {
+		reflexWaitNs += waitedNs;
+	}
+
+	public static void recordRenderPass(boolean coalesced) {
+		passesTotal++;
+		if (coalesced) {
+			passesCoalesced++;
+		}
+	}
+
 	public static void recordPresent(long ns) {
 		presentNs += ns;
 		frames++;
@@ -107,6 +136,20 @@ public final class VulkanDiagTracker {
 				String.format("%.0f", wPresUs),
 				String.format("%.0f", wAcqUs)
 			);
+			if (reflexSamples > 0L || passesTotal > 0L) {
+				long rs = Math.max(1L, reflexSamples);
+				LOGGER.info(
+					"VkReflex: gpu={}us idle={}us ({}% >15us) wait={}us margin={}us | passes coalesced={}/{} ({}%)",
+					String.format("%.0f", reflexGpuNs / (rs * 1000.0)),
+					String.format("%.1f", reflexIdleNs / (rs * 1000.0)),
+					String.format("%.1f", 100.0 * reflexIdleHits / rs),
+					String.format("%.0f", reflexWaitNs * inv),
+					String.format("%.0f", reflexMarginNs / 1000.0),
+					passesCoalesced,
+					passesTotal,
+					String.format("%.1f", passesTotal > 0L ? (100.0 * passesCoalesced / passesTotal) : 0.0)
+				);
+			}
 			frames = 0L;
 			acquireNs = 0L;
 			blitNs = 0L;
@@ -117,6 +160,13 @@ public final class VulkanDiagTracker {
 			workerPresNs = 0L;
 			workerAcqNs = 0L;
 			workerJobs = 0L;
+			reflexSamples = 0L;
+			reflexGpuNs = 0L;
+			reflexIdleNs = 0L;
+			reflexIdleHits = 0L;
+			reflexWaitNs = 0L;
+			passesTotal = 0L;
+			passesCoalesced = 0L;
 			lastReportNs = now;
 		}
 	}
