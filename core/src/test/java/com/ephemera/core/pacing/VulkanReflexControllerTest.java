@@ -7,62 +7,83 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanReflexControllerTest {
 	@Test
-	void convergesToEmptyGpuQueueOnGpuBoundWorkload() {
+	void maintainsFullGpuThroughputWhileDrainingQueueWithHardwareTimestamps() {
 		VulkanReflexController ctrl = new VulkanReflexController();
-		long cpuNs = 450_000L;
-		long gpuNs = 560_000L; // GPU slower than CPU by 110 us
+		long cpuNs = 440_000L;
+		long gpuNs = 580_000L; // Slightly GPU-bound (140 us gap -> ~59 us delay, ~81 us headroom)
 		long nowNs = 1_000_000_000L;
 		long gpuFreeAtNs = nowNs;
 
-		int emptyQueueFrames = 0;
-		for (int frame = 0; frame < 40; frame++) {
-			boolean prevDoneAtHead = nowNs >= gpuFreeAtNs;
-			long waitNs = ctrl.computePreInputWaitNs(nowNs, prevDoneAtHead);
+		long totalFrameNs = 0L;
+		int measuredFrames = 0;
+		for (int frame = 0; frame < 60; frame++) {
+			long frameStart = nowNs;
+			boolean prevDone = nowNs >= gpuFreeAtNs;
+			long waitNs = ctrl.computePreInputWaitNs(nowNs, prevDone);
 			nowNs += waitNs;
-			nowNs += cpuNs; // CPU extract + render
+			nowNs += cpuNs;
 
-			boolean prevDoneAtSubmit = nowNs >= gpuFreeAtNs;
-			if (frame >= 10 && prevDoneAtSubmit) {
-				emptyQueueFrames++;
+			ctrl.observeAtSubmit(nowNs, cpuNs, nowNs >= gpuFreeAtNs);
+			ctrl.observeGpuDuration(gpuNs);
+
+			long submitStart = Math.max(gpuFreeAtNs, nowNs);
+			gpuFreeAtNs = submitStart + gpuNs;
+			if (frame >= 20) {
+				totalFrameNs += (nowNs - frameStart);
+				measuredFrames++;
 			}
-			ctrl.observeAtSubmit(nowNs, prevDoneAtSubmit, 0L);
-			gpuFreeAtNs = Math.max(gpuFreeAtNs, nowNs) + gpuNs;
 		}
-		// Controller should converge quickly so steady-state submits land on an empty GPU queue
-		// with delay hugging ~110 us (gpuNs - cpuNs).
-		assertTrue(emptyQueueFrames >= 20, "Expected mostly empty-queue submits, got " + emptyQueueFrames);
-		assertTrue(ctrl.preInputDelayNs() >= 80_000L && ctrl.preInputDelayNs() <= 200_000L,
-			"Expected converged delay near 110 us, got " + ctrl.preInputDelayNs());
+		long avgFrameNs = totalFrameNs / measuredFrames;
+		// Frametime must stay right at GPU-limited speed (no CPU+GPU serialization!)
+		assertTrue(avgFrameNs <= gpuNs + 15_000L, "Expected zero GPU-idle FPS loss, avgFrameNs=" + avgFrameNs);
+		// Delay should converge smoothly around gpuNs - cpuNs - headroom (~59 us)
+		assertTrue(ctrl.preInputDelayNs() >= 35_000L && ctrl.preInputDelayNs() <= 90_000L,
+			"Expected converged delay near ~59 us, got " + ctrl.preInputDelayNs());
 	}
 
 	@Test
-	void decaysToZeroWhenCpuBoundOrCapped() {
+	void trimsHeavyGpuLatencyWithoutIdleBubble() {
 		VulkanReflexController ctrl = new VulkanReflexController();
+		long cpuNs = 500_000L;
+		long gpuNs = 1_800_000L; // Heavily GPU-bound (1.3 ms gap -> ~1.08 ms delay, 220 us headroom)
 		long nowNs = 1_000_000_000L;
-		// Prime with queue pressure
-		for (int i = 0; i < 6; i++) {
-			nowNs += 500_000L;
-			ctrl.observeAtSubmit(nowNs, false, 0L);
-		}
-		assertTrue(ctrl.preInputDelayNs() > 100_000L);
-
-		// Now switch to CPU-bound / capped (previous frame always done)
 		for (int i = 0; i < 40; i++) {
-			nowNs += 2_000_000L;
-			assertEquals(0L, ctrl.computePreInputWaitNs(nowNs, true));
-			ctrl.observeAtSubmit(nowNs, true, 0L);
+			ctrl.observeGpuDuration(gpuNs);
+			nowNs += gpuNs;
+			ctrl.observeAtSubmit(nowNs, cpuNs, false);
+		}
+		assertTrue(ctrl.preInputDelayNs() >= 950_000L && ctrl.preInputDelayNs() <= 1_150_000L,
+			"Expected ~1.08 ms Reflex delay, got " + ctrl.preInputDelayNs());
+	}
+
+	@Test
+	void staysZeroWhenCpuBoundOrCapped() {
+		VulkanReflexController ctrl = new VulkanReflexController();
+		long cpuNs = 600_000L;
+		long gpuNs = 450_000L; // CPU-bound
+		long nowNs = 1_000_000_000L;
+		for (int i = 0; i < 30; i++) {
+			ctrl.observeGpuDuration(gpuNs);
+			nowNs += cpuNs;
+			ctrl.observeAtSubmit(nowNs, cpuNs, true);
 		}
 		assertEquals(0L, ctrl.preInputDelayNs());
+		assertEquals(0L, ctrl.computePreInputWaitNs(nowNs + 50_000L, false));
 	}
 
 	@Test
-	void respondsToPostInputHarvestStalls() {
+	void doesNotRatchetOnPeriodicTickSpikes() {
 		VulkanReflexController ctrl = new VulkanReflexController();
 		long nowNs = 1_000_000_000L;
-		ctrl.observeAtSubmit(nowNs, true, 0L);
-		nowNs += 600_000L;
-		// Even if previous GPU submit finished, a 160 us post-input harvest stall increases pre-input delay
-		ctrl.observeAtSubmit(nowNs, true, 160_000L);
-		assertTrue(ctrl.preInputDelayNs() >= 80_000L);
+		for (int i = 0; i < 100; i++) {
+			long cpuNs = (i % 20 == 0) ? 1_500_000L : 450_000L;
+			long gpuNs = (i % 20 == 0) ? 900_000L : 560_000L;
+			ctrl.observeGpuDuration(gpuNs);
+			nowNs += Math.max(cpuNs, gpuNs);
+			ctrl.observeAtSubmit(nowNs, cpuNs, false);
+		}
+		// Must stay tightly bounded well below gpuNs (never ratcheting to 500+ us)
+		assertTrue(ctrl.preInputDelayNs() <= 150_000L,
+			"Expected no spike ratchet, got " + ctrl.preInputDelayNs());
 	}
 }

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.pacing.VulkanReflexController;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
@@ -10,6 +11,7 @@ import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -24,16 +26,22 @@ import com.mojang.blaze3d.vulkan.VulkanRenderPass;
 import com.mojang.blaze3d.vulkan.VulkanTransientMemory;
 import com.mojang.blaze3d.vulkan.VulkanUtils;
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
+import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
+import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
+import org.lwjgl.vulkan.VkQueueFamilyProperties;
 import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -91,7 +99,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
 
-	// Scratch block layout: VkMemoryBarrier2 | VkDependencyInfo | uint64 semaphore counter | VkBufferCopy
+	// Scratch block layout: VkMemoryBarrier2 | VkDependencyInfo | uint64 semaphore counter | VkBufferCopy | uint64[2] gpu timestamps
 	@Unique
 	private static final int EPHEMERA$DEP_OFFSET = VkMemoryBarrier2.SIZEOF;
 	@Unique
@@ -99,7 +107,9 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique
 	private static final int EPHEMERA$COPY_OFFSET = EPHEMERA$SEM_VALUE_OFFSET + 8;
 	@Unique
-	private static final int EPHEMERA$SCRATCH_SIZE = (EPHEMERA$COPY_OFFSET + VkBufferCopy.SIZEOF + 15) & ~15;
+	private static final int EPHEMERA$TS_OFFSET = (EPHEMERA$COPY_OFFSET + VkBufferCopy.SIZEOF + 7) & ~7;
+	@Unique
+	private static final int EPHEMERA$SCRATCH_SIZE = (EPHEMERA$TS_OFFSET + 16 + 15) & ~15;
 
 	@Shadow @Final private VulkanDevice device;
 	@Shadow @Final private VulkanTransientMemory transientMemory;
@@ -119,6 +129,12 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private long ephemera$submitStartNs;
 	@Unique private long ephemera$waitStartNs;
 	@Unique private long ephemera$scratch;
+	@Unique private long ephemera$tsPool;
+	@Unique private float ephemera$timestampPeriod;
+	@Unique private boolean ephemera$tsUnsupported;
+	@Unique private boolean ephemera$tsStartWritten;
+	@Unique private final boolean[] ephemera$tsEndWritten = new boolean[2];
+	@Unique private final long[] ephemera$tsSlotSubmit = new long[]{-1L, -1L};
 
 	@Override
 	public VulkanDevice ephemera$device() {
@@ -273,15 +289,118 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$flushBarriers();
 	}
 
+	@Inject(method = "commandBuffer", at = @At("RETURN"))
+	private void ephemera$writeFrameStartTimestamp(CallbackInfoReturnable<VkCommandBuffer> cir) {
+		if (ephemera$tsStartWritten || ephemera$tsUnsupported) {
+			return;
+		}
+		if (EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			return;
+		}
+		VkCommandBuffer cmd = cir.getReturnValue();
+		if (cmd == null) {
+			return;
+		}
+		long pool = ephemera$ensureTimestampPool();
+		if (pool == 0L) {
+			return;
+		}
+		int slot = (int) (currentSubmitIndex & 1L);
+		if (ephemera$tsSlotSubmit[slot] > completedSubmitIndex) {
+			return;
+		}
+		int qStart = slot * 2;
+		VK12.vkResetQueryPool(device.vkDevice(), pool, qStart, 2);
+		KHRSynchronization2.vkCmdWriteTimestamp2KHR(
+			cmd, KHRSynchronization2.VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR, pool, qStart);
+		ephemera$tsStartWritten = true;
+		ephemera$tsEndWritten[slot] = false;
+		ephemera$tsSlotSubmit[slot] = currentSubmitIndex;
+	}
+
+	@Unique
+	private long ephemera$ensureTimestampPool() {
+		if (ephemera$tsPool != 0L || ephemera$tsUnsupported) {
+			return ephemera$tsPool;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkPhysicalDevice physDev = device.vkDevice().getPhysicalDevice();
+			VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+			VK10.vkGetPhysicalDeviceProperties(physDev, props);
+			float period = props.limits().timestampPeriod();
+			if (period <= 0.0f || !Float.isFinite(period)) {
+				ephemera$tsUnsupported = true;
+				return 0L;
+			}
+			IntBuffer pCount = stack.callocInt(1);
+			VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pCount, null);
+			int count = pCount.get(0);
+			boolean hasValidBits = false;
+			if (count > 0) {
+				VkQueueFamilyProperties.Buffer qProps = VkQueueFamilyProperties.calloc(count, stack);
+				VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pCount, qProps);
+				for (int i = 0; i < count; i++) {
+					VkQueueFamilyProperties q = qProps.get(i);
+					if ((q.queueFlags() & VK10.VK_QUEUE_GRAPHICS_BIT) != 0 && q.timestampValidBits() > 0) {
+						hasValidBits = true;
+						break;
+					}
+				}
+			}
+			if (!hasValidBits) {
+				ephemera$tsUnsupported = true;
+				return 0L;
+			}
+			VkQueryPoolCreateInfo ci = VkQueryPoolCreateInfo.calloc(stack)
+				.sType$Default()
+				.queryType(VK10.VK_QUERY_TYPE_TIMESTAMP)
+				.queryCount(4);
+			LongBuffer pPool = stack.callocLong(1);
+			int res = VK12.vkCreateQueryPool(device.vkDevice(), ci, null, pPool);
+			if (res != VK10.VK_SUCCESS || pPool.get(0) == 0L) {
+				ephemera$tsUnsupported = true;
+				return 0L;
+			}
+			ephemera$tsPool = pPool.get(0);
+			ephemera$timestampPeriod = period;
+			VK12.vkResetQueryPool(device.vkDevice(), ephemera$tsPool, 0, 4);
+			return ephemera$tsPool;
+		} catch (Throwable ignored) {
+			ephemera$tsUnsupported = true;
+			return 0L;
+		}
+	}
+
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$diagSubmitStart(CallbackInfo ci) {
 		VulkanLowLatencyRuntime.registerEncoder(this);
-		long harvestWaitNs = VulkanAsyncPresenter.consumeLastHarvestWaitNs();
+		VulkanAsyncPresenter.consumeLastHarvestWaitNs();
+		if (ephemera$tsStartWritten) {
+			if (ephemera$tsPool != 0L && currentCommandBuffer != null) {
+				int slot = (int) (currentSubmitIndex & 1L);
+				KHRSynchronization2.vkCmdWriteTimestamp2KHR(
+					currentCommandBuffer,
+					KHRSynchronization2.VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT_KHR,
+					ephemera$tsPool,
+					slot * 2 + 1
+				);
+				ephemera$tsEndWritten[slot] = true;
+			}
+			ephemera$tsStartWritten = false;
+		}
 		EphemeraConfig.VulkanLowLatencyMode latencyMode = EphemeraCommon.config().backendVulkanLowLatency;
 		if (latencyMode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
-			long prevSubmit = currentSubmitIndex - 1L;
-			boolean prevDone = prevSubmit <= 0L || ephemera$isSubmitCompleteNonBlocking(prevSubmit);
-			VulkanLowLatencyRuntime.controller().observeAtSubmit(System.nanoTime(), prevDone, harvestWaitNs);
+			long nowNs = System.nanoTime();
+			long frameStartNs = EphemeraPacerRuntime.frameWorkStartNs();
+			long cpuWorkNs = frameStartNs > 0L ? (nowNs - frameStartNs) : 0L;
+			VulkanReflexController ctrl = VulkanLowLatencyRuntime.controller();
+			// Skip extra timeline-semaphore JNI poll once hardware GPU timestamps are streaming.
+			boolean prevDone = true;
+			if (!ctrl.hasGpuTiming()) {
+				long prevSubmit = currentSubmitIndex - 1L;
+				prevDone = prevSubmit <= 0L || ephemera$isSubmitCompleteNonBlocking(prevSubmit);
+			}
+			ctrl.observeAtSubmit(nowNs, cpuWorkNs, prevDone);
 		}
 		if (VulkanDiagTracker.ENABLED) {
 			ephemera$submitStartNs = System.nanoTime();
@@ -323,16 +442,23 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (mode != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
 			return false;
 		}
+		VulkanReflexController ctrl = VulkanLowLatencyRuntime.controller();
+		if (ctrl.preInputDelayNs() <= 0L) {
+			return false;
+		}
 		boolean prevDone = ephemera$isSubmitCompleteNonBlocking(lastSubmit);
 		long now = System.nanoTime();
-		long waitNs = VulkanLowLatencyRuntime.controller().computePreInputWaitNs(now, prevDone);
+		long waitNs = ctrl.computePreInputWaitNs(now, prevDone);
 		if (waitNs <= 0L) {
 			return false;
 		}
 		long deadline = now + waitNs;
-		// Park for the coarse portion on multi-ms GPU waits, then spin the final 200 us with early GPU-done exit.
-		if (waitNs > 350_000L) {
-			Win32DisplayRuntime.parkNanos(waitNs - 200_000L);
+		// Only park when wait comfortably exceeds measured Windows timer wake overshoot; high-FPS
+		// sub-millisecond waits spin cleanly with zero OS oversleep and instant GPU-done early exit.
+		long overshootNs = Math.max(250_000L, EphemeraPacerRuntime.pacer().adaptiveOvershootMicros() * 1_000L);
+		long parkFloorNs = Math.max(1_200_000L, overshootNs + 600_000L);
+		if (waitNs > parkFloorNs) {
+			Win32DisplayRuntime.parkNanos(waitNs - overshootNs - 350_000L);
 			if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
 				return true;
 			}
@@ -344,7 +470,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			if (cur >= deadline) {
 				break;
 			}
-			if (cur - lastPollNs >= 20_000L) {
+			if (cur - lastPollNs >= 25_000L) {
 				lastPollNs = cur;
 				if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
 					break;
@@ -377,6 +503,29 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "submit", at = @At("RETURN"))
 	private void ephemera$diagSubmitEnd(CallbackInfo ci) {
+		if (ephemera$tsPool != 0L) {
+			// currentSubmitIndex just incremented and awaitSubmitCompletion(currentSubmitIndex - 2) finished,
+			// so slot (currentSubmitIndex & 1) now holds completed timestamps from 2 frames ago.
+			int readySlot = (int) (currentSubmitIndex & 1L);
+			if (ephemera$tsEndWritten[readySlot] && ephemera$tsSlotSubmit[readySlot] <= completedSubmitIndex) {
+				ephemera$tsEndWritten[readySlot] = false;
+				long scratch = ephemera$scratch();
+				if (scratch != 0L) {
+					long tsAddr = scratch + EPHEMERA$TS_OFFSET;
+					int res = VK12.nvkGetQueryPoolResults(
+						device.vkDevice(), ephemera$tsPool, readySlot * 2, 2, 16L, tsAddr, 8L,
+						VK10.VK_QUERY_RESULT_64_BIT);
+					if (res == VK10.VK_SUCCESS) {
+						long t0 = MemoryUtil.memGetLong(tsAddr);
+						long t1 = MemoryUtil.memGetLong(tsAddr + 8L);
+						if (t1 > t0) {
+							long gpuNs = Math.round((t1 - t0) * (double) ephemera$timestampPeriod);
+							VulkanLowLatencyRuntime.controller().observeGpuDuration(gpuNs);
+						}
+					}
+				}
+			}
+		}
 		if (VulkanDiagTracker.ENABLED) {
 			VulkanDiagTracker.recordSubmit(System.nanoTime() - ephemera$submitStartNs);
 		}
@@ -397,6 +546,11 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "destroy", at = @At("TAIL"))
 	private void ephemera$freeScratch(CallbackInfo ci) {
+		long pool = ephemera$tsPool;
+		if (pool != 0L) {
+			ephemera$tsPool = 0L;
+			VK12.vkDestroyQueryPool(device.vkDevice(), pool, null);
+		}
 		long scratch = ephemera$scratch;
 		if (scratch != 0L) {
 			ephemera$scratch = 0L;

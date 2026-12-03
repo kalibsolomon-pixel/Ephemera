@@ -14,6 +14,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = Minecraft.class, priority = 10500)
 abstract class MinecraftFramePacingMixin {
+	@Inject(
+		method = "run",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/jtracy/DiscontinuousFrame;start()V", shift = At.Shift.AFTER)
+	)
+	private void ephemera$onBeforeRunPollEvents(CallbackInfo ci) {
+		EphemeraPacerRuntime.onBeforeInputPoll();
+	}
+
 	@Inject(method = "runTick", at = @At("HEAD"))
 	private void ephemera$onFrameHead(boolean advanceGameTime, CallbackInfo ci) {
 		EphemeraPacerRuntime.onFrameHead((Minecraft) (Object) this);

@@ -70,6 +70,8 @@ public final class EphemeraPacerRuntime {
 	private static boolean prePresentCapture;
 	private static int vanillaExtendedFallbackTarget;
 	private static long frameWorkStartNs;
+	private static long runPollInputNs;
+	private static boolean stage1Slept;
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
 	private static boolean vsyncBypassLogged;
@@ -181,6 +183,16 @@ public final class EphemeraPacerRuntime {
 	}
 
 	/**
+	 * Called inside {@code Minecraft.run()} immediately BEFORE {@code RenderSystem.pollEvents(...)}.
+	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events so mouse input is sampled
+	 * once right after any GPU wait (eliminating redundant double-polling on ~95% of frames).
+	 */
+	public static void onBeforeInputPoll() {
+		RenderPlatform.awaitVulkanLowLatencyPreFrame();
+		runPollInputNs = System.nanoTime();
+	}
+
+	/**
 	 * Called at {@code Minecraft.runTick} HEAD before input and render work.
 	 */
 	public static void onFrameHead(Minecraft mc) {
@@ -197,6 +209,7 @@ public final class EphemeraPacerRuntime {
 		postPresentTarget = 0;
 		vanillaExtendedFallbackTarget = 0;
 		prePresentWallNs = 0L;
+		stage1Slept = false;
 		frameHadGameTick = false;
 		frameWorkEnded = false;
 
@@ -280,16 +293,20 @@ public final class EphemeraPacerRuntime {
 		BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, target);
 		if (target > 0 && isPrePresentHookApplied()) {
 			long nsUntilTick = nsUntilNextGameTick(mc);
+			long beforeStage1 = now;
 			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive);
 			now = System.nanoTime();
+			stage1Slept = (now - beforeStage1) > 50_000L;
 			prePresentTarget = target;
 			prePresentSpinTailMicros = spinTailMicros;
 			prePresentCapture = captureActive;
 			lastFrameSoftwarePaced = true;
 		} else if (target > 0 && cfg.framePacerLowLatency) {
 			// Fallback if pre-present hook stood down: pure frame-head low-latency pacing.
+			long beforeStage1 = now;
 			PACER.paceFrameHead(target, true, spinTailMicros, captureActive);
 			now = System.nanoTime();
+			stage1Slept = (now - beforeStage1) > 50_000L;
 			lastFrameSoftwarePaced = true;
 		} else {
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
@@ -306,19 +323,26 @@ public final class EphemeraPacerRuntime {
 	}
 
 	private static void beginCpuWorkAfterLowLatencySync(long currentNow) {
-		long start = RenderPlatform.awaitVulkanLowLatencyPreFrame() ? System.nanoTime() : currentNow;
-		frameWorkStartNs = start;
-		BUDGET.beginFrameWork(start);
+		frameWorkStartNs = currentNow;
+		BUDGET.beginFrameWork(currentNow);
+	}
+
+	/** Timestamp when the current frame's CPU work began (after pre-frame waits), for Reflex timing. */
+	public static long frameWorkStartNs() {
+		return frameWorkStartNs;
 	}
 
 	/**
 	 * Called immediately BEFORE {@code MouseHandler.handleAccumulatedMovement()} inside
-	 * {@code Minecraft.runTick(boolean)}. Re-polls raw OS input while in-game with a grabbed
-	 * pointer so mouse movement arriving during Stage-1 pacing, Reflex wait, packet processing,
-	 * or 20 Hz client ticks is applied immediately to the upcoming rendered frame.
+	 * {@code Minecraft.runTick(boolean)}. Re-polls OS input only when Stage-1 pacing slept,
+	 * a 20 Hz game tick ran, or packet processing took &gt;150 us since {@code Minecraft.run()}'s
+	 * {@code pollEvents()}, avoiding redundant Win32 message-pump calls on fast frames.
 	 */
 	public static void onBeforeMouseMovement(Minecraft mc) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer || mc == null) {
+			return;
+		}
+		if (!stage1Slept && !frameHadGameTick && (System.nanoTime() - runPollInputNs) <= 150_000L) {
 			return;
 		}
 		if (mc.gui != null && mc.gui.screen() == null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) {
