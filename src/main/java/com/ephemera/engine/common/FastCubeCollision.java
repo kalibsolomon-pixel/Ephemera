@@ -133,7 +133,7 @@ public final class FastCubeCollision {
 								if (block == Blocks.WATER || (lavaIsEmpty && block == Blocks.LAVA)) {
 									continue;
 								}
-								if (state.hasLargeCollisionShape()) {
+								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {
 									return -1;
 								}
 								int wx = bxBase + lx;
@@ -282,7 +282,7 @@ public final class FastCubeCollision {
 								if (block == Blocks.WATER || (lavaIsEmpty && block == Blocks.LAVA)) {
 									continue;
 								}
-								if (state.hasLargeCollisionShape()) {
+								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {
 									return false;
 								}
 								int wx = bxBase + lx;

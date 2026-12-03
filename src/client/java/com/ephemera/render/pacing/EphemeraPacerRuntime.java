@@ -74,6 +74,8 @@ public final class EphemeraPacerRuntime {
 	private static boolean stage1Slept;
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
+	private static long currentClientTickNs;
+	private static long timeToNextTickNs = Long.MAX_VALUE;
 	private static boolean vsyncBypassLogged;
 	private static long prePresentWallNs;
 	private static int lastRefreshHz = FALLBACK_REFRESH_RATE;
@@ -179,7 +181,34 @@ public final class EphemeraPacerRuntime {
 
 	/** Called at {@code Minecraft.tick} HEAD to separate 20 Hz tick frames from non-tick frames. */
 	public static void onGameTickRan() {
+		long now = System.nanoTime();
+		if (!frameHadGameTick) {
+			if (currentClientTickNs > 0L) {
+				long expected = currentClientTickNs + 50_000_000L;
+				long err = now - expected;
+				if (Math.abs(err) < 12_000_000L) {
+					// Smooth phase-locked 50 ms tick clock so frame jitter doesn't jitter remote-player sampling.
+					currentClientTickNs = expected + Math.round(0.15 * (double) err);
+				} else {
+					currentClientTickNs = now;
+				}
+			} else {
+				currentClientTickNs = now;
+			}
+		} else {
+			currentClientTickNs += 50_000_000L;
+		}
 		frameHadGameTick = true;
+	}
+
+	/** Nominal monotonic timestamp of the current 20 Hz client tick for remote-player jitter buffering. */
+	public static long currentClientTickNs() {
+		return currentClientTickNs > 0L ? currentClientTickNs : System.nanoTime();
+	}
+
+	/** Estimated nanoseconds until the next 20 Hz game tick (captured immediately before Reflex wait). */
+	public static long timeToNextTickNs() {
+		return timeToNextTickNs;
 	}
 
 	/**
@@ -188,7 +217,9 @@ public final class EphemeraPacerRuntime {
 	 * once right after any GPU wait (eliminating redundant double-polling on ~95% of frames).
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
-		boolean nextTickSoon = nsUntilNextGameTick(mc) <= 1_200_000L;
+		long untilTick = nsUntilNextGameTick(mc);
+		timeToNextTickNs = untilTick;
+		boolean nextTickSoon = untilTick <= 1_500_000L;
 		RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
 		runPollInputNs = System.nanoTime();
 	}
@@ -353,16 +384,17 @@ public final class EphemeraPacerRuntime {
 		if (!EphemeraCommon.config().framePacerSubMsTimer || mc == null) {
 			return;
 		}
-		if (!frameHadGameTick && (System.nanoTime() - runPollInputNs) <= 100_000L) {
+		boolean elapsedOverGate = (System.nanoTime() - runPollInputNs) > 100_000L;
+		if (!frameHadGameTick && !elapsedOverGate) {
 			return;
 		}
 		if (mc.gui != null && mc.gui.screen() == null && mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()) {
 			RenderPlatform.pollInputEvents(mc);
-			// Phase-lock entity interpolation (partialTick) to the exact re-poll timestamp so
-			// camera rotation and strafing PvP opponents never split across a 20 Hz tick duration.
-			if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge bridge) {
-				bridge.ephemera$syncPartialTickNow();
-			}
+		}
+		// Always phase-lock entity interpolation (partialTick) to the post-tick timestamp so
+		// camera rotation and strafing PvP opponents stay aligned even when chat/inventory opens.
+		if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge bridge) {
+			bridge.ephemera$syncPartialTickNow();
 		}
 	}
 

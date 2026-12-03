@@ -165,6 +165,7 @@
   "ephemera.option.engineSoundListenerThrottle": "Sound Listener Throttle",
   "ephemera.option.engineDebugHudCache": "Debug HUD Cache",
   "ephemera.option.engineIdleShortCircuits": "Idle Short-Circuits",
+  "ephemera.option.engineSmoothPlayerInterpolation": "Smooth Player Interpolation",
   "ephemera.option.networkFlushConsolidation": "Network Flush Consolidation",
   "ephemera.option.networkFastVarInt": "Fast Packet VarInt Encoding",
   "ephemera.option.unfocusedFpsLimitEnabled": "Limit FPS When Unfocused",
@@ -242,5 +243,6 @@
   "ephemera.tooltip.terrainVulkanGpuCulling": "GPU compute frustum, fog, and directional meshlet culling feeding a single vkCmdDrawMeshTasksIndirectEXT call per terrain layer.",
   "ephemera.tooltip.engineFastCollisions": "Caches CubePointRange instances, active chunk sections, and AABB disjointness checks during block collision sweeps.",
   "ephemera.tooltip.engineFastEntityLookup": "Uses direct zero-allocation section probes instead of AVL subtree scans for compact entity bounding-box queries.",
+  "ephemera.tooltip.engineSmoothPlayerInterpolation": "Adaptive zero-extrapolation jitter buffer for remote players. Eliminates tick-boundary movement and knockback velocity jerk without adding latency or extrapolation.",
   "ephemera.tooltip.networkFastVarInt": "Uses branchless lookup tables and packed multi-byte Netty writes for VarInt/VarLong packet encoding."
 }

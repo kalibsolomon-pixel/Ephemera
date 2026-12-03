@@ -91,6 +91,7 @@ public final class EphemeraConfig {
 	public boolean engineSoundListenerThrottle = true;
 	public boolean engineDebugHudCache = true;
 	public boolean engineIdleShortCircuits = true;
+	public boolean engineSmoothPlayerInterpolation = true;
 	public boolean networkFlushConsolidation = true;
 	public boolean networkFastVarInt = true;
 

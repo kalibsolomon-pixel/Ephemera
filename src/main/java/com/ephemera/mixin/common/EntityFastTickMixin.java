@@ -122,7 +122,9 @@ abstract class EntityFastTickMixin {
 		List<VoxelShape> entityCollisions,
 		CallbackInfoReturnable<Vec3> cir
 	) {
-		if (!EphemeraCommon.config().engineFastCollisions || !entityCollisions.isEmpty()) {
+		if (!EphemeraCommon.config().engineFastCollisions
+			|| !entityCollisions.isEmpty()
+			|| context != CollisionContext.empty()) {
 			return;
 		}
 		double[] out = FastCubeCollision.scratchOut();

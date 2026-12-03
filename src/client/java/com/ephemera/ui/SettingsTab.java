@@ -131,7 +131,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.engine"));
 		toggles(r, c, "engineFastMath", "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
 			"engineFastEntityLookup", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
-			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
+			"engineIdleShortCircuits", "engineSmoothPlayerInterpolation", "networkFlushConsolidation", "networkFastVarInt");
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
 		toggles(r, c, "framePacerEnabled", "framePacerLowLatency", "framePacerSubMsTimer", "framePacerAdaptiveUploadBudget");
 		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> v.intValue() + " us"));

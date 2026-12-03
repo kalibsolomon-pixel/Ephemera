@@ -243,12 +243,13 @@ abstract class EntityFluidInteractionFastMixin {
 					if (x == eyeBlockX && z == eyeBlockZ && eyeY >= (double) y && eyeY <= surfaceY) {
 						acc.ephemera$setEyesInside(true);
 					}
-					double newH = Math.max(surfaceY - bbMinY, acc.ephemera$height());
+					double cellDepth = surfaceY - bbMinY;
+					double newH = Math.max(cellDepth, acc.ephemera$height());
 					acc.ephemera$setHeight(newH);
 					if (!ignoreCurrent) {
 						Vec3 flow = fs.getFlow(level, mpos);
-						if (newH < 0.4) {
-							flow = flow.scale(newH);
+						if (cellDepth < 0.4) {
+							flow = flow.scale(cellDepth);
 						}
 						try {
 							EPHEMERA$ACCUMULATE.invokeExact(lastTrackerObj, flow);

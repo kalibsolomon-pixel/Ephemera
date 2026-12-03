@@ -589,6 +589,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 		long now = System.nanoTime();
 		long waitNs = ctrl.computePreInputWaitNs(now, nextFrameIsTick, prevDone);
+		long untilTickNs = EphemeraPacerRuntime.timeToNextTickNs();
+		if (waitNs > 0L && untilTickNs < Long.MAX_VALUE) {
+			// Never let Reflex pre-input wait cross a 20 Hz simulation tick deadline.
+			long maxSafeWaitNs = Math.max(0L, untilTickNs - 250_000L);
+			if (waitNs > maxSafeWaitNs) {
+				waitNs = maxSafeWaitNs;
+			}
+		}
 		if (waitNs <= 0L) {
 			ephemera$currentFrameReflexWaited = false;
 			return false;

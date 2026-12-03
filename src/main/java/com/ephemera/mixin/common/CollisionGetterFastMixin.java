@@ -1,6 +1,7 @@
 package com.ephemera.mixin.common;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.engine.common.EntityClassIndex;
 import com.ephemera.engine.common.FastChunkLookup;
 import com.ephemera.engine.common.FastCubeCollision;
 import net.minecraft.world.entity.Entity;
@@ -55,7 +56,9 @@ public interface CollisionGetterFastMixin {
 		if (!EphemeraCommon.config().engineFastCollisions) {
 			return;
 		}
-		if (this instanceof FastChunkLookup lookup && !lookup.ephemera$hasCollidableEntities()) {
+		if (this instanceof FastChunkLookup lookup
+			&& !lookup.ephemera$hasCollidableEntities()
+			&& (entity == null || !EntityClassIndex.canCollideOverride(entity.getClass()))) {
 			cir.setReturnValue(true);
 		}
 	}

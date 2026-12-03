@@ -5,6 +5,7 @@ import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import java.util.concurrent.CompletableFuture;
@@ -44,10 +45,23 @@ abstract class MinecraftTaskPacingMixin {
 	@Shadow private volatile boolean pause;
 	@Shadow private @Nullable CompletableFuture<Void> pendingReload;
 
+	@Unique private int ephemera$ticksDueThisFrame;
 	@Unique private boolean ephemera$packetsDeferredThisFrame;
 	@Unique private boolean ephemera$escalatedThisFrame;
 	@Unique private long ephemera$taskDeadlineNs;
 	@Unique private final BooleanSupplier ephemera$keepBudgeting = this::ephemera$canBudgetClientQueue;
+
+	@ModifyExpressionValue(
+		method = "runTick",
+		at = @At(
+			value = "INVOKE",
+			target = "Lnet/minecraft/client/DeltaTracker$Timer;advanceGameTime(J)I"
+		)
+	)
+	private int ephemera$captureTicksDue(int ticks) {
+		this.ephemera$ticksDueThisFrame = ticks;
+		return ticks;
+	}
 
 	@Unique
 	private boolean ephemera$canBudgetClientQueue() {
@@ -86,9 +100,9 @@ abstract class MinecraftTaskPacingMixin {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
-		if (cappedFps <= 0) {
-			// Uncapped frames have no display-period deadline to protect: draining in one pass
-			// avoids multi-frame deferral spikes on p99/1% low and eliminates per-frame budget checks.
+		if (cappedFps <= 0 || this.ephemera$ticksDueThisFrame > 0) {
+			// Uncapped frames or frames about to run a 20 Hz simulation tick always drain all
+			// queued packets before tick() so combat/knockback/move packets are never split across ticks.
 			packetBudget.clearBacklog();
 			original.call(processor);
 			return;
@@ -131,7 +145,9 @@ abstract class MinecraftTaskPacingMixin {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
-		if (cappedFps <= 0) {
+		int ticksDue = this.ephemera$ticksDueThisFrame;
+		this.ephemera$ticksDueThisFrame = 0;
+		if (cappedFps <= 0 || ticksDue > 0) {
 			packetBudget.clearBacklog();
 			original.call(instance);
 			return;

@@ -67,7 +67,8 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			double allowedDt = Math.max(0.0, 0.9999 - residual);
 			long consumedNs = Math.min(deltaNs, Math.round(allowedDt * (double) targetMspt * 1.0e6));
 			ephemera$lastGameNs += consumedNs;
-			this.lastMs += consumedNs / 1_000_000L;
+			long unconsumedMs = Math.max(0L, (nowNs - ephemera$lastGameNs) / 1_000_000L);
+			this.lastMs = Util.getMillis() - unconsumedMs;
 			ephemera$preciseResidual = residual + allowedDt;
 			this.deltaTickResidual = (float) ephemera$preciseResidual;
 			this.deltaTicks += (float) allowedDt;
