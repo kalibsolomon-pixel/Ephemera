@@ -6,7 +6,7 @@ public final class ParticleCellOcclusion {
     /** L-infinity camera movement radius around the epoch anchor before invalidating cached proofs. */
     public static final double CAMERA_REUSE_RADIUS = 0.125;
     /** Conservative squared distance from the epoch anchor so no cached hit can ever cull within 3 blocks of live eye. */
-    private static final double NEAR_ANCHOR_DIST_SQ = (3.0 + CAMERA_REUSE_RADIUS) * (3.0 + CAMERA_REUSE_RADIUS);
+    public static final double NEAR_ANCHOR_DIST_SQ = (3.0 + CAMERA_REUSE_RADIUS) * (3.0 + CAMERA_REUSE_RADIUS);
     /**
      * Conservative forward-depth bound strictly exceeding {@code 3.0 + CAMERA_REUSE_RADIUS + sqrt(3) * CAMERA_REUSE_RADIUS}
      * (~3.341506) so a unit-forward projection at or beyond this depth proves BOTH live-eye and anchor distance bounds.
@@ -164,6 +164,18 @@ public final class ParticleCellOcclusion {
 
     public long currentEpoch() {
         return epoch;
+    }
+
+    public double anchorX() {
+        return cameraX;
+    }
+
+    public double anchorY() {
+        return cameraY;
+    }
+
+    public double anchorZ() {
+        return cameraZ;
     }
 
     public boolean isCameraValid() {

@@ -40,10 +40,21 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 	@Shadow private int mappingRefCount;
 	@Shadow public abstract boolean isClosed();
 
+	@Unique private static final int EPHEMERA$RING_SLOTS = 256;
+	@Unique private static final int EPHEMERA$RING_MASK = EPHEMERA$RING_SLOTS - 1;
+
 	@Unique private BufferViewCache ephemera$views;
 	@Unique private long ephemera$mappedPtr;
 	@Unique private ByteBuffer ephemera$cachedBuf;
 	@Unique private long ephemera$cachedOffset = -1L;
+	@Unique private GpuBufferSlice ephemera$cachedSlice;
+	@Unique private long ephemera$cachedSliceLen = -1L;
+	@Unique private PersistentUnmap ephemera$reusableUnmap;
+	// Lazily allocated 32-slot direct-mapped cache for ring buffers mapped at many aligned offsets.
+	@Unique private long[] ephemera$ringOffsets;
+	@Unique private ByteBuffer[] ephemera$ringBufs;
+	@Unique private GpuBufferSlice[] ephemera$ringSlices;
+	@Unique private long[] ephemera$ringSliceLens;
 
 	// The allocation runs before super(), so the constructor-local pointer is stored at return.
 	@WrapOperation(method = "<init>(Lcom/mojang/blaze3d/vulkan/VulkanDevice;Ljava/util/function/Supplier;IJZ)V",
@@ -114,29 +125,99 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 
 		int len = (int) length;
 		ByteBuffer data;
+		GpuBufferSlice slice;
 		PersistentUnmap unmap;
 		if (mappingRefCount == 0) {
-			ByteBuffer cached = ephemera$cachedBuf;
-			if (cached != null && ephemera$cachedOffset == offset && cached.capacity() >= len) {
-				cached.clear();
-				cached.limit(len);
-				data = cached;
+			if (ephemera$ringOffsets != null) {
+				int slot = (int) (((offset >>> 6) ^ (offset >>> 12)) & EPHEMERA$RING_MASK);
+				ByteBuffer cached = ephemera$ringBufs[slot];
+				if (cached != null && ephemera$ringOffsets[slot] == offset && cached.capacity() >= len) {
+					cached.clear();
+					cached.limit(len);
+					data = cached;
+				} else {
+					ByteBuffer wrapped = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, len);
+					ephemera$ringOffsets[slot] = offset;
+					ephemera$ringBufs[slot] = wrapped;
+					ephemera$ringSlices[slot] = null;
+					ephemera$ringSliceLens[slot] = -1L;
+					data = wrapped;
+				}
+				GpuBufferSlice cachedSlice = ephemera$ringSlices[slot];
+				if (cachedSlice != null && ephemera$ringSliceLens[slot] == length) {
+					slice = cachedSlice;
+				} else {
+					slice = self.slice(offset, length);
+					ephemera$ringSlices[slot] = slice;
+					ephemera$ringSliceLens[slot] = length;
+				}
 			} else {
-				// For offset == 0, wrap the entire buffer once so subsequent prefix maps reuse it without allocating.
-				int wrapLen = (offset == 0L && size <= Integer.MAX_VALUE) ? (int) size : len;
-				ByteBuffer wrapped = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, wrapLen);
-				wrapped.limit(len);
-				ephemera$cachedBuf = wrapped;
-				ephemera$cachedOffset = offset;
-				data = wrapped;
+				ByteBuffer cached = ephemera$cachedBuf;
+				if (cached != null && ephemera$cachedOffset == offset && cached.capacity() >= len) {
+					cached.clear();
+					cached.limit(len);
+					data = cached;
+					GpuBufferSlice cachedSlice = ephemera$cachedSlice;
+					if (cachedSlice != null && ephemera$cachedSliceLen == length) {
+						slice = cachedSlice;
+					} else {
+						slice = self.slice(offset, length);
+						ephemera$cachedSlice = slice;
+						ephemera$cachedSliceLen = length;
+					}
+				} else if (cached != null && ephemera$cachedOffset != offset) {
+					// Second distinct offset seen: promote to 32-slot direct-mapped cache for ring buffers.
+					ephemera$ringOffsets = new long[EPHEMERA$RING_SLOTS];
+					java.util.Arrays.fill(ephemera$ringOffsets, -1L);
+					ephemera$ringBufs = new ByteBuffer[EPHEMERA$RING_SLOTS];
+					ephemera$ringSlices = new GpuBufferSlice[EPHEMERA$RING_SLOTS];
+					ephemera$ringSliceLens = new long[EPHEMERA$RING_SLOTS];
+					int prevSlot = (int) (((ephemera$cachedOffset >>> 6) ^ (ephemera$cachedOffset >>> 12)) & EPHEMERA$RING_MASK);
+					ephemera$ringOffsets[prevSlot] = ephemera$cachedOffset;
+					ephemera$ringBufs[prevSlot] = cached;
+					ephemera$ringSlices[prevSlot] = ephemera$cachedSlice;
+					ephemera$ringSliceLens[prevSlot] = ephemera$cachedSliceLen;
+					ephemera$cachedBuf = null;
+					ephemera$cachedSlice = null;
+					ephemera$cachedOffset = -1L;
+					ephemera$cachedSliceLen = -1L;
+
+					int slot = (int) (((offset >>> 6) ^ (offset >>> 12)) & EPHEMERA$RING_MASK);
+					ByteBuffer wrapped = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, len);
+					slice = self.slice(offset, length);
+					ephemera$ringOffsets[slot] = offset;
+					ephemera$ringBufs[slot] = wrapped;
+					ephemera$ringSlices[slot] = slice;
+					ephemera$ringSliceLens[slot] = length;
+					data = wrapped;
+				} else {
+					// First map (often offset == 0): wrap entire buffer once for prefix reuse.
+					int wrapLen = (offset == 0L && size <= Integer.MAX_VALUE) ? (int) size : len;
+					ByteBuffer wrapped = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, wrapLen);
+					wrapped.limit(len);
+					slice = self.slice(offset, length);
+					ephemera$cachedBuf = wrapped;
+					ephemera$cachedOffset = offset;
+					ephemera$cachedSlice = slice;
+					ephemera$cachedSliceLen = length;
+					data = wrapped;
+				}
 			}
-			unmap = new PersistentUnmap(this);
+			PersistentUnmap reusable = ephemera$reusableUnmap;
+			if (reusable == null) {
+				reusable = new PersistentUnmap(this);
+				ephemera$reusableUnmap = reusable;
+			} else {
+				reusable.reopen();
+			}
+			unmap = reusable;
 		} else {
 			data = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, len);
+			slice = self.slice(offset, length);
 			unmap = new PersistentUnmap(this);
 		}
 		mappingRefCount++;
-		return new GpuBufferSlice.MappedView(self.slice(offset, length), data, unmap);
+		return new GpuBufferSlice.MappedView(slice, data, unmap);
 	}
 
 	@Unique
@@ -150,6 +231,10 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 
 		PersistentUnmap(VulkanDirectBufferMixin owner) {
 			this.owner = owner;
+		}
+
+		void reopen() {
+			this.closed = false;
 		}
 
 		@Override
@@ -174,6 +259,12 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 		ephemera$mappedPtr = 0L;
 		ephemera$cachedBuf = null;
 		ephemera$cachedOffset = -1L;
+		ephemera$cachedSlice = null;
+		ephemera$cachedSliceLen = -1L;
+		ephemera$ringOffsets = null;
+		ephemera$ringBufs = null;
+		ephemera$ringSlices = null;
+		ephemera$ringSliceLens = null;
 		// close() queues this destroy() after submitted users retire. Views must die before the VkBuffer.
 		if (ephemera$views != null) {
 			VkDevice nativeDevice = device.vkDevice();

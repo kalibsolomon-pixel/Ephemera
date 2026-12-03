@@ -5,7 +5,10 @@ import com.ephemera.core.terrain.RotatingGridMath;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
 import com.ephemera.render.terrain.RotatingSectionStorageFastAccess;
+import com.ephemera.render.terrain.SectionDirtyBitSink;
+import com.ephemera.render.terrain.SectionDirtyStateBinding;
 import com.ephemera.render.terrain.SectionUpdateTrackerFrameCache;
+import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.Arrays;
 import net.minecraft.client.RotatingSectionStorage;
@@ -20,6 +23,9 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Replaces 8 polymorphic {@code Level#getChunk(x, z, ChunkStatus.FULL, false)} calls per uncompiled
@@ -29,7 +35,7 @@ import org.spongepowered.asm.mixin.Unique;
  * pass (zero {@code CallbackInfoReturnable} allocation).
  */
 @Mixin(SectionUpdateTracker.class)
-abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFrameCache {
+abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFrameCache, SectionDirtyBitSink {
 	@Unique private static final int EPHEMERA$COL_CACHE_SIZE = 1024;
 	@Unique private static final int EPHEMERA$STAMP_LIMIT = 0x40000000;
 
@@ -47,6 +53,62 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 	@Unique private final int[] ephemera$colStamps = new int[EPHEMERA$COL_CACHE_SIZE];
 	@Unique private final long[] ephemera$unitKeys = new long[EPHEMERA$COL_CACHE_SIZE];
 	@Unique private final int[] ephemera$unitStamps = new int[EPHEMERA$COL_CACHE_SIZE];
+	// Compact L1-resident mirror of SectionDirtyState.isDirty (5 KB at RD 20) avoiding per-section
+	// pointer chases into 40,000+ scattered SectionDirtyState heap objects during visible scans.
+	@Unique private long[] ephemera$dirtyBits;
+	@Unique private int ephemera$dirtyCount;
+	@Unique private volatile boolean ephemera$dirtyBitsTainted;
+
+	@Inject(method = "<init>", at = @At("TAIL"))
+	private void ephemera$initDirtyBits(CallbackInfo ci) {
+		if (!(this.storage instanceof RotatingSectionStorageFastAccess fast)) {
+			return;
+		}
+		RotatingSectionStorage.Value[] vals = fast.ephemera$values();
+		if (vals == null || vals.length == 0) {
+			return;
+		}
+		long[] bits = new long[(vals.length + 63) >>> 6];
+		int count = 0;
+		for (int i = 0; i < vals.length; i++) {
+			RotatingSectionStorage.Value v = vals[i];
+			if (!(v instanceof SectionDirtyStateBinding binding)
+				|| !(v instanceof SectionUpdateTracker.SectionDirtyState state)) {
+				return;
+			}
+			binding.ephemera$bindDirtySink(this, i);
+			if (state.isDirty()) {
+				bits[i >>> 6] |= (1L << i);
+				count++;
+			}
+		}
+		this.ephemera$dirtyBits = bits;
+		this.ephemera$dirtyCount = count;
+	}
+
+	@Override
+	public void ephemera$setSlotDirty(int slot, boolean dirty) {
+		if (!RenderSystem.isOnRenderThread()) {
+			this.ephemera$dirtyBitsTainted = true;
+			return;
+		}
+		long[] bits = this.ephemera$dirtyBits;
+		if (bits == null) {
+			return;
+		}
+		int word = slot >>> 6;
+		long mask = 1L << slot;
+		long prev = bits[word];
+		if (dirty) {
+			if ((prev & mask) == 0L) {
+				bits[word] = prev | mask;
+				this.ephemera$dirtyCount++;
+			}
+		} else if ((prev & mask) != 0L) {
+			bits[word] = prev & ~mask;
+			this.ephemera$dirtyCount--;
+		}
+	}
 
 	@Override
 	public void ephemera$beginExtractFrame() {
@@ -92,6 +154,42 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		int minZ = w.minZ();
 		int baseX = w.baseXMod();
 		int baseZ = w.baseZMod();
+		long[] dirtyBits = !this.ephemera$dirtyBitsTainted ? this.ephemera$dirtyBits : null;
+		if (dirtyBits != null) {
+			if (this.ephemera$dirtyCount == 0) {
+				return true;
+			}
+			for (int i = 0; i < size; i++) {
+				SectionRenderDispatcher.RenderSection section =
+					(SectionRenderDispatcher.RenderSection) visibleElements[i];
+				long node = section.getSectionNode();
+				int dy = SectionPos.y(node) - minY;
+				if (Integer.compareUnsigned(dy, gridY) >= 0) {
+					continue;
+				}
+				int dx = SectionPos.x(node) - minX;
+				if (Integer.compareUnsigned(dx, gridXZ) >= 0) {
+					continue;
+				}
+				int dz = SectionPos.z(node) - minZ;
+				if (Integer.compareUnsigned(dz, gridXZ) >= 0) {
+					continue;
+				}
+				int gx = baseX + dx;
+				if (gx >= gridXZ) {
+					gx -= gridXZ;
+				}
+				int gz = baseZ + dz;
+				if (gz >= gridXZ) {
+					gz -= gridXZ;
+				}
+				int slot = (gz * gridY + dy) * gridXZ + gx;
+				if ((dirtyBits[slot >>> 6] & (1L << slot)) != 0L) {
+					out.add(section);
+				}
+			}
+			return true;
+		}
 		for (int i = 0; i < size; i++) {
 			SectionRenderDispatcher.RenderSection section =
 				(SectionRenderDispatcher.RenderSection) visibleElements[i];

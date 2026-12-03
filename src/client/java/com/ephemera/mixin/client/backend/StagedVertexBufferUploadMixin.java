@@ -39,6 +39,37 @@ abstract class StagedVertexBufferUploadMixin {
 		if (count == 0 || !mappedData.isDirect() || mappedData.isReadOnly() || !RenderSystem.isOnRenderThread()) {
 			return slices;
 		}
+		if (count == 1) {
+			ByteBufferBuilder.Result slice = slices.get(0);
+			if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
+					|| !(slice instanceof ByteBufferBuilderResultAccess access)) {
+				return slices;
+			}
+			int len = slice.size();
+			if (len < 0) {
+				return slices;
+			}
+			long dstBase = MemoryUtil.memAddress0(mappedData);
+			if (dstBase == 0L) {
+				return slices;
+			}
+			int dstPos = mappedData.position();
+			int dstLim = mappedData.limit();
+			if (len > dstLim - dstPos) {
+				throw new BufferOverflowException();
+			}
+			if (len > 0) {
+				long srcAddr = access.ephemera$validatedAddress();
+				long dstAddr = dstBase + dstPos;
+				if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
+					MemoryUtil.memCopy(srcAddr, dstAddr, len);
+					mappedData.position(dstPos + len);
+				} else {
+					mappedData.put(slice.byteBuffer());
+				}
+			}
+			return Collections.emptyList();
+		}
 		for (int i = 0; i < count; i++) {
 			ByteBufferBuilder.Result slice = slices.get(i);
 			if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class

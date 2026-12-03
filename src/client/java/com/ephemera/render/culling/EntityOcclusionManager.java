@@ -473,7 +473,11 @@ public final class EntityOcclusionManager {
     }
     public static long particleOccEpoch() { return PARTICLES.currentEpoch(); }
     public static double particleOccCamX() { return cameraX; }
+    public static double particleOccCamY() { return cameraY; }
     public static double particleOccCamZ() { return cameraZ; }
+    public static double particleOccAnchorX() { return PARTICLES.anchorX(); }
+    public static double particleOccAnchorY() { return PARTICLES.anchorY(); }
+    public static double particleOccAnchorZ() { return PARTICLES.anchorZ(); }
     public static boolean isParticleOccSnapshotValid(long expectedEpoch, double expectedCamX, double expectedCamZ) {
         return frameActive && cameraValid && PARTICLES.isCameraValid()
                 && PARTICLES.currentEpoch() == expectedEpoch

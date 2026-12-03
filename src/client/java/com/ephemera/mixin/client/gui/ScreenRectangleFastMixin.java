@@ -1,7 +1,9 @@
 package com.ephemera.mixin.client.gui;
 
+import com.ephemera.render.gui.GuiBoundsCache;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.util.Mth;
+import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix3x2fc;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -63,7 +65,7 @@ abstract class ScreenRectangleFastMixin {
 		if (nx == l && ny == t && nw == w && nh == h) {
 			return (ScreenRectangle) (Object) this;
 		}
-		return new ScreenRectangle(nx, ny, nw, nh);
+		return GuiBoundsCache.get(nx, ny, nw, nh);
 	}
 
 	/**
@@ -127,6 +129,36 @@ abstract class ScreenRectangleFastMixin {
 		if (nx == l && ny == t && nw == w && nh == h) {
 			return (ScreenRectangle) (Object) this;
 		}
-		return new ScreenRectangle(nx, ny, nw, nh);
+		return GuiBoundsCache.get(nx, ny, nw, nh);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Returns existing operand on containment and reuses cached immutable ScreenRectangle instances.
+	 */
+	@Overwrite
+	public @Nullable ScreenRectangle intersection(ScreenRectangle other) {
+		int l0 = this.left();
+		int t0 = this.top();
+		int r0 = l0 + this.width;
+		int b0 = t0 + this.height;
+		int l1 = other.left();
+		int t1 = other.top();
+		int r1 = l1 + other.width();
+		int b1 = t1 + other.height();
+		int il = Math.max(l0, l1);
+		int it = Math.max(t0, t1);
+		int ir = Math.min(r0, r1);
+		int ib = Math.min(b0, b1);
+		if (il >= ir || it >= ib) {
+			return null;
+		}
+		if (il == l0 && it == t0 && ir == r0 && ib == b0) {
+			return (ScreenRectangle) (Object) this;
+		}
+		if (il == l1 && it == t1 && ir == r1 && ib == b1) {
+			return other;
+		}
+		return GuiBoundsCache.get(il, it, ir - il, ib - it);
 	}
 }

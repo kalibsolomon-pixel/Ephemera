@@ -902,7 +902,10 @@ public final class ParticleCullingManager {
         float pyX = 0f, pyY = 0f, pyZ = 0f, pyW = 0f, pyAbs = 0f;
         float pzX = 0f, pzY = 0f, pzZ = 0f, pzW = 0f, pzAbs = 0f;
         long occEpoch = Long.MIN_VALUE;
-        double occCamX = 0.0, occCamZ = 0.0;
+        long occTerrainStamp = Long.MIN_VALUE;
+        double occCamX = 0.0, occCamY = 0.0, occCamZ = 0.0;
+        double occAnchorX = 0.0, occAnchorY = 0.0, occAnchorZ = 0.0;
+        boolean occSnapshotValid = false;
         int maxPerSheet = frameMaxPerSheet;
         boolean inlineExtract = isInlineExtractAllowed();
         boolean directLight = inlineExtract && frameLightmapCache && frameLevel != null && isDirectLightAllowed();
@@ -940,6 +943,7 @@ public final class ParticleCullingManager {
                     }
                     try {
                         particle.extract(state, camera, tick);
+                        occSnapshotValid = false;
                     } catch (Throwable t) {
                         CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
                         CrashReportCategory cat = report.addCategory("Particle being rendered");
@@ -947,6 +951,7 @@ public final class ParticleCullingManager {
                         cat.setDetail("Particle Type", particleType::toString);
                         throw new ReportedException(report);
                     }
+                    occSnapshotValid = false;
                     lastExtractedParticle = null;
                 } else {
                     try {
@@ -967,8 +972,14 @@ public final class ParticleCullingManager {
                             }
                             if (occlusionReady) {
                                 occEpoch = EntityOcclusionManager.particleOccEpoch();
+                                occTerrainStamp = EntityOcclusionManager.terrainStamp();
                                 occCamX = EntityOcclusionManager.particleOccCamX();
+                                occCamY = EntityOcclusionManager.particleOccCamY();
                                 occCamZ = EntityOcclusionManager.particleOccCamZ();
+                                occAnchorX = EntityOcclusionManager.particleOccAnchorX();
+                                occAnchorY = EntityOcclusionManager.particleOccAnchorY();
+                                occAnchorZ = EntityOcclusionManager.particleOccAnchorZ();
+                                occSnapshotValid = EntityOcclusionManager.isParticleOccSnapshotValid(occEpoch, occCamX, occCamZ);
                             }
                             if (canSnapshotPlanes) {
                                 fastCube.ephemera$copyPlanes(GROUP_FRUSTUM_CAM, GROUP_FRUSTUM_PLANES);
@@ -1030,22 +1041,48 @@ public final class ParticleCullingManager {
                                     continue;
                                 }
                             }
-                            if (occlusionReady) {
-                                if (depthForOcc >= ParticleCellOcclusion.SAFE_DEPTH_SKIP_THRESHOLD
-                                        && radius >= 0.0 && radius <= 0.5
-                                        && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0
-                                        && particle instanceof ParticleOcclusionCacheAccess occCache
-                                        && EntityOcclusionManager.isParticleOccSnapshotValid(occEpoch, occCamX, occCamZ)) {
+                            if (occlusionReady && radius >= 0.0 && radius <= 0.5
+                                    && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0) {
+                                if (!occSnapshotValid) {
+                                    occEpoch = EntityOcclusionManager.particleOccEpoch();
+                                    occTerrainStamp = EntityOcclusionManager.terrainStamp();
+                                    occCamX = EntityOcclusionManager.particleOccCamX();
+                                    occCamY = EntityOcclusionManager.particleOccCamY();
+                                    occCamZ = EntityOcclusionManager.particleOccCamZ();
+                                    occAnchorX = EntityOcclusionManager.particleOccAnchorX();
+                                    occAnchorY = EntityOcclusionManager.particleOccAnchorY();
+                                    occAnchorZ = EntityOcclusionManager.particleOccAnchorZ();
+                                    occSnapshotValid = EntityOcclusionManager.isParticleOccSnapshotValid(occEpoch, occCamX, occCamZ);
+                                }
+                                if (occSnapshotValid && EntityOcclusionManager.terrainStamp() == occTerrainStamp) {
                                     double odx = x - occCamX, odz = z - occCamZ;
                                     if (odx * odx + odz * odz <= EntityOcclusionManager.PARTICLE_OCCLUSION_MAX_HORIZ_SQ) {
-                                        long cellKey = ParticleCellOcclusion.packCellKey(fastFloor(x), fastFloor(y), fastFloor(z));
-                                        long st = occCache.ephemera$occState();
-                                        if ((st >>> 1) == occEpoch && occCache.ephemera$occKey() == cellKey) {
-                                            if ((st & 1L) != 0L) {
+                                        boolean farEnough;
+                                        if (depthForOcc >= ParticleCellOcclusion.SAFE_DEPTH_SKIP_THRESHOLD) {
+                                            farEnough = true;
+                                        } else {
+                                            double ody = y - occCamY;
+                                            if (odx * odx + ody * ody + odz * odz < 9.0) {
+                                                farEnough = false;
+                                            } else {
+                                                double adx = x - occAnchorX, ady = y - occAnchorY, adz = z - occAnchorZ;
+                                                farEnough = adx * adx + ady * ady + adz * adz >= ParticleCellOcclusion.NEAR_ANCHOR_DIST_SQ;
+                                            }
+                                        }
+                                        if (farEnough) {
+                                            if (particle instanceof ParticleOcclusionCacheAccess occCache) {
+                                                long cellKey = ParticleCellOcclusion.packCellKey(fastFloor(x), fastFloor(y), fastFloor(z));
+                                                long st = occCache.ephemera$occState();
+                                                if ((st >>> 1) == occEpoch && occCache.ephemera$occKey() == cellKey) {
+                                                    if ((st & 1L) != 0L) {
+                                                        continue;
+                                                    }
+                                                } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
+                                                    continue;
+                                                }
+                                            } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
                                                 continue;
                                             }
-                                        } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
-                                            continue;
                                         }
                                     }
                                 } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
@@ -1121,6 +1158,7 @@ public final class ParticleCullingManager {
                             lastExtractedParticle = null;
                         }
                         particle.extract(state, camera, tick);
+                        occSnapshotValid = false;
                     } catch (Throwable t) {
                         CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
                         CrashReportCategory cat = report.addCategory("Particle being rendered");

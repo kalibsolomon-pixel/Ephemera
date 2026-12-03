@@ -47,6 +47,8 @@
     "engine.LightmapShaderReloadMixin",
     "engine.MinecraftPrePresentPacingMixin",
     "engine.MinecraftSdlEventHandlerAccessor",
+    "engine.RenderSetupFastMixin",
+    "engine.RenderSetupTextureBindingAccess",
     "engine.SpriteContentsMixin",
     "fastwrite.BakedSheetGlyphFastWriteMixin",
     "fastwrite.BufferBuilderAccess",
