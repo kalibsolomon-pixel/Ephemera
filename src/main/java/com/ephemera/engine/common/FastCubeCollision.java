@@ -375,7 +375,7 @@ public final class FastCubeCollision {
 			}
 			int by = y0 + iy;
 			if (dy > 0.0) {
-				if (maxY - EPS < by) {
+				if (maxY - EPS <= by) {
 					double d = by - maxY;
 					if (d >= -EPS && d < dy) {
 						dy = d;
@@ -386,7 +386,7 @@ public final class FastCubeCollision {
 				}
 			} else {
 				int top = by + 1;
-				if (minY + EPS > top) {
+				if (minY + EPS >= top) {
 					double d = top - minY;
 					if (d <= EPS && d > dy) {
 						dy = d;
@@ -424,7 +424,7 @@ public final class FastCubeCollision {
 			}
 			int bx = x0 + ix;
 			if (dx > 0.0) {
-				if (maxX - EPS < bx) {
+				if (maxX - EPS <= bx) {
 					double d = bx - maxX;
 					if (d >= -EPS && d < dx) {
 						dx = d;
@@ -435,7 +435,7 @@ public final class FastCubeCollision {
 				}
 			} else {
 				int right = bx + 1;
-				if (minX + EPS > right) {
+				if (minX + EPS >= right) {
 					double d = right - minX;
 					if (d <= EPS && d > dx) {
 						dx = d;
@@ -473,7 +473,7 @@ public final class FastCubeCollision {
 			}
 			int bz = z0 + iz;
 			if (dz > 0.0) {
-				if (maxZ - EPS < bz) {
+				if (maxZ - EPS <= bz) {
 					double d = bz - maxZ;
 					if (d >= -EPS && d < dz) {
 						dz = d;
@@ -484,7 +484,7 @@ public final class FastCubeCollision {
 				}
 			} else {
 				int south = bz + 1;
-				if (minZ + EPS > south) {
+				if (minZ + EPS >= south) {
 					double d = south - minZ;
 					if (d <= EPS && d > dz) {
 						dz = d;

@@ -78,7 +78,7 @@ public final class EphemeraConfig {
 	public boolean loadingSkipTitleFade = true;
 	public boolean loadingSkipLevelLoadDelay = true;
 	public boolean loadingFastIpPing = true;
-	public boolean engineFastMath = true;
+	public boolean engineFastMath = false;
 	public boolean engineFastLighting = true;
 	public boolean engineFastChunkLookup = true;
 	public boolean engineFastCollisions = true;
@@ -91,7 +91,6 @@ public final class EphemeraConfig {
 	public boolean engineSoundListenerThrottle = true;
 	public boolean engineDebugHudCache = true;
 	public boolean engineIdleShortCircuits = true;
-	public boolean engineSmoothPlayerInterpolation = true;
 	public boolean networkFlushConsolidation = true;
 	public boolean networkFastVarInt = true;
 
