@@ -82,6 +82,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int scroll;
 	private boolean resetArmed;
 	private boolean shadersDirty;
+	private boolean lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
 	private boolean dirty;
 	private boolean watching;
 	private SettingRow dragged;
@@ -229,7 +230,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return false;
 	}
 
-	/** Applies the display and capture options live; borderless is only re-applied when its size changes. */
+	/** Applies the display and capture options live; borderless and surface mode only re-apply on change. */
 	private void applyDisplayRuntime() {
 		Win32DisplayRuntime.applyRuntimeSettings();
 		Win32BufferedRawMouse.applySettingsLive(minecraft);
@@ -238,6 +239,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			&& Win32DisplayRuntime.isExactBorderlessActive() != cfg.borderlessFlipOptimization
 			&& (Object) minecraft.getWindow() instanceof BorderlessFlipWindow window) {
 			window.ephemera$reapplyBorderlessFlip();
+		}
+		if (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped) {
+			lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
+			RenderPlatform.invalidateSurfaceConfiguration(minecraft);
 		}
 	}
 
@@ -287,11 +292,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (SHADER_FIELDS.contains(field)) {
 			shadersDirty = shaderFieldsDifferFromSnapshot();
 		}
-		if (DISPLAY_RUNTIME_FIELDS.contains(field)) {
+		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")) {
 			applyDisplayRuntime();
-		}
-		if (field.equals("backendVulkanMailboxUncapped")) {
-			RenderPlatform.invalidateSurfaceConfiguration(minecraft);
 		}
 		if (field.equals("visualCrispMipmaps") || field.equals("visualAnisotropicLevel")) {
 			try {

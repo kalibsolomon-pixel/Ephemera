@@ -687,6 +687,7 @@ public final class Win32DisplayRuntime {
 		else if (runtimeEnabled && highResTimerActive) parts.add("1ms timer");
 		if (powerThrottlingOptedOut) parts.add("No-EcoQoS");
 		if (exactBorderlessActive) parts.add("Exact Flip");
+		if (Win32BufferedRawMouse.isActive()) parts.add("RawMouse");
 		return parts.isEmpty() ? "Standard" : String.join(" · ", parts);
 	}
 }
