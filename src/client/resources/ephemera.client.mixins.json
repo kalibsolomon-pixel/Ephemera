@@ -91,6 +91,7 @@
     "gui.GuiRendererMixin",
     "gui.GuiTextRenderStateAccess",
     "gui.GuiTextRenderStateCacheMixin",
+    "gui.OriginTextHitTestMixin",
     "gui.ItemStackRenderStateAccessor",
     "gui.LayerRenderStateAccessor",
     "gui.PatchedDataComponentMapMixin",

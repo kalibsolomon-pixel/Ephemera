@@ -29,6 +29,7 @@ makes the injection a single field test even if the mixin is applied.
 | `GuiRendererMixin` | `GuiRenderer.prepare` -> `sortElements` argument (unboxed comparator) | `guiSkipTextTranslucencySort` | `immediatelyfast`, `modernui` |
 | `FormattedBidiReorderMixin` | `FormattedBidiReorder.reorder` | `guiFastLtrText` | `modernui`, `caxton` |
 | `FontPreparedTextBuilderMixin` | `Font$PreparedTextBuilder.accept` (two `createEffect` call sites) | `guiMergeTextDecorations` | `modernui`, `caxton`, `immediatelyfast` |
+| `OriginTextHitTestMixin` | `GuiGraphicsExtractor$RenderingTextCollector.accept` and `ActiveTextCollector$ClickableStyleFinder.accept` (wraps `findElementUnderCursor`): hover and click hit tests subtract the `(x, y)` offset of text prepared at origin | acts only on text `GuiTextRenderStateCacheMixin` normalized (`guiFastLtrText` with the text batcher) | none |
 | `FontTextureMixin` | `FontTexture.<init>` / `add` (256 -> page size) | `guiFontAtlasResizing`, `guiFontAtlasSize` | `modernui`, `caxton`, `immediatelyfast` |
 | `GuiItemAtlasMixin` | `GuiItemAtlas.getOrUpdate` (wraps `DynamicAtlasAllocator.getOrAllocate`; slot memo fast path) | `guiAnimatedItemBaking`, `guiGlintRateLimit`, `guiGlintFps` | `immediatelyfast`, `polytone` |
 | `AtlasSlotMixin` | `DynamicAtlasAllocator.Slot` (adds content version, stale marker, owner key, `touch`) | with `GuiItemAtlasMixin` | same as `GuiItemAtlasMixin` |
