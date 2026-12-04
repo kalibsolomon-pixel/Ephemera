@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.EphemeraCommon;
 import com.mojang.blaze3d.systems.GpuSurface;
 import java.util.Collection;
 import org.spongepowered.asm.mixin.Mixin;
@@ -8,20 +9,30 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Prefers strict tear-free {@link GpuSurface.PresentMode#FIFO} over {@code FIFO_RELAXED} when
- * VSync is enabled on Minecraft 26.2, matching Minecraft 26.3's {@code PRESENT_MODES_VSYNC}.
- *
- * <p>On Windows Vulkan WSI (notably AMD drivers with DXGI Independent Flip),
- * {@code VK_PRESENT_MODE_FIFO_RELAXED_KHR} presents with {@code SyncInterval=0, AllowsTearing=1},
- * producing continuous tearing and failing to pace frames to VBlank.
+ * Selects optimal tear-free Vulkan presentation modes:
+ * <ul>
+ *   <li>With VSync on, prefers strict tear-free {@link GpuSurface.PresentMode#FIFO} over
+ *       {@code FIFO_RELAXED} (which tears on Windows Vulkan WSI / AMD drivers).</li>
+ *   <li>With VSync off and {@code backendVulkanMailboxUncapped} enabled, prefers
+ *       {@link GpuSurface.PresentMode#MAILBOX} over {@code IMMEDIATE} when supported by the
+ *       surface (Vulkan), keeping uncapped render throughput with tear-free latest-frame scanout.</li>
+ * </ul>
  */
 @Mixin(GpuSurface.PresentMode.class)
 abstract class GpuSurfacePresentModeMixin {
 	@Inject(method = "getSupportedVsyncMode", at = @At("HEAD"), cancellable = true)
-	private static void ephemera$preferStrictFifo(Collection<GpuSurface.PresentMode> supported, boolean vsync,
-												  CallbackInfoReturnable<GpuSurface.PresentMode> cir) {
-		if (vsync && supported != null && supported.contains(GpuSurface.PresentMode.FIFO)) {
-			cir.setReturnValue(GpuSurface.PresentMode.FIFO);
+	private static void ephemera$selectOptimalPresentMode(Collection<GpuSurface.PresentMode> supported, boolean vsync,
+														  CallbackInfoReturnable<GpuSurface.PresentMode> cir) {
+		if (supported == null) {
+			return;
+		}
+		if (vsync) {
+			if (supported.contains(GpuSurface.PresentMode.FIFO)) {
+				cir.setReturnValue(GpuSurface.PresentMode.FIFO);
+			}
+		} else if (EphemeraCommon.config().backendVulkanMailboxUncapped
+			&& supported.contains(GpuSurface.PresentMode.MAILBOX)) {
+			cir.setReturnValue(GpuSurface.PresentMode.MAILBOX);
 		}
 	}
 }

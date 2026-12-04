@@ -81,6 +81,25 @@ public final class RenderPlatform {
 		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
 	}
 
+	/** Requests swapchain/surface reconfiguration when presentation mode settings change live. */
+	public static void invalidateSurfaceConfiguration(Minecraft mc) {
+		if (mc != null && mc.windowSurface() != null) {
+			mc.invalidateSurfaceConfiguration();
+		}
+	}
+
+	/** Whether vanilla raw mouse input is enabled (GLFW on 26.2; SDL3 manages this natively on 26.3). */
+	public static boolean isRawMouseInputEnabled(Minecraft mc) {
+		return mc != null && mc.options != null && mc.options.rawMouseInput().get();
+	}
+
+	/** Re-applies vanilla raw mouse input registration on the active window. */
+	public static void updateRawMouseInput(Minecraft mc, boolean enabled) {
+		if (mc != null && mc.getWindow() != null) {
+			mc.getWindow().updateRawMouseInput(enabled);
+		}
+	}
+
 	/** Reads the optional {@code renderArea} from a {@code RenderPassDescriptor} (field on 26.2, getter on 26.3). */
 	public static RenderPass.RenderArea renderArea(RenderPassDescriptor descriptor) {
 		return descriptor.renderArea;

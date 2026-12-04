@@ -1,0 +1,103 @@
+package com.ephemera.core.platform;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/**
+ * Pure-Java parser for 64-bit Windows {@code GetRawInputBuffer} mouse packets.
+ *
+ * <p>Decodes packed {@code RAWINPUT} structures (24-byte {@code RAWINPUTHEADER} followed by
+ * 24-byte {@code RAWMOUSE}, QWORD-aligned per Windows' {@code NEXTRAWINPUTBLOCK} macro) into
+ * accumulated relative {@code (dx, dy)} deltas while detecting {@code MOUSE_MOVE_ABSOLUTE}
+ * devices (tablets, remote desktops, virtual pointers) so the caller can fall back to vanilla.
+ */
+public final class Win32RawMouseParser {
+	/** 64-bit Windows {@code sizeof(RAWINPUTHEADER)}. */
+	public static final int HEADER_SIZE_X64 = 24;
+	/** Minimum 64-bit Windows {@code RAWINPUT} size containing a {@code RAWMOUSE} payload. */
+	public static final int MIN_MOUSE_RECORD_SIZE_X64 = 48;
+
+	/** {@code RIM_TYPEMOUSE}. */
+	public static final int RIM_TYPEMOUSE = 0;
+	/** {@code MOUSE_MOVE_ABSOLUTE} bit in {@code RAWMOUSE.usFlags}. */
+	public static final int MOUSE_MOVE_ABSOLUTE = 0x0001;
+
+	private static final int OFF_TYPE = 0;
+	private static final int OFF_SIZE = 4;
+	private static final int OFF_US_FLAGS = HEADER_SIZE_X64;          // +24
+	private static final int OFF_LAST_X = HEADER_SIZE_X64 + 12;       // +36
+	private static final int OFF_LAST_Y = HEADER_SIZE_X64 + 16;       // +40
+
+	private Win32RawMouseParser() {}
+
+	/** Reusable zero-allocation output container for {@link #parseBuffer}. */
+	public static final class BatchResult {
+		public long dx;
+		public long dy;
+		public int mousePackets;
+		public boolean sawAbsolute;
+
+		public void reset() {
+			this.dx = 0L;
+			this.dy = 0L;
+			this.mousePackets = 0;
+			this.sawAbsolute = false;
+		}
+	}
+
+	/**
+	 * Parses up to {@code recordCount} packed x64 {@code RAWINPUT} records from {@code buf}
+	 * starting at offset 0 up to {@code byteLength} bytes.
+	 *
+	 * @param buf         little-endian buffer filled by {@code GetRawInputBuffer}
+	 * @param byteLength  valid byte length reported in {@code cbSize}
+	 * @param recordCount record count returned by {@code GetRawInputBuffer}
+	 * @param out         reusable destination populated with summed deltas and flags
+	 */
+	public static void parseBuffer(ByteBuffer buf, int byteLength, int recordCount, BatchResult out) {
+		out.reset();
+		if (buf == null || recordCount <= 0 || byteLength < HEADER_SIZE_X64) {
+			return;
+		}
+		int limit = Math.min(byteLength, buf.capacity());
+		ByteOrder prevOrder = buf.order();
+		if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+			buf.order(ByteOrder.LITTLE_ENDIAN);
+		}
+		try {
+			int offset = 0;
+			for (int i = 0; i < recordCount; i++) {
+				if (offset < 0 || offset + HEADER_SIZE_X64 > limit) {
+					break;
+				}
+				int dwType = buf.getInt(offset + OFF_TYPE);
+				int dwSize = buf.getInt(offset + OFF_SIZE);
+				if (dwSize < HEADER_SIZE_X64 || offset + dwSize > limit) {
+					break;
+				}
+				if (dwType == RIM_TYPEMOUSE && dwSize >= MIN_MOUSE_RECORD_SIZE_X64) {
+					int usFlags = buf.getShort(offset + OFF_US_FLAGS) & 0xFFFF;
+					if ((usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
+						out.sawAbsolute = true;
+						return;
+					}
+					int lLastX = buf.getInt(offset + OFF_LAST_X);
+					int lLastY = buf.getInt(offset + OFF_LAST_Y);
+					out.dx += lLastX;
+					out.dy += lLastY;
+					out.mousePackets++;
+				}
+				// NEXTRAWINPUTBLOCK on x64 rounds up to an 8-byte (QWORD) boundary.
+				int next = (offset + dwSize + 7) & ~7;
+				if (next <= offset) {
+					break;
+				}
+				offset = next;
+			}
+		} finally {
+			if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+				buf.order(prevOrder);
+			}
+		}
+	}
+}

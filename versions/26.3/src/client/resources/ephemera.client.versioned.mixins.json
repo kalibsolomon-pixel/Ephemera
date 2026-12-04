@@ -17,6 +17,7 @@
     "backend.GlSamplerCacheMixin",
     "backend.GlStateManagerCacheMixin",
     "backend.GlSurfaceMixin",
+    "backend.GpuSurfacePresentModeMixin",
     "backend.GlTextureMixin",
     "backend.RenderPassBackendAccessor",
     "backend.RenderPassDescriptorFastMixin",

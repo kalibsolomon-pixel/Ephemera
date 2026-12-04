@@ -81,7 +81,7 @@ enum SettingsTab {
 	private static void performance(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.backend"));
 		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
-			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
+			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "backendVulkanMailboxUncapped");
 		r.add(choice(c, "backendVulkanLowLatency", List.of(EphemeraConfig.VulkanLowLatencyMode.values()), m -> switch (m) {
 			case OFF -> "Off (Max FPS)";
 			case REFLEX -> "Reflex (Recommended)";
@@ -138,7 +138,7 @@ enum SettingsTab {
 		toggles(r, c, "unfocusedFpsLimitEnabled");
 		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> v.intValue() + " fps"));
 		r.add(new SettingRow.Header("ephemera.section.displayCapture"));
-		toggles(r, c, "borderlessFlipOptimization", "windowsLowLatencyRuntime");
+		toggles(r, c, "borderlessFlipOptimization", "windowsLowLatencyRuntime", "windowsBufferedRawMouseInput");
 		r.add(choice(c, "captureOptimizationMode", List.of(EphemeraConfig.CaptureOptimizationMode.values()), SettingsTab::title));
 		r.add(choice(c, "captureFpsCapMode", List.of(EphemeraConfig.CaptureFpsCapMode.values()), m -> switch (m) {
 			case OFF -> "Off";

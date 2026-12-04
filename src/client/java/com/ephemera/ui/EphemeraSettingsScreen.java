@@ -8,6 +8,7 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.mixin.client.ui.OptionsStartupAccessor;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.pacing.CaptureOptimizationService;
@@ -45,7 +46,8 @@ import java.util.Set;
  */
 public final class EphemeraSettingsScreen extends Screen implements SettingRow.Host {
 	private static final Set<String> DISPLAY_RUNTIME_FIELDS = Set.of(
-		"borderlessFlipOptimization", "windowsLowLatencyRuntime", "captureOptimizationMode");
+		"borderlessFlipOptimization", "windowsLowLatencyRuntime", "windowsBufferedRawMouseInput",
+		"captureOptimizationMode");
 	private static final Set<String> GUI_FEATURE_FIELDS = Set.of(
 		"guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations",
 		"guiFontAtlasResizing", "guiFontAtlasSize", "guiAnimatedItemBaking",
@@ -230,6 +232,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	/** Applies the display and capture options live; borderless is only re-applied when its size changes. */
 	private void applyDisplayRuntime() {
 		Win32DisplayRuntime.applyRuntimeSettings();
+		Win32BufferedRawMouse.applySettingsLive(minecraft);
 		CaptureOptimizationService.refreshNow();
 		if (Win32DisplayRuntime.isBorderlessActive()
 			&& Win32DisplayRuntime.isExactBorderlessActive() != cfg.borderlessFlipOptimization
@@ -286,6 +289,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		if (DISPLAY_RUNTIME_FIELDS.contains(field)) {
 			applyDisplayRuntime();
+		}
+		if (field.equals("backendVulkanMailboxUncapped")) {
+			RenderPlatform.invalidateSurfaceConfiguration(minecraft);
 		}
 		if (field.equals("visualCrispMipmaps") || field.equals("visualAnisotropicLevel")) {
 			try {

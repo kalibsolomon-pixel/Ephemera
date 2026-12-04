@@ -33,6 +33,8 @@ public final class EphemeraConfig {
 	public boolean backendVulkanBufferViewCache = true;
 	public boolean backendVulkanModernGpu = true;
 	public VulkanLowLatencyMode backendVulkanLowLatency = VulkanLowLatencyMode.REFLEX;
+	/** Prefer tear-free uncapped VK_PRESENT_MODE_MAILBOX_KHR over IMMEDIATE when VSync is off. */
+	public boolean backendVulkanMailboxUncapped = true;
 
 	// --- Entity, Block Entity & Block State Culling ---
 	public boolean entityOcclusionCulling = true;
@@ -106,8 +108,10 @@ public final class EphemeraConfig {
 	public int unfocusedFpsLimit = 30;
 
 	// --- Display, Borderless Fullscreen & Streaming / Recording ---
-	public boolean borderlessFlipOptimization = true;
+	public boolean borderlessFlipOptimization = false;
 	public boolean windowsLowLatencyRuntime = true;
+	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
+	public boolean windowsBufferedRawMouseInput = true;
 	public CaptureOptimizationMode captureOptimizationMode = CaptureOptimizationMode.AUTO;
 	public CaptureFpsCapMode captureFpsCapMode = CaptureFpsCapMode.OFF;
 
