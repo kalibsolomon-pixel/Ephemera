@@ -20,7 +20,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Every option of vanilla Video Settings, grouped into the Display and Quality pages. Also owns the
+ * Every option of vanilla Video Settings, grouped into the General and Quality pages. Also owns the
  * screen-local "Fullscreen Resolution" option (vanilla builds it inside the screen) and the
  * open-time values used for Undo and for deciding whether textures need a reload on close.
  */
@@ -43,7 +43,12 @@ final class VanillaVideoOptions {
 
 	// --- pages ---
 
-	void display(List<SettingRow> r) {
+	/** The options people change most, first, the way Sodium's General page leads with distances. */
+	void general(List<SettingRow> r) {
+		r.add(new SettingRow.Header("ephemera.section.distances"));
+		add(r, options.renderDistance());
+		add(r, options.simulationDistance());
+		add(r, options.entityDistanceScaling());
 		r.add(new SettingRow.Header("ephemera.section.window"));
 		r.add(new SettingRow.Choice<>(new FullscreenModeBinding(minecraft), FullscreenModeBinding.MODES));
 		SettingRow resolution = row(fullscreenResolution);
@@ -74,10 +79,7 @@ final class VanillaVideoOptions {
 	void quality(List<SettingRow> r) {
 		r.add(new SettingRow.Header("ephemera.section.preset"));
 		add(r, options.graphicsPreset());
-		r.add(new SettingRow.Header("ephemera.section.world"));
-		add(r, options.renderDistance());
-		add(r, options.simulationDistance());
-		add(r, options.entityDistanceScaling());
+		r.add(new SettingRow.Header("ephemera.section.chunks"));
 		add(r, options.prioritizeChunkUpdates());
 		add(r, options.chunkSectionFadeInTime());
 		add(r, options.biomeBlendRadius());

@@ -115,20 +115,26 @@ GLSL-to-SPIR-V path. Verified by compiling every patched vanilla fog-using fragm
 ## Settings UI
 
 `com.ephemera.ui.EphemeraSettingsScreen` replaces vanilla Video Settings, the way Sodium does: `GuiVideoSettingsMixin`
-swaps it in wherever a plain `VideoSettingsScreen` would open (Options menu, pause menu, other mods). It is a full-page
-screen with a sidebar of pages:
+swaps it in wherever a plain `VideoSettingsScreen` would open (Options menu, pause menu, other mods). The layout follows
+Reese's Sodium Options: a frame at most 16:9 wide, centered, with a search bar on top, a rail of pages grouped under
+Minecraft and Ephemera headers (name and version) on the left, flush 18px option rows on translucent black, and a
+toolbar underneath. The pages:
 
-- **Minecraft**: Display (fullscreen mode, resolution, graphics API, frame rate, GUI scale, brightness, menu blur,
-  HUD preferences) and Quality (preset, distances, chunk updates and fade, biome blend, lighting, clouds, weather,
-  particles, shadows, leaves, transparency, mipmaps, filtering). Every vanilla Video Settings option is here
-  (`VanillaVideoOptions`), including the screen-local Fullscreen Resolution option.
-- **Ephemera**: Performance, Terrain, Culling, Engine & Memory, Visuals, Diagnostics. Every `EphemeraConfig` field appears
-  in exactly one page, bound by field name (`ephemera.option.<field>` label, optional `ephemera.tooltip.<field>`).
+- **Minecraft**: General (render, simulation, and entity distance, fullscreen mode, resolution, graphics API, frame
+  rate, GUI scale, brightness, menu blur, HUD preferences) and Quality (preset, chunk updates and fade, biome blend,
+  lighting, clouds, weather, particles, shadows, leaves, transparency, mipmaps, filtering). Every vanilla Video Settings
+  option is here (`VanillaVideoOptions`), including the screen-local Fullscreen Resolution option.
+- **Ephemera**: Frame Pacing (pacer, Vulkan Reflex / Mailbox, borderless flip, Windows low-latency runtime, raw mouse,
+  capture, background FPS), Rendering (backend dispatch, terrain engine, chunk building), Culling (occlusion, block,
+  face, particles), Visuals, Interface (GUI, HUD, text, font atlas, glint), Engine & Memory, Diagnostics. Each
+  `EphemeraConfig` field shown appears in exactly one page, bound by field name (`ephemera.option.<field>` label,
+  optional `ephemera.tooltip.<field>`).
 
 Rows edit a `Binding` (an `EphemeraConfig` field or a vanilla `OptionInstance`), so the controls are shared. Anything
 sliderable gets a slider, including options vanilla only cycles (GUI Scale commits on release because it resizes the
-screen). Booleans get switches, and fixed lists get a segmented control or a cycling chip. The hovered option's description
-and default show in a side panel (bottom panel or tooltip on small windows).
+screen). Booleans get switches, and fixed lists get a segmented control or a cycling chip. Sliders that only matter with
+a parent switch on (dither strength, held-light radius, glint FPS, ...) grey out while it is off. After a short hover,
+the option's description and default show in a box under the row, as wide as the row.
 
 - **Fullscreen Mode** (Windowed / Borderless / Exclusive) maps onto vanilla Fullscreen + Exclusive Fullscreen. Borderless is
   native on 26.3; on 26.2 `WindowBorderlessMixin` supplies it (undecorated window at the monitor's desktop mode, one pixel
@@ -136,8 +142,12 @@ and default show in a side panel (bottom panel or tooltip on small windows).
 - Changes apply live; **Done** / Esc saves (Ephemera config, `options.txt`, fullscreen video mode, texture reload when
   mipmaps or filtering changed). **Undo** restores what the screen opened with. **Reset Page** (two-click) restores the
   current page's defaults.
-- Tab / Shift+Tab switch pages; wheel, Up/Down, PgUp/PgDn, Home/End scroll; Left/Right adjust the hovered option.
-- "Vanilla screen..." at the bottom of the sidebar opens the original Video Settings.
+- **Search** (click the bar or Ctrl+F) matches every word against option names, descriptions, sections, and page names
+  across all pages; results list under one header per page and the rail shows each page's match count. Esc or a rail
+  click leaves the search.
+- Tab / Shift+Tab switch pages; wheel, the draggable scrollbar, Up/Down, PgUp/PgDn, Home/End scroll; Left/Right adjust
+  the hovered option. Hovering a rail page shows what it covers.
+- "Vanilla screen..." at the left of the toolbar opens the original Video Settings.
 - Diagnostics page: backend (OpenGL/Vulkan), FPS, median, p99, 1% / 0.1% low (`FrameMetrics`), `MixinHealth` summary and
   failed mixins, visible sections and occluded entities / block entities (`EphemeraApi.visibility()`), shader-pack state,
   dynamic light emitters.

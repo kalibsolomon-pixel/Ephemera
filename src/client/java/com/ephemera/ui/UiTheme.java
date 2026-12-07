@@ -5,9 +5,17 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 
 /** Flat gray-and-black palette shared by the settings screen and the diagnostics HUD (ARGB). */
 final class UiTheme {
-	/** Scrim over the world or panorama behind the full-page screen. */
-	static final int BACKDROP = 0xD0080808;
-	static final int SIDEBAR = 0xF40A0A0A;
+	/** Light scrim over vanilla's blurred menu background; the panels carry their own translucency. */
+	static final int BACKDROP = 0x50000000;
+	/** Translucent black panels in the Reese's Sodium Options style: idle rows, buttons, rail headers, hover. */
+	static final int ROW = 0x40000000;
+	static final int PANEL = 0x90000000;
+	static final int PANEL_HEADER = 0xBE000000;
+	static final int PANEL_HOVER = 0xE0000000;
+	static final int SCROLLBAR = 0xFFAAAAAA;
+	/** Opaque so the rows the description box covers do not read through it. */
+	static final int TOOLTIP_BACK = 0xFF0C0C0C;
+	static final int TOOLTIP_BORDER = 0xFF7A7A7A;
 	static final int SURFACE = 0xE8161616;
 	static final int SURFACE_HOVER = 0xF0242424;
 	static final int SURFACE_SUNKEN = 0xFF0C0C0C;

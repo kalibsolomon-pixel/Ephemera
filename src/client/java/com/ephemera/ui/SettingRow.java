@@ -7,7 +7,6 @@ import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -17,9 +16,9 @@ import java.util.function.Supplier;
  * choice controls serve both Ephemera config fields and vanilla options.
  */
 abstract class SettingRow {
-	/** Option row height, including the 2px gap below it. */
-	static final int HEIGHT = 24;
-	static final int BOX_H = HEIGHT - 2;
+	/** Option row height. Rows sit flush against each other, like Reese's Sodium Options. */
+	static final int HEIGHT = 18;
+	static final int BOX_H = HEIGHT;
 
 	interface Host {
 		Font font();
@@ -83,28 +82,29 @@ abstract class SettingRow {
 
 	// --- section header ---
 
+	/** Group label: a 4px gap above an 18px line of plain text. */
 	static final class Header extends SettingRow {
-		private final Component title;
+		static final int GAP = 4;
+
+		final Component title;
 
 		Header(String key) {
-			this.title = Component.translatable(key);
+			this(Component.translatable(key));
+		}
+
+		Header(Component title) {
+			this.title = title;
 		}
 
 		@Override
 		int height() {
-			return 22;
+			return GAP + HEIGHT;
 		}
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
-			int ty = y + 22 - font.lineHeight - 4;
-			String text = title.getString().toUpperCase(Locale.ROOT);
-			g.text(font, text, x + 2, ty, UiTheme.TEXT_DIM, false);
-			int lineX = x + 8 + font.width(text);
-			if (lineX < x + w) {
-				g.fill(lineX, ty + font.lineHeight / 2 - 1, x + w, ty + font.lineHeight / 2, UiTheme.DIVIDER);
-			}
+			g.text(font, UiTheme.fit(font, title.getString(), w - 4), x + 2, UiTheme.centerY(font, y + GAP, HEIGHT), UiTheme.TEXT, false);
 		}
 	}
 
@@ -155,10 +155,7 @@ abstract class SettingRow {
 		 */
 		void frame(Host host, GuiGraphicsExtractor g, int x, int y, int w, boolean hovered, int valueW) {
 			boolean on = enabled();
-			UiTheme.box(g, x, y, w, BOX_H, hovered && on ? UiTheme.SURFACE_HOVER : UiTheme.SURFACE);
-			if (hovered && on) {
-				g.fill(x, y + 4, x + 2, y + BOX_H - 4, UiTheme.TEXT_DIM);
-			}
+			UiTheme.box(g, x, y, w, BOX_H, hovered && on ? UiTheme.PANEL_HOVER : UiTheme.ROW);
 			if (binding.modified()) {
 				g.fill(x + 5, y + BOX_H / 2 - 1, x + 7, y + BOX_H / 2 + 1, on ? UiTheme.TEXT : UiTheme.TEXT_FAINT);
 			}
@@ -443,8 +440,8 @@ abstract class SettingRow {
 			boolean active = enabled();
 			int cx = controlX(x, w);
 			int cw = controlWidth(w);
-			int cy = y + 3;
-			int ch = BOX_H - 6;
+			int cy = y + 2;
+			int ch = BOX_H - 4;
 			T current = binding.get();
 			UiTheme.box(g, cx, cy, cw, ch, UiTheme.SURFACE_SUNKEN);
 			if (segmented(font, list, cw)) {
@@ -538,7 +535,7 @@ abstract class SettingRow {
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
-			UiTheme.box(g, x, y, w, BOX_H, hovered ? UiTheme.SURFACE_HOVER : UiTheme.SURFACE);
+			UiTheme.box(g, x, y, w, BOX_H, hovered ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
 			UiTheme.outline(g, x, y, w, BOX_H, hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
 			Font font = host.font();
 			g.text(font, label, x + (w - font.width(label)) / 2, UiTheme.centerY(font, y, BOX_H), UiTheme.TEXT, false);
@@ -568,15 +565,15 @@ abstract class SettingRow {
 
 		@Override
 		int height() {
-			return 16;
+			return HEIGHT;
 		}
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
-			int ty = UiTheme.centerY(font, y, 16);
-			g.fill(x, y + 15, x + w, y + 16, UiTheme.DIVIDER);
-			g.text(font, label, x + 4, ty, UiTheme.TEXT_DIM, false);
+			int ty = UiTheme.centerY(font, y, HEIGHT);
+			UiTheme.box(g, x, y, w, HEIGHT, UiTheme.ROW);
+			g.text(font, label, x + 6, ty, UiTheme.TEXT_DIM, false);
 			int labelW = font.width(label) + 16;
 			String text = UiTheme.fit(font, value.get(), w - labelW - 8);
 			g.text(font, text, x + w - 4 - font.width(text), ty, color.get(), false);
