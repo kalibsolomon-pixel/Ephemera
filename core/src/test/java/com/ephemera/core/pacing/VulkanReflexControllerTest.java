@@ -145,4 +145,29 @@ final class VulkanReflexControllerTest {
 		assertTrue(!ctrl.isGovernorSuspended(nowNs), "CPU-bound idle gaps must not trip Reflex governor");
 		assertTrue(ctrl.marginNs() <= 60_000L, "CPU-bound idle gaps must not inflate margin, got " + ctrl.marginNs());
 	}
+
+	@Test
+	void steadyGpuBoundRunNeverDriftsIntoGovernorOscillation() {
+		VulkanReflexController ctrl = new VulkanReflexController();
+		long cpuLeadNs = 450_000L;
+		long gpuNs = 700_000L;
+		long nowNs = 1_000_000_000L;
+		long prevGpuEndNs = nowNs;
+
+		for (int frame = 0; frame < 500; frame++) {
+			boolean prevDone = nowNs >= prevGpuEndNs;
+			long waitNs = ctrl.computePreInputWaitNs(nowNs, false, prevDone);
+			nowNs += waitNs;
+			long waitEndNs = nowNs;
+			nowNs += cpuLeadNs;
+			long arriveNs = nowNs;
+			long gpuStartNs = Math.max(prevGpuEndNs, arriveNs);
+			long gpuIdleNs = Math.max(0L, gpuStartNs - prevGpuEndNs);
+			prevGpuEndNs = gpuStartNs + gpuNs;
+
+			ctrl.observeSubmitArrival(frame + 1L, arriveNs, false, waitEndNs, false, 0L, arriveNs >= prevGpuEndNs);
+			ctrl.observeHardwareGpuSample(gpuNs, gpuIdleNs, waitNs > 0L, nowNs);
+			assertFalse(ctrl.isGovernorSuspended(nowNs), "Reflex must not drift into governor oscillation at frame " + frame);
+		}
+	}
 }

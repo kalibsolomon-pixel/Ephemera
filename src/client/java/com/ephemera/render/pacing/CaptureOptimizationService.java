@@ -23,7 +23,7 @@ import java.util.function.Supplier;
  */
 public final class CaptureOptimizationService {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/CaptureOpt");
-	private static final long POLL_INTERVAL_MS = 3500L;
+	private static final long POLL_INTERVAL_MS = 15_000L;
 
 	record CaptureState(boolean active, String source) {
 		static final CaptureState INACTIVE = new CaptureState(false, null);

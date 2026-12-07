@@ -42,11 +42,11 @@ final class VulkanMeshArena {
 	static final int MAX_VISIBLE_MESHLETS_PER_LAYER = 131_072;
 
 	private static final int INITIAL_QUADS = 1_048_576; // 64 MB device-local
-	private static final int INITIAL_MESHLETS = 65_536; // 1 MB device-local
+	private static final int INITIAL_MESHLETS = 262_144; // 4 MB device-local (avoids mid-session grow copy+barriers at RD 20-32)
 	private static final int INITIAL_SECTIONS = 32_768; // 2 MB device-local
 	private static final int INITIAL_VISIBLE_TASKS = 32_768; // 128 KB/frame
 	private static final int RING_FRAMES = 3;
-	private static final int INITIAL_STAGING_BYTES = 4 * 1024 * 1024; // 4 MB/frame
+	private static final int INITIAL_STAGING_BYTES = 8 * 1024 * 1024; // 8 MB/frame (avoids arena-switch staging grow/shrink thrash)
 	private static final int DEFER_FRAMES = 4;
 
 	static final class GpuBuf {
@@ -92,12 +92,20 @@ final class VulkanMeshArena {
 	private final GpuBuf[] cullParamsRing = new GpuBuf[RING_FRAMES];
 	private final GpuBuf[] meshFrameRing = new GpuBuf[RING_FRAMES];
 	private final GpuBuf[] stagingRing = new GpuBuf[RING_FRAMES];
+	// Allocated ONLY in Task+Mesh mode: 3-frame ReBAR SSBO holding per-section visibility floats so
+	// chunk fading never emits vkCmdCopyBuffer or breaks dynamic render-pass coalescing.
+	private final GpuBuf[] sectionVisRing;
+	private float[] sectionVisShadow;
+	private final int[][] visDirtySlots;
+	private final int[] visDirtyCounts;
+	private final boolean[] visFullSync;
+	private static final int VIS_DIRTY_OVERFLOW = 2048;
 
 	// Allocated ONLY in compute-cull fallback mode (!taskShaderMode)
 	private final GpuBuf[] visibleMeshletsRing;
 	private final GpuBuf[] indirectCmdRing;
 
-	private static final long STAGING_SHRINK_IDLE_NS = 15_000_000_000L; // 15 s idle before shrinking staging ring
+	private static final long STAGING_SHRINK_IDLE_NS = 120_000_000_000L; // 120 s idle before shrinking staging ring
 	private int ringSlot;
 	private long stagingOffset;
 	private final long[] stagingLastUsage = new long[RING_FRAMES];
@@ -137,6 +145,21 @@ final class VulkanMeshArena {
 
 		visibleMeshletsRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
 		indirectCmdRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
+		if (taskShaderMode) {
+			sectionVisRing = new GpuBuf[RING_FRAMES];
+			sectionVisShadow = new float[INITIAL_SECTIONS];
+			Arrays.fill(sectionVisShadow, 1.0f);
+			visDirtySlots = new int[RING_FRAMES][128];
+			visDirtyCounts = new int[RING_FRAMES];
+			visFullSync = new boolean[RING_FRAMES];
+			Arrays.fill(visFullSync, true);
+		} else {
+			sectionVisRing = null;
+			sectionVisShadow = null;
+			visDirtySlots = null;
+			visDirtyCounts = null;
+			visFullSync = null;
+		}
 
 		for (int i = 0; i < RING_FRAMES; i++) {
 			visibleTasksRing[i] = createHostWriteBuffer((long) INITIAL_VISIBLE_TASKS * 4L,
@@ -146,7 +169,10 @@ final class VulkanMeshArena {
 			meshFrameRing[i] = createHostWriteBuffer(MESH_FRAME_BYTES,
 				VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 			stagingRing[i] = createStagingBuffer(INITIAL_STAGING_BYTES);
-			if (!taskShaderMode) {
+			if (taskShaderMode) {
+				sectionVisRing[i] = createHostWriteBuffer((long) INITIAL_SECTIONS * 4L,
+					VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+			} else {
 				visibleMeshletsRing[i] = createDeviceBuffer((long) MAX_VISIBLE_MESHLETS_PER_LAYER * 2L * 4L,
 					VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 				indirectCmdRing[i] = createDeviceBuffer(INDIRECT_CMD_BYTES,
@@ -156,6 +182,7 @@ final class VulkanMeshArena {
 	}
 
 	GpuBuf visibleTasksBuf() { return visibleTasksRing[ringSlot]; }
+	GpuBuf sectionVisBuf() { return sectionVisRing[ringSlot]; }
 	GpuBuf visibleMeshletsBuf() { return visibleMeshletsRing[ringSlot]; }
 	GpuBuf indirectCmdBuf() { return indirectCmdRing[ringSlot]; }
 	GpuBuf cullParamsBuf() { return cullParamsRing[ringSlot]; }
@@ -204,7 +231,7 @@ final class VulkanMeshArena {
 			}
 		}
 
-		DeferredFreeQueue reclaim = deferRings[frameCounter % DEFER_FRAMES];
+		DeferredFreeQueue reclaim = deferRings[frameCounter & (DEFER_FRAMES - 1)];
 		for (int i = 0; i < reclaim.count; i++) {
 			int slot = reclaim.slots[i];
 			if (slot >= 0) {
@@ -324,6 +351,9 @@ final class VulkanMeshArena {
 		copyRegion(cmd, stage.buffer, mStageOff, meshletBuf.buffer, (long) meshletBase * MeshletBaker.BYTES_PER_MESHLET, meshletBytes);
 		copyRegion(cmd, stage.buffer, sStageOff, sectionMetaBuf.buffer, (long) slot * SECTION_META_BYTES, SECTION_META_BYTES);
 		bridge.ephemera$markTransferWrite();
+		if (taskShaderMode) {
+			recordSectionVisibility(slot, initialVisibility);
+		}
 
 		return new VulkanMeshSectionHandle(
 			arenaEpoch, slot, qHandle, mHandle, baked.layerMask,
@@ -332,10 +362,20 @@ final class VulkanMeshArena {
 		);
 	}
 
-	/** Updates per-section {@code visibility} floats for fading sections (4 bytes per section). */
+	/**
+	 * Updates per-section {@code visibility} floats for fading sections.
+	 * In Task+Mesh mode, writes straight to the CPU shadow + per-ring dirty lists (zero staging
+	 * copies, zero GPU barriers); in compute-cull fallback mode, stages copies to {@code sectionMetaBuf}.
+	 */
 	void uploadVisibilityUpdates(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge,
 								 int[] slots, float[] values, int count) {
 		if (count <= 0 || closed) {
+			return;
+		}
+		if (taskShaderMode) {
+			for (int i = 0; i < count; i++) {
+				recordSectionVisibility(slots[i], values[i]);
+			}
 			return;
 		}
 		long bytes = (long) count * 4L;
@@ -369,6 +409,79 @@ final class VulkanMeshArena {
 			}
 		}
 		bridge.ephemera$markTransferWrite();
+	}
+
+	/** Flushes pending per-section visibility changes directly into the current ReBAR ring slot. */
+	void syncVisibilityRing(VulkanCommandEncoder encoder) {
+		if (!taskShaderMode || closed) {
+			return;
+		}
+		long neededBytes = (long) sectionCapacity * 4L;
+		GpuBuf prev = sectionVisRing[ringSlot];
+		GpuBuf target = ensureHostWriteCapacity(encoder, sectionVisRing, ringSlot, neededBytes,
+			VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		if (target != prev) {
+			visFullSync[ringSlot] = true;
+		}
+		if (visFullSync[ringSlot]) {
+			MemoryUtil.memFloatBuffer(target.mappedPtr, sectionCapacity).put(sectionVisShadow, 0, sectionCapacity);
+			if (!target.coherent) {
+				Vma.vmaFlushAllocation(vma, target.allocation, 0L, neededBytes);
+			}
+			visFullSync[ringSlot] = false;
+			visDirtyCounts[ringSlot] = 0;
+			return;
+		}
+		int dirty = visDirtyCounts[ringSlot];
+		if (dirty <= 0) {
+			return;
+		}
+		int[] slots = visDirtySlots[ringSlot];
+		float[] shadow = sectionVisShadow;
+		long basePtr = target.mappedPtr;
+		int minSlot = Integer.MAX_VALUE;
+		int maxSlot = -1;
+		for (int i = 0; i < dirty; i++) {
+			int s = slots[i];
+			if (s >= 0 && s < sectionCapacity) {
+				MemoryUtil.memPutFloat(basePtr + ((long) s << 2), shadow[s]);
+				if (s < minSlot) {
+					minSlot = s;
+				}
+				if (s > maxSlot) {
+					maxSlot = s;
+				}
+			}
+		}
+		if (!target.coherent && maxSlot >= minSlot) {
+			Vma.vmaFlushAllocation(vma, target.allocation, (long) minSlot << 2, (long) (maxSlot - minSlot + 1) << 2);
+		}
+		visDirtyCounts[ringSlot] = 0;
+	}
+
+	private void recordSectionVisibility(int slot, float vis) {
+		if (slot < 0 || slot >= sectionVisShadow.length) {
+			return;
+		}
+		sectionVisShadow[slot] = vis;
+		for (int r = 0; r < RING_FRAMES; r++) {
+			if (visFullSync[r]) {
+				continue;
+			}
+			int n = visDirtyCounts[r];
+			if (n >= VIS_DIRTY_OVERFLOW) {
+				visFullSync[r] = true;
+				visDirtyCounts[r] = 0;
+			} else {
+				int[] arr = visDirtySlots[r];
+				if (n == arr.length) {
+					arr = Arrays.copyOf(arr, Math.min(VIS_DIRTY_OVERFLOW, arr.length * 2));
+					visDirtySlots[r] = arr;
+				}
+				arr[n] = slot;
+				visDirtyCounts[r] = n + 1;
+			}
+		}
 	}
 
 	/**
@@ -427,7 +540,7 @@ final class VulkanMeshArena {
 			return;
 		}
 		handle.released = true;
-		deferRings[frameCounter % DEFER_FRAMES].add(handle.slot, handle.quadHandle, handle.meshletHandle);
+		deferRings[frameCounter & (DEFER_FRAMES - 1)].add(handle.slot, handle.quadHandle, handle.meshletHandle);
 	}
 
 	void resetAllSections(VulkanCommandEncoder encoder) {
@@ -447,9 +560,22 @@ final class VulkanMeshArena {
 			if (freeSlots.length != INITIAL_SECTIONS) {
 				freeSlots = new int[INITIAL_SECTIONS];
 			}
+			if (taskShaderMode) {
+				if (sectionVisShadow.length != INITIAL_SECTIONS) {
+					sectionVisShadow = new float[INITIAL_SECTIONS];
+				}
+				Arrays.fill(sectionVisShadow, 1.0f);
+				Arrays.fill(visFullSync, true);
+				Arrays.fill(visDirtyCounts, 0);
+			}
 		} else {
 			quadAlloc.clear();
 			meshletAlloc.clear();
+			if (taskShaderMode && sectionVisShadow != null) {
+				Arrays.fill(sectionVisShadow, 1.0f);
+				Arrays.fill(visFullSync, true);
+				Arrays.fill(visDirtyCounts, 0);
+			}
 		}
 		freeSlotCount = sectionCapacity;
 		for (int i = 0; i < sectionCapacity; i++) {
@@ -461,7 +587,7 @@ final class VulkanMeshArena {
 		pendingOffThreadFrees.clear();
 		Arrays.fill(ringTasksVersion, 0L);
 		Arrays.fill(stagingIdleSinceNs, 0L);
-		pendingStagingShrinkOnReset = true;
+		pendingStagingShrinkOnReset = false;
 	}
 
 	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, long newBytes, int usage) {
@@ -503,7 +629,10 @@ final class VulkanMeshArena {
 			cullParamsRing[i] = null;
 			meshFrameRing[i] = null;
 			stagingRing[i] = null;
-			if (!taskShaderMode) {
+			if (taskShaderMode) {
+				destroyBufDeferred(encoder, sectionVisRing[i]);
+				sectionVisRing[i] = null;
+			} else {
 				destroyBufDeferred(encoder, visibleMeshletsRing[i]);
 				destroyBufDeferred(encoder, indirectCmdRing[i]);
 				visibleMeshletsRing[i] = null;
@@ -562,6 +691,13 @@ final class VulkanMeshArena {
 		freeSlots = Arrays.copyOf(freeSlots, nextCap);
 		for (int i = oldCap; i < nextCap; i++) {
 			freeSlots[freeSlotCount++] = nextCap - 1 - (i - oldCap);
+		}
+		if (taskShaderMode) {
+			float[] grownShadow = Arrays.copyOf(sectionVisShadow, nextCap);
+			Arrays.fill(grownShadow, oldCap, nextCap, 1.0f);
+			sectionVisShadow = grownShadow;
+			Arrays.fill(visFullSync, true);
+			Arrays.fill(visDirtyCounts, 0);
 		}
 		sectionCapacity = nextCap;
 		return true;

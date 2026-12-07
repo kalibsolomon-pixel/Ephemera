@@ -79,4 +79,27 @@ final class VsyncEffectivenessMonitorTest {
 		assertFalse(monitor.observeVsyncFrame(t + 500_000L, 144, false));
 		assertFalse(monitor.isBypassed());
 	}
+
+	@Test
+	void periodicReprobeAllowsSilentHardwareVsyncRecovery() {
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		for (int i = 0; i <= VsyncEffectivenessMonitor.FAST_STREAK_TRIGGER; i++) {
+			monitor.observeVsyncFrame(t, 240, false);
+			t += 500_000L;
+		}
+		assertTrue(monitor.isBypassed());
+
+		// Advance past REPROBE_INTERVAL_NS (15 s) while software-paced: monitor releases bypass to re-probe.
+		t += VsyncEffectivenessMonitor.REPROBE_INTERVAL_NS + 1_000_000L;
+		assertFalse(monitor.observeVsyncFrame(t, 240, true), "Monitor must periodically re-probe hardware VSync");
+		assertFalse(monitor.isBypassed());
+
+		// If hardware VSync is now actually syncing at 240 Hz, it stays un-bypassed.
+		for (int i = 0; i < 40; i++) {
+			t += 4_166_667L;
+			assertFalse(monitor.observeVsyncFrame(t, 240, false));
+		}
+		assertFalse(monitor.isBypassed());
+	}
 }

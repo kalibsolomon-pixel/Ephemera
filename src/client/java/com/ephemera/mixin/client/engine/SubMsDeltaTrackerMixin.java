@@ -43,6 +43,11 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		return ephemera$gameNsInit ? ephemera$lastGameNs : 0L;
 	}
 
+	@Override
+	public float ephemera$effectiveMspt() {
+		return this.targetMsptProvider.apply(this.msPerTick);
+	}
+
 	@Inject(method = "advanceGameTime", at = @At("HEAD"), cancellable = true)
 	private void ephemera$advanceGameTimeSubMs(long currentMs, CallbackInfoReturnable<Integer> cir) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
@@ -64,7 +69,11 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		int ticks = (int) residual;
 		residual -= (double) ticks;
 		ephemera$preciseResidual = residual;
-		this.deltaTickResidual = (float) residual;
+		float fResidual = (float) residual;
+		if (fResidual >= 1.0f) {
+			fResidual = Math.nextDown(1.0f);
+		}
+		this.deltaTickResidual = fResidual;
 
 		cir.setReturnValue(ticks);
 	}

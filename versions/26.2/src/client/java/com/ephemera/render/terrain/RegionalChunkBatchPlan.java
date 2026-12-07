@@ -552,6 +552,17 @@ public final class RegionalChunkBatchPlan {
 	/** Drops the frame and releases GPU buffers and client-memory draw arrays (dispatcher disposal). */
 	void release() {
 		begin();
+		for (Layer layer : layers) {
+			layer.pool.clear();
+			layer.pool.trim();
+			layer.byKey.trim(64);
+			if (layer.stagedUbo.length > 256) {
+				layer.stagedUbo = new int[64];
+				layer.stagedVertex = new GpuBuffer[64];
+				layer.stagedIndex = new GpuBuffer[64];
+				layer.stagedType = new IndexType[64];
+			}
+		}
 		ring.close();
 		freeDirect();
 		direct = false;
@@ -663,6 +674,9 @@ public final class RegionalChunkBatchPlan {
 						}
 					}
 				}
+			}
+			if (bindBatch) {
+				GlSingleMdiTerrain.get().markSlotSubmitted();
 			}
 		}
 	}

@@ -922,7 +922,7 @@ public final class ChunkRenderBatcher {
 				SectionMeshRenderCache cache = useSwapHook
 					? ((SectionMeshSwapHook) section).ephemera$compiledCache()
 					: (section.getSectionMesh() instanceof SectionMeshRenderCache c ? c : null);
-				if (cache == null) {
+				if (cache == null || cache.ephemera$isClosed()) {
 					continue;
 				}
 				VulkanMeshSectionHandle existing = cache.ephemera$meshHandle();
@@ -965,11 +965,9 @@ public final class ChunkRenderBatcher {
 						budgetPacer.recordStreamingWork(System.nanoTime() - tUp);
 					}
 					cache.ephemera$setMeshHandle(uploaded);
-					if (uploaded != null) {
-						long freed = preLayout.releaseCpuMeshlets();
-						if (freed > 0L) {
-							MemoryPressurePolicy.recordHeapReclaimed(freed);
-						}
+					long freed = preLayout.releaseCpuMeshlets();
+					if (freed > 0L) {
+						MemoryPressurePolicy.recordHeapReclaimed(freed);
 					}
 				} else {
 					enqueuePendingMeshUpload(cache, vis, near);
@@ -1355,14 +1353,22 @@ public final class ChunkRenderBatcher {
 	}
 
 	private void clearPendingMeshUploads(boolean trim) {
-		if (nearPendingCount > 0) {
-			java.util.Arrays.fill(nearPendingCaches, 0, nearPendingCount, null);
-			nearPendingCount = 0;
+		for (int i = 0; i < nearPendingCount; i++) {
+			SectionMeshRenderCache c = nearPendingCaches[i];
+			if (c != null) {
+				c.ephemera$setPendingMeshUpload(false);
+				nearPendingCaches[i] = null;
+			}
 		}
-		if (farPendingCount > 0) {
-			java.util.Arrays.fill(farPendingCaches, 0, farPendingCount, null);
-			farPendingCount = 0;
+		nearPendingCount = 0;
+		for (int i = 0; i < farPendingCount; i++) {
+			SectionMeshRenderCache c = farPendingCaches[i];
+			if (c != null) {
+				c.ephemera$setPendingMeshUpload(false);
+				farPendingCaches[i] = null;
+			}
 		}
+		farPendingCount = 0;
 		pendingPromotedCount = 0;
 		if (trim) {
 			if (nearPendingCaches.length > 2048) {
@@ -1377,6 +1383,10 @@ public final class ChunkRenderBatcher {
 	}
 
 	private void enqueuePendingMeshUpload(SectionMeshRenderCache cache, float vis, boolean near) {
+		if (cache.ephemera$isClosed() || cache.ephemera$isPendingMeshUpload()) {
+			return;
+		}
+		cache.ephemera$setPendingMeshUpload(true);
 		if (near) {
 			int n = nearPendingCount;
 			if (n == nearPendingCaches.length) {
@@ -1436,6 +1446,10 @@ public final class ChunkRenderBatcher {
 			if (cache == null) {
 				continue;
 			}
+			cache.ephemera$setPendingMeshUpload(false);
+			if (cache.ephemera$isClosed()) {
+				continue;
+			}
 			VulkanMeshSectionHandle existing = cache.ephemera$meshHandle();
 			if (existing != null && !existing.released && existing.arenaEpoch == meshEpoch) {
 				continue;
@@ -1450,14 +1464,14 @@ public final class ChunkRenderBatcher {
 				budgetPacer.recordStreamingWork(System.nanoTime() - tUp);
 			}
 			cache.ephemera$setMeshHandle(h);
+			long freed = layout.releaseCpuMeshlets();
+			if (freed > 0L) {
+				MemoryPressurePolicy.recordHeapReclaimed(freed);
+			}
 			if (h != null) {
 				uploaded++;
 				if (near) {
 					promotedNear = true;
-				}
-				long freed = layout.releaseCpuMeshlets();
-				if (freed > 0L) {
-					MemoryPressurePolicy.recordHeapReclaimed(freed);
 				}
 			}
 		}
@@ -1465,7 +1479,11 @@ public final class ChunkRenderBatcher {
 			return false;
 		}
 		pendingPromotedCount += uploaded;
-		return promotedNear || (nearPendingCount | farPendingCount) == 0 || pendingPromotedCount >= DISTANT_PROMOTE_BATCH;
+		if (promotedNear || (nearPendingCount | farPendingCount) == 0 || pendingPromotedCount >= DISTANT_PROMOTE_BATCH) {
+			pendingPromotedCount = 0;
+			return true;
+		}
+		return false;
 	}
 
 	private int findOrAddMdiRegionEntry(GlSingleMdiTerrain singleMdi, long key, int originX, int originY, int originZ) {

@@ -133,8 +133,10 @@ public final class EphemeraFramePacer {
 			&& originNs != 0L && nextDeadlineNs > 0.0) {
 			double periodD = 1_000_000_000.0 / targetFps;
 			double relPost = postPresentNs - originNs;
-			if (relPost > nextDeadlineNs + periodD * 0.50) {
-				// Present blocked well past the next frame's start: re-anchor cleanly.
+			// nextDeadlineNs was already advanced by one period before present() ran, so the
+			// current frame's target present was (nextDeadlineNs - periodD). Re-anchor if present()
+			// blocked past 65% of a frame period instead of waiting for 1.5 full periods.
+			if (relPost > (nextDeadlineNs - periodD) + periodD * 0.65) {
 				originNs = postPresentNs;
 				nextDeadlineNs = periodD;
 			}
@@ -496,10 +498,10 @@ public final class EphemeraFramePacer {
 			return;
 		}
 		long overshoot = actualNanos - requestedNanos;
-		// Precise wake sources (Win32 hi-res waitable timer, ~50 us jitter) can decay far below the
-		// conservative LockSupport floor without trading away wake accuracy; the fast-attack path
-		// still raises the estimate within 1-2 frames if wake precision degrades.
-		double floorNs = ops.preciseWakeSource() ? 80_000.0 : 200_000.0;
+		// Precise wake sources (Win32 hi-res waitable timer) still carry ~150-300 us Windows
+		// kernel timer quantum jitter, so keep a realistic 150 us floor while still staying well
+		// below the conservative LockSupport floor.
+		double floorNs = ops.preciseWakeSource() ? 150_000.0 : 200_000.0;
 		if (overshoot > 0L) {
 			long clamped = Math.min(overshoot, MAX_RESERVE_NS);
 			if (clamped > overshootEstimateNs) {
@@ -535,7 +537,7 @@ public final class EphemeraFramePacer {
 		// tail to a sane fraction of the frame period so a large setting cannot inflate the reserve
 		// beyond what the adaptive estimate actually requires at high FPS caps.
 		boolean precise = ops.preciseWakeSource();
-		long padNs = precise ? 100_000L : 180_000L;
+		long padNs = precise ? 125_000L : 180_000L;
 		long adaptive = Math.round(overshootEstimateNs * 1.25) + padNs;
 		long spinNs = periodNs > 0L ? Math.min(baseSpinNs, periodNs / 5L) : baseSpinNs;
 		long chosen = Math.max(spinNs, adaptive);

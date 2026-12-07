@@ -17,6 +17,7 @@ public final class VisualsDiagnostics {
 	private static volatile int viewers;
 	private static FrameMetrics.Snapshot cached = FrameMetrics.Snapshot.EMPTY;
 	private static long cachedAtNs;
+	private static boolean cacheInitialized;
 	private static String backend;
 
 	private VisualsDiagnostics() {}
@@ -47,9 +48,10 @@ public final class VisualsDiagnostics {
 
 	public static FrameMetrics.Snapshot snapshot() {
 		long now = System.nanoTime();
-		if (now - cachedAtNs >= SNAPSHOT_INTERVAL_NS) {
+		if (!cacheInitialized || now - cachedAtNs >= SNAPSHOT_INTERVAL_NS) {
 			cached = METRICS.snapshot();
 			cachedAtNs = now;
+			cacheInitialized = true;
 		}
 		return cached;
 	}

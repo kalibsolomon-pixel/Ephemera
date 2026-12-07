@@ -47,6 +47,9 @@ abstract class GuiRendererRetainedFrameMixin {
 	@Unique private boolean ephemera$retained;
 	@Unique private boolean ephemera$hitThisFrame;
 	@Unique private boolean ephemera$retainThisFrame;
+	@Unique private int ephemera$windowFrames;
+	@Unique private int ephemera$windowMisses;
+	@Unique private long ephemera$pauseUntilNs;
 
 	@Unique
 	private void ephemera$flushRetained() {
@@ -77,12 +80,37 @@ abstract class GuiRendererRetainedFrameMixin {
 			&& this.renderState.panoramaRenderState == null
 			&& this.oversizedItemRenderers.isEmpty();
 
+		if (enabled && this.ephemera$pauseUntilNs != 0L) {
+			if (System.nanoTime() < this.ephemera$pauseUntilNs) {
+				enabled = false;
+			} else {
+				this.ephemera$pauseUntilNs = 0L;
+				this.ephemera$windowFrames = 0;
+				this.ephemera$windowMisses = 0;
+			}
+		}
+
 		if (enabled && this.ephemera$retained) {
 			WindowRenderState win = Minecraft.getInstance().gameRenderer.gameRenderState().windowRenderState;
 			if (this.ephemera$retainedCache.matches(
 					this.renderState, this.itemAtlas, this.draws, this.vertexBuffer, win, features)) {
 				this.ephemera$hitThisFrame = true;
+				if (++this.ephemera$windowFrames >= 32) {
+					this.ephemera$windowFrames = 0;
+					this.ephemera$windowMisses = 0;
+				}
 				return;
+			}
+			// Dynamic HUD miss: track miss rate and back off for 2 s when >75% of frames mutate
+			// (e.g. active PvP HUDs), avoiding bimodal match+capture overhead spikes.
+			this.ephemera$windowMisses++;
+			if (++this.ephemera$windowFrames >= 32) {
+				if (this.ephemera$windowMisses > 24) {
+					this.ephemera$pauseUntilNs = System.nanoTime() + 2_000_000_000L;
+					enabled = false;
+				}
+				this.ephemera$windowFrames = 0;
+				this.ephemera$windowMisses = 0;
 			}
 		}
 

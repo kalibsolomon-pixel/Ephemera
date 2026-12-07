@@ -50,8 +50,8 @@ public final class Win32BufferedRawMouse {
 	private static final int RAWINPUTDEVICE_SIZE_X64 = 16;
 	private static final int RAW_BUFFER_BYTES = 8192;
 
-	private static final AtomicLong PENDING_DX = new AtomicLong();
-	private static final AtomicLong PENDING_DY = new AtomicLong();
+	/** Atomic packed relative motion: high 32 bits = signed int dx, low 32 bits = signed int dy. */
+	private static final AtomicLong PENDING_XY = new AtomicLong();
 
 	private static WindowsLibrary user32Lib;
 	private static long pRegisterRawInputDevices;
@@ -92,12 +92,30 @@ public final class Win32BufferedRawMouse {
 		return false;
 	}
 
-	public static long takePendingDx() {
-		return PENDING_DX.getAndSet(0L);
+	/** Atomically drains and returns packed {@code (dx, dy)} so diagonal mouse motion can never tear across frames. */
+	public static long takePendingXY() {
+		return PENDING_XY.getAndSet(0L);
 	}
 
-	public static long takePendingDy() {
-		return PENDING_DY.getAndSet(0L);
+	public static int unpackDx(long packed) {
+		return (int) (packed >> 32);
+	}
+
+	public static int unpackDy(long packed) {
+		return (int) packed;
+	}
+
+	/** Atomically adds {@code (dx, dy)} into {@link #PENDING_XY} with int saturation. */
+	static void addPendingXY(long dx, long dy) {
+		while (true) {
+			long prev = PENDING_XY.get();
+			long nextDx = Math.clamp((long) (int) (prev >> 32) + dx, Integer.MIN_VALUE, Integer.MAX_VALUE);
+			long nextDy = Math.clamp((long) (int) prev + dy, Integer.MIN_VALUE, Integer.MAX_VALUE);
+			long next = (nextDx << 32) | (nextDy & 0xFFFFFFFFL);
+			if (PENDING_XY.compareAndSet(prev, next)) {
+				return;
+			}
+		}
 	}
 
 	/** Activates off-thread buffered raw mouse capture (must be called after GLFW grabs cursor). */
@@ -108,9 +126,8 @@ public final class Win32BufferedRawMouse {
 		if (!ensureStarted()) {
 			return;
 		}
-		PENDING_DX.set(0L);
-		PENDING_DY.set(0L);
-		requestSync(true, true);
+		PENDING_XY.set(0L);
+		requestSync(true, false);
 	}
 
 	/** Re-registers our message-only window asynchronously if GLFW reclaimed WM_INPUT after focus gain. */
@@ -127,15 +144,13 @@ public final class Win32BufferedRawMouse {
 
 	/** Deactivates capture and unregisters RIDEV_REMOVE so GLFW handles desktop/menu cursor natively. */
 	public static void deactivate() {
-		PENDING_DX.set(0L);
-		PENDING_DY.set(0L);
+		PENDING_XY.set(0L);
 		if (!started) {
 			desiredRegistered = false;
 			return;
 		}
-		requestSync(false, true);
-		PENDING_DX.set(0L);
-		PENDING_DY.set(0L);
+		requestSync(false, false);
+		PENDING_XY.set(0L);
 	}
 
 	/** Applies live config toggle changes from the Ephemera settings screen. */
@@ -260,24 +275,26 @@ public final class Win32BufferedRawMouse {
 			while (!shutdownRequested) {
 				boolean sawQuit = false;
 				boolean forceReassert = false;
-				// Drain messages below WM_INPUT (including WM_QUIT) without touching WM_INPUT.
-				while (User32.PeekMessage(msg, hwnd, 0, WM_INPUT - 1, User32.PM_REMOVE)) {
+				// Drain thread + window messages below WM_INPUT (including WM_QUIT) without touching WM_INPUT.
+				while (User32.PeekMessage(msg, 0L, 0, WM_INPUT - 1, User32.PM_REMOVE)) {
 					int m = msg.message();
 					if (m == WM_QUIT) {
 						sawQuit = true;
 						break;
 					}
-					User32.DefWindowProc(hwnd, m, msg.wParam(), msg.lParam());
+					if (msg.hwnd() != 0L) {
+						User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
+					}
 				}
-				// Drain messages above WM_INPUT (including WM_APP_SYNC) without touching WM_INPUT.
-				while (!sawQuit && User32.PeekMessage(msg, hwnd, WM_INPUT + 1, 0xFFFF, User32.PM_REMOVE)) {
+				// Drain thread + window messages above WM_INPUT (including WM_APP_SYNC) without touching WM_INPUT.
+				while (!sawQuit && User32.PeekMessage(msg, 0L, WM_INPUT + 1, 0xFFFF, User32.PM_REMOVE)) {
 					int m = msg.message();
 					if (m == WM_APP_SYNC) {
 						if (msg.wParam() != 0L) {
 							forceReassert = true;
 						}
-					} else {
-						User32.DefWindowProc(hwnd, m, msg.wParam(), msg.lParam());
+					} else if (msg.hwnd() != 0L) {
+						User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
 					}
 				}
 				if (sawQuit || shutdownRequested) {
@@ -288,6 +305,15 @@ public final class Win32BufferedRawMouse {
 				}
 				if (registered) {
 					drainRawInputBuffer(hwnd, rawBuf, rawBufAddr, cbSizeBuf, cbSizeAddr, ridBuf, ridBufAddr, batch);
+				} else {
+					// Discard any stale WM_INPUT messages left in the queue right as we unregistered;
+					// leaving even one unread WM_INPUT causes WaitMessage() to return immediately in a
+					// tight 100% CPU spin loop while in menus or unfocused.
+					while (User32.PeekMessage(msg, 0L, WM_INPUT, WM_INPUT, User32.PM_REMOVE)) {
+						// discarded
+					}
+					cbSizeBuf.put(0, RAW_BUFFER_BYTES);
+					JNI.invokePPI(rawBufAddr, cbSizeAddr, Win32RawMouseParser.HEADER_SIZE_X64, pGetRawInputBuffer);
 				}
 				if (shutdownRequested) {
 					break;
@@ -359,23 +385,31 @@ public final class Win32BufferedRawMouse {
 		for (int pass = 0; pass < 16; pass++) {
 			cbSizeBuf.put(0, RAW_BUFFER_BYTES);
 			int count = JNI.invokePPI(rawBufAddr, cbSizeAddr, Win32RawMouseParser.HEADER_SIZE_X64, pGetRawInputBuffer);
-			if (count <= 0) {
+			if (count == 0) {
 				break;
 			}
-			Win32RawMouseParser.parseBuffer(rawBuf, RAW_BUFFER_BYTES, count, batch);
+			if (count < 0) {
+				// ERROR_INSUFFICIENT_BUFFER or unexpected error: drain queued WM_INPUT so WaitMessage
+				// cannot spin at 100% CPU, and stop this batch cleanly.
+				MSG discard = MSG.create(rawBufAddr);
+				for (int d = 0; d < 64 && User32.PeekMessage(discard, hwnd, WM_INPUT, WM_INPUT, User32.PM_REMOVE); d++) {
+				}
+				break;
+			}
+			int bytesRead = cbSizeBuf.get(0);
+			int limit = (bytesRead > 0 && bytesRead <= RAW_BUFFER_BYTES) ? bytesRead : RAW_BUFFER_BYTES;
+			Win32RawMouseParser.parseBuffer(rawBuf, limit, count, batch);
 			if (batch.sawAbsolute) {
 				LOGGER.info("Detected absolute pointer input (tablet/remote desktop); reverting to vanilla mouse input");
 				sawAbsolutePointer = true;
 				desiredRegistered = false;
 				applyRegistration(hwnd, ridBuf, ridBufAddr, false);
 				needsGlfwRestore = true;
-				PENDING_DX.set(0L);
-				PENDING_DY.set(0L);
+				PENDING_XY.set(0L);
 				return;
 			}
 			if (registered && desiredRegistered && (batch.dx != 0L || batch.dy != 0L)) {
-				PENDING_DX.addAndGet(batch.dx);
-				PENDING_DY.addAndGet(batch.dy);
+				addPendingXY(batch.dx, batch.dy);
 			}
 		}
 	}

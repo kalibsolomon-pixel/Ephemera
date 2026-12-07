@@ -81,6 +81,11 @@ public final class RenderPlatform {
 		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
 	}
 
+	/** True when the active Vulkan swapchain uses VBlank-paced {@code VK_PRESENT_MODE_FIFO_LATEST_READY_KHR}. */
+	public static boolean isVulkanFifoLatestReadyActive() {
+		return com.ephemera.render.backend.VulkanModernCapabilities.isFifoLatestReadyActive();
+	}
+
 	/** Requests swapchain/surface reconfiguration when presentation mode settings change live. */
 	public static void invalidateSurfaceConfiguration(Minecraft mc) {
 		if (mc != null && mc.windowSurface() != null) {

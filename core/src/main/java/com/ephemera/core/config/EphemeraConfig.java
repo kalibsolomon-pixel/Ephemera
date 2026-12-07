@@ -108,7 +108,7 @@ public final class EphemeraConfig {
 	public int unfocusedFpsLimit = 30;
 
 	// --- Display, Borderless Fullscreen & Streaming / Recording ---
-	public boolean borderlessFlipOptimization = false;
+	public boolean borderlessFlipOptimization = true;
 	public boolean windowsLowLatencyRuntime = true;
 	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
 	public boolean windowsBufferedRawMouseInput = true;
@@ -125,7 +125,7 @@ public final class EphemeraConfig {
 	public boolean visualSmoothChunkFade = true;
 	public float visualChunkFadeDurationSeconds = 0.65f;
 	public boolean visualDynamicLights = true;
-	public int visualDynamicLightsUpdateIntervalMs = 16;
+	public int visualDynamicLightsUpdateIntervalMs = 50;
 	public boolean visualHeldWorldLight = false;
 	public float visualHeldWorldLightRadius = 8.5f;
 	public float visualHeldWorldLightStrength = 0.85f;

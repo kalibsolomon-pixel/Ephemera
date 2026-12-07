@@ -4,10 +4,14 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.engine.StateInterning;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.culling.DormantBlockEntityFilter;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.culling.ParticleCullingManager;
+import com.ephemera.render.engine.RenderTypesEntityCache;
 import com.ephemera.render.gui.GuiItemStateCache;
+import com.ephemera.render.gui.WorldPreparedTextCache;
+import com.ephemera.render.terrain.UberGpuBufferHysteresis;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 
@@ -31,6 +35,10 @@ public final class MemoryLeakGuard {
 		EntityOcclusionManager.reset(null);
 		ParticleCullingManager.reset();
 		FastShadowCache.invalidate();
+		DormantBlockEntityFilter.invalidate();
+		WorldPreparedTextCache.invalidate();
+		RenderTypesEntityCache.clear();
+		UberGpuBufferHysteresis.clear();
 		GuiItemStateCache.clear();
 		DynamicLightTracker.clear();
 		HeldWorldLightTracker.clear();
@@ -46,6 +54,10 @@ public final class MemoryLeakGuard {
 		}
 		ModelInterning.onReloadComplete();
 		StateInterning.trim();
+		FastShadowCache.invalidate();
+		DormantBlockEntityFilter.invalidate();
+		WorldPreparedTextCache.invalidate();
+		RenderTypesEntityCache.clear();
 		GuiItemStateCache.clear();
 		RenderPlatform.onResourceReloadComplete();
 		MemoryPressurePolicy.recordResourceReloadSweep();

@@ -98,6 +98,9 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 			return 1.0f;
 		}
 		long elapsed = now - this.uploadedTime;
+		if (elapsed <= 0L) {
+			return 0.0f;
+		}
 		if (elapsed >= effectiveFadeMs) {
 			return 1.0f;
 		}

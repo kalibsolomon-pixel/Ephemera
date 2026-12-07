@@ -83,6 +83,14 @@ public interface SectionMeshRenderCache {
 
 	void ephemera$setMeshHandle(com.ephemera.render.terrain.vulkan.@Nullable VulkanMeshSectionHandle handle);
 
+	/** True once {@code CompiledSectionMesh.close()} has been invoked (prevents post-close VRAM uploads). */
+	boolean ephemera$isClosed();
+
+	/** True while this section is queued in {@link ChunkRenderBatcher}'s pending Vulkan upload queue. */
+	boolean ephemera$isPendingMeshUpload();
+
+	void ephemera$setPendingMeshUpload(boolean pending);
+
 	/** Animated block-atlas sprite ids referenced by this mesh's block models. */
 	int[] ephemera$animatedSprites();
 

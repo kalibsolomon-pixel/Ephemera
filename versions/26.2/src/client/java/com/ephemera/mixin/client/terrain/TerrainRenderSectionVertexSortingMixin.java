@@ -41,9 +41,17 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	@Unique private volatile @Nullable SectionMeshRenderCache ephemera$compiledCache;
 	@Unique private volatile boolean ephemera$hasBlockEntities;
 
+	@Unique
+	private static long ephemera$saturatingAdd(long base, long delta) {
+		if (delta <= 0L) {
+			return base;
+		}
+		return base > Long.MAX_VALUE - delta ? Long.MAX_VALUE : base + delta;
+	}
+
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initFadeEnd(CallbackInfo ci) {
-		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
+		this.ephemera$fadeEndMs = ephemera$saturatingAdd(this.uploadedTime, this.fadeDuration);
 		synchronized (this.sectionMesh) {
 			SectionMesh cur = this.sectionMesh.get();
 			this.ephemera$compiledCache = cur instanceof SectionMeshRenderCache cache ? cache : null;
@@ -97,12 +105,12 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 
 	@Inject(method = "setSectionMesh", at = @At("RETURN"))
 	private void ephemera$refreshFadeEndOnSwap(SectionMesh mesh, CallbackInfoReturnable<SectionMesh> cir) {
-		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
+		this.ephemera$fadeEndMs = ephemera$saturatingAdd(this.uploadedTime, this.fadeDuration);
 	}
 
 	@Inject(method = {"reset", "setFadeDuration"}, at = @At("RETURN"))
 	private void ephemera$refreshFadeEnd(CallbackInfo ci) {
-		this.ephemera$fadeEndMs = this.uploadedTime + this.fadeDuration;
+		this.ephemera$fadeEndMs = ephemera$saturatingAdd(this.uploadedTime, this.fadeDuration);
 	}
 
 	@Override
@@ -112,11 +120,18 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 
 	@Override
 	public float ephemera$visibility(long now, boolean smoothChunkFade) {
-		long elapsed = now - this.uploadedTime;
-		if (elapsed >= this.fadeDuration) {
+		long duration = this.fadeDuration;
+		if (duration <= 0L) {
 			return 1.0f;
 		}
-		float linear = (float) elapsed / (float) this.fadeDuration;
+		long elapsed = now - this.uploadedTime;
+		if (elapsed <= 0L) {
+			return 0.0f;
+		}
+		if (elapsed >= duration) {
+			return 1.0f;
+		}
+		float linear = (float) elapsed / (float) duration;
 		if (smoothChunkFade && linear > 0.0f && linear < 1.0f) {
 			return ChunkFadeMath.easeOutCubic(linear);
 		}

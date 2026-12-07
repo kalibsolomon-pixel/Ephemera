@@ -98,4 +98,21 @@ class DynamicLightGridTest {
 		}
 		assertEquals(0.0f, grid.lightAt(20.0, 200.0, 20.0));
 	}
+
+	@Test
+	void prioritizedInsertEvictsFarthestWhenFull() {
+		DynamicLightGrid grid = new DynamicLightGrid(4);
+		assertTrue(grid.addPrioritized(100.0, 0.0, 0.0, 15, 100.0 * 100.0));
+		assertTrue(grid.addPrioritized(80.0, 0.0, 0.0, 15, 80.0 * 80.0));
+		assertTrue(grid.addPrioritized(60.0, 0.0, 0.0, 15, 60.0 * 60.0));
+		assertTrue(grid.addPrioritized(40.0, 0.0, 0.0, 15, 40.0 * 40.0));
+		// Farther than all 4 -> rejected
+		assertFalse(grid.addPrioritized(120.0, 0.0, 0.0, 15, 120.0 * 120.0));
+		// Much closer -> evicts the 100.0 emitter and rebuilds spatial hash accurately
+		assertTrue(grid.addPrioritized(5.0, 0.0, 0.0, 14, 25.0));
+		assertEquals(4, grid.size());
+		assertEquals(14.0f, grid.lightAt(5.0, 0.0, 0.0), 1e-5f);
+		assertEquals(0.0f, grid.lightAt(100.0, 0.0, 0.0), 1e-5f);
+		assertEquals(15.0f, grid.lightAt(40.0, 0.0, 0.0), 1e-5f);
+	}
 }

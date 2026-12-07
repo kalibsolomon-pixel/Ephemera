@@ -28,6 +28,7 @@ public final class IrisCompatService implements EphemeraShaderHooks {
 	private final MethodHandle isShaderPackInUse;
 	private volatile boolean cachedActive;
 	private volatile long cachedAtNs;
+	private volatile boolean cacheInitialized;
 
 	private IrisCompatService() {
 		MethodHandle instance = null;
@@ -82,6 +83,7 @@ public final class IrisCompatService implements EphemeraShaderHooks {
 		}
 		cachedActive = active;
 		cachedAtNs = System.nanoTime();
+		cacheInitialized = true;
 		return active;
 	}
 
@@ -91,7 +93,7 @@ public final class IrisCompatService implements EphemeraShaderHooks {
 			return false;
 		}
 		long now = System.nanoTime();
-		if (now - cachedAtNs < POLL_INTERVAL_NS) {
+		if (cacheInitialized && now - cachedAtNs < POLL_INTERVAL_NS) {
 			return cachedActive;
 		}
 		boolean active;
@@ -102,6 +104,7 @@ public final class IrisCompatService implements EphemeraShaderHooks {
 		}
 		cachedActive = active;
 		cachedAtNs = now;
+		cacheInitialized = true;
 		return active;
 	}
 

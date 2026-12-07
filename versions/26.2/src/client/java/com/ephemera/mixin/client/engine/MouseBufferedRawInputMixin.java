@@ -40,18 +40,34 @@ abstract class MouseBufferedRawInputMixin {
 
 	@Inject(method = "releaseMouse", at = @At("HEAD"))
 	private void ephemera$onReleaseMouse(CallbackInfo ci) {
+		if (Win32BufferedRawMouse.isActive()) {
+			this.ignoreFirstMove = true;
+		}
 		Win32BufferedRawMouse.deactivate();
 	}
 
-	@Inject(method = "onMove", at = @At("HEAD"))
+	@Inject(method = "onMove", at = @At("HEAD"), cancellable = true)
 	private void ephemera$reassertIfGlfwReclaimed(long window, double x, double y, CallbackInfo ci) {
 		if (Win32BufferedRawMouse.isActive()
 			&& this.mouseGrabbed
 			&& this.minecraft.isWindowActive()
 			&& this.minecraft.options.rawMouseInput().get()) {
 			// GLFW only delivers cursor callbacks while rawMouseMotion is on if WM_SETFOCUS or
-			// updateRawMouseInput re-registered GLFW's HWND; reclaim WM_INPUT off-thread.
+			// updateRawMouseInput re-registered GLFW's HWND; reclaim WM_INPUT off-thread. Preserve
+			// normal relative motion so focus/reclaim never drops aim, while ignoring huge snap jumps.
+			double dx = x - this.xpos;
+			double dy = y - this.ypos;
+			this.xpos = x;
+			this.ypos = y;
+			if (!this.ignoreFirstMove && Math.abs(dx) < 512.0 && Math.abs(dy) < 512.0 && (dx != 0.0 || dy != 0.0)) {
+				this.accumulatedDX += dx;
+				this.accumulatedDY += dy;
+				this.minecraft.getFramerateLimitTracker().onInputReceived();
+			} else if (this.ignoreFirstMove) {
+				this.ignoreFirstMove = false;
+			}
 			Win32BufferedRawMouse.reassertRegistrationAsync();
+			ci.cancel();
 		}
 	}
 
@@ -59,6 +75,7 @@ abstract class MouseBufferedRawInputMixin {
 	private void ephemera$drainBufferedRawMouse(CallbackInfo ci) {
 		if (!Win32BufferedRawMouse.isSupported()) {
 			if (Win32BufferedRawMouse.consumeNeedsGlfwRestore()) {
+				this.ignoreFirstMove = true;
 				this.minecraft.getWindow().updateRawMouseInput(this.minecraft.options.rawMouseInput().get());
 			}
 			return;
@@ -71,6 +88,7 @@ abstract class MouseBufferedRawInputMixin {
 		if (shouldBeActive && !Win32BufferedRawMouse.isActive()) {
 			Win32BufferedRawMouse.activate();
 		} else if (!shouldBeActive && Win32BufferedRawMouse.isActive()) {
+			this.ignoreFirstMove = true;
 			Win32BufferedRawMouse.deactivate();
 			this.minecraft.getWindow().updateRawMouseInput(rawOpt);
 			return;
@@ -78,9 +96,10 @@ abstract class MouseBufferedRawInputMixin {
 		if (!Win32BufferedRawMouse.isActive()) {
 			return;
 		}
-		long dx = Win32BufferedRawMouse.takePendingDx();
-		long dy = Win32BufferedRawMouse.takePendingDy();
-		if (dx != 0L || dy != 0L) {
+		long packed = Win32BufferedRawMouse.takePendingXY();
+		if (packed != 0L) {
+			int dx = Win32BufferedRawMouse.unpackDx(packed);
+			int dy = Win32BufferedRawMouse.unpackDy(packed);
 			if (this.ignoreFirstMove) {
 				this.ignoreFirstMove = false;
 			} else {
@@ -88,6 +107,7 @@ abstract class MouseBufferedRawInputMixin {
 				this.accumulatedDY += (double) dy;
 				this.xpos += (double) dx;
 				this.ypos += (double) dy;
+				this.minecraft.getFramerateLimitTracker().onInputReceived();
 			}
 		}
 	}

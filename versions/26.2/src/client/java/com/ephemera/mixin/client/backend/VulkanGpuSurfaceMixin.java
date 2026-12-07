@@ -24,12 +24,15 @@ import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
 import com.mojang.blaze3d.vulkan.VulkanUtils;
 import com.mojang.blaze3d.vulkan.checkpoints.CheckpointExtension;
 import it.unimi.dsi.fastutil.longs.LongList;
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.List;
 import java.util.Set;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTFullScreenExclusive;
+import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
+import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
@@ -53,6 +56,7 @@ import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Modernizes Vulkan swapchain presentation and blit synchronization:
@@ -94,6 +98,28 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private int ephemera$lastVanillaRequestedImages;
 	@Unique private int ephemera$lastRequestedImageCount;
 	@Unique private boolean ephemera$lastCaptureActive;
+	@Unique private long ephemera$lastSuboptimalReconfigNs;
+	@Unique private boolean ephemera$surfaceSupportsFifoLatestReady;
+	@Unique private boolean ephemera$effectiveFifoLatestReady;
+
+	/**
+	 * Vanilla's {@code convertPresentModes} ignores non-core present modes such as
+	 * {@code VK_PRESENT_MODE_FIFO_LATEST_READY_KHR} (1000361000). Detect it directly from the raw
+	 * Vulkan surface mode list so modern AMD/NVIDIA drivers can use tear-free latest-ready scanout.
+	 */
+	@Inject(method = "convertPresentModes", at = @At("HEAD"))
+	private void ephemera$detectFifoLatestReadyMode(IntBuffer modes, CallbackInfoReturnable<Set<GpuSurface.PresentMode>> cir) {
+		boolean found = false;
+		if (modes != null) {
+			for (int i = modes.position(); i < modes.limit(); i++) {
+				if (modes.get(i) == KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) {
+					found = true;
+					break;
+				}
+			}
+		}
+		ephemera$surfaceSupportsFifoLatestReady = found;
+	}
 
 	/**
 	 * Vanilla allocates only 2 binary acquire semaphores, which is tight when 2 GPU frames are in
@@ -139,6 +165,8 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$deferredAcquire = false;
 		ephemera$skipPresent = false;
 		ephemera$lastRequestedImageCount = 0;
+		ephemera$effectiveFifoLatestReady = false;
+		VulkanModernCapabilities.setFifoLatestReadyActive(false);
 		VulkanAsyncPresenter.setSurfaceActive(false, false);
 	}
 
@@ -189,6 +217,26 @@ abstract class VulkanGpuSurfaceMixin {
 			&& optimizeFlip
 			&& !exclusive
 			&& VulkanModernCapabilities.get().fullScreenExclusiveEnabled();
+		boolean canFifoLatestReady = ephemera$surfaceSupportsFifoLatestReady
+			&& VulkanModernCapabilities.get().fifoLatestReadyEnabled();
+		int requestedMode = createInfo.presentMode();
+		int effectiveMode = requestedMode;
+		if (canFifoLatestReady) {
+			if (requestedMode == KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
+				// Strict upgrade over standard FIFO: tear-free VBlank scanout with zero multi-frame backlog.
+				effectiveMode = KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+			} else if (requestedMode == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR
+				&& EphemeraCommon.config().backendVulkanMailboxUncapped
+				&& !supportedPresentModes.contains(GpuSurface.PresentMode.MAILBOX)
+				&& System.getProperty("ephemera.bench.out") == null) {
+				// AMD Windows Vulkan omits MAILBOX and exposes FIFO_LATEST_READY as its native tear-free replacement.
+				effectiveMode = KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
+			}
+		}
+		if (effectiveMode != requestedMode) {
+			createInfo.presentMode(effectiveMode);
+		}
+		boolean usedFifoLatestReady = effectiveMode == KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
 		long prevPNext = createInfo.pNext();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (disallowFse) {
@@ -200,10 +248,13 @@ abstract class VulkanGpuSurfaceMixin {
 			}
 			int res = original.call(vkDevice, createInfo, allocator, pSwapchain);
 			if (res == VK12.VK_SUCCESS) {
+				ephemera$effectiveFifoLatestReady = usedFifoLatestReady;
+				VulkanModernCapabilities.setFifoLatestReadyActive(usedFifoLatestReady);
 				VulkanModernCapabilities.LOGGER.info(
-					"Vulkan swapchain configured: {}x{}, minImages={}, presentMode={}, fseDisallowed={}, borderless={}, capture={}",
+					"Vulkan swapchain configured: {}x{}, minImages={}, presentMode={}({}), supported={}, fifoLatestReadySurface={}, fseDisallowed={}, borderless={}, capture={}",
 					createInfo.imageExtent().width(), createInfo.imageExtent().height(),
-					createInfo.minImageCount(), createInfo.presentMode(), disallowFse,
+					createInfo.minImageCount(), ephemera$presentModeName(effectiveMode), effectiveMode,
+					supportedPresentModes, ephemera$surfaceSupportsFifoLatestReady, disallowFse,
 					Win32DisplayRuntime.isBorderlessActive(), CaptureOptimizationService.isCaptureActive()
 				);
 			}
@@ -211,6 +262,18 @@ abstract class VulkanGpuSurfaceMixin {
 		} finally {
 			createInfo.pNext(prevPNext);
 		}
+	}
+
+	@Unique
+	private static String ephemera$presentModeName(int mode) {
+		return switch (mode) {
+			case KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR -> "IMMEDIATE";
+			case KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR -> "MAILBOX";
+			case KHRSurface.VK_PRESENT_MODE_FIFO_KHR -> "FIFO";
+			case KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR -> "FIFO_RELAXED";
+			case KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR -> "FIFO_LATEST_READY";
+			default -> "MODE_" + mode;
+		};
 	}
 
 	@Unique
@@ -226,7 +289,10 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "configure", at = @At("RETURN"))
 	private void ephemera$noteConfigure(GpuSurface.Configuration config, CallbackInfo ci) {
 		GpuSurface.PresentMode mode = config.presentMode();
-		ephemera$uncappedMode = mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX;
+		// FIFO_LATEST_READY blocks vkAcquireNextImageKHR at VBlank once queued images fill;
+		// keep it on synchronous pre-render acquire so VulkanAsyncPresenter never stalls post-input.
+		ephemera$uncappedMode = !ephemera$effectiveFifoLatestReady
+			&& (mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX);
 		VulkanAsyncPresenter.setSurfaceActive(ephemera$uncappedMode, swapchain != 0L && !swapchainOutOfDate);
 		VulkanLowLatencyRuntime.reset();
 		EphemeraPacerRuntime.onSurfaceConfigured();
@@ -301,6 +367,7 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 		if (presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
 			swapchainSuboptimal = true;
+			ephemera$requestSuboptimalReconfigure();
 		} else if (presRes != VK12.VK_SUCCESS) {
 			VulkanUtils.crashIfFailure(device, presRes, "Failed to present image");
 		}
@@ -329,8 +396,22 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 		if (acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
 			swapchainSuboptimal = true;
+			ephemera$requestSuboptimalReconfigure();
 		} else {
 			VulkanUtils.crashIfFailure(device, acqRes, "Failed to acquire image");
+		}
+	}
+
+	@Unique
+	private void ephemera$requestSuboptimalReconfigure() {
+		long now = System.nanoTime();
+		if (now - ephemera$lastSuboptimalReconfigNs < 2_000_000_000L) {
+			return;
+		}
+		ephemera$lastSuboptimalReconfigNs = now;
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null) {
+			mc.invalidateSurfaceConfiguration();
 		}
 	}
 

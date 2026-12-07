@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.terrain;
 
+import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.render.terrain.CompileResultsLayout;
 import com.ephemera.render.terrain.CompileResultsSprites;
 import com.ephemera.render.terrain.SectionDrawState;
@@ -86,6 +87,10 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 	private boolean ephemera$hasAnimatedSprites;
 	@Unique
 	private long ephemera$lastSpriteStampMs = Long.MIN_VALUE / 4;
+	@Unique
+	private volatile boolean ephemera$closed;
+	@Unique
+	private boolean ephemera$pendingMeshUpload;
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void ephemera$captureDraws(TranslucencyPointOfView translucencyPointOfView, SectionCompiler.Results results, CallbackInfo ci) {
@@ -126,16 +131,45 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 
 	@Override
 	public void ephemera$setMeshHandle(@Nullable VulkanMeshSectionHandle handle) {
+		if (ephemera$closed) {
+			if (handle != null) {
+				VulkanMeshTerrainEngine.get().releaseSection(handle);
+			}
+			return;
+		}
 		this.ephemera$meshHandle = handle;
+	}
+
+	@Override
+	public boolean ephemera$isClosed() {
+		return ephemera$closed;
+	}
+
+	@Override
+	public boolean ephemera$isPendingMeshUpload() {
+		return ephemera$pendingMeshUpload;
+	}
+
+	@Override
+	public void ephemera$setPendingMeshUpload(boolean pending) {
+		this.ephemera$pendingMeshUpload = pending;
 	}
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$dropDraws(CallbackInfo ci) {
+		ephemera$closed = true;
 		boolean drawable = ephemera$draws != null;
 		VulkanMeshSectionHandle meshHandle = ephemera$meshHandle;
 		if (meshHandle != null) {
 			ephemera$meshHandle = null;
 			VulkanMeshTerrainEngine.get().releaseSection(meshHandle);
+		}
+		SectionLayout layout = ephemera$layout;
+		if (layout != null) {
+			long freed = layout.releaseCpuMeshlets();
+			if (freed > 0L) {
+				MemoryPressurePolicy.recordHeapReclaimed(freed);
+			}
 		}
 		ephemera$draws = null;
 		ephemera$readyMask = 0;

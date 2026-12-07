@@ -19,9 +19,24 @@ class DirectMappedSweepCacheTest {
     @Test void ttlDoesNotSlideOnRead() {
         DirectMappedSweepCache c = new DirectMappedSweepCache(512);
         put(c, 1, 2, 50, true);
-        assertEquals(1, get(c, 1, 2, 50 + DirectMappedSweepCache.TTL_NANOS - 1));
-        assertEquals(-1, get(c, 1, 2, 50 + DirectMappedSweepCache.TTL_NANOS));
+        long ttl = c.ttlForId(1);
+        assertTrue(ttl >= DirectMappedSweepCache.TTL_NANOS);
+        assertEquals(1, get(c, 1, 2, 50 + ttl - 1));
+        assertEquals(-1, get(c, 1, 2, 50 + ttl));
         assertEquals(-1, get(c, 1, 2, 49));
+    }
+    @Test void perSlotTtlJitterSpreadsExpiryAcrossSlots() {
+        DirectMappedSweepCache c = new DirectMappedSweepCache(512);
+        long minTtl = Long.MAX_VALUE;
+        long maxTtl = Long.MIN_VALUE;
+        for (long id = 0; id < 256; id++) {
+            long ttl = c.ttlForId(id);
+            minTtl = Math.min(minTtl, ttl);
+            maxTtl = Math.max(maxTtl, ttl);
+        }
+        assertEquals(DirectMappedSweepCache.TTL_NANOS, minTtl);
+        assertTrue(maxTtl >= DirectMappedSweepCache.TTL_NANOS + 16L * DirectMappedSweepCache.TTL_JITTER_STEP_NANOS,
+                "Expected per-slot TTL jitter spread, got maxTtl=" + maxTtl);
     }
     @Test void terrainAndIdArePartOfExactKey() {
         DirectMappedSweepCache c = new DirectMappedSweepCache(1);

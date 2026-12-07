@@ -19,8 +19,11 @@ public final class VsyncEffectivenessMonitor {
 	static final int FAST_STREAK_TRIGGER = 24;
 	/** Consecutive blocking presents (>= 45% of display period) required to resume trusting VSync. */
 	static final int RESYNC_STREAK_TRIGGER = 8;
+	/** Periodic re-probe interval (15 s) so silently recovered hardware VSync can reclaim control. */
+	static final long REPROBE_INTERVAL_NS = 15_000_000_000L;
 
 	private boolean bypassed;
+	private long bypassedSinceNs;
 	private int fastStreak;
 	private int blockingStreak;
 	private long lastFrameNs;
@@ -28,6 +31,7 @@ public final class VsyncEffectivenessMonitor {
 
 	public void reset() {
 		bypassed = false;
+		bypassedSinceNs = 0L;
 		fastStreak = 0;
 		blockingStreak = 0;
 		lastFrameNs = 0L;
@@ -52,6 +56,17 @@ public final class VsyncEffectivenessMonitor {
 			lastFrameNs = nowNs;
 			return false;
 		}
+		if (bypassed && bypassedSinceNs != 0L && (nowNs - bypassedSinceNs) >= REPROBE_INTERVAL_NS) {
+			// Periodically release bypass so hardware VSync that silently resumed (e.g. after
+			// exiting an overlay or on Vulkan async present where present() does not block the
+			// render thread) can reclaim cadence; if still bypassed, FAST_STREAK_TRIGGER re-trips.
+			bypassed = false;
+			bypassedSinceNs = 0L;
+			fastStreak = 0;
+			blockingStreak = 0;
+			lastFrameNs = nowNs;
+			return false;
+		}
 		if (softwarePaced) {
 			lastFrameNs = nowNs;
 			return bypassed;
@@ -73,6 +88,7 @@ public final class VsyncEffectivenessMonitor {
 			blockingStreak = 0;
 			if (!bypassed && fastStreak >= FAST_STREAK_TRIGGER) {
 				bypassed = true;
+				bypassedSinceNs = nowNs;
 			}
 		} else if (dtNs >= syncedThresholdNs) {
 			fastStreak = 0;

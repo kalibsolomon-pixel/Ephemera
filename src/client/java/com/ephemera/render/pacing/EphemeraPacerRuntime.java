@@ -15,6 +15,7 @@ import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
+import com.ephemera.render.gui.WorldPreparedTextCache;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Util;
@@ -190,15 +191,49 @@ public final class EphemeraPacerRuntime {
 
 	/**
 	 * Called inside {@code Minecraft.run()} immediately BEFORE {@code RenderSystem.pollEvents(...)}.
-	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events so mouse input is sampled
-	 * once right after any GPU wait (eliminating redundant double-polling on ~95% of frames).
+	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events on uncapped, non-VSync
+	 * frames so mouse input is sampled once right after any GPU wait (never colliding with VBlank
+	 * or Ephemera's two-stage FPS cap pacer).
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
 		long untilTick = nsUntilNextGameTick(mc);
 		timeToNextTickNs = untilTick;
-		boolean nextTickSoon = untilTick <= 1_500_000L;
-		RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
+		if (!isCappedOrVsyncFrame(mc)) {
+			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
+			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
+			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
+			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
+		}
 		runPollInputNs = System.nanoTime();
+	}
+
+	private static boolean isCappedOrVsyncFrame(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		EphemeraConfig cfg = EphemeraCommon.config();
+		long now = System.nanoTime();
+		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
+		int activeLimit = resolveUserLimit(nativeLimit, cfg);
+		boolean managedAurora = ownsAuroraPacing();
+		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
+			return BUDGET.effectiveTargetFps(now, activeLimit) > 0;
+		}
+		if (usesVsync(mc, managedAurora) && !VSYNC_MONITOR.isBypassed()) {
+			return true;
+		}
+		if (RenderPlatform.isVulkanFifoLatestReadyActive()) {
+			return true;
+		}
+		int target = resolveTargetFps(nativeLimit, activeLimit, managedAurora);
+		if (target > 0) {
+			return true;
+		}
+		if (CaptureOptimizationService.isCaptureActive()
+			&& CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, lastRefreshHz, 0) > 0) {
+			return true;
+		}
+		return false;
 	}
 
 	/**
@@ -206,6 +241,7 @@ public final class EphemeraPacerRuntime {
 	 */
 	public static void onFrameHead(Minecraft mc) {
 		GuiItemBakingManager.beginFrame();
+		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
 		FrameSubmitMatrixPool.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
@@ -323,6 +359,12 @@ public final class EphemeraPacerRuntime {
 				postSwapTargetWithoutNativeLimiter = target;
 				lastFrameSoftwarePaced = true;
 			}
+		}
+		if (stage1Slept) {
+			// Re-poll OS input events after Stage 1 sleep so mouse/keyboard movement that arrived
+			// while waiting applies to this frame instead of being delayed by a full frame period.
+			RenderPlatform.pollInputEvents(mc);
+			now = System.nanoTime();
 		}
 		beginCpuWorkAfterLowLatencySync(now);
 		long latchedPresent = PACER.latchedTargetPresentNs();
@@ -483,18 +525,20 @@ public final class EphemeraPacerRuntime {
 		if (!(mc.getDeltaTracker() instanceof DeltaTrackerTimerAccessor timer) || timer.ephemera$paused()) {
 			return Long.MAX_VALUE;
 		}
-		float mspt = timer.ephemera$msPerTick();
-		if (mspt <= 0.0f) {
-			return Long.MAX_VALUE;
-		}
+		float mspt;
 		double elapsedMs;
 		if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge subMs) {
+			mspt = subMs.ephemera$effectiveMspt();
 			long lastNs = subMs.ephemera$lastGameNs();
 			elapsedMs = lastNs != 0L
 				? Math.max(0L, System.nanoTime() - lastNs) * 1.0e-6
 				: Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
 		} else {
+			mspt = timer.ephemera$msPerTick();
 			elapsedMs = Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
+		}
+		if (mspt <= 0.0f) {
+			return Long.MAX_VALUE;
 		}
 		double msUntilTick = (1.0 - timer.ephemera$deltaTickResidual()) * mspt - elapsedMs;
 		if (msUntilTick <= 0.0) {

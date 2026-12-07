@@ -10,6 +10,7 @@ import com.ephemera.mixin.client.backend.CommandEncoderBackendAccessor;
 import com.ephemera.mixin.client.backend.RenderPassBackendAccessor;
 import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.backend.VulkanPipelineCacheStore;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
@@ -116,9 +117,9 @@ public final class VulkanMeshTerrainEngine {
 	private long pipelineCache;
 
 	// Off-heap push-descriptor + push-constant template (allocated once, lives with the singleton):
-	// 11 VkWriteDescriptorSet | 9 VkDescriptorBufferInfo | 2 VkDescriptorImageInfo | 8-byte push constants
-	private static final int MESH_WRITES = 11;
-	private static final int MESH_BUF_INFOS = 9;
+	// 12 VkWriteDescriptorSet | 10 VkDescriptorBufferInfo | 2 VkDescriptorImageInfo | 8-byte push constants
+	private static final int MESH_WRITES = 12;
+	private static final int MESH_BUF_INFOS = 10;
 	private static final int MESH_IMG_INFOS = 2;
 	private long meshWritesAddr;
 	private long meshBufInfosAddr;
@@ -315,6 +316,7 @@ public final class VulkanMeshTerrainEngine {
 			if (visUpdateCount > 0) {
 				arena.uploadVisibilityUpdates(encoder, bridge, visUpdateSlots, visUpdateValues, visUpdateCount);
 			}
+			arena.syncVisibilityRing(encoder);
 			arena.writeTaskLists(encoder, solidTasks, solidTaskCount, cutoutTasks, cutoutTaskCount, taskListVersion);
 
 			// Extract 6 Vulkan frustum planes from projection * modelView (camera-relative space)
@@ -611,7 +613,7 @@ public final class VulkanMeshTerrainEngine {
 		int meshStage = EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT;
 		int fragStage = VK12.VK_SHADER_STAGE_FRAGMENT_BIT;
 		int geomStages = taskShaderMode ? (taskStage | meshStage) : meshStage;
-		int bindingCount = taskShaderMode ? 11 : 10;
+		int bindingCount = taskShaderMode ? 12 : 10;
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingCount, stack);
@@ -627,6 +629,7 @@ public final class VulkanMeshTerrainEngine {
 			bindings.get(9).binding(9).descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(1).stageFlags(taskShaderMode ? taskStage : meshStage);
 			if (taskShaderMode) {
 				bindings.get(10).binding(10).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(taskStage);
+				bindings.get(11).binding(11).descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER).descriptorCount(1).stageFlags(taskStage);
 			}
 
 			VkDescriptorSetLayoutCreateInfo dsInfo = VkDescriptorSetLayoutCreateInfo.calloc(stack)
@@ -727,8 +730,12 @@ public final class VulkanMeshTerrainEngine {
 		return heldLightMeshShaderModule;
 	}
 
-	/** Empty in-memory pipeline cache shared by every mesh/compute pipeline build on this device; 0 on failure. */
+	/** Shared disk-persisted pipeline cache across vanilla + mesh/compute pipelines; 0 on failure. */
 	private static long createPipelineCache(VkDevice dev) {
+		long shared = VulkanPipelineCacheStore.getOrCreate(dev);
+		if (shared != 0L) {
+			return shared;
+		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkPipelineCacheCreateInfo info = VkPipelineCacheCreateInfo.calloc(stack).sType$Default();
 			LongBuffer out = stack.callocLong(1);
@@ -851,8 +858,8 @@ public final class VulkanMeshTerrainEngine {
 										 VulkanMeshArena.GpuBuf meshFrame, VulkanMeshArena.GpuBuf cullParams,
 										 VulkanGpuTextureView atlas, VulkanGpuSampler atlasSampler,
 										 VulkanGpuTextureView lightmap, VulkanGpuSampler lightmapSampler) {
-		int bufCount = taskShaderMode ? 9 : 8;
-		int writeCount = taskShaderMode ? 11 : 10;
+		int bufCount = taskShaderMode ? 10 : 8;
+		int writeCount = taskShaderMode ? 12 : 10;
 		if (meshWritesAddr != 0L && RenderSystem.isOnRenderThread()) {
 			// Template already holds sType/binding/type/count, info links, static offsets/ranges and
 			// image layouts: only patch the per-frame handles, then push straight from native memory.
@@ -868,6 +875,7 @@ public final class VulkanMeshTerrainEngine {
 				taskShaderMode ? arena.visibleTasksBuf().buffer : arena.visibleMeshletsBuf().buffer);
 			if (taskShaderMode) {
 				MemoryUtil.memPutLong(b + 8L * VkDescriptorBufferInfo.SIZEOF + VkDescriptorBufferInfo.BUFFER, cullParams.buffer);
+				MemoryUtil.memPutLong(b + 9L * VkDescriptorBufferInfo.SIZEOF + VkDescriptorBufferInfo.BUFFER, arena.sectionVisBuf().buffer);
 			}
 			long im = meshImgInfosAddr;
 			MemoryUtil.memPutLong(im + VkDescriptorImageInfo.SAMPLER, atlasSampler.vkSampler());
@@ -890,6 +898,7 @@ public final class VulkanMeshTerrainEngine {
 				.offset(0L).range(VK12.VK_WHOLE_SIZE);
 			if (taskShaderMode) {
 				bufs.get(8).buffer(cullParams.buffer).offset(0L).range(VulkanMeshArena.CULL_PARAMS_BYTES);
+				bufs.get(9).buffer(arena.sectionVisBuf().buffer).offset(0L).range(VK12.VK_WHOLE_SIZE);
 			}
 
 			VkDescriptorImageInfo.Buffer imgs = VkDescriptorImageInfo.calloc(2, stack);
@@ -916,6 +925,9 @@ public final class VulkanMeshTerrainEngine {
 				VkWriteDescriptorSet w = writes.get(10).sType$Default().dstBinding(10).descriptorCount(1)
 					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
 				MemoryUtil.memPutAddress(w.address() + VkWriteDescriptorSet.PBUFFERINFO, bufs.address(8));
+				VkWriteDescriptorSet wVis = writes.get(11).sType$Default().dstBinding(11).descriptorCount(1)
+					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+				MemoryUtil.memPutAddress(wVis.address() + VkWriteDescriptorSet.PBUFFERINFO, bufs.address(9));
 			}
 			KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS, meshPipelineLayout, 0, writes);
 		}
@@ -984,7 +996,9 @@ public final class VulkanMeshTerrainEngine {
 				continue;
 			}
 			int bufIdx = binding < 4 ? binding : binding - 2;
-			int type = binding >= 6 && binding <= 9 ? VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			int type = ((binding >= 6 && binding <= 9) || binding == 11)
+				? VK12.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+				: VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 			MemoryUtil.memPutInt(w + VkWriteDescriptorSet.DESCRIPTORTYPE, type);
 			MemoryUtil.memPutAddress(w + VkWriteDescriptorSet.PBUFFERINFO, bufs + (long) bufIdx * VkDescriptorBufferInfo.SIZEOF);
 		}

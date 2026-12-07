@@ -17,7 +17,7 @@ import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
  * glint pacing is enabled, in which case visible, moving glint advances at {@code guiGlintFps}.
  */
 public final class GuiItemBakingManager {
-	private static final int MAX_ANIMATED_REBAKES_PER_FRAME = 2;
+	private static final int MAX_ANIMATED_REBAKES_PER_FRAME = 8;
 	private static long textureTicks;
 	private static int animatedRebakesThisFrame;
 

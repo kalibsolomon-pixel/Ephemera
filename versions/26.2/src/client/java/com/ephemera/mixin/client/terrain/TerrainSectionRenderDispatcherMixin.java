@@ -9,7 +9,10 @@ import com.ephemera.render.terrain.ChunkRenderBatcher;
 import com.ephemera.render.terrain.SectionDispatcherEpoch;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
 import com.ephemera.render.terrain.UberGpuBufferBudgetControl;
+import com.ephemera.render.terrain.UberGpuBufferHysteresis;
 import com.ephemera.render.terrain.UberGpuBufferSlot;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.StagingBuffer;
@@ -58,12 +61,10 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	@Unique private static final AtomicLong EPHEMERA$CHUNK_BUILD_THREAD = new AtomicLong();
 	// Reusable rotated layer order for the paced upload (<= 4 layers; render-thread confined).
 	@Unique private static final Object[] EPHEMERA$ROTATED_LAYERS = new Object[8];
-	// Graduated watermarks of vanilla's 102,760,448-byte "Chunk" staging arena (long arithmetic
-	// prevents 32-bit int overflow): 35% -> 2x admission cap, 50% -> 4x admission cap, 65% ->
-	// emergency unbounded drain so the bump-pointer arena rotates without cliff-edge flush spikes.
-	@Unique private static final int EPHEMERA$STAGING_SOFT_BYTES = (int) (102_760_448L * 35L / 100L);
-	@Unique private static final int EPHEMERA$STAGING_HIGH_BYTES = (int) (102_760_448L * 50L / 100L);
-	@Unique private static final int EPHEMERA$STAGING_WATERMARK_BYTES = (int) (102_760_448L * 65L / 100L);
+	// Default fallback capacity if StagingBuffer.getWriteBuffer() is null; live watermarks are
+	// computed as 35% / 50% / 65% of the actual active write-buffer capacity (which is 51.38 MiB
+	// per ring slice on persistently-mapped OpenGL vs 102.76 MiB on CPU-staged Vulkan).
+	@Unique private static final long EPHEMERA$DEFAULT_STAGING_CAPACITY = 102_760_448L;
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void ephemera$tagUberBuffers(TracingExecutor executor, RenderBuffers renderBuffers, SectionCompiler sectionCompiler,
@@ -138,7 +139,9 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			totalStaged += vCtrl.ephemera$stagedCount() + iCtrl.ephemera$stagedCount();
 		}
 		if (totalStaged == 0) {
-			ci.cancel();
+			if (!UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
+				ci.cancel();
+			}
 			return;
 		}
 
@@ -185,17 +188,25 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			? ephemera$headroomLadder(remNs, 1_200_000L, 500_000L, 150_000L, 12, 6, 3)
 			: ephemera$headroomLadder(remNs, 1_200_000L, 500_000L, 150_000L, 24, 12, 6);
 		int totalAdmitted = 0;
-		int stagingOffset = ((StagingBufferUsageAccessor) (Object) this.stagingBuffer).ephemera$nextWriteOffset();
+		StagingBufferUsageAccessor stagingAcc = (StagingBufferUsageAccessor) (Object) this.stagingBuffer;
+		int stagingOffset = stagingAcc.ephemera$nextWriteOffset();
+		ByteBuffer writeBuf = stagingAcc.ephemera$getWriteBuffer();
+		long stagingCap = (writeBuf != null && writeBuf.capacity() > 0)
+			? (long) writeBuf.capacity()
+			: EPHEMERA$DEFAULT_STAGING_CAPACITY;
+		int softBytes = (int) (stagingCap * 35L / 100L);
+		int highBytes = (int) (stagingCap * 50L / 100L);
+		int watermarkBytes = (int) (stagingCap * 65L / 100L);
 		// Graduated staging pressure: ramp admission smoothly at 35% (2x) and 50% (4x) before
 		// falling back to an emergency unbounded drain at 65% or worker-side append failure.
 		boolean emergency = StagingFlushState.isEmergencyFlush()
-			|| stagingOffset >= EPHEMERA$STAGING_WATERMARK_BYTES;
+			|| stagingOffset >= watermarkBytes;
 		if (!emergency) {
 			int softCap = capped ? 16 : 36;
 			int highCap = capped ? 24 : 64;
-			if (stagingOffset >= EPHEMERA$STAGING_HIGH_BYTES) {
+			if (stagingOffset >= highBytes) {
 				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 4, highCap));
-			} else if (stagingOffset >= EPHEMERA$STAGING_SOFT_BYTES) {
+			} else if (stagingOffset >= softBytes) {
 				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 2, softCap));
 			}
 		}
@@ -279,6 +290,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					break;
 				}
 			}
+		} finally {
+			Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
 		}
 		ci.cancel();
 	}
@@ -286,6 +299,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	/** Releases the batcher's indirect command buffers and drops its frame plan with the dispatcher. */
 	@Inject(method = "dispose", at = @At("HEAD"))
 	private void ephemera$releaseBatcher(CallbackInfo ci) {
+		Arrays.fill(EPHEMERA$ROTATED_LAYERS, null);
+		UberGpuBufferHysteresis.clear();
 		ChunkRenderBatcher.get().release();
 		ExecutorService pool = ephemera$dedicatedChunkPool;
 		ephemera$dedicatedChunkPool = null;

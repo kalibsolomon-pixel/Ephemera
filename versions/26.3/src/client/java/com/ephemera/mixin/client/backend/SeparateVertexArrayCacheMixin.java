@@ -1,10 +1,12 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlStateCache;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.backend.opengl.GlBuffer;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
+import java.util.Arrays;
 import org.lwjgl.opengl.ARBVertexAttribBinding;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,6 +28,7 @@ abstract class SeparateVertexArrayCacheMixin {
 	@Shadow @Final private int[] strides;
 
 	@Unique private int ephemera$activeMask;
+	@Unique private int ephemera$boundGeneration;
 	@Unique private final GlBuffer[] ephemera$boundBuffers = new GlBuffer[16];
 	@Unique private final int[] ephemera$boundHandles = new int[16];
 	@Unique private final long[] ephemera$boundOffsets = new long[16];
@@ -55,6 +58,11 @@ abstract class SeparateVertexArrayCacheMixin {
 			return;
 		}
 		boolean cache = DispatchSettings.glDispatch() && !this.needsMesaWorkaround;
+		int gen = GlStateCache.vaoCacheGeneration();
+		if (this.ephemera$boundGeneration != gen) {
+			Arrays.fill(this.ephemera$boundBuffers, null);
+			this.ephemera$boundGeneration = gen;
+		}
 		int[] s = this.strides;
 		GlBuffer[] boundBufs = this.ephemera$boundBuffers;
 		int[] boundHandles = this.ephemera$boundHandles;

@@ -100,6 +100,9 @@ final class VulkanMeshShaders {
 		layout(set = 0, binding = 9, std430) readonly buffer VisibleTaskBuf {
 		    uint visibleTasks[];
 		};
+		layout(set = 0, binding = 11, std430) readonly buffer SectionVisBuf {
+		    float sectionVis[];
+		};
 
 		shared bool sVisible;
 		shared uint sBucketMask;
@@ -194,7 +197,7 @@ final class VulkanMeshShaders {
 		        if (vis) {
 		            payload.mvp = ProjMat * ModelViewMat;
 		            payload.secBase = secRel;
-		            payload.visibility = meta.visibilityAndPlanes012.x;
+		            payload.visibility = sectionVis[slot];
 		        }
 		    }
 		    barrier();
@@ -289,6 +292,9 @@ final class VulkanMeshShaders {
 		layout(set = 0, binding = 9, std430) readonly buffer VisibleTaskBuf {
 		    uint visibleTasks[];
 		};
+		layout(set = 0, binding = 11, std430) readonly buffer SectionVisBuf {
+		    float sectionVis[];
+		};
 
 		shared bool sVisible;
 		shared uint sBucketMask;
@@ -381,7 +387,7 @@ final class VulkanMeshShaders {
 		        if (vis) {
 		            payload.mvp = ProjMat * ModelViewMat;
 		            payload.secBase = secRel;
-		            payload.visibility = meta.visibilityAndPlanes012.x;
+		            payload.visibility = sectionVis[slot];
 		        }
 		    }
 		    barrier();

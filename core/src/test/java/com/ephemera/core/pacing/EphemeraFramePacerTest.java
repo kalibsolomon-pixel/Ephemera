@@ -281,15 +281,16 @@ final class EphemeraFramePacerTest {
 			precisePacer.observeParkOvershoot(1_000_000L, 1_000_000L);
 			coarsePacer.observeParkOvershoot(1_000_000L, 1_000_000L);
 		}
-		// Precise steady state at 1000 FPS: adaptive floor ~200 us (80 * 1.25 + 100 pad), configured
-		// tail clamped to period/5 -> reserve ~200 us, well under the legacy 430 us adaptive floor.
+		// Precise steady state at 1000 FPS: adaptive floor ~312.5 us (150 * 1.25 + 125 pad), still
+		// well below the coarse LockSupport steady-state reserve.
 		long preciseRes = precisePacer.effectiveReserveNs(500_000L, false, 1_000_000L);
-		assertTrue(preciseRes >= 200_000L, "Precise reserve must keep the minimum tail, got " + preciseRes);
-		assertTrue(preciseRes <= 250_000L, "Precise steady reserve=" + preciseRes);
+		assertTrue(preciseRes >= 250_000L, "Precise reserve must cover Windows waitable timer jitter, got " + preciseRes);
+		assertTrue(preciseRes <= 350_000L, "Precise steady reserve=" + preciseRes);
 		// Coarse steady state keeps the legacy conservative floor.
 		long coarseRes = coarsePacer.effectiveReserveNs(500_000L, false, 1_000_000L);
 		assertTrue(coarseRes >= 400_000L, "Coarse steady reserve=" + coarseRes);
 		assertTrue(coarseRes <= 600_000L, "Coarse steady reserve=" + coarseRes);
+		assertTrue(preciseRes < coarseRes, "Precise reserve must remain below coarse reserve");
 	}
 
 	@Test
@@ -353,5 +354,31 @@ final class EphemeraFramePacerTest {
 		pacer.paceFrameHead(0, false, 500, false);
 		assertEquals(EphemeraFramePacer.HookPoint.NONE, pacer.activeOwner());
 		assertEquals(0L, pacer.latchedTargetPresentNs());
+	}
+
+	@Test
+	void observePostPresentReanchorsAfterSingleFramePresentStall() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		ops.parkOvershootNs = 0L;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+
+		int fps = 240; // 4.167 ms period
+		// Arm and run one clean frame so nextDeadlineNs is advanced one period ahead.
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+
+		// Simulate a 3.2 ms blocking present stall (> 65% of 4.167 ms period, < 1.5 periods).
+		ops.nowNs += 3_200_000L;
+		long stallEnd = ops.nowNs;
+		pacer.observePostPresent(stallEnd, fps);
+
+		// Next frame's Stage 2 target must be ~1 full period after stallEnd (re-anchored cleanly),
+		// NOT compressed to ~0.97 ms after stallEnd!
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		long nextTarget = pacer.latchedTargetPresentNs();
+		assertTrue(nextTarget >= stallEnd + 4_000_000L,
+			"Single-frame present stall must re-anchor a full period ahead; delta=" + (nextTarget - stallEnd));
 	}
 }

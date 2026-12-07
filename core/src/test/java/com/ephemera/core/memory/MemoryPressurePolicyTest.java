@@ -47,6 +47,27 @@ final class MemoryPressurePolicyTest {
 	}
 
 	@Test
+	void wallClockIdleDurationPreventsHighFpsShrinkThrashing() {
+		var tracker = new MemoryPressurePolicy.NativeBufferShrinkTracker(
+			256L * 1024L,
+			4L * 1024L * 1024L,
+			120,
+			MemoryPressurePolicy.DEFAULT_IDLE_DURATION_NS
+		);
+		long bloated = 16L * 1024L * 1024L;
+		long t = 1_000_000_000L;
+		// 480 FPS for 2 seconds (960 clears >> 120, but < 10 s): must NOT shrink yet!
+		for (int i = 0; i < 960; i++) {
+			t += 2_083_333L;
+			assertEquals(0L, tracker.onClear(bloated, 128L * 1024L, t), "Must wait for 10 s wall-clock window");
+		}
+		// Once >= 10 s has elapsed, next clear shrinks cleanly.
+		t += MemoryPressurePolicy.DEFAULT_IDLE_DURATION_NS;
+		long target = tracker.onClear(bloated, 128L * 1024L, t);
+		assertEquals(256L * 1024L, target);
+	}
+
+	@Test
 	void telemetryAccumulatesNativeHeapDedupAndSweeps() {
 		MemoryPressurePolicy.recordNativeReclaimed(4_000_000L);
 		MemoryPressurePolicy.recordHeapReclaimed(2_000_000L);

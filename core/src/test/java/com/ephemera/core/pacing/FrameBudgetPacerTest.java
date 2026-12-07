@@ -261,4 +261,30 @@ final class FrameBudgetPacerTest {
 		budget.resolveStreamingDeadlineNs(2, true, 2_000_000L, 5_000_000L);
 		assertFalse(budget.isSnapshotBudgetExhausted(4, true));
 	}
+
+	@Test
+	void twoStageLatchedPresentTargetPreservesPacketAndStreamingHeadroom() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		long t0 = 30_000_000_000L;
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240); // 4.166 ms period
+		for (int i = 0; i < 6; i++) {
+			budget.beginFrameWork(t0 + i * 4_166_666L);
+			budget.endFrameWork(t0 + i * 4_166_666L + 1_000_000L); // 1.0 ms work
+		}
+		// Stage 1 wakes 1.35 ms before targetPresent (standard two-stage wake window).
+		long workStart = t0 + 6 * 4_166_666L;
+		long targetPresent = workStart + 1_350_000L;
+		budget.beginFrameWork(workStart);
+		budget.setLatchedPresentTargetNs(targetPresent);
+
+		long packetHeadroom = budget.remainingCappedPeriodHeadroomNs(workStart + 50_000L);
+		assertTrue(packetHeadroom >= 900_000L,
+			"Two-stage wake must not double-subtract ewmaWorkNs; got packetHeadroom=" + packetHeadroom);
+
+		long streamStart = workStart + 650_000L; // 700 us before targetPresent (353 us above 347 us two-stage cushion)
+		long deadline = budget.resolveStreamingDeadlineNs(4, true, 4_000_000L, streamStart);
+		assertTrue(deadline > streamStart && deadline < targetPresent,
+			"Streaming deadline must leave headroom instead of expiring on entry; start=" + streamStart
+				+ " deadline=" + deadline + " target=" + targetPresent);
+	}
 }

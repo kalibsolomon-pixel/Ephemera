@@ -422,6 +422,16 @@ public final class RegionalChunkBatchPlan {
 
 	void release() {
 		begin(true);
+		for (Layer layer : layers) {
+			layer.pool.clear();
+			layer.pool.trim();
+			layer.byKey.trim(64);
+			if (layer.stagedVertex.length > 1024) {
+				layer.stagedVertex = new GpuBuffer[256];
+				layer.stagedIndex = new GpuBuffer[256];
+				layer.stagedType = new IndexType[256];
+			}
+		}
 		ring.close();
 	}
 

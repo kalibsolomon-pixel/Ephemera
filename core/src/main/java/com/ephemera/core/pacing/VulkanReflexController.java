@@ -131,15 +131,8 @@ public final class VulkanReflexController {
 			marginNs = Math.min(MAX_MARGIN_NS, marginNs + boost);
 		} else if (!idleHit) {
 			noIdleStreak++;
-			if (noIdleStreak >= MARGIN_RELEASE_STREAK) {
-				if (marginNs > MIN_MARGIN_NS) {
-					marginNs = Math.max(MIN_MARGIN_NS, marginNs - MARGIN_RELEASE_STEP_NS);
-				}
-				// Gently drain any unmeasured initial GPU queue phase offset when GPU has zero idle gaps.
-				if (noIdleStreak >= 8 && predictedGpuEndNs > 0L && lastArriveNs > 0L) {
-					long maxEnd = lastArriveNs + (emaGpuBusyNs << 1);
-					predictedGpuEndNs = Math.min(maxEnd, predictedGpuEndNs + 10_000L);
-				}
+			if (noIdleStreak >= MARGIN_RELEASE_STREAK && marginNs > MIN_MARGIN_NS) {
+				marginNs = Math.max(MIN_MARGIN_NS, marginNs - MARGIN_RELEASE_STEP_NS);
 			}
 		} else {
 			// CPU-bound idle gap (reflexWaited == false): keep margin ready near baseline, don't ratchet up.

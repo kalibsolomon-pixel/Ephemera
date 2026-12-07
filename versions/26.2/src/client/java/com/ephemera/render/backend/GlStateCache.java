@@ -27,6 +27,7 @@ public final class GlStateCache {
 	private static int scissorHeight;
 	private static int polygonFace;
 	private static int polygonMode;
+	private static int vaoCacheGeneration = 1;
 
 	static {
 		invalidateAll();
@@ -169,6 +170,21 @@ public final class GlStateCache {
 		polygonMode = UNKNOWN;
 	}
 
+	public static int vaoCacheGeneration() {
+		return vaoCacheGeneration;
+	}
+
+	public static void onVertexArrayDeleted(int vaoId) {
+		if (boundVertexArray == vaoId) {
+			boundVertexArray = UNKNOWN;
+		}
+		if (elementArrayVao == vaoId) {
+			elementArrayVao = UNKNOWN;
+			elementArrayBuffer = UNKNOWN;
+		}
+		vaoCacheGeneration++;
+	}
+
 	public static void invalidateAll() {
 		Arrays.fill(boundSamplers, UNKNOWN);
 		Arrays.fill(uniformHandles, UNKNOWN);
@@ -180,6 +196,7 @@ public final class GlStateCache {
 		elementArrayBuffer = UNKNOWN;
 		invalidateScissorBox();
 		invalidatePolygonMode();
+		vaoCacheGeneration++;
 	}
 
 	/** Returns the shared, read-only attachment list, or null outside the cached range. */

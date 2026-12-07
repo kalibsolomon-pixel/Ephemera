@@ -20,6 +20,7 @@ import org.lwjgl.opengl.GL;
 import org.lwjgl.opengl.GL15C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL31C;
+import org.lwjgl.opengl.GL32C;
 import org.lwjgl.opengl.GL33C;
 import org.lwjgl.opengl.GLCapabilities;
 import org.lwjgl.system.MemoryUtil;
@@ -49,7 +50,7 @@ import org.slf4j.LoggerFactory;
 public final class GlSingleMdiTerrain {
 	/** GL 3.3 guarantees at least 12 vertex uniform block bindings; vanilla uses only the first few. */
 	public static final int BATCH_UBO_BINDING = 11;
-	private static final int FRAMES = 4;
+	private static final int FRAMES = 8;
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/GlSingleMdi");
 	private static final GlSingleMdiTerrain INSTANCE = new GlSingleMdiTerrain();
 
@@ -81,11 +82,13 @@ public final class GlSingleMdiTerrain {
 	private @Nullable GpuDevice device;
 	private final int[] uboHandles = new int[FRAMES];
 	private final long[] mappedPtrs = new long[FRAMES];
+	private final long[] slotFences = new long[FRAMES];
 	private long shadowPtr;
 	private long ringBytes;
 	private boolean ready;
 	private int frameSlot;
 	private int entryCount;
+	private boolean slotDrawn;
 
 	private GlSingleMdiTerrain() {}
 
@@ -297,7 +300,7 @@ public final class GlSingleMdiTerrain {
 
 	/** Starts a fresh entry list in the next ring slot (plan rebuild). */
 	public void beginBuild() {
-		frameSlot = (frameSlot + 1) % FRAMES;
+		advanceSlot();
 		entryCount = 0;
 	}
 
@@ -321,6 +324,7 @@ public final class GlSingleMdiTerrain {
 	/** Flushes all entries written since {@link #beginBuild()} into the persistent mapped UBO in one sequential copy. */
 	public void finishBuild() {
 		if (entryCount > 0 && ready) {
+			waitSlotReady(frameSlot);
 			MemoryUtil.memCopy(shadowPtr, mappedPtrs[frameSlot], (long) entryCount << 4);
 		}
 	}
@@ -337,8 +341,42 @@ public final class GlSingleMdiTerrain {
 		for (int i = 0; i < count; i++) {
 			MemoryUtil.memPutInt(shadowPtr + ((long) entryIndices[i] << 4) + 12L, Float.floatToRawIntBits(visibilities[i]));
 		}
-		frameSlot = (frameSlot + 1) % FRAMES;
+		advanceSlot();
+		waitSlotReady(frameSlot);
 		MemoryUtil.memCopy(shadowPtr, mappedPtrs[frameSlot], (long) entryCount << 4);
+	}
+
+	/** Records that terrain draws referenced the current {@code frameSlot}; a single fence is emitted on slot rotation. */
+	public void markSlotSubmitted() {
+		if (ready) {
+			slotDrawn = true;
+		}
+	}
+
+	private void advanceSlot() {
+		if (ready && slotDrawn) {
+			int prevSlot = frameSlot;
+			long prev = slotFences[prevSlot];
+			if (prev != 0L) {
+				GL32C.glDeleteSync(prev);
+			}
+			slotFences[prevSlot] = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+			slotDrawn = false;
+		}
+		frameSlot = (frameSlot + 1) % FRAMES;
+	}
+
+	private void waitSlotReady(int slot) {
+		long fence = slotFences[slot];
+		if (fence == 0L) {
+			return;
+		}
+		int status = GL32C.glClientWaitSync(fence, 0, 0L);
+		if (status == GL32C.GL_TIMEOUT_EXPIRED) {
+			GL32C.glClientWaitSync(fence, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000L);
+		}
+		GL32C.glDeleteSync(fence);
+		slotFences[slot] = 0L;
 	}
 
 	public int entryCount() {
@@ -440,6 +478,13 @@ public final class GlSingleMdiTerrain {
 	public void release() {
 		if (device != null && device == RenderSystem.tryGetDevice()) {
 			for (int i = 0; i < FRAMES; i++) {
+				long fence = slotFences[i];
+				if (fence != 0L) {
+					try {
+						GL32C.glDeleteSync(fence);
+					} catch (Throwable ignored) {}
+					slotFences[i] = 0L;
+				}
 				int h = uboHandles[i];
 				if (h == 0) {
 					continue;
@@ -471,6 +516,7 @@ public final class GlSingleMdiTerrain {
 	private void forgetBuffers() {
 		java.util.Arrays.fill(uboHandles, 0);
 		java.util.Arrays.fill(mappedPtrs, 0L);
+		java.util.Arrays.fill(slotFences, 0L);
 		if (shadowPtr != 0L) {
 			MemoryUtil.nmemFree(shadowPtr);
 			shadowPtr = 0L;
@@ -479,5 +525,6 @@ public final class GlSingleMdiTerrain {
 		ringBytes = 0L;
 		entryCount = 0;
 		frameSlot = 0;
+		slotDrawn = false;
 	}
 }

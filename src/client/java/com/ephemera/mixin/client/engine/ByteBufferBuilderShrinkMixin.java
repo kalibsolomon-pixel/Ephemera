@@ -65,11 +65,12 @@ abstract class ByteBufferBuilderShrinkMixin {
 			tracker = new MemoryPressurePolicy.NativeBufferShrinkTracker(
 				baseline,
 				MemoryPressurePolicy.DEFAULT_NATIVE_SHRINK_THRESHOLD_BYTES,
-				MemoryPressurePolicy.DEFAULT_IDLE_CLEARS_BEFORE_SHRINK
+				MemoryPressurePolicy.DEFAULT_IDLE_CLEARS_BEFORE_SHRINK,
+				MemoryPressurePolicy.DEFAULT_IDLE_DURATION_NS
 			);
 			ephemera$shrinkTracker = tracker;
 		}
-		long target = tracker.onClear(capacity, peak);
+		long target = tracker.onClear(capacity, peak, System.nanoTime());
 		if (target > 0L && target < capacity) {
 			long oldPtr = pointer;
 			long oldCap = capacity;

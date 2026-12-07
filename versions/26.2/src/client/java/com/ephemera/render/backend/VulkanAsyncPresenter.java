@@ -52,8 +52,8 @@ public final class VulkanAsyncPresenter {
 	private static final long SPIN_NS = 80_000L;
 	/** Adaptive spin ceiling for COND_PRESENT_DONE on >4-core uncapped desktops (avoids WDDM park/unpark jitter). */
 	private static final long PRESENT_SPIN_MAX_NS = 250_000L;
-	/** Shorter spin window while recording/streaming so CPU time yields cleanly to encoders. */
-	private static final long CAPTURE_SPIN_NS = 15_000L;
+	/** Shorter spin window while recording/streaming so CPU time yields cleanly to encoders without OS park jitter. */
+	private static final long CAPTURE_SPIN_NS = 50_000L;
 	/** Safety-net park bound; every job completion unparks the waiter explicitly. */
 	private static final long PARK_NS = 1_000_000L;
 	private static final boolean LOW_CORE_CPU = Runtime.getRuntime().availableProcessors() <= 4;
@@ -412,7 +412,7 @@ public final class VulkanAsyncPresenter {
 
 	/** Brief worker spin before parking so back-to-back uncapped submits skip OS unpark jitter. */
 	private static final long WORKER_SPIN_NS = LOW_CORE_CPU ? 40_000L : 80_000L;
-	private static final long CAPTURE_WORKER_SPIN_NS = 10_000L;
+	private static final long CAPTURE_WORKER_SPIN_NS = 40_000L;
 
 	private static void runLoop() {
 		Win32DisplayRuntime.boostCurrentThreadHighQoS();

@@ -1,6 +1,7 @@
 {
   "from": "26.2",
   "exclude": [
+    "client/java/com/ephemera/mixin/client/backend/DynamicUniformStorageMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlRenderPassCloseMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlSurfaceMixin.java",

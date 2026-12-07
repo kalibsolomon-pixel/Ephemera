@@ -147,10 +147,18 @@ public final class FrameBudgetPacer {
 		long periodNs = 1_000_000_000L / targetFps;
 		long safetyCushionNs = Math.min(1_500_000L, Math.max(400_000L, periodNs / 6L));
 		long reserveWorkNs = Math.max(0L, Math.round(ewmaWorkNs));
-		long remainingPeriodNs;
 		if (frameLatchedPresentTargetNs > 0L) {
-			remainingPeriodNs = Math.max(0L, frameLatchedPresentTargetNs - nowNs);
-		} else if (currentFrameWorkStartNs != 0L) {
+			// Two-stage pacing already slept past idle slack before frame work began, so
+			// (frameLatchedPresentTargetNs - nowNs) is the active work window, not a full period.
+			// Bound by both full-period non-work headroom and actual time remaining before the
+			// Stage-2 present cushion instead of subtracting ewmaWorkNs twice.
+			long twoStageCushionNs = Math.min(350_000L, Math.max(150_000L, periodNs / 12L));
+			long byPresent = Math.max(0L, (frameLatchedPresentTargetNs - nowNs) - twoStageCushionNs);
+			long byPeriod = Math.max(0L, periodNs - reserveWorkNs - safetyCushionNs);
+			return Math.min(byPresent, byPeriod);
+		}
+		long remainingPeriodNs;
+		if (currentFrameWorkStartNs != 0L) {
 			remainingPeriodNs = Math.max(0L, (currentFrameWorkStartNs + periodNs) - nowNs);
 		} else {
 			remainingPeriodNs = periodNs;
@@ -336,8 +344,11 @@ public final class FrameBudgetPacer {
 				long byBudget = nowNs + clamped;
 				long byPeriod;
 				if (frameLatchedPresentTargetNs > 0L) {
-					// Anchor directly to Stage 2's exact present deadline so streaming never overruns present().
-					byPeriod = Math.max(nowNs, frameLatchedPresentTargetNs - safetyCushionNs);
+					// Anchor directly to Stage 2's exact present deadline using the Stage-2 spin
+					// cushion (Stage 1 already slept away idle slack, so subtracting the full
+					// single-stage 1.5 ms cushion would immediately expire streaming on entry).
+					long twoStageCushionNs = Math.min(350_000L, Math.max(150_000L, periodNs / 12L));
+					byPeriod = Math.max(nowNs, frameLatchedPresentTargetNs - twoStageCushionNs);
 				} else if (currentFrameWorkStartNs != 0L) {
 					byPeriod = Math.max(nowNs, currentFrameWorkStartNs + periodNs - safetyCushionNs);
 				} else {

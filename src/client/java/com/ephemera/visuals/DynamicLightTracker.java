@@ -36,6 +36,7 @@ public final class DynamicLightTracker {
 
 	private static ClientLevel lastLevel;
 	private static long lastRebuildNs;
+	private static boolean hasRebuilt;
 	private static boolean lastUseCutoff;
 	private static double lastCamX;
 	private static double lastCamY;
@@ -95,6 +96,7 @@ public final class DynamicLightTracker {
 	public static void clear() {
 		lastLevel = null;
 		lastRebuildNs = 0L;
+		hasRebuilt = false;
 		lastUseCutoff = false;
 		lastCamX = 0.0;
 		lastCamY = 0.0;
@@ -122,20 +124,25 @@ public final class DynamicLightTracker {
 		}
 
 		// Local hotbar scroll/swap can happen mid-tick via MouseHandler; check in O(1) so held
-		// light changes reflect immediately even while skipping redundant mid-tick full scans.
+		// light changes reflect immediately while skipping full entity scans when swapping between
+		// non-light items (e.g. sword/rod/pot/pearl in PvP).
 		LocalPlayer player = mc.player;
 		int selectedSlot = -1;
 		Item mainItem = null;
 		Item offItem = null;
+		int heldLight = 0;
 		if (player != null) {
 			selectedSlot = player.getInventory().getSelectedSlot();
 			ItemStack main = player.getMainHandItem();
 			ItemStack off = player.getOffhandItem();
 			mainItem = (main == ItemStack.EMPTY || main.isEmpty()) ? null : main.getItem();
 			offItem = (off == ItemStack.EMPTY || off.isEmpty()) ? null : off.getItem();
+			heldLight = Math.max(itemLightForItem(mainItem), itemLightForItem(offItem));
 		}
 
-		boolean handChanged = selectedSlot != lastSelectedSlot || mainItem != lastMainHandItem || offItem != lastOffhandItem;
+		int prevHeldLight = Math.max(itemLightForItem(lastMainHandItem), itemLightForItem(lastOffhandItem));
+		boolean handChanged = (heldLight != prevHeldLight)
+			|| (heldLight > 0 && (selectedSlot != lastSelectedSlot || mainItem != lastMainHandItem || offItem != lastOffhandItem));
 		boolean levelOrCameraChanged = level != lastLevel || useCutoff != lastUseCutoff;
 		if (!levelOrCameraChanged && useCutoff) {
 			double dx = camX - lastCamX;
@@ -146,7 +153,7 @@ public final class DynamicLightTracker {
 			}
 		}
 
-		if (!levelOrCameraChanged && !handChanged) {
+		if (hasRebuilt && !levelOrCameraChanged && !handChanged) {
 			long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
 			if (now - lastRebuildNs < interval) {
 				return;
@@ -155,6 +162,7 @@ public final class DynamicLightTracker {
 
 		lastLevel = level;
 		lastRebuildNs = now;
+		hasRebuilt = true;
 		lastUseCutoff = useCutoff;
 		lastCamX = camX;
 		lastCamY = camY;
@@ -165,17 +173,19 @@ public final class DynamicLightTracker {
 
 		GRID.clear();
 		for (Entity entity : level.entitiesForRendering()) {
+			double distSq = 0.0;
 			if (useCutoff) {
 				double dx = entity.getX() - camX;
 				double dy = entity.getY() - camY;
 				double dz = entity.getZ() - camZ;
-				if (dx * dx + dy * dy + dz * dz > TRACK_RADIUS_SQ) {
+				distSq = dx * dx + dy * dy + dz * dz;
+				if (distSq > TRACK_RADIUS_SQ) {
 					continue;
 				}
 			}
 			int emission = emission(entity);
 			if (emission > 0) {
-				GRID.add(entity.getX(), entity.getY() + entity.getBbHeight() * 0.5, entity.getZ(), emission);
+				GRID.addPrioritized(entity.getX(), entity.getY() + entity.getBbHeight() * 0.5, entity.getZ(), emission, distSq);
 			}
 		}
 	}
@@ -216,7 +226,13 @@ public final class DynamicLightTracker {
 		if (stack == ItemStack.EMPTY || stack.isEmpty()) {
 			return 0;
 		}
-		Item item = stack.getItem();
+		return itemLightForItem(stack.getItem());
+	}
+
+	private static int itemLightForItem(Item item) {
+		if (item == null) {
+			return 0;
+		}
 		if (item instanceof ItemDynamicLightAccess access) {
 			int cached = access.ephemera$getDynamicLight();
 			if (cached >= 0) {

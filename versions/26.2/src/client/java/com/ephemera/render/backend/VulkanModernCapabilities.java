@@ -11,6 +11,8 @@ import java.util.Set;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTFullScreenExclusive;
 import org.lwjgl.vulkan.EXTMeshShader;
+import org.lwjgl.vulkan.EXTPresentModeFifoLatestReady;
+import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
 import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VK13;
@@ -18,6 +20,7 @@ import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
+import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupProperties;
@@ -44,12 +47,14 @@ public final class VulkanModernCapabilities {
 	public static final VulkanFeature MESH_SHADER_FEATURE = VulkanFeatureDefs.MESH_SHADER;
 	public static final VulkanFeature TASK_SHADER_FEATURE = VulkanFeatureDefs.TASK_SHADER;
 	public static final VulkanFeature DRAW_INDIRECT_COUNT_FEATURE = VulkanFeatureDefs.DRAW_INDIRECT_COUNT;
+	public static final VulkanFeature FIFO_LATEST_READY_FEATURE = VulkanFeatureDefs.FIFO_LATEST_READY;
 
 	private static volatile Snapshot current = Snapshot.INACTIVE;
 	private static volatile boolean checkpointsBypassed;
 	private static volatile String bypassedCheckpointExt;
 	private static volatile boolean surfaceCapabilities2Enabled;
 	private static volatile boolean meshEngineActive;
+	private static volatile boolean fifoLatestReadyActive;
 
 	public record Snapshot(
 		boolean initialized,
@@ -62,6 +67,7 @@ public final class VulkanModernCapabilities {
 		boolean taskShaderEnabled,
 		boolean drawIndirectCountEnabled,
 		boolean fullScreenExclusiveEnabled,
+		boolean fifoLatestReadyEnabled,
 		boolean computeSubgroupBallot,
 		boolean taskSubgroupBallot,
 		int preferredMeshWorkGroupSize,
@@ -70,7 +76,7 @@ public final class VulkanModernCapabilities {
 		int maxMeshWorkGroupCountX
 	) {
 		static final Snapshot INACTIVE = new Snapshot(
-			false, 0, "", 0, false, false, false, false, false, false, false, false, 0, 0, 0, 0
+			false, 0, "", 0, false, false, false, false, false, false, false, false, false, 0, 0, 0, 0
 		);
 
 		public String vendorLabel() {
@@ -112,6 +118,14 @@ public final class VulkanModernCapabilities {
 		meshEngineActive = active;
 	}
 
+	public static boolean isFifoLatestReadyActive() {
+		return fifoLatestReadyActive;
+	}
+
+	public static void setFifoLatestReadyActive(boolean active) {
+		fifoLatestReadyActive = active;
+	}
+
 	public static void noteCheckpointsBypassed(String extensionName) {
 		checkpointsBypassed = true;
 		bypassedCheckpointExt = extensionName;
@@ -139,6 +153,7 @@ public final class VulkanModernCapabilities {
 		boolean taskEnabled = false;
 		boolean drawIndirectCount = false;
 		boolean fullScreenExclusive = false;
+		boolean fifoLatestReady = false;
 		boolean subgroupBallot = false;
 		boolean taskSubgroupBallot = false;
 		int preferredMeshWg = 32;
@@ -189,16 +204,31 @@ public final class VulkanModernCapabilities {
 				&& subgroupProps.subgroupSize() >= 32
 				&& minSubgroup >= 32;
 
-			// Query Vulkan 1.2 drawIndirectCount + VK_EXT_mesh_shader features
+			// Query Vulkan 1.2 drawIndirectCount + VK_EXT_mesh_shader + VK_KHR_present_mode_fifo_latest_ready features
+			String fifoLatestExt = physicalDevice.hasDeviceExtension(
+				KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)
+				? KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+				: (physicalDevice.hasDeviceExtension(
+					EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)
+					? EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
+					: null);
 			VkPhysicalDeviceVulkan12Features vk12Feats = VkPhysicalDeviceVulkan12Features.calloc(stack)
 				.sType$Default();
 			VkPhysicalDeviceMeshShaderFeaturesEXT meshFeats = hasMeshExt
 				? VkPhysicalDeviceMeshShaderFeaturesEXT.calloc(stack).sType$Default()
 				: null;
+			VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR fifoLatestFeats = fifoLatestExt != null
+				? VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR.calloc(stack).sType$Default()
+				: null;
 			VkPhysicalDeviceFeatures2 feats2 = VkPhysicalDeviceFeatures2.calloc(stack).sType$Default();
 			feats2.pNext(vk12Feats);
 			if (meshFeats != null) {
 				vk12Feats.pNext(meshFeats.address());
+				if (fifoLatestFeats != null) {
+					meshFeats.pNext(fifoLatestFeats.address());
+				}
+			} else if (fifoLatestFeats != null) {
+				vk12Feats.pNext(fifoLatestFeats.address());
 			}
 			VK12.vkGetPhysicalDeviceFeatures2(vkPhys, feats2);
 
@@ -211,6 +241,12 @@ public final class VulkanModernCapabilities {
 				&& physicalDevice.hasDeviceExtension(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) {
 				extensions.add(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 				fullScreenExclusive = true;
+			}
+
+			if (fifoLatestExt != null && fifoLatestFeats != null && fifoLatestFeats.presentModeFifoLatestReady()) {
+				extensions.add(fifoLatestExt);
+				features.add(FIFO_LATEST_READY_FEATURE);
+				fifoLatestReady = true;
 			}
 
 			if (hasMeshExt && meshFeats != null && meshProps != null && meshFeats.meshShader()) {
@@ -239,53 +275,64 @@ public final class VulkanModernCapabilities {
 			LOGGER.warn("Failed to probe modern Vulkan GPU extensions; continuing with standard Vulkan 1.2: {}", t.toString());
 			extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 			extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+			extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+			extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			features.remove(MESH_SHADER_FEATURE);
 			features.remove(TASK_SHADER_FEATURE);
 			features.remove(DRAW_INDIRECT_COUNT_FEATURE);
+			features.remove(FIFO_LATEST_READY_FEATURE);
 			meshEnabled = false;
 			taskEnabled = false;
 			drawIndirectCount = false;
 			fullScreenExclusive = false;
+			fifoLatestReady = false;
 			taskSubgroupBallot = false;
 		}
 
 		Snapshot snap = new Snapshot(
 			true, vendorId, deviceName, apiVersion,
 			cfg.backendVulkanModernGpu, checkpointsBypassed,
-			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, subgroupBallot, taskSubgroupBallot,
+			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady,
+			subgroupBallot, taskSubgroupBallot,
 			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX
 		);
 		current = snap;
 		meshEngineActive = false;
+		fifoLatestReadyActive = false;
 
-		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, subgroups={}, taskBallot={}",
+		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, subgroups={}, taskBallot={}",
 			snap.vendorLabel(), deviceName, snap.modernSyncEnabled(), snap.checkpointsBypassed(),
 			bypassedCheckpointExt != null ? bypassedCheckpointExt : "none",
 			meshEnabled, taskEnabled, preferredMeshWg, maxMeshVerts, maxMeshPrims,
-			drawIndirectCount, fullScreenExclusive, subgroupBallot, taskSubgroupBallot);
+			drawIndirectCount, fullScreenExclusive, fifoLatestReady, subgroupBallot, taskSubgroupBallot);
 
-		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive);
+		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady);
 	}
 
 	/** Called if vkCreateDevice fails and we retry without optional modern extensions. */
 	public static void rollbackOptionalExtensions(Collection<String> extensions, Set<VulkanFeature> features) {
 		extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 		extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+		extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+		extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		features.remove(MESH_SHADER_FEATURE);
 		features.remove(TASK_SHADER_FEATURE);
 		features.remove(DRAW_INDIRECT_COUNT_FEATURE);
+		features.remove(FIFO_LATEST_READY_FEATURE);
 		Snapshot old = current;
 		current = new Snapshot(
 			old.initialized(), old.vendorId(), old.deviceName(), old.apiVersion(),
 			old.modernSyncEnabled(), old.checkpointsBypassed(),
-			false, false, false, false, old.computeSubgroupBallot(), false, 0, 0, 0, 0
+			false, false, false, false, false, old.computeSubgroupBallot(), false, 0, 0, 0, 0
 		);
 		meshEngineActive = false;
+		fifoLatestReadyActive = false;
 	}
 
-	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount, boolean fullScreenExclusive) {
+	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount,
+							  boolean fullScreenExclusive, boolean fifoLatestReady) {
 		public boolean anyAdded() {
-			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive;
+			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive || fifoLatestReady;
 		}
 	}
 }

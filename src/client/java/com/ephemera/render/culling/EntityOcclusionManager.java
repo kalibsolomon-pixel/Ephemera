@@ -156,7 +156,6 @@ public final class EntityOcclusionManager {
         frameActive = true; cameraValid = current != null;
         frame++; now = System.nanoTime();
         FastCuboidWriter.beginFrame();
-        WorldPreparedTextCache.beginFrame();
         VisualsRuntime.tickFrame(now);
         DynamicLightTracker.tickFrame(current, now);
         occludedEntities = occludedBlockEntities = frameSweepTests = 0;
@@ -177,10 +176,7 @@ public final class EntityOcclusionManager {
     public static boolean sameOcclusionOpacity(BlockState a, BlockState b) {
         return a == b || isOcclusionOpaque(a) == isOcclusionOpaque(b);
     }
-    public static void blockChanged(int x, int y, int z) {
-        int sx = x >> 4;
-        int sy = y >> 4;
-        int sz = z >> 4;
+    public static void sectionChanged(int sx, int sy, int sz) {
         long curFrame = frame;
         if (curFrame == lastBlockInvalidatedFrame && sx == lastInvSx && sy == lastInvSy && sz == lastInvSz) {
             return;
@@ -191,9 +187,21 @@ public final class EntityOcclusionManager {
         lastInvSz = sz;
         SECTIONS.invalidateSection(sx, sy, sz);
         if (lastTerrainBumpFrame != curFrame) {
-            lastTerrainBumpFrame = curFrame;
-            terrainStamp++;
+            if (!cameraValid) {
+                lastTerrainBumpFrame = curFrame;
+                terrainStamp++;
+                return;
+            }
+            double dx = (sx * 16.0 + 8.0) - cameraX;
+            double dz = (sz * 16.0 + 8.0) - cameraZ;
+            if (dx * dx + dz * dz <= CHUNK_INVALIDATE_RADIUS_SQ) {
+                lastTerrainBumpFrame = curFrame;
+                terrainStamp++;
+            }
         }
+    }
+    public static void blockChanged(int x, int y, int z) {
+        sectionChanged(x >> 4, y >> 4, z >> 4);
     }
     public static void chunkChanged(int cx, int cz) {
         SECTIONS.invalidateColumn(cx, cz);

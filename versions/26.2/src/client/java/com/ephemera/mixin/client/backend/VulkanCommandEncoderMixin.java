@@ -94,18 +94,21 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
 	@Unique
-	private static final long EPHEMERA$ACCESS_ALL_CONSUMERS =
+	private static final long EPHEMERA$ACCESS_TRANSFER_CONSUMERS =
 		KHRSynchronization2.VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_INDEX_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_UNIFORM_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_SHADER_READ_BIT_KHR
+			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+	@Unique
+	private static final long EPHEMERA$ACCESS_ALL_CONSUMERS =
+		EPHEMERA$ACCESS_TRANSFER_CONSUMERS
 			| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
 			| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR
-			| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_READ_BIT_KHR
-			| KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+			| KHRSynchronization2.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
 
 	// Scratch block layout: VkMemoryBarrier2 | VkDependencyInfo | uint64 semaphore counter | VkBufferCopy | uint64[2] gpu timestamps
 	@Unique
@@ -153,7 +156,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private final boolean[] ephemera$submitReflexWaited = new boolean[4];
 	@Unique private boolean ephemera$currentFrameReflexWaited;
 	@Unique private long ephemera$lastObservedArrivalId = Long.MIN_VALUE;
-	@Unique private long ephemera$lastAwaitBlockReturnNs;
+	@Unique private final long[] ephemera$awaitBlockSubmitId = new long[]{-1L, -1L, -1L, -1L};
+	@Unique private final long[] ephemera$awaitBlockReturnNs = new long[4];
 	// Lazy dynamic render-pass coalescing (defers vkCmdEndRenderingKHR across identical attachment passes).
 	@Unique private VulkanRenderPass ephemera$suspendedPass;
 	@Unique private GpuTextureView ephemera$suspendedColorView;
@@ -204,13 +208,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 		long srcStage = 0L;
 		long srcAccess = 0L;
+		boolean hadGraphics = ephemera$pendingGraphics;
 		if (ephemera$pendingTransfer) {
 			srcStage |= EPHEMERA$STAGE_TRANSFER;
 			srcAccess |= EPHEMERA$ACCESS_TRANSFER_WRITE;
 			ephemera$pendingTransfer = false;
 			ephemera$transferTargetCount = 0;
 		}
-		if (ephemera$pendingGraphics) {
+		if (hadGraphics) {
 			srcStage |= EPHEMERA$STAGE_ALL_GRAPHICS;
 			srcAccess |= EPHEMERA$ACCESS_GRAPHICS_WRITE;
 			ephemera$pendingGraphics = false;
@@ -219,7 +224,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (VulkanModernCapabilities.get().meshShaderEnabled()) {
 			dstStage |= EPHEMERA$STAGE_MESH | (VulkanModernCapabilities.get().taskShaderEnabled() ? EPHEMERA$STAGE_TASK : 0L);
 		}
-		ephemera$emitBarrier(currentCommandBuffer, srcStage, srcAccess, dstStage, EPHEMERA$ACCESS_ALL_CONSUMERS);
+		long dstAccess = hadGraphics ? EPHEMERA$ACCESS_ALL_CONSUMERS : EPHEMERA$ACCESS_TRANSFER_CONSUMERS;
+		ephemera$emitBarrier(currentCommandBuffer, srcStage, srcAccess, dstStage, dstAccess);
 	}
 
 	@Override
@@ -503,7 +509,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 		int slot = (int) (currentSubmitIndex & 3L);
 		long nowNs = System.nanoTime();
-		ephemera$submitWaitEndNs[slot] = EphemeraPacerRuntime.runPollInputNs();
+		// Measure full CPU lead from post-Reflex pre-pollEvents() timestamp so pollEvents() duration
+		// is included in cpuLeadNs and Reflex does not systematically wake late.
+		long pollInputNs = EphemeraPacerRuntime.runPollInputNs();
+		ephemera$submitWaitEndNs[slot] = pollInputNs > 0L ? pollInputNs : EphemeraPacerRuntime.frameWorkStartNs();
 		ephemera$submitEnqueueNs[slot] = nowNs;
 		ephemera$submitWasTick[slot] = EphemeraPacerRuntime.frameHadGameTick();
 		ephemera$submitReflexWaited[slot] = ephemera$currentFrameReflexWaited;
@@ -533,13 +542,17 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		} else {
 			ephemera$lastObservedArrivalId = submitIndex;
 		}
+		int prevSlot = (int) ((submitIndex - 1L) & 3L);
+		long awaitRetNs = ephemera$awaitBlockSubmitId[prevSlot] == (submitIndex - 1L)
+			? ephemera$awaitBlockReturnNs[prevSlot]
+			: 0L;
 		VulkanLowLatencyRuntime.controller().observeSubmitArrival(
 			submitIndex,
 			arriveNs,
 			estimated,
 			ephemera$submitWaitEndNs[slot],
 			ephemera$submitWasTick[slot],
-			ephemera$lastAwaitBlockReturnNs,
+			awaitRetNs,
 			prevDoneFallback
 		);
 	}
@@ -608,7 +621,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		long overshootNs = Math.max(250_000L, EphemeraPacerRuntime.pacer().adaptiveOvershootMicros() * 1_000L);
 		long parkFloorNs = Math.max(1_200_000L, overshootNs + 600_000L);
 		if (waitNs > parkFloorNs) {
-			Win32DisplayRuntime.parkNanos(waitNs - overshootNs - 350_000L);
+			long parkReqNs = waitNs - overshootNs - 350_000L;
+			long parkStartNs = System.nanoTime();
+			Win32DisplayRuntime.parkNanos(parkReqNs);
+			EphemeraPacerRuntime.pacer().observeParkOvershoot(parkReqNs, System.nanoTime() - parkStartNs);
 			if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
 				return true;
 			}
@@ -805,7 +821,9 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			boolean done = res == VK12.VK_SUCCESS;
 			if (done) {
 				if (timeoutNs != 0L) {
-					ephemera$lastAwaitBlockReturnNs = System.nanoTime();
+					int wSlot = (int) (submitIndex & 3L);
+					ephemera$awaitBlockSubmitId[wSlot] = submitIndex;
+					ephemera$awaitBlockReturnNs[wSlot] = System.nanoTime();
 				}
 				if (submitIndex > completedSubmitIndex) {
 					completedSubmitIndex = submitIndex;

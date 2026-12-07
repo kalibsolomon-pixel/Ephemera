@@ -17,6 +17,8 @@ public final class MemoryPressurePolicy {
 	public static final long DEFAULT_NATIVE_SHRINK_THRESHOLD_BYTES = 4L * 1024L * 1024L;
 	/** Default consecutive low-utilization clears required before shrinking a native buffer. */
 	public static final int DEFAULT_IDLE_CLEARS_BEFORE_SHRINK = 120;
+	/** Default minimum sustained low-utilization wall-clock window before shrinking (10 s). */
+	public static final long DEFAULT_IDLE_DURATION_NS = 10_000_000_000L;
 	/** Default Vulkan staging ring baseline capacity (4 MiB). */
 	public static final long DEFAULT_STAGING_BASELINE_BYTES = 4L * 1024L * 1024L;
 
@@ -36,13 +38,21 @@ public final class MemoryPressurePolicy {
 		private final long baselineBytes;
 		private final long shrinkThresholdBytes;
 		private final int idleClearsRequired;
+		private final long minIdleDurationNs;
 		private long recentPeakBytes;
 		private int idleClearStreak;
+		private long idleSinceNs;
+		private boolean idleSinceInit;
 
 		public NativeBufferShrinkTracker(long baselineBytes, long shrinkThresholdBytes, int idleClearsRequired) {
+			this(baselineBytes, shrinkThresholdBytes, idleClearsRequired, 0L);
+		}
+
+		public NativeBufferShrinkTracker(long baselineBytes, long shrinkThresholdBytes, int idleClearsRequired, long minIdleDurationNs) {
 			this.baselineBytes = Math.max(4096L, baselineBytes);
 			this.shrinkThresholdBytes = Math.max(this.baselineBytes * 2L, shrinkThresholdBytes);
 			this.idleClearsRequired = Math.max(16, idleClearsRequired);
+			this.minIdleDurationNs = Math.max(0L, minIdleDurationNs);
 		}
 
 		/**
@@ -51,27 +61,40 @@ public final class MemoryPressurePolicy {
 		 * or {@code 0L} when current capacity should be kept.
 		 */
 		public long onClear(long currentCapacity, long usedBytesThisCycle) {
+			return onClear(currentCapacity, usedBytesThisCycle, minIdleDurationNs > 0L ? System.nanoTime() : 0L);
+		}
+
+		/**
+		 * Deterministic-clock overload enforcing both {@code idleClearsRequired} and
+		 * {@code minIdleDurationNs} so high-FPS render loops (240–480 FPS) never thrash
+		 * {@code realloc} every 0.25–0.5 seconds.
+		 */
+		public long onClear(long currentCapacity, long usedBytesThisCycle, long nowNs) {
 			if (usedBytesThisCycle > recentPeakBytes) {
 				recentPeakBytes = usedBytesThisCycle;
 			}
 			if (currentCapacity <= shrinkThresholdBytes) {
-				idleClearStreak = 0;
-				recentPeakBytes = 0L;
+				reset();
 				return 0L;
 			}
 			// If this cycle used more than 35% of capacity, the allocation is genuinely needed.
 			if (usedBytesThisCycle * 100L >= currentCapacity * 35L) {
-				idleClearStreak = 0;
-				recentPeakBytes = 0L;
+				reset();
 				return 0L;
+			}
+			if (!idleSinceInit) {
+				idleSinceNs = nowNs;
+				idleSinceInit = true;
 			}
 			idleClearStreak++;
 			if (idleClearStreak < idleClearsRequired) {
 				return 0L;
 			}
+			if (minIdleDurationNs > 0L && (nowNs - idleSinceNs) < minIdleDurationNs) {
+				return 0L;
+			}
 			long desired = nextPowerOfTwo(Math.max(baselineBytes, recentPeakBytes * 2L));
-			idleClearStreak = 0;
-			recentPeakBytes = 0L;
+			reset();
 			if (desired < currentCapacity) {
 				return desired;
 			}
@@ -81,6 +104,8 @@ public final class MemoryPressurePolicy {
 		public void reset() {
 			recentPeakBytes = 0L;
 			idleClearStreak = 0;
+			idleSinceNs = 0L;
+			idleSinceInit = false;
 		}
 	}
 

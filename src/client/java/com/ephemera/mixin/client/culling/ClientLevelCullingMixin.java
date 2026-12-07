@@ -27,7 +27,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ClientLevel.class)
 public abstract class ClientLevelCullingMixin {
 	@Unique private static final long EPHEMERA$LIGHT_DRAIN_MAX_NS = 1_200_000L; // 1.2 ms cap per frame
+	@Unique private static final long EPHEMERA$LIGHT_DRAIN_HIGH_NS = 2_400_000L; // 2.4 ms cap under heavy backlog
+	@Unique private static final long EPHEMERA$LIGHT_DRAIN_CRITICAL_NS = 4_000_000L; // 4.0 ms cap under extreme backlog
+	@Unique private static final long EPHEMERA$LIGHT_INVALIDATE_INTERVAL_NS = 50_000_000L; // 20 Hz rate limit during sustained drains
 	@Unique private static final int EPHEMERA$LIGHT_DRAIN_MIN_ITEMS = 16;
+
+	@Unique private long ephemera$lastLightInvalidateNs;
+	@Unique private boolean ephemera$lightInvalidateInit;
 
 	@Shadow @Final private Deque<Runnable> lightUpdateQueue;
 
@@ -86,17 +92,31 @@ public abstract class ClientLevelCullingMixin {
 			ci.cancel();
 			return;
 		}
-		ParticleCullingManager.invalidateLight();
-		FastShadowCache.bumpLightEpoch();
+		long startNs = System.nanoTime();
 		if (!EphemeraCommon.config().framePacerAdaptiveUploadBudget || size <= 48) {
+			ephemera$invalidateLightCaches(startNs, true);
 			return;
 		}
 		// Vanilla drains the ENTIRE queue in one frame once size >= 1000 (causing 15-35 ms spikes).
-		// Time-slice large bursts against the frame's streaming deadline with a guaranteed floor.
-		long startNs = System.nanoTime();
+		// Time-slice large bursts against the frame's streaming deadline, with smooth backlog
+		// escalation so sustained multiplayer light storms can never accumulate unboundedly.
+		long maxBudgetNs;
+		int target;
+		if (size >= 8192) {
+			maxBudgetNs = EPHEMERA$LIGHT_DRAIN_CRITICAL_NS;
+			target = Math.min(size, 1024);
+		} else if (size >= 2048) {
+			maxBudgetNs = EPHEMERA$LIGHT_DRAIN_HIGH_NS;
+			target = Math.min(size, 512);
+		} else if (size >= 1000) {
+			maxBudgetNs = EPHEMERA$LIGHT_DRAIN_MAX_NS;
+			target = Math.min(size, 256);
+		} else {
+			maxBudgetNs = EPHEMERA$LIGHT_DRAIN_MAX_NS;
+			target = Math.max(EPHEMERA$LIGHT_DRAIN_MIN_ITEMS, size / 8);
+		}
 		long streamingDeadline = EphemeraPacerRuntime.currentStreamingDeadlineNs();
-		long deadlineNs = Math.min(startNs + EPHEMERA$LIGHT_DRAIN_MAX_NS, streamingDeadline);
-		int target = size < 1000 ? Math.max(10, size / 10) : Math.min(size, 256);
+		long deadlineNs = Math.min(startNs + maxBudgetNs, streamingDeadline);
 		int done = 0;
 		while (done < target) {
 			Runnable r = this.lightUpdateQueue.poll();
@@ -109,7 +129,20 @@ public abstract class ClientLevelCullingMixin {
 				break;
 			}
 		}
+		// Force invalidation when the burst completes; otherwise rate-limit to 20 Hz so multi-frame
+		// throttled drains don't nuke shadow and particle light caches on every 240 FPS frame.
+		ephemera$invalidateLightCaches(startNs, this.lightUpdateQueue.isEmpty());
 		ci.cancel();
+	}
+
+	@Unique
+	private void ephemera$invalidateLightCaches(long nowNs, boolean force) {
+		if (force || !ephemera$lightInvalidateInit || (nowNs - ephemera$lastLightInvalidateNs) >= EPHEMERA$LIGHT_INVALIDATE_INTERVAL_NS) {
+			ephemera$lastLightInvalidateNs = nowNs;
+			ephemera$lightInvalidateInit = true;
+			ParticleCullingManager.invalidateLight();
+			FastShadowCache.bumpLightEpoch();
+		}
 	}
 
 	@Inject(method = "tickEntities", at = @At("RETURN"))
