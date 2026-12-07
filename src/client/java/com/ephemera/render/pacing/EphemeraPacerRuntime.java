@@ -191,14 +191,15 @@ public final class EphemeraPacerRuntime {
 
 	/**
 	 * Called inside {@code Minecraft.run()} immediately BEFORE {@code RenderSystem.pollEvents(...)}.
-	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events on uncapped, non-VSync
-	 * frames so mouse input is sampled once right after any GPU wait (never colliding with VBlank
-	 * or Ephemera's two-stage FPS cap pacer).
+	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events so mouse input is sampled
+	 * once right after any GPU wait. The emulated Reflex only runs on uncapped, non-VSync frames
+	 * (never colliding with VBlank or Ephemera's two-stage FPS cap pacer); driver-native NVIDIA
+	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
 		long untilTick = nsUntilNextGameTick(mc);
 		timeToNextTickNs = untilTick;
-		if (!isCappedOrVsyncFrame(mc)) {
+		if (RenderPlatform.isVulkanNativeLowLatencyActive() || !isCappedOrVsyncFrame(mc)) {
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;

@@ -38,3 +38,20 @@ Add each name below to the client mixin list. Names are relative to `com.ephemer
 - **Window creation.** The no-error hint is scoped to the vanilla OpenGL window creation call. Minecraft's GL log verbosity must be zero, and synchronous GL logging and render debug labels must be disabled. The hint resets after the call and a failed attempt retries with the normal hint.
 - **Native Vulkan.** Pipeline, texture, uniform, vertex, index and scissor state is tracked per pass. Canonical uniform/sampler names use flat slot arrays (`VulkanDescriptorBindings`) and precompiled `VulkanDescriptorPlan` per `VulkanBindGroupLayout` to push descriptors with contiguous stack allocations and zero per-draw `HashMap.get` lookups. Vanilla descriptor validation remains in use in IDE validation mode. Vertex bindings track the first 16 slots. The buffer-view cache owns up to 16 views per live `VulkanGpuBuffer.Direct`. The buffer object supplies the handle identity, and entries match the full-width offset and range and the Vulkan format. Uncached views retain vanilla's deferred destruction. Closing a direct buffer uses vanilla's destruction queue, where Ephemera destroys its views immediately before the buffer's native allocation.
 - **Native vertex writers.** One-pass direct native-memory emission (no intermediate `Scratch` arrays or `ThreadLocal` lookups). The exact vanilla format object, topology, stride, per-element formats, offsets and mask must match. Each baked (`putBakedQuad` and `putBlockBakedQuad`), particle, glyph or glyph-effect quad reserves one four-vertex span. A vanilla cuboid reserves one span for up to six faces, transforms the 8 unique corners in faces 0–1, and copies matching corner floats directly in native memory for side faces 2–5. Entity normals inline `Matrix3f` transform using `PoseStack.Pose.trustedNormals` and preserve the fourth byte, which vanilla leaves alone. The writers support `BLOCK`, `ENTITY` and `POSITION_TEX_COLOR_NORMAL` for baked quads and cuboids, `PARTICLE` for particles, and `POSITION_TEX_COLOR`, `POSITION_TEX_LIGHTMAP_COLOR` and `POSITION_COLOR_TEX_LIGHTMAP` for glyphs. Wrapped consumers, other topologies, unknown formats and incomplete builders use vanilla emission.
+
+## Vulkan presentation and low latency by vendor
+
+| | NVIDIA | AMD (Windows) |
+| --- | --- | --- |
+| Low latency (`backendVulkanLowLatency`) | Driver-native NVIDIA Reflex through `VK_NV_low_latency2` + `VK_KHR_present_id` (`VulkanNativeLowLatency`). Reflex = Reflex On, Ultra = Reflex On + Boost. Runs on every frame, including VSync, G-SYNC, and FPS-capped frames. | Ephemera's emulated Reflex (`VulkanReflexController`, GPU timestamps) or Ultra 1-frame-in-flight; uncapped, non-VSync frames only. |
+| Tear-free uncapped (`backendVulkanMailboxUncapped`) | `MAILBOX` (driver exposes it): full uncapped FPS, latest frame per refresh. | No `MAILBOX` on Windows, so `FIFO_LATEST_READY` (tear-free, latest frame, paced to refresh). |
+| VSync | `FIFO` upgraded to `FIFO_LATEST_READY` where the driver exposes it. | Same. |
+| Borderless (`borderlessFlipOptimization`) | Exact-size window + `VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT` for independent flip / VRR. Needs the driver's "Vulkan/OpenGL present method" on Auto or "Prefer layered on DXGI swapchain", and "G-SYNC for windowed and full screen" for VRR. | Same; FreeSync works in independent flip. |
+
+The native path is probed at device creation (rolled back with the other optional extensions if `vkCreateDevice`
+fails), the swapchain is created latency-enabled (retried without it if the driver refuses), and any failed sleep,
+mode change, or a sleep that does not signal within 1 s disables it for the session so the emulation takes over.
+Each Reflex frame carries one id: `vkLatencySleepNV` before input polling, SIMULATION/INPUT markers, SIMULATION_END +
+RENDERSUBMIT_START at the first command buffer, RENDERSUBMIT_END at submit, and PRESENT markers plus `VkPresentIdKHR`
+on whichever thread presents (async presenter or vanilla `present()`). `-Dephemera.vulkan.nvLowLatency=false` turns
+it off. Diagnostics shows the active path under "Low Latency".

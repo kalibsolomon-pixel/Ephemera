@@ -4,6 +4,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 
@@ -25,6 +26,11 @@ public final class VulkanFeatureDefs {
 	public static final VulkanFeature FIFO_LATEST_READY = new VulkanFeature(
 		FIFO_LATEST_READY_FEATURES, "presentModeFifoLatestReady",
 		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR.PRESENTMODEFIFOLATESTREADY
+	);
+	/** {@code VK_KHR_present_id}, required by {@code VK_NV_low_latency2} to tie latency markers to presents. */
+	private static final VulkanPNextStruct PRESENT_ID_FEATURES = new VulkanPNextStruct(VkPhysicalDevicePresentIdFeaturesKHR.class);
+	public static final VulkanFeature PRESENT_ID = new VulkanFeature(
+		PRESENT_ID_FEATURES, "presentId", VkPhysicalDevicePresentIdFeaturesKHR.PRESENTID
 	);
 
 	private VulkanFeatureDefs() {}

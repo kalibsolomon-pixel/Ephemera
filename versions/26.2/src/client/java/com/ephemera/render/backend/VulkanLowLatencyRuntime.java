@@ -5,8 +5,9 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.pacing.VulkanReflexController;
 
 /**
- * Render-thread coordinator for Ephemera's Reflex-style and Ultra 1-frame-in-flight Vulkan
- * low-latency queue control.
+ * Render-thread coordinator for Vulkan low-latency queue control: driver-native NVIDIA Reflex
+ * ({@link VulkanNativeLowLatency}) when the device exposes it, otherwise Ephemera's Reflex-style
+ * emulation and Ultra 1-frame-in-flight mode.
  */
 public final class VulkanLowLatencyRuntime {
 	private static final VulkanReflexController CONTROLLER = new VulkanReflexController();
@@ -37,12 +38,36 @@ public final class VulkanLowLatencyRuntime {
 		CONTROLLER.reset();
 	}
 
+	/** Which low-latency path is pacing frames, for the Diagnostics page. */
+	public static String statusLabel(EphemeraConfig.VulkanLowLatencyMode mode) {
+		if (!VulkanModernCapabilities.isVulkanActive()) {
+			return "n/a (OpenGL)";
+		}
+		String nativeLabel = VulkanNativeLowLatency.statusLabel(mode);
+		if (nativeLabel != null) {
+			return nativeLabel;
+		}
+		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
+			return "Off";
+		}
+		return mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA ? "Ultra 1-frame (emulated)" : "Ephemera Reflex (emulated)";
+	}
+
+	/** True when the driver paces frames itself, which stays safe under VSync, VRR, and FPS caps. */
+	public static boolean nativeActive() {
+		return VulkanNativeLowLatency.available();
+	}
+
 	/**
 	 * Invoked inside {@code Minecraft.run()} immediately before {@code RenderSystem.pollEvents(...)}.
 	 * Returns {@code true} if the render thread waited on Vulkan GPU/queue sync.
 	 */
 	public static boolean awaitPreFrame(boolean nextFrameIsTick) {
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
+		if (VulkanNativeLowLatency.available()) {
+			// Runs for OFF too, so turning Reflex off reaches the driver.
+			return VulkanNativeLowLatency.sleep(mode);
+		}
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {
 				CONTROLLER.reset();

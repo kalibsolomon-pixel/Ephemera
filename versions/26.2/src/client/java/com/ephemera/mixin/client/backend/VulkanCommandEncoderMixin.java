@@ -10,6 +10,7 @@ import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanDiagTracker;
 import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
+import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -394,12 +395,20 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$finishSuspendedPass();
 	}
 
+	/** NVIDIA Reflex: the frame's first recorded command buffer ends simulation and starts render submission. */
+	@Inject(method = "commandBuffer", at = @At("HEAD"))
+	private void ephemera$markReflexRenderStart(CallbackInfoReturnable<VkCommandBuffer> cir) {
+		VulkanNativeLowLatency.onRenderStart();
+	}
+
 	@Inject(method = "commandBuffer", at = @At("RETURN"))
 	private void ephemera$writeFrameStartTimestamp(CallbackInfoReturnable<VkCommandBuffer> cir) {
 		if (ephemera$tsStartWritten || ephemera$tsUnsupported) {
 			return;
 		}
-		if (EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+		if (EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.REFLEX
+			|| VulkanNativeLowLatency.available()) {
+			// Only the emulated Reflex reads these timestamps; the native driver path times frames itself.
 			return;
 		}
 		VkCommandBuffer cmd = cir.getReturnValue();
@@ -673,6 +682,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "submit", at = @At("RETURN"))
 	private void ephemera$diagSubmitEnd(CallbackInfo ci) {
+		VulkanNativeLowLatency.onRenderSubmitted();
 		if (ephemera$tsPool != 0L) {
 			// currentSubmitIndex just incremented and awaitSubmitCompletion(currentSubmitIndex - 2) finished,
 			// so retiredSubmit = currentSubmitIndex - 2 has completed on the GPU.

@@ -5,9 +5,11 @@ import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
 import java.util.concurrent.locks.LockSupport;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkPresentIdKHR;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.slf4j.Logger;
@@ -91,13 +93,17 @@ public final class VulkanAsyncPresenter {
 	private static final int[] slotImageIndex = new int[RING_CAP];
 	private static final boolean[] slotPreAcquire = new boolean[RING_CAP];
 	private static final long[] slotAcquireSem = new long[RING_CAP];
+	private static final long[] slotPresentId = new long[RING_CAP];
 
-	// Worker-owned persistent native block: VkPresentInfoKHR + pWaitSemaphores + pSwapchains + pImageIndices + acquire out index
+	// Worker-owned persistent native block: VkPresentInfoKHR + pWaitSemaphores + pSwapchains + pImageIndices
+	// + acquire out index + VkPresentIdKHR and its id (chained only for NVIDIA Reflex frames)
 	private static final int PRESENT_SEM_OFFSET = VkPresentInfoKHR.SIZEOF;
 	private static final int PRESENT_SWAPCHAIN_OFFSET = PRESENT_SEM_OFFSET + 8;
 	private static final int PRESENT_INDEX_OFFSET = PRESENT_SWAPCHAIN_OFFSET + 8;
 	private static final int ACQUIRE_INDEX_OFFSET = PRESENT_INDEX_OFFSET + 4;
-	private static final int PRESENT_BLOCK_SIZE = ACQUIRE_INDEX_OFFSET + 4;
+	private static final int PRESENT_ID_STRUCT_OFFSET = (ACQUIRE_INDEX_OFFSET + 4 + 7) & ~7;
+	private static final int PRESENT_ID_VALUE_OFFSET = (PRESENT_ID_STRUCT_OFFSET + VkPresentIdKHR.SIZEOF + 7) & ~7;
+	private static final int PRESENT_BLOCK_SIZE = PRESENT_ID_VALUE_OFFSET + 8;
 	private static long presentBlock;
 
 	// Job outputs (published before presentAcquireDone = true / head advance)
@@ -187,7 +193,7 @@ public final class VulkanAsyncPresenter {
 	 */
 	public static void dispatch(VkDevice device, VkQueue presentQueue, long swapchain,
 								long presentSemaphore, int presentImageIndex,
-								boolean preAcquire, long nextAcquireSemaphore) {
+								boolean preAcquire, long nextAcquireSemaphore, long presentId) {
 		checkAsyncError();
 		if (presentAcquirePending) {
 			// Unharvested earlier present: let it finish so its done flag cannot be mistaken for this job's.
@@ -208,6 +214,7 @@ public final class VulkanAsyncPresenter {
 		slotImageIndex[i] = presentImageIndex;
 		slotPreAcquire[i] = preAcquire;
 		slotAcquireSem[i] = nextAcquireSemaphore;
+		slotPresentId[i] = presentId;
 		tail = t + 1;
 		Thread w = ensureWorker();
 		if (workerParked) {
@@ -487,7 +494,7 @@ public final class VulkanAsyncPresenter {
 		slotQueue[i] = null;
 		try {
 			executePresentAndAcquire(device, queue, slotSwapchain[i], slotPresentSem[i], slotImageIndex[i],
-				slotPreAcquire[i], slotAcquireSem[i]);
+				slotPreAcquire[i], slotAcquireSem[i], slotPresentId[i]);
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter", t);
 			outPresentResult = VK12.VK_ERROR_DEVICE_LOST;
@@ -502,7 +509,7 @@ public final class VulkanAsyncPresenter {
 	}
 
 	private static void executePresentAndAcquire(VkDevice device, VkQueue queue, long swapchain, long presentSem,
-												 int imageIndex, boolean preAcquire, long acquireSem) {
+												 int imageIndex, boolean preAcquire, long acquireSem, long presentId) {
 		long block = presentBlock;
 		if (block == 0L) {
 			block = MemoryUtil.nmemCalloc(1, PRESENT_BLOCK_SIZE);
@@ -515,14 +522,22 @@ public final class VulkanAsyncPresenter {
 			MemoryUtil.memPutInt(block + VkPresentInfoKHR.SWAPCHAINCOUNT, 1);
 			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PSWAPCHAINS, block + PRESENT_SWAPCHAIN_OFFSET);
 			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PIMAGEINDICES, block + PRESENT_INDEX_OFFSET);
+			long ids = block + PRESENT_ID_STRUCT_OFFSET;
+			MemoryUtil.memPutInt(ids + VkPresentIdKHR.STYPE, KHRPresentId.VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
+			MemoryUtil.memPutInt(ids + VkPresentIdKHR.SWAPCHAINCOUNT, 1);
+			MemoryUtil.memPutAddress(ids + VkPresentIdKHR.PPRESENTIDS, block + PRESENT_ID_VALUE_OFFSET);
 			presentBlock = block;
 		}
 		MemoryUtil.memPutLong(block + PRESENT_SEM_OFFSET, presentSem);
 		MemoryUtil.memPutLong(block + PRESENT_SWAPCHAIN_OFFSET, swapchain);
 		MemoryUtil.memPutInt(block + PRESENT_INDEX_OFFSET, imageIndex);
+		MemoryUtil.memPutLong(block + PRESENT_ID_VALUE_OFFSET, presentId);
+		MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
 
 		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
+		VulkanNativeLowLatency.markPresent(presentId, true);
 		int presRes = KHRSwapchain.nvkQueuePresentKHR(queue, block);
+		VulkanNativeLowLatency.markPresent(presentId, false);
 		long t1 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
 		outPresentResult = presRes;
 		outPresentNs = t1 - t0;

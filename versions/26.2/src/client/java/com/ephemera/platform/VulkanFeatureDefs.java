@@ -4,8 +4,10 @@ import com.mojang.blaze3d.vulkan.VulkanBackend;
 import com.mojang.blaze3d.vulkan.init.VulkanFeature;
 import com.mojang.blaze3d.vulkan.init.VulkanPNextStruct;
 import org.lwjgl.vulkan.EXTMeshShader;
+import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
 
@@ -31,6 +33,14 @@ public final class VulkanFeatureDefs {
 	public static final VulkanFeature FIFO_LATEST_READY = new VulkanFeature(
 		FIFO_LATEST_READY_FEATURES, "presentModeFifoLatestReady",
 		VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR.PRESENTMODEFIFOLATESTREADY
+	);
+	/** {@code VK_KHR_present_id}, required by {@code VK_NV_low_latency2} to tie latency markers to presents. */
+	private static final VulkanPNextStruct PRESENT_ID_FEATURES = new VulkanPNextStruct(
+		KHRPresentId.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+		VkPhysicalDevicePresentIdFeaturesKHR.SIZEOF
+	);
+	public static final VulkanFeature PRESENT_ID = new VulkanFeature(
+		PRESENT_ID_FEATURES, "presentId", VkPhysicalDevicePresentIdFeaturesKHR.PRESENTID
 	);
 
 	private VulkanFeatureDefs() {}

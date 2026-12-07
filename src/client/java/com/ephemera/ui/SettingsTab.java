@@ -5,6 +5,7 @@ import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.api.EphemeraVisibilityProvider;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -205,6 +206,8 @@ enum SettingsTab {
 			() -> lowColor(VisualsDiagnostics.snapshot().pointOnePercentLowFps())));
 		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> ms(VisualsDiagnostics.snapshot().p99Ms()), () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
+			() -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.capture", CaptureOptimizationService::statusLabel,
 			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : UiTheme.TEXT_DIM));
 		r.add(new SettingRow.Stat("ephemera.stat.windowsRuntime", Win32DisplayRuntime::diagnosticsSummary, () -> UiTheme.TEXT));

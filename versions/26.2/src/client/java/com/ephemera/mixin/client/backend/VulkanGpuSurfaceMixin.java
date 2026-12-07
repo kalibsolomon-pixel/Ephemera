@@ -11,6 +11,7 @@ import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.backend.VulkanDiagTracker;
 import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -41,12 +42,15 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
+import org.lwjgl.vulkan.VkPresentIdKHR;
+import org.lwjgl.vulkan.VkPresentInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSemaphoreSubmitInfo;
 import org.lwjgl.vulkan.VkSubmitInfo2;
 import org.lwjgl.vulkan.VkSurfaceCapabilitiesKHR;
 import org.lwjgl.vulkan.VkSurfaceFullScreenExclusiveInfoEXT;
 import org.lwjgl.vulkan.VkSwapchainCreateInfoKHR;
+import org.lwjgl.vulkan.VkSwapchainLatencyCreateInfoNV;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -168,6 +172,12 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$effectiveFifoLatestReady = false;
 		VulkanModernCapabilities.setFifoLatestReadyActive(false);
 		VulkanAsyncPresenter.setSurfaceActive(false, false);
+		VulkanNativeLowLatency.onSwapchainDestroyed();
+	}
+
+	@Inject(method = "close", at = @At("TAIL"))
+	private void ephemera$releaseNativeLowLatency(CallbackInfo ci) {
+		VulkanNativeLowLatency.onSurfaceClosed();
 	}
 
 	/**
@@ -242,19 +252,38 @@ abstract class VulkanGpuSurfaceMixin {
 			if (disallowFse) {
 				VkSurfaceFullScreenExclusiveInfoEXT fseInfo = VkSurfaceFullScreenExclusiveInfoEXT.calloc(stack)
 					.sType$Default()
-					.pNext(prevPNext)
+					.pNext(createInfo.pNext())
 					.fullScreenExclusive(EXTFullScreenExclusive.VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT);
 				createInfo.pNext(fseInfo.address());
 			}
+			long withoutLatency = createInfo.pNext();
+			boolean latencySwapchain = VulkanNativeLowLatency.wantsLatencySwapchain();
+			if (latencySwapchain) {
+				// Lets the driver pace this swapchain with NVIDIA Reflex (VK_NV_low_latency2).
+				VkSwapchainLatencyCreateInfoNV latencyInfo = VkSwapchainLatencyCreateInfoNV.calloc(stack)
+					.sType$Default()
+					.pNext(withoutLatency)
+					.latencyModeEnable(true);
+				createInfo.pNext(latencyInfo.address());
+			}
 			int res = original.call(vkDevice, createInfo, allocator, pSwapchain);
+			if (res != VK12.VK_SUCCESS && latencySwapchain) {
+				VulkanNativeLowLatency.disable("latency-enabled swapchain creation returned " + res);
+				latencySwapchain = false;
+				createInfo.pNext(withoutLatency);
+				res = original.call(vkDevice, createInfo, allocator, pSwapchain);
+			}
+			if (res == VK12.VK_SUCCESS && latencySwapchain) {
+				VulkanNativeLowLatency.onSwapchainCreated(vkDevice, pSwapchain.get(pSwapchain.position()));
+			}
 			if (res == VK12.VK_SUCCESS) {
 				ephemera$effectiveFifoLatestReady = usedFifoLatestReady;
 				VulkanModernCapabilities.setFifoLatestReadyActive(usedFifoLatestReady);
 				VulkanModernCapabilities.LOGGER.info(
-					"Vulkan swapchain configured: {}x{}, minImages={}, presentMode={}({}), supported={}, fifoLatestReadySurface={}, fseDisallowed={}, borderless={}, capture={}",
+					"Vulkan swapchain configured: {}x{}, minImages={}, presentMode={}({}), supported={}, fifoLatestReadySurface={}, fseDisallowed={}, nvReflex={}, borderless={}, capture={}",
 					createInfo.imageExtent().width(), createInfo.imageExtent().height(),
 					createInfo.minImageCount(), ephemera$presentModeName(effectiveMode), effectiveMode,
-					supportedPresentModes, ephemera$surfaceSupportsFifoLatestReady, disallowFse,
+					supportedPresentModes, ephemera$surfaceSupportsFifoLatestReady, disallowFse, latencySwapchain,
 					Win32DisplayRuntime.isBorderlessActive(), CaptureOptimizationService.isCaptureActive()
 				);
 			}
@@ -442,6 +471,7 @@ abstract class VulkanGpuSurfaceMixin {
 		if (ephemera$skipPresent) {
 			ephemera$skipPresent = false;
 			currentImageIndex = -1;
+			VulkanNativeLowLatency.takePresentId();
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;
@@ -458,7 +488,8 @@ abstract class VulkanGpuSurfaceMixin {
 			long nextAcqSem = acquireSemaphores[nextAcqIdx];
 
 			// Non-blocking: queued FIFO right behind this frame's vkQueueSubmit2KHR job.
-			VulkanAsyncPresenter.dispatch(device.vkDevice(), presentQueue, swapchain, presentSem, imgIdx, true, nextAcqSem);
+			VulkanAsyncPresenter.dispatch(device.vkDevice(), presentQueue, swapchain, presentSem, imgIdx, true, nextAcqSem,
+				VulkanNativeLowLatency.takePresentId());
 			ephemera$preAcquirePending = true;
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
@@ -466,6 +497,33 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 		// VSync / fallback: vanilla vkQueuePresentKHR runs here, so drain queued submits first.
 		VulkanAsyncPresenter.awaitIdle();
+	}
+
+	/** VSync / fallback present on the render thread: tags it for NVIDIA Reflex like the async path does. */
+	@WrapOperation(
+		method = "present",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkQueuePresentKHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkPresentInfoKHR;)I")
+	)
+	private int ephemera$tagReflexPresent(VkQueue queue, VkPresentInfoKHR info, Operation<Integer> original) {
+		long presentId = VulkanNativeLowLatency.takePresentId();
+		if (presentId == 0L) {
+			return original.call(queue, info);
+		}
+		long prevPNext = info.pNext();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkPresentIdKHR ids = VkPresentIdKHR.calloc(stack)
+				.sType$Default()
+				.pNext(prevPNext)
+				.swapchainCount(1)
+				.pPresentIds(stack.longs(presentId));
+			info.pNext(ids.address());
+			VulkanNativeLowLatency.markPresent(presentId, true);
+			int res = original.call(queue, info);
+			VulkanNativeLowLatency.markPresent(presentId, false);
+			return res;
+		} finally {
+			info.pNext(prevPNext);
+		}
 	}
 
 	@Inject(method = "present", at = @At("RETURN"))

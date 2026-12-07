@@ -1,6 +1,7 @@
 package com.ephemera.platform;
 
 import com.ephemera.EphemeraClient;
+import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
@@ -79,6 +80,16 @@ public final class RenderPlatform {
 	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
 	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick) {
 		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
+	}
+
+	/** True when driver-native NVIDIA Reflex ({@code VK_NV_low_latency2}) paces frames instead of Ephemera's emulation. */
+	public static boolean isVulkanNativeLowLatencyActive() {
+		return VulkanLowLatencyRuntime.nativeActive();
+	}
+
+	/** Diagnostics label for the active Vulkan low-latency path (native NVIDIA Reflex or Ephemera's emulation). */
+	public static String vulkanLowLatencyLabel(EphemeraConfig.VulkanLowLatencyMode mode) {
+		return VulkanLowLatencyRuntime.statusLabel(mode);
 	}
 
 	/** True when the active Vulkan swapchain uses VBlank-paced {@code VK_PRESENT_MODE_FIFO_LATEST_READY_KHR}. */
