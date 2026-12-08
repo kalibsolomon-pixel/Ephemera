@@ -40,4 +40,4 @@ Every pull request description and every set of release notes opens with a `## W
 - Fold internal work into one bullet ("Behind-the-scenes fixes and cleanup."). If nothing changes for users, write only `No user-facing changes.` and the PR is not announced.
 - Technical detail, verification and rationale go in the sections after it.
 
-Releases without this section are summarized from the PRs and commits since the previous release, so keep PR `What's new` sections and commit subjects plain as well.
+A change pushed without a PR carries the same bullets in its commit message, under a plain `What's new:` line (Git drops lines that start with `#`). Releases without their own section are announced from the PR and commit sections since the previous release.
