@@ -30,3 +30,14 @@ Generate a self-contained single `.html` file (zero external CDN or network depe
 When presenting benchmarks in chat where inline HTML rendering (`html_preview` / `html_render`) is available:
 - Render a companion **theme-native inline version** of the interactive chart (version/backend/metric switchers + KPI cards + 10-workload grouped horizontal bars) using T3 CSS variables (`--card`, `--secondary`, `--foreground`, `--muted-foreground`, `--border`, `--success`, `--warning`, `--chart-1`..`--chart-5`, `--radius`, `--font-sans`, `--font-mono`), with no page background or outer card, and visually verify via `html_preview` before calling `html_render`.
 - Also provide a clickable link to the full standalone shareable `.html` file (which includes the dark/light toggle, full data table, and CSV export).
+
+## Describing changes for users
+
+Every pull request description and every set of release notes opens with a `## What's new` section. The Discord update feed (`.github/workflows/discord-release.yml`) posts it word for word, so write it for Ephemera players, most of whom are not programmers:
+
+- 1-5 short bullets in plain English: what changed for them and why it matters, e.g. "Resource packs can now be reordered by dragging."
+- Name features as they appear to users. No file, class or function names, commit hashes, PR numbers, checksums, CI or build details.
+- Fold internal work into one bullet ("Behind-the-scenes fixes and cleanup."). If nothing changes for users, write only `No user-facing changes.` and the PR is not announced.
+- Technical detail, verification and rationale go in the sections after it.
+
+Releases without this section are summarized from the PRs and commits since the previous release, so keep PR `What's new` sections and commit subjects plain as well.
