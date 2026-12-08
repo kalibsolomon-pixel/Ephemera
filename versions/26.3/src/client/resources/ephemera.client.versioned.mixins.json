@@ -49,6 +49,7 @@
     "engine.CameraFluidFastMixin",
     "engine.LightmapShaderReloadMixin",
     "engine.MinecraftPrePresentPacingMixin",
+    "engine.PreparedFrameExecutePhaseFastMixin",
     "engine.MinecraftSdlEventHandlerAccessor",
     "engine.RenderSetupFastMixin",
     "engine.RenderSetupTextureBindingAccess",

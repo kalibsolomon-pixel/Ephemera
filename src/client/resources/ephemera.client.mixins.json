@@ -55,7 +55,6 @@
     "engine.ModelManagerReloadMixin",
     "engine.NumericAddressMixin",
     "engine.PacketProcessorBudgetMixin",
-    "engine.PreparedFrameExecutePhaseFastMixin",
     "engine.QuadCollectionDedupMixin",
     "engine.RenderTypeFeatureRendererGroupFastMixin",
     "engine.RenderTypesEntityCacheMixin",
