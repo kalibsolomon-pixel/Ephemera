@@ -108,10 +108,8 @@ abstract class GlCommandEncoderMixin {
 
 	@Unique
 	private void ephemera$observeDispatch(boolean enabled) {
-		if (!enabled) {
-			if (ephemera$previouslyEnabled) {
-				ephemera$mipGeneration++;
-			}
+		if (!enabled && ephemera$previouslyEnabled) {
+			ephemera$mipGeneration++;
 			GlStateCache.invalidateAll();
 		}
 		ephemera$previouslyEnabled = enabled;

@@ -104,6 +104,10 @@ public final class RenderPlatform {
 		}
 	}
 
+	public static boolean supportsRawMouseInput() {
+		return true;
+	}
+
 	/** Whether vanilla raw mouse input is enabled (GLFW on 26.2; SDL3 manages this natively on 26.3). */
 	public static boolean isRawMouseInputEnabled(Minecraft mc) {
 		return mc != null && mc.options != null && mc.options.rawMouseInput().get();

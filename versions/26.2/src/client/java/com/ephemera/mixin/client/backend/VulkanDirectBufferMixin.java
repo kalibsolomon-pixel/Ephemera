@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.render.BufferViewCache;
+import com.ephemera.render.backend.PersistentUnmap;
 import com.ephemera.render.backend.VulkanBufferViews;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -35,7 +36,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import static org.lwjgl.vulkan.VK12.vkDestroyBufferView;
 
 @Mixin(VulkanGpuBuffer.Direct.class)
-abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
+abstract class VulkanDirectBufferMixin implements VulkanBufferViews, PersistentUnmap.Owner {
 	@Shadow @Final protected VulkanDevice device;
 	@Shadow private int mappingRefCount;
 	@Shadow public abstract boolean isClosed();
@@ -49,7 +50,6 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 	@Unique private long ephemera$cachedOffset = -1L;
 	@Unique private GpuBufferSlice ephemera$cachedSlice;
 	@Unique private long ephemera$cachedSliceLen = -1L;
-	@Unique private PersistentUnmap ephemera$reusableUnmap;
 	// Lazily allocated 32-slot direct-mapped cache for ring buffers mapped at many aligned offsets.
 	@Unique private long[] ephemera$ringOffsets;
 	@Unique private ByteBuffer[] ephemera$ringBufs;
@@ -126,7 +126,6 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 		int len = (int) length;
 		ByteBuffer data;
 		GpuBufferSlice slice;
-		PersistentUnmap unmap;
 		if (mappingRefCount == 0) {
 			if (ephemera$ringOffsets != null) {
 				int slot = (int) (((offset >>> 6) ^ (offset >>> 12)) & EPHEMERA$RING_MASK);
@@ -203,47 +202,17 @@ abstract class VulkanDirectBufferMixin implements VulkanBufferViews {
 					data = wrapped;
 				}
 			}
-			PersistentUnmap reusable = ephemera$reusableUnmap;
-			if (reusable == null) {
-				reusable = new PersistentUnmap(this);
-				ephemera$reusableUnmap = reusable;
-			} else {
-				reusable.reopen();
-			}
-			unmap = reusable;
 		} else {
 			data = MemoryUtil.memByteBuffer(ephemera$mappedPtr + offset, len);
 			slice = self.slice(offset, length);
-			unmap = new PersistentUnmap(this);
 		}
 		mappingRefCount++;
-		return new GpuBufferSlice.MappedView(slice, data, unmap);
+		return new GpuBufferSlice.MappedView(slice, data, new PersistentUnmap(this));
 	}
 
-	@Unique
-	void ephemera$decMapRef() {
+	@Override
+	public void ephemera$decMapRef() {
 		mappingRefCount--;
-	}
-
-	private static final class PersistentUnmap implements Runnable {
-		private final VulkanDirectBufferMixin owner;
-		private boolean closed;
-
-		PersistentUnmap(VulkanDirectBufferMixin owner) {
-			this.owner = owner;
-		}
-
-		void reopen() {
-			this.closed = false;
-		}
-
-		@Override
-		public void run() {
-			if (!closed) {
-				closed = true;
-				owner.ephemera$decMapRef();
-			}
-		}
 	}
 
 	@Override

@@ -4,6 +4,9 @@ import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.platform.RenderPlatform;
+import net.minecraft.client.Minecraft;
+
+import java.util.Locale;
 
 /**
  * Live frame statistics for the settings screen and the diagnostics HUD. Frames are only sampled
@@ -16,6 +19,7 @@ public final class VisualsDiagnostics {
 
 	private static volatile int viewers;
 	private static FrameMetrics.Snapshot cached = FrameMetrics.Snapshot.EMPTY;
+	private static FrameText cachedText;
 	private static long cachedAtNs;
 	private static boolean cacheInitialized;
 	private static String backend;
@@ -26,6 +30,7 @@ public final class VisualsDiagnostics {
 	public static void acquire() {
 		if (viewers++ == 0) {
 			METRICS.reset();
+			cacheInitialized = false;
 		}
 	}
 
@@ -50,10 +55,26 @@ public final class VisualsDiagnostics {
 		long now = System.nanoTime();
 		if (!cacheInitialized || now - cachedAtNs >= SNAPSHOT_INTERVAL_NS) {
 			cached = METRICS.snapshot();
+			cachedText = null;
 			cachedAtNs = now;
 			cacheInitialized = true;
 		}
 		return cached;
+	}
+
+	public record FrameText(String fps, String median, String onePercentLow, String pointOnePercentLow, String p99) {}
+
+	public static FrameText frameText() {
+		FrameMetrics.Snapshot s = snapshot();
+		if (cachedText == null) {
+			cachedText = s.samples() == 0 ? new FrameText("...", "...", "...", "...", "...")
+				: new FrameText(String.format(Locale.ROOT, "%.0f avg / %d now", s.avgFps(), Minecraft.getInstance().getFps()),
+					String.format(Locale.ROOT, "%.2f ms", s.medianMs()),
+					String.format(Locale.ROOT, "%.0f fps", s.onePercentLowFps()),
+					String.format(Locale.ROOT, "%.0f fps", s.pointOnePercentLowFps()),
+					String.format(Locale.ROOT, "%.2f ms", s.p99Ms()));
+		}
+		return cachedText;
 	}
 
 	public static String backendName() {

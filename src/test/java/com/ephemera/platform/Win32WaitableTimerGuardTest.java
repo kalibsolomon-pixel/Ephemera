@@ -78,8 +78,11 @@ final class Win32WaitableTimerGuardTest {
 			assertTrue(waitEntered.await(5, TimeUnit.SECONDS), "Render thread should enter native wait");
 
 			Future<?> shutdownTask = exec.submit(() -> guard.shutdown(5000L));
-			// Give shutdown time to hit the write lock while the render wait is still paused
-			Thread.sleep(60L);
+			// Give shutdown time to mark inactive and hit the write lock while the render wait is still paused
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+			while (guard.isActive() && System.nanoTime() < deadline) {
+				Thread.sleep(10L);
+			}
 			assertFalse(handleClosed.get(), "Handle must not close while wait is in flight");
 			assertFalse(bufferFreed.get(), "Buffer must not be freed while wait is in flight");
 			assertFalse(guard.isActive(), "Guard must immediately report inactive once shutdown begins");

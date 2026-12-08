@@ -299,9 +299,12 @@ public final class GlSingleMdiTerrain {
 	}
 
 	/** Starts a fresh entry list in the next ring slot (plan rebuild). */
-	public void beginBuild() {
-		advanceSlot();
+	public boolean beginBuild() {
+		if (!advanceToWritableSlot()) {
+			return false;
+		}
 		entryCount = 0;
+		return true;
 	}
 
 	/** Appends one entry into the L1-cached shadow buffer; call {@link #finishBuild()} to flush. */
@@ -324,7 +327,6 @@ public final class GlSingleMdiTerrain {
 	/** Flushes all entries written since {@link #beginBuild()} into the persistent mapped UBO in one sequential copy. */
 	public void finishBuild() {
 		if (entryCount > 0 && ready) {
-			waitSlotReady(frameSlot);
 			MemoryUtil.memCopy(shadowPtr, mappedPtrs[frameSlot], (long) entryCount << 4);
 		}
 	}
@@ -334,16 +336,18 @@ public final class GlSingleMdiTerrain {
 	 * slot (copied from the shadow, so every other entry stays). With nothing fading the
 	 * current slot keeps being drawn with no writes at all.
 	 */
-	public void prepareReuseForFading(int[] entryIndices, float[] visibilities, int count) {
-		if (count <= 0 || !ready) {
-			return;
+	public boolean prepareReuseForFading(int[] entryIndices, float[] visibilities, int count) {
+		if (count <= 0) {
+			return true;
+		}
+		if (!ready || !advanceToWritableSlot()) {
+			return false;
 		}
 		for (int i = 0; i < count; i++) {
 			MemoryUtil.memPutInt(shadowPtr + ((long) entryIndices[i] << 4) + 12L, Float.floatToRawIntBits(visibilities[i]));
 		}
-		advanceSlot();
-		waitSlotReady(frameSlot);
 		MemoryUtil.memCopy(shadowPtr, mappedPtrs[frameSlot], (long) entryCount << 4);
+		return true;
 	}
 
 	/** Records that terrain draws referenced the current {@code frameSlot}; a single fence is emitted on slot rotation. */
@@ -353,7 +357,7 @@ public final class GlSingleMdiTerrain {
 		}
 	}
 
-	private void advanceSlot() {
+	private boolean advanceToWritableSlot() {
 		if (ready && slotDrawn) {
 			int prevSlot = frameSlot;
 			long prev = slotFences[prevSlot];
@@ -364,19 +368,24 @@ public final class GlSingleMdiTerrain {
 			slotDrawn = false;
 		}
 		frameSlot = (frameSlot + 1) % FRAMES;
+		return waitSlotReady(frameSlot);
 	}
 
-	private void waitSlotReady(int slot) {
+	private boolean waitSlotReady(int slot) {
 		long fence = slotFences[slot];
 		if (fence == 0L) {
-			return;
+			return true;
 		}
 		int status = GL32C.glClientWaitSync(fence, 0, 0L);
-		if (status == GL32C.GL_TIMEOUT_EXPIRED) {
-			GL32C.glClientWaitSync(fence, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000L);
+		for (int i = 0; i < 4 && status == GL32C.GL_TIMEOUT_EXPIRED; i++) {
+			status = GL32C.glClientWaitSync(fence, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000L);
+		}
+		if (status != GL32C.GL_ALREADY_SIGNALED && status != GL32C.GL_CONDITION_SATISFIED) {
+			return false;
 		}
 		GL32C.glDeleteSync(fence);
 		slotFences[slot] = 0L;
+		return true;
 	}
 
 	public int entryCount() {

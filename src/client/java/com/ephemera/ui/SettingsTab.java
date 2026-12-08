@@ -1,7 +1,6 @@
 package com.ephemera.ui;
 
 import com.ephemera.core.config.EphemeraConfig;
-import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.api.EphemeraVisibilityProvider;
@@ -13,7 +12,6 @@ import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
-import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
@@ -92,11 +90,16 @@ enum SettingsTab {
 		r.add(choice(c, "backendVulkanLowLatency", List.of(EphemeraConfig.VulkanLowLatencyMode.values()), m -> switch (m) {
 			case OFF -> "Off (Max FPS)";
 			case REFLEX -> "Reflex (Recommended)";
-			case ULTRA -> "Ultra (1-Frame)";
+			case ULTRA -> RenderPlatform.isVulkanNativeLowLatencyActive() ? "Ultra (Reflex Boost)" : "Ultra (1-Frame)";
 		}));
 		toggles(r, c, "backendVulkanMailboxUncapped");
 		r.add(new SettingRow.Header("ephemera.section.windowsInput"));
-		toggles(r, c, "borderlessFlipOptimization", "windowsLowLatencyRuntime", "windowsBufferedRawMouseInput");
+		toggles(r, c, "borderlessFlipOptimization", "windowsLowLatencyRuntime");
+		SettingRow.Toggle rawMouse = toggle(c, "windowsBufferedRawMouseInput");
+		if (!RenderPlatform.supportsRawMouseInput()) {
+			rawMouse.disable(Component.translatable("ephemera.tooltip.windowsBufferedRawMouseInput.sdl"));
+		}
+		r.add(rawMouse);
 		r.add(new SettingRow.Header("ephemera.section.capture"));
 		r.add(choice(c, "captureOptimizationMode", List.of(EphemeraConfig.CaptureOptimizationMode.values()), SettingsTab::title));
 		r.add(choice(c, "captureFpsCapMode", List.of(EphemeraConfig.CaptureFpsCapMode.values()), m -> switch (m) {
@@ -169,7 +172,7 @@ enum SettingsTab {
 		r.add(slider(c, "visualDitherStrength", 0.0, 2.0, 0.05, v -> String.format(Locale.ROOT, "x%.2f", v))
 			.enabledWhen(() -> c.visualGradientDithering));
 		toggles(r, c, "visualAtmosphericHorizon", "visualUnderwaterClarity");
-		r.add(new SettingRow.Action("reloadShaders", () -> Minecraft.getInstance().reloadResourcePacks()));
+		r.add(new SettingRow.Action("reloadShaders", SettingRow.Host::reloadShaders));
 		r.add(new SettingRow.Header("ephemera.section.lighting"));
 		toggles(r, c, "visualDynamicLights");
 		r.add(slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4, v -> v.intValue() + " ms")
@@ -195,16 +198,13 @@ enum SettingsTab {
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.live"));
 		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> {
-			FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
-			return s.samples() == 0 ? "..." : String.format(Locale.ROOT, "%.0f avg / %d now", s.avgFps(), Minecraft.getInstance().getFps());
-		}, () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.median", () -> ms(VisualsDiagnostics.snapshot().medianMs()), () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.onePercentLow", () -> fps(VisualsDiagnostics.snapshot().onePercentLowFps()),
+		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> VisualsDiagnostics.frameText().fps(), () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.median", () -> VisualsDiagnostics.frameText().median(), () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.onePercentLow", () -> VisualsDiagnostics.frameText().onePercentLow(),
 			() -> lowColor(VisualsDiagnostics.snapshot().onePercentLowFps())));
-		r.add(new SettingRow.Stat("ephemera.stat.pointOnePercentLow", () -> fps(VisualsDiagnostics.snapshot().pointOnePercentLowFps()),
+		r.add(new SettingRow.Stat("ephemera.stat.pointOnePercentLow", () -> VisualsDiagnostics.frameText().pointOnePercentLow(),
 			() -> lowColor(VisualsDiagnostics.snapshot().pointOnePercentLowFps())));
-		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> ms(VisualsDiagnostics.snapshot().p99Ms()), () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> VisualsDiagnostics.frameText().p99(), () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 			() -> UiTheme.TEXT));
@@ -283,8 +283,12 @@ enum SettingsTab {
 
 	private static void toggles(List<SettingRow> rows, EphemeraConfig c, String... fields) {
 		for (String f : fields) {
-			rows.add(new SettingRow.Toggle(new Binding.Config<>(c, f, v -> v ? "On" : "Off")));
+			rows.add(toggle(c, f));
 		}
+	}
+
+	private static SettingRow.Toggle toggle(EphemeraConfig c, String field) {
+		return new SettingRow.Toggle(new Binding.Config<>(c, field, v -> v ? "On" : "Off"));
 	}
 
 	private static <T> SettingRow choice(EphemeraConfig c, String field, List<T> values, Function<T, String> format) {
@@ -303,14 +307,6 @@ enum SettingsTab {
 
 	private static EphemeraVisibilityProvider provider() {
 		return VisualsDiagnostics.visibility();
-	}
-
-	private static String ms(double v) {
-		return v <= 0.0 ? "..." : String.format(Locale.ROOT, "%.2f ms", v);
-	}
-
-	private static String fps(double v) {
-		return v <= 0.0 ? "..." : String.format(Locale.ROOT, "%.0f fps", v);
 	}
 
 	private static String count(int v) {

@@ -230,11 +230,12 @@ public final class EphemeraPacerRuntime {
 		if (target > 0) {
 			return true;
 		}
-		if (CaptureOptimizationService.isCaptureActive()
-			&& CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, lastRefreshHz, 0) > 0) {
-			return true;
-		}
-		return false;
+		return isCaptureCapped(cfg, lastRefreshHz);
+	}
+
+	static boolean isCaptureCapped(EphemeraConfig cfg, int refreshHz) {
+		return cfg.framePacerEnabled && CaptureOptimizationService.isCaptureActive()
+			&& CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, refreshHz, 0) > 0;
 	}
 
 	/**

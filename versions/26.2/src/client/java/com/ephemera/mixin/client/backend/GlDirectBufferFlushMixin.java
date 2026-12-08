@@ -1,13 +1,13 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.render.GlVendor;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.DirectStateAccess;
 import com.mojang.blaze3d.opengl.GlBuffer;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import java.nio.ByteBuffer;
-import java.util.Locale;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.system.MemoryUtil;
 import org.spongepowered.asm.mixin.Final;
@@ -40,8 +40,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 		if (vendor == null) {
 			return false;
 		}
-		String upper = vendor.toUpperCase(Locale.ROOT);
-		boolean amd = upper.contains("AMD") || upper.contains("ATI");
+		boolean amd = GlVendor.isAmdOrAtiVendor(vendor);
 		ephemera$amdVendorState = amd ? 1 : -1;
 		return amd;
 	}

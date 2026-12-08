@@ -56,9 +56,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		"guiFontAtlasResizing", "guiFontAtlasSize", "guiAnimatedItemBaking",
 		"guiGlintRateLimit", "guiGlintFps", "guiSkipTextTranslucencySort",
 		"guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
-	private static final Set<String> SHADER_FIELDS = Set.of(
-		"visualSmoothFog", "visualGradientDithering", "visualDitherStrength", "visualAtmosphericHorizon",
-		"visualHeldWorldLight");
 	private static final String[] HUD_CACHE_CONFLICT_MODS = {
 		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
 	private static final String VERSION = modVersion(EphemeraCommon.MOD_ID);
@@ -83,7 +80,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	private final Screen parent;
 	private final EphemeraConfig cfg = EphemeraCommon.config();
-	private final EphemeraConfig snapshot = copyOf(cfg);
+	private final EphemeraConfig openingConfig = copyOf(cfg);
+	private ShaderSettings appliedShaders = ShaderSettings.from(cfg);
 	private final VanillaVideoOptions vanilla;
 	private final GpuWarnlistManager gpuWarnings;
 	private final Map<SettingsTab, Integer> matches = new EnumMap<>(SettingsTab.class);
@@ -101,6 +99,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private boolean dirty;
 	private boolean watching;
 	private SettingRow dragged;
+	private SettingRow focusedResult;
 	private SettingRow tooltipRow;
 	private long tooltipSince;
 	private int lastMouseX;
@@ -258,7 +257,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void onUndo() {
-		copyInto(cfg, snapshot);
+		copyInto(cfg, openingConfig);
 		vanilla.revert();
 		dirty = false;
 		afterBulkChange();
@@ -268,29 +267,27 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		ConfigStore.sanitize(cfg);
 		GuiFeatures.init();
 		VisualsRuntime.invalidate();
-		shadersDirty = shaderFieldsDifferFromSnapshot();
+		shadersDirty = !appliedShaders.equals(ShaderSettings.from(cfg));
 		RenderPlatform.refreshBlockAtlasAnisotropy();
 		applyDisplayRuntime();
 		clampScroll();
 	}
 
-	/**
-	 * True when a shader-affecting config value differs from what this screen opened with. Bulk
-	 * operations (Undo, Reset Page) recompute instead of force-setting the flag, so undoing a
-	 * shader edit clears the pending-reload warning and resetting an unrelated page never raises it.
-	 */
-	private boolean shaderFieldsDifferFromSnapshot() {
-		for (String name : SHADER_FIELDS) {
-			try {
-				Field f = EphemeraConfig.class.getField(name);
-				if (!java.util.Objects.equals(f.get(cfg), f.get(snapshot))) {
-					return true;
-				}
-			} catch (ReflectiveOperationException e) {
-				// A name that no longer maps to a config field can never be shader-dirty.
-			}
+	private record ShaderSettings(boolean smoothFog, boolean dithering, float ditherStrength,
+								  boolean atmosphericHorizon, boolean heldWorldLight) {
+		static ShaderSettings from(EphemeraConfig cfg) {
+			return new ShaderSettings(cfg.visualSmoothFog, cfg.visualGradientDithering, cfg.visualDitherStrength,
+				cfg.visualAtmosphericHorizon, cfg.visualHeldWorldLight);
 		}
-		return false;
+	}
+
+	@Override
+	public void reloadShaders() {
+		ShaderSettings requested = ShaderSettings.from(cfg);
+		minecraft.reloadResourcePacks().thenRunAsync(() -> {
+			appliedShaders = requested;
+			shadersDirty = !appliedShaders.equals(ShaderSettings.from(cfg));
+		}, minecraft);
 	}
 
 	/** Applies the display and capture options live; borderless and surface mode only re-apply on change. */
@@ -348,6 +345,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void rebuildRows() {
+		focusedResult = null;
 		matches.clear();
 		rows = searching() ? SettingsTab.search(query, cfg, vanilla, matches) : tab.rows(cfg, vanilla);
 		scroll = 0;
@@ -384,9 +382,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (GUI_FEATURE_FIELDS.contains(field)) {
 			GuiFeatures.init();
 		}
-		if (SHADER_FIELDS.contains(field)) {
-			shadersDirty = shaderFieldsDifferFromSnapshot();
-		}
+		shadersDirty = !appliedShaders.equals(ShaderSettings.from(cfg));
 		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")) {
 			applyDisplayRuntime();
 		}
@@ -578,6 +574,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			if (y + h > contentTop && y < contentBottom) {
 				boolean hovered = dragged == row || dragged == null && isHover(mouseX, mouseY, y, h);
 				row.render(this, g, rowsX, y, rowsW, mouseX, mouseY, hovered);
+				if (row == focusedResult) {
+					UiTheme.outline(g, rowsX, y, rowsW, h, UiTheme.TEXT);
+				}
 			}
 			y += h;
 		}
@@ -834,6 +833,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+		focusedResult = null;
 		if (super.mouseClicked(event, doubleClick)) {
 			return true;
 		}
@@ -939,23 +939,29 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			return true;
 		}
 		if (key == InputConstants.KEY_F && event.hasControlDown()) {
+			focusedResult = null;
 			setFocused(searchBox);
+			return true;
+		}
+		if (searching() && key == InputConstants.KEY_TAB) {
+			moveResultFocus(event.hasShiftDown() ? -1 : 1);
 			return true;
 		}
 		if (typing && searchBox.keyPressed(event)) {
 			return true;
 		}
 		if (key == InputConstants.KEY_TAB) {
-			if (searching()) {
-				return true;
-			}
 			SettingsTab[] tabs = SettingsTab.values();
 			int step = event.hasShiftDown() ? tabs.length - 1 : 1;
 			selectTab(tabs[(tab.ordinal() + step) % tabs.length]);
 			return true;
 		}
+		if (focusedResult != null && event.isSelection() && focusedResult.activate(this)) {
+			click();
+			return true;
+		}
 		if (key == InputConstants.KEY_LEFT || key == InputConstants.KEY_RIGHT) {
-			SettingRow row = rowAt(lastMouseX, lastMouseY);
+			SettingRow row = focusedResult != null ? focusedResult : rowAt(lastMouseX, lastMouseY);
 			if (row != null && row.nudge(this, key == InputConstants.KEY_RIGHT ? 1 : -1)) {
 				click();
 				return true;
@@ -975,6 +981,27 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		clampScroll();
 		return true;
+	}
+
+	private void moveResultFocus(int step) {
+		int index = focusedResult != null ? rows.indexOf(focusedResult) : step > 0 ? -1 : rows.size();
+		for (index += step; index >= 0 && index < rows.size(); index += step) {
+			SettingRow row = rows.get(index);
+			if (row.interactive()) {
+				setFocused(null);
+				focusedResult = row;
+				int top = rowTop(row);
+				if (top < contentTop) {
+					scroll += top - contentTop;
+				} else if (top + row.height() > contentBottom) {
+					scroll += top + row.height() - contentBottom;
+				}
+				clampScroll();
+				return;
+			}
+		}
+		focusedResult = null;
+		setFocused(searchBox);
 	}
 
 	// --- config copying ---

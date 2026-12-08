@@ -31,6 +31,19 @@ final class CaptureOptimizationServiceTest {
 	}
 
 	@Test
+	void unusedCaptureCapLeavesEmulatedReflexEligible() {
+		cfg.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.ON;
+		cfg.captureFpsCapMode = EphemeraConfig.CaptureFpsCapMode.FPS_60;
+		cfg.framePacerEnabled = false;
+		assertFalse(EphemeraPacerRuntime.isCaptureCapped(cfg, 144));
+
+		cfg.framePacerEnabled = true;
+		assertTrue(EphemeraPacerRuntime.isCaptureCapped(cfg, 144));
+		cfg.captureFpsCapMode = EphemeraConfig.CaptureFpsCapMode.OFF;
+		assertFalse(EphemeraPacerRuntime.isCaptureCapped(cfg, 144));
+	}
+
+	@Test
 	void staleAutoScanCannotOverwriteManualOffOrNewerGeneration() throws Exception {
 		cfg.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.AUTO;
 		CaptureOptimizationService.refreshNow();

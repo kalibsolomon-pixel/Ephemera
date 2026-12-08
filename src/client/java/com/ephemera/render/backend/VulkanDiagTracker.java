@@ -19,10 +19,10 @@ public final class VulkanDiagTracker {
 	private static long submitNs;
 	private static long waitSemNs;
 	private static long presentNs;
-	private static volatile long workerSubNs;
-	private static volatile long workerPresNs;
-	private static volatile long workerAcqNs;
-	private static volatile long workerJobs;
+	private static long workerSubNs;
+	private static long workerPresNs;
+	private static long workerAcqNs;
+	private static long workerJobs;
 	private static long lastReportNs;
 	private static String lastPresentMode = "?";
 	private static long reflexSamples;
@@ -51,14 +51,25 @@ public final class VulkanDiagTracker {
 		}
 	}
 
-	public static void recordWorkerSubmit(long ns) {
+	public static synchronized void recordWorkerSubmit(long ns) {
 		workerSubNs += ns;
 	}
 
-	public static void recordWorkerPresentAcquire(long presNs, long acqNs) {
+	public static synchronized void recordWorkerPresentAcquire(long presNs, long acqNs) {
 		workerPresNs += presNs;
 		workerAcqNs += acqNs;
 		workerJobs++;
+	}
+
+	record WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs) {}
+
+	static synchronized WorkerTimings takeWorkerTimings() {
+		WorkerTimings timings = new WorkerTimings(workerSubNs, workerPresNs, workerAcqNs, workerJobs);
+		workerSubNs = 0L;
+		workerPresNs = 0L;
+		workerAcqNs = 0L;
+		workerJobs = 0L;
+		return timings;
 	}
 
 	public static void recordAcquire(long ns) {
@@ -117,10 +128,11 @@ public final class VulkanDiagTracker {
 			double qsubUs = Math.max(0.0, subUs - waitUs);
 			double presUs = presentNs * inv;
 			double cpuRenderUs = Math.max(0.0, totalFrameUs - acqUs - bltUs - subUs - presUs);
-			long wj = Math.max(1L, workerJobs);
-			double wSubUs = workerSubNs / (wj * 1000.0);
-			double wPresUs = workerPresNs / (wj * 1000.0);
-			double wAcqUs = workerAcqNs / (wj * 1000.0);
+			WorkerTimings worker = takeWorkerTimings();
+			long wj = Math.max(1L, worker.jobs());
+			double wSubUs = worker.submitNs() / (wj * 1000.0);
+			double wPresUs = worker.presentNs() / (wj * 1000.0);
+			double wAcqUs = worker.acquireNs() / (wj * 1000.0);
 			LOGGER.info(
 				"VkDiag [{}]: fps={} frame={}us | render={}us acq={}us blit={}us qsub={}us waitSem={}us pres={}us | worker[sub={}us pres={}us acq={}us]",
 				lastPresentMode,
@@ -156,10 +168,6 @@ public final class VulkanDiagTracker {
 			submitNs = 0L;
 			waitSemNs = 0L;
 			presentNs = 0L;
-			workerSubNs = 0L;
-			workerPresNs = 0L;
-			workerAcqNs = 0L;
-			workerJobs = 0L;
 			reflexSamples = 0L;
 			reflexGpuNs = 0L;
 			reflexIdleNs = 0L;

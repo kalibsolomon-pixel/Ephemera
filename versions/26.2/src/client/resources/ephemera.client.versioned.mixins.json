@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "terrain.CountedUniformStorageMixin",
     "backend.CommandEncoderBackendAccessor",
     "backend.DynamicUniformStorageMixin",
     "backend.GlStateManagerBindTrackingMixin",

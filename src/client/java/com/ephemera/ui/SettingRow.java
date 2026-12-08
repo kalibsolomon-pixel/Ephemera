@@ -9,6 +9,7 @@ import net.minecraft.network.chat.Component;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -22,6 +23,8 @@ abstract class SettingRow {
 
 	interface Host {
 		Font font();
+
+		void reloadShaders();
 
 		/** The user changed {@code binding}'s value. */
 		void changed(Binding<?> binding);
@@ -42,6 +45,10 @@ abstract class SettingRow {
 	}
 
 	void mouseReleased(Host host) {}
+
+	boolean activate(Host host) {
+		return nudge(host, 1);
+	}
 
 	/** Arrow-key adjustment while hovered; {@code dir} is -1 or +1. */
 	boolean nudge(Host host, int dir) {
@@ -112,6 +119,7 @@ abstract class SettingRow {
 
 	abstract static class OptionRow<T> extends SettingRow {
 		final Binding<T> binding;
+		private Component disabledReason;
 
 		OptionRow(Binding<T> binding) {
 			this.binding = binding;
@@ -134,7 +142,12 @@ abstract class SettingRow {
 
 		@Override
 		Component description() {
-			return binding.description();
+			return disabledReason != null ? disabledReason : binding.description();
+		}
+
+		void disable(Component reason) {
+			disabledReason = reason;
+			enabledWhen(() -> false);
 		}
 
 		@Override
@@ -209,7 +222,12 @@ abstract class SettingRow {
 
 		@Override
 		boolean mouseClicked(Host host, int x, int y, int w, double mouseX, double mouseY, int button) {
-			if (button != 0 || !enabled()) {
+			return button == 0 && activate(host);
+		}
+
+		@Override
+		boolean activate(Host host) {
+			if (!enabled()) {
 				return false;
 			}
 			set(host, !Boolean.TRUE.equals(binding.get()));
@@ -504,9 +522,9 @@ abstract class SettingRow {
 	static final class Action extends SettingRow {
 		private final Component label;
 		private final Component description;
-		private final Runnable action;
+		private final Consumer<Host> action;
 
-		Action(String id, Runnable action) {
+		Action(String id, Consumer<Host> action) {
 			this.label = Component.translatable("ephemera.action." + id);
 			String tooltip = "ephemera.tooltip." + id;
 			this.description = Language.getInstance().has(tooltip) ? Component.translatable(tooltip) : null;
@@ -543,10 +561,12 @@ abstract class SettingRow {
 
 		@Override
 		boolean mouseClicked(Host host, int x, int y, int w, double mouseX, double mouseY, int button) {
-			if (button != 0) {
-				return false;
-			}
-			action.run();
+			return button == 0 && activate(host);
+		}
+
+		@Override
+		boolean activate(Host host) {
+			action.accept(host);
 			return true;
 		}
 	}

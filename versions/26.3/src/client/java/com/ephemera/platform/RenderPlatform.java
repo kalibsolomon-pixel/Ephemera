@@ -103,6 +103,10 @@ public final class RenderPlatform {
 		}
 	}
 
+	public static boolean supportsRawMouseInput() {
+		return false;
+	}
+
 	/** SDL3 manages raw mouse input natively on 26.3. */
 	public static boolean isRawMouseInputEnabled(Minecraft mc) {
 		return false;

@@ -141,7 +141,6 @@ public final class ChunkRenderBatcher {
 	/** Drawn meshes whose sprites a reused plan must keep stamping. */
 	private final ObjectArrayList<SectionMeshRenderCache> spriteSections = new ObjectArrayList<>();
 	private DynamicUniforms.ChunkSectionInfo[] infos = new DynamicUniforms.ChunkSectionInfo[1024];
-	private DynamicUniforms.ChunkSectionInfo[] exactInfos = new DynamicUniforms.ChunkSectionInfo[0];
 	@SuppressWarnings("unchecked")
 	private BiConsumer<GpuBufferSlice[], RenderPass.UniformUploader>[] uploaders = new BiConsumer[1024];
 
@@ -343,7 +342,6 @@ public final class ChunkRenderBatcher {
 		meshSectionCount = 0;
 		meshActiveLayerMask = 0;
 		java.util.Arrays.fill(infos, null);
-		exactInfos = new DynamicUniforms.ChunkSectionInfo[0];
 		java.util.Arrays.fill(uploaders, null);
 		if (infos.length > 4096) {
 			infos = new DynamicUniforms.ChunkSectionInfo[1024];
@@ -620,7 +618,10 @@ public final class ChunkRenderBatcher {
 				}
 				vis[i] = v;
 			}
-			GlSingleMdiTerrain.get().prepareReuseForFading(glMdiFadingEntries, vis, glMdiFadingCount);
+			if (!GlSingleMdiTerrain.get().prepareReuseForFading(glMdiFadingEntries, vis, glMdiFadingCount)) {
+				planValid = false;
+				return null;
+			}
 		}
 		for (int i = 0; i < fadingCount; i++) {
 			float vis = visibility(fadingSections[i], now);
@@ -628,12 +629,12 @@ public final class ChunkRenderBatcher {
 				anySettled = true;
 			}
 			int ubo = fadingUbos[i];
-			DynamicUniforms.ChunkSectionInfo existing = exactInfos[ubo];
+			DynamicUniforms.ChunkSectionInfo existing = infos[ubo];
 			if (existing == null || existing.modelView() != frameModelView
 				|| Float.compare(existing.visibility(), vis) != 0
 				|| existing.textureAtlasWidth() != atlasWidth
 				|| existing.textureAtlasHeight() != atlasHeight) {
-				exactInfos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
+				infos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
 			}
 		}
 		if (anySettled) {
@@ -672,7 +673,7 @@ public final class ChunkRenderBatcher {
 				return null;
 			}
 		}
-		GpuBufferSlice[] slices = uboCount == 0 ? NO_SLICES : RenderSystem.getDynamicUniforms().writeChunkSections(exactInfos);
+		GpuBufferSlice[] slices = uploadSectionInfos(infos, uboCount);
 		if (!plan.reuse(blockAtlas, slices)) {
 			return null;
 		}
@@ -859,12 +860,14 @@ public final class ChunkRenderBatcher {
 			java.util.Arrays.fill(mdiRegionProbeGens, 0);
 			mdiRegionGen = 1;
 		}
+		if (glSingleMdi && !GlSingleMdiTerrain.get().beginBuild()) {
+			glSingleMdi = false;
+		}
 		GlSingleMdiTerrain singleMdi = glSingleMdi ? GlSingleMdiTerrain.get() : null;
 		boolean translucentEntries = singleMdi != null && singleMdi.supportsTranslucent();
 		long lastEntryKey = Long.MIN_VALUE;
 		int lastEntry = -1;
 		if (singleMdi != null) {
-			singleMdi.beginBuild();
 			// Slot 0: shared by every batch-entry draw, whose origin and visibility come from the entry.
 			putInfo(uboCount++, glSingleMdiFrameInfo());
 		}
@@ -1300,7 +1303,7 @@ public final class ChunkRenderBatcher {
 			TerrainFeatures.LOGGER.info("TerrainDiag: visible={} fogCulled={} meshSec={} meshTasks={}/{} ubos={} mdiEntries={} batches={} cmds={} fading={} mdiFading={} unbaked={} reused={} rebuilt={}",
 				size, fogCulled, meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, uboCount, lastBatchEntries, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, glMdiFadingCount, unbakedCount, reusedFrames, rebuiltFrames);
 		}
-		GpuBufferSlice[] slices = uboCount == 0 ? NO_SLICES : RenderSystem.getDynamicUniforms().writeChunkSections(exactInfos(uboCount));
+		GpuBufferSlice[] slices = uploadSectionInfos(infos, uboCount);
 		plan.finish(blockAtlas, slices, direct, singleMdi != null);
 		// Vanilla's body never runs for this object (the renderGroup hook takes it), but keep the
 		// draw groups valid and empty for anything else that inspects them.
@@ -1643,7 +1646,7 @@ public final class ChunkRenderBatcher {
 
 		lastSectionCount = uboCount;
 		lastFogCulled = fogCulled;
-		GpuBufferSlice[] chunkSectionInfos = RenderSystem.getDynamicUniforms().writeChunkSections(exactInfos(uboCount));
+		GpuBufferSlice[] chunkSectionInfos = uploadSectionInfos(infos, uboCount);
 		return new ChunkSectionsToRender(blockAtlas, drawGroups, largestIndexCount, chunkSectionInfos);
 	}
 
@@ -1699,12 +1702,16 @@ public final class ChunkRenderBatcher {
 		infos[uboIndex] = info;
 	}
 
-	private DynamicUniforms.ChunkSectionInfo[] exactInfos(int count) {
-		if (exactInfos.length != count) {
-			exactInfos = new DynamicUniforms.ChunkSectionInfo[count];
+	private static GpuBufferSlice[] uploadSectionInfos(DynamicUniforms.ChunkSectionInfo[] infos, int count) {
+		if (count == 0) {
+			return NO_SLICES;
 		}
-		System.arraycopy(infos, 0, exactInfos, 0, count);
-		return exactInfos;
+		DynamicUniforms uniforms = RenderSystem.getDynamicUniforms();
+		if (uniforms.chunkSections instanceof CountedUniformStorage storage) {
+			return storage.ephemera$writeUniforms(infos, count);
+		}
+		// Preserve vanilla upload when the storage mixin has been disabled.
+		return uniforms.writeChunkSections(java.util.Arrays.copyOf(infos, count));
 	}
 
 	private BiConsumer<GpuBufferSlice[], RenderPass.UniformUploader> uploader(int uboIndex) {
@@ -1739,7 +1746,5 @@ public final class ChunkRenderBatcher {
 				}
 			}
 		}
-		// Release references from last frame's section infos.
-		java.util.Arrays.fill(exactInfos, null);
 	}
 }

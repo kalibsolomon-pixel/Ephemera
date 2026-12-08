@@ -461,19 +461,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			IntBuffer pCount = stack.callocInt(1);
 			VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pCount, null);
 			int count = pCount.get(0);
-			boolean hasValidBits = false;
-			if (count > 0) {
-				VkQueueFamilyProperties.Buffer qProps = VkQueueFamilyProperties.calloc(count, stack);
-				VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pCount, qProps);
-				for (int i = 0; i < count; i++) {
-					VkQueueFamilyProperties q = qProps.get(i);
-					if ((q.queueFlags() & VK10.VK_QUEUE_GRAPHICS_BIT) != 0 && q.timestampValidBits() > 0) {
-						hasValidBits = true;
-						break;
-					}
-				}
+			int family = device.graphicsQueue().queueFamilyIndex();
+			if (family < 0 || family >= count) {
+				ephemera$tsUnsupported = true;
+				return 0L;
 			}
-			if (!hasValidBits) {
+			VkQueueFamilyProperties.Buffer qProps = VkQueueFamilyProperties.calloc(count, stack);
+			VK10.vkGetPhysicalDeviceQueueFamilyProperties(physDev, pCount, qProps);
+			if (family >= pCount.get(0) || qProps.get(family).timestampValidBits() == 0) {
 				ephemera$tsUnsupported = true;
 				return 0L;
 			}
