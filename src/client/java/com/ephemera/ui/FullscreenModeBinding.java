@@ -26,12 +26,49 @@ final class FullscreenModeBinding extends Binding<FullscreenModeBinding.Mode> {
 
 	static final List<Mode> MODES = List.of(Mode.values());
 
+	/**
+	 * The window mode the settings screen opened with. The modified pill compares against this
+	 * instead of the factory default, so players who simply play in Borderless or Exclusive are not
+	 * permanently marked modified with a reset hint that would yank them out of fullscreen. Values
+	 * and Reset still work against the factory default (Windowed), so a mode actually changed this
+	 * session shows its pill and offers to go back to the vanilla default.
+	 */
+	private static Mode openingMode = Mode.WINDOWED;
+
 	private final Minecraft minecraft;
 	private final Options options;
 
 	FullscreenModeBinding(Minecraft minecraft) {
 		this.minecraft = minecraft;
 		this.options = minecraft.options;
+	}
+
+	/** Snapshots the screen's opening window mode; called when the settings screen opens. */
+	static void captureOpeningMode(Minecraft minecraft) {
+		captureOpeningMode(modeOf(minecraft.options.fullscreen().get(), minecraft.options.exclusiveFullscreen().get()));
+	}
+
+	/** Pins the opening mode directly (the unit-test seam). */
+	static void captureOpeningMode(Mode mode) {
+		openingMode = mode;
+	}
+
+	/** Ephemera's window mode for vanilla's fullscreen and exclusive-fullscreen flags. */
+	static Mode modeOf(boolean fullscreen, boolean exclusive) {
+		if (!fullscreen) {
+			return Mode.WINDOWED;
+		}
+		return exclusive ? Mode.EXCLUSIVE : Mode.BORDERLESS;
+	}
+
+	/** Whether {@code mode} differs from the mode captured when the screen opened. */
+	static boolean differsFromOpening(Mode mode) {
+		return mode != openingMode;
+	}
+
+	/** Whether {@code mode} should show the modified pill (non-default AND changed since open). */
+	static boolean isModified(Mode mode) {
+		return mode != Mode.WINDOWED && differsFromOpening(mode);
 	}
 
 	@Override
@@ -51,10 +88,7 @@ final class FullscreenModeBinding extends Binding<FullscreenModeBinding.Mode> {
 
 	@Override
 	Mode get() {
-		if (!options.fullscreen().get()) {
-			return Mode.WINDOWED;
-		}
-		return options.exclusiveFullscreen().get() ? Mode.EXCLUSIVE : Mode.BORDERLESS;
+		return modeOf(options.fullscreen().get(), options.exclusiveFullscreen().get());
 	}
 
 	@Override
@@ -74,6 +108,11 @@ final class FullscreenModeBinding extends Binding<FullscreenModeBinding.Mode> {
 	@Override
 	Mode defaultValue() {
 		return Mode.WINDOWED;
+	}
+
+	@Override
+	boolean modified() {
+		return isModified(get());
 	}
 
 	@Override

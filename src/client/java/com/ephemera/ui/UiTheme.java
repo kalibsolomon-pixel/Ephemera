@@ -48,6 +48,12 @@ final class UiTheme {
 	static final int LOGO_BG = 0xFF000000;
 	static final int LOGO_FG = 0xFFFFFFFF;
 
+	/** Screen margin a cursor-anchored mini-tooltip always stays inside. */
+	private static final int MINI_TIP_MARGIN = 4;
+	/** Gap between the cursor and a mini-tooltip's top-left corner. */
+	private static final int MINI_TIP_OFFSET_X = 8;
+	private static final int MINI_TIP_OFFSET_Y = 12;
+
 	private static final String ELLIPSIS = "...";
 
 	private UiTheme() {}
@@ -111,6 +117,26 @@ final class UiTheme {
 		int above = anchorTop - areaTop;
 		int y = boxH <= below || (boxH > above && below >= above) ? anchorBottom : anchorTop - boxH;
 		return Math.max(4, Math.min(screenH - boxH - 4, y));
+	}
+
+	/**
+	 * Top-left of a cursor-anchored mini-tooltip of size {@code boxW} x {@code boxH}, packed as
+	 * {@code (x << 32) | y}: a small step right of and below the cursor, flipped left of the cursor
+	 * when that would leave the screen and the left side has room, and always clamped inside a
+	 * {@link #MINI_TIP_MARGIN} px margin on every side.
+	 */
+	static long miniTooltipPos(int mouseX, int mouseY, int boxW, int boxH, int screenW, int screenH) {
+		int x = mouseX + MINI_TIP_OFFSET_X;
+		if (x + boxW > screenW - MINI_TIP_MARGIN && mouseX - boxW - MINI_TIP_OFFSET_X >= MINI_TIP_MARGIN) {
+			x = mouseX - boxW - MINI_TIP_OFFSET_X;
+		}
+		x = Math.max(MINI_TIP_MARGIN, Math.min(screenW - boxW - MINI_TIP_MARGIN, x));
+		int y = mouseY + MINI_TIP_OFFSET_Y;
+		if (y + boxH > screenH - MINI_TIP_MARGIN) {
+			y = mouseY - boxH - MINI_TIP_MARGIN;
+		}
+		y = Math.max(MINI_TIP_MARGIN, Math.min(screenH - boxH - MINI_TIP_MARGIN, y));
+		return ((long) x << 32) | (y & 0xFFFFFFFFL);
 	}
 
 	/** Moves {@code current} toward {@code target}, framerate-independently, snapping within half a pixel. */
@@ -184,5 +210,19 @@ final class UiTheme {
 		if (barH >= 2) {
 			g.fill(ix + inner - 1, bottomY + barH - 1, ix + inner, bottomY + barH, LOGO_BG);
 		}
+	}
+
+	/**
+	 * Draws the crisp 7x7 pixel-art magnifying glass of the search bar: a 5 px ring with a thick
+	 * diagonal handle stepping off its bottom-right corner.
+	 */
+	static void drawSearchIcon(GuiGraphicsExtractor g, int x, int y, int color) {
+		g.fill(x + 1, y, x + 4, y + 1, color);      // ring top
+		g.fill(x, y + 1, x + 1, y + 4, color);      // ring left
+		g.fill(x + 4, y + 1, x + 5, y + 4, color);  // ring right
+		g.fill(x + 1, y + 4, x + 4, y + 5, color);  // ring bottom
+		g.fill(x + 4, y + 4, x + 5, y + 5, color);  // handle joins the ring's corner
+		g.fill(x + 4, y + 5, x + 6, y + 6, color);  // handle, thick diagonal
+		g.fill(x + 5, y + 6, x + 7, y + 7, color);  // handle tip at the corner
 	}
 }

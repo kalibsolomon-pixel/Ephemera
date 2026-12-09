@@ -112,4 +112,89 @@ final class VsyncEffectivenessMonitorTest {
 		assertFalse(monitor.observeVsyncFrame(t + 500_000L, 144, false));
 		assertFalse(monitor.isBypassed());
 	}
+
+	@Test
+	void genuineBypassWithNonBlockingPresentsStillTrips() {
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		// ~1666 fps on a 60 Hz display; each immediate present returns in ~0.15 ms.
+		assertFalse(monitor.observeVsyncFrame(t, 60, false));
+		monitor.observePresentBlock(150_000L, 60);
+		for (int i = 1; i < VsyncEffectivenessMonitor.FAST_STREAK_TRIGGER; i++) {
+			t += 600_000L;
+			assertFalse(monitor.observeVsyncFrame(t, 60, false), "Should not trip early at frame " + i);
+			monitor.observePresentBlock(150_000L, 60);
+		}
+		t += 600_000L;
+		assertTrue(monitor.observeVsyncFrame(t, 60, false), "Non-blocking fast presents must still engage software pacing");
+
+		// Software pacing at 60 fps with still non-blocking presents keeps the fallback latched.
+		for (int i = 0; i < 60; i++) {
+			t += 16_666_667L;
+			assertTrue(monitor.observeVsyncFrame(t, 60, true));
+			monitor.observePresentBlock(200_000L, 60);
+		}
+		assertTrue(monitor.isBypassed());
+	}
+
+	@Test
+	void sub300MicrosecondPresentsNeverVetoTheFastStreak() {
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		monitor.observeVsyncFrame(t, 144, false);
+		for (int i = 0; i < VsyncEffectivenessMonitor.FAST_STREAK_TRIGGER; i++) {
+			monitor.observePresentBlock(290_000L, 144);
+			t += 1_000_000L;
+			monitor.observeVsyncFrame(t, 144, false);
+		}
+		assertTrue(monitor.isBypassed());
+	}
+
+	@Test
+	void multiMonitor240HzVsyncMisreportedAs60HzNeverTrips() {
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		long period240 = 1_000_000_000L / 240; // ~4.167 ms, well under 70% of a 60 Hz period
+		for (int i = 0; i < 2_000; i++) {
+			assertFalse(monitor.observeVsyncFrame(t, 60, false), "False bypass at frame " + i);
+			// ~1.67 ms CPU work, then present() blocks ~2.5 ms on the 240 Hz monitor's VBlank.
+			monitor.observePresentBlock(2_500_000L, 60);
+			t += period240;
+		}
+		assertFalse(monitor.isBypassed());
+	}
+
+	@Test
+	void occasionalNonBlockingPresentsAmongVblankBlocksNeverTrip() {
+		// Swapchain warmup or a mailbox-style spare image can let a few presents return early;
+		// any VBlank-length block in every FAST_STREAK_TRIGGER window keeps VSync trusted.
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		long period240 = 1_000_000_000L / 240;
+		for (int i = 0; i < 1_000; i++) {
+			assertFalse(monitor.observeVsyncFrame(t, 60, false), "False bypass at frame " + i);
+			boolean blocked = i % (VsyncEffectivenessMonitor.FAST_STREAK_TRIGGER - 1) == 0;
+			monitor.observePresentBlock(blocked ? 1_500_000L : 100_000L, 60);
+			t += period240;
+		}
+		assertFalse(monitor.isBypassed());
+	}
+
+	@Test
+	void observePresentBlockResyncsOnceBypassedAndIgnoresNegativeDurations() {
+		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
+		long t = 1_000_000_000L;
+		for (int i = 0; i <= VsyncEffectivenessMonitor.FAST_STREAK_TRIGGER; i++) {
+			monitor.observeVsyncFrame(t, 240, false);
+			t += 500_000L;
+		}
+		assertTrue(monitor.isBypassed());
+		monitor.observePresentBlock(-1L, 240);
+		for (int i = 0; i < VsyncEffectivenessMonitor.RESYNC_STREAK_TRIGGER - 1; i++) {
+			monitor.observePresentBlock(3_200_000L, 240);
+			assertTrue(monitor.isBypassed());
+		}
+		monitor.observePresentBlock(3_200_000L, 240);
+		assertFalse(monitor.isBypassed());
+	}
 }

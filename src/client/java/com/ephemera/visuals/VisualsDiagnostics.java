@@ -23,7 +23,7 @@ public final class VisualsDiagnostics {
 	private static long cachedAtNs;
 	private static boolean cacheInitialized;
 	private static String backend;
-	/** Sampling state as of the previous {@link #onFrame()}; drives fresh-window resets. */
+	/** Sampling state as of the previous {@link #onFrame(long)}; drives fresh-window resets. */
 	private static boolean wasSampling;
 
 	private VisualsDiagnostics() {}
@@ -43,8 +43,16 @@ public final class VisualsDiagnostics {
 		return viewers > 0 || VisualsRuntime.cfg().diagnosticsHudOverlay;
 	}
 
-	/** Called once per rendered frame. */
+	/** Called once per rendered frame; samples the clock only while a consumer is watching. */
 	public static void onFrame() {
+		onFrame(0L);
+	}
+
+	/**
+	 * Called exactly once per rendered frame with the frame's present-cadence timestamp
+	 * ({@code System.nanoTime()} ticks), or {@code 0} to read the clock only while sampling.
+	 */
+	public static void onFrame(long timestampNs) {
 		boolean wants = wantsFrames();
 		if (wants != wasSampling) {
 			wasSampling = wants;
@@ -58,7 +66,7 @@ public final class VisualsDiagnostics {
 			}
 		}
 		if (wants) {
-			METRICS.recordTimestamp(System.nanoTime());
+			METRICS.recordTimestamp(timestampNs != 0L ? timestampNs : System.nanoTime());
 		}
 	}
 

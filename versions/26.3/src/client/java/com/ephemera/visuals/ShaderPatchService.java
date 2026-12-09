@@ -49,7 +49,10 @@ public final class ShaderPatchService {
 		if (type == ShaderType.FRAGMENT && isMinecraftShader(shaderName, "core/position_color")) {
 			return patchGradientStage(shaderName, source);
 		}
-		if (type != ShaderType.VERTEX || !isTerrainShader(shaderName)) {
+		if (type == ShaderType.FRAGMENT && isMinecraftShader(shaderName, "core/clouds")) {
+			return patchCloudStage(shaderName, source);
+		}
+		if (!isTerrainShader(shaderName) || (type != ShaderType.VERTEX && type != ShaderType.FRAGMENT)) {
 			return source;
 		}
 		try {
@@ -59,11 +62,16 @@ public final class ShaderPatchService {
 			if (!VisualsRuntime.heldWorldLightTerrainShader()) {
 				return source;
 			}
-			return ShaderSourcePatcher.patchTerrainHeldLightVertex(source);
+			// The fragment's varyings and facing term sit behind a define that only the patched
+			// globals.glsl include carries, and wrapForStage patches that include for the fragment
+			// exactly when this vertex patch applies, so both stages always agree on the interface.
+			return type == ShaderType.VERTEX
+				? ShaderSourcePatcher.patchTerrainHeldLightVertex(source)
+				: ShaderSourcePatcher.patchTerrainHeldLightFragment(source);
 		} catch (RuntimeException e) {
 			if (!failureLogged) {
 				failureLogged = true;
-				EphemeraClient.LOGGER.warn("Terrain held-light vertex patching failed for {}; using vanilla source: {}", shaderName, e.toString());
+				EphemeraClient.LOGGER.warn("Terrain held-light patching failed for {}; using vanilla source: {}", shaderName, e.toString());
 				MixinHealth.recordFailed("ShaderSourceMixin", e.toString());
 			}
 			return source;
@@ -143,6 +151,25 @@ public final class ShaderPatchService {
 			if (!failureLogged) {
 				failureLogged = true;
 				EphemeraClient.LOGGER.warn("Gradient dithering patch failed for {}; using vanilla source: {}", shaderName, e.toString());
+				MixinHealth.recordFailed("ShaderSourceMixin", e.toString());
+			}
+			return source;
+		}
+	}
+
+	/** Cloud distance fade dithering for the {@code core/clouds} fragment stage (patched directly, like position_color). */
+	private static String patchCloudStage(String shaderName, String source) {
+		try {
+			VisualsRuntime.init();
+			VisualsRuntime.syncExternalShadersForCompile();
+			if (!VisualsRuntime.gradientDithering()) {
+				return source;
+			}
+			return ShaderSourcePatcher.patchCloudFadeDither(source, VisualsRuntime.cfg().visualDitherStrength);
+		} catch (RuntimeException e) {
+			if (!failureLogged) {
+				failureLogged = true;
+				EphemeraClient.LOGGER.warn("Cloud fade dithering patch failed for {}; using vanilla source: {}", shaderName, e.toString());
 				MixinHealth.recordFailed("ShaderSourceMixin", e.toString());
 			}
 			return source;

@@ -13,12 +13,20 @@ package com.ephemera.core.pacing;
  * any 3-4 image swapchain warmup burst) so Ephemera can engage its software pacer as a safety net,
  * and automatically yields back to hardware VSync if the swapchain reconfigures or blocking
  * VBlank presents resume.
+ *
+ * <p>The reported refresh rate can belong to the wrong monitor (e.g. a 60 Hz primary while the
+ * window presents on a 240 Hz secondary), which makes genuinely VBlank-synced frames look "fast".
+ * A {@code present()} that blocks for {@link #VBLANK_BLOCK_EVIDENCE_NS} or longer is direct
+ * evidence the presentation engine is waiting on VBlank (a bypassed, non-blocking present returns
+ * in well under 0.3 ms), so it vetoes the fast-frame streak regardless of the reported refresh.
  */
 public final class VsyncEffectivenessMonitor {
 	/** Consecutive frames faster than 70% of display period (~1.43x refresh) required to trip. */
 	static final int FAST_STREAK_TRIGGER = 24;
 	/** Consecutive blocking presents (>= 45% of display period) required to resume trusting VSync. */
 	static final int RESYNC_STREAK_TRIGGER = 8;
+	/** A present() blocking at least this long is synchronizing to VBlank, whatever the reported refresh. */
+	static final long VBLANK_BLOCK_EVIDENCE_NS = 1_500_000L;
 	private boolean bypassed;
 	private int fastStreak;
 	private int blockingStreak;
@@ -80,6 +88,23 @@ public final class VsyncEffectivenessMonitor {
 			fastStreak = 0;
 		}
 		return bypassed;
+	}
+
+	/**
+	 * Records blocking time inside {@code GpuSurface.present()} for every presented frame while
+	 * plain FIFO VSync is requested. While trusting VSync, a VBlank-length block resets the
+	 * fast-frame streak so a wrong-monitor refresh reading cannot engage a software refresh cap;
+	 * while bypassed, it feeds {@link #observePresentBlockWhileBypassed(long, int)}.
+	 */
+	public void observePresentBlock(long presentBlockNs, int refreshHz) {
+		if (presentBlockNs < 0L) {
+			return;
+		}
+		if (bypassed) {
+			observePresentBlockWhileBypassed(presentBlockNs, refreshHz);
+		} else if (presentBlockNs >= VBLANK_BLOCK_EVIDENCE_NS) {
+			fastStreak = 0;
+		}
 	}
 
 	/**

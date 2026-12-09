@@ -36,7 +36,29 @@ public final class ShaderSourcePatcher {
 	public static final String HELD_LIGHT_POS_UNIFORM = "EphemeraHeldLightPos";
 	public static final String HELD_LIGHT_PARAM_UNIFORM = "EphemeraHeldLightParam";
 	private static final String HELD_LIGHT_LOCAL = "ephemeraHeldLightUv";
+	/** Vanilla (held-light-free) lightmap color, so the fragment can fade the held light by surface facing. */
+	private static final String HELD_BASE_VARYING = "ephemeraHeldBaseColor";
+	/** Camera-relative position, whose screen-space derivatives give the geometric face normal. */
+	private static final String HELD_POS_VARYING = "ephemeraHeldWorldPos";
+	private static final String HELD_FACING_FN = "ephemera_held_color";
+	private static final String HELD_FACING_MARKER = "// ephemera:held-light-facing";
+	/**
+	 * Defined by the 26.3 fragment {@code globals.glsl} include only when the vertex stage declares
+	 * the held-light varyings; until then the fragment helper compiles to an identity.
+	 */
+	public static final String HELD_VARYINGS_DEFINE = "EPHEMERA_HELD_LIGHT_VARYINGS";
+	/** Vanilla 26.2 / 26.3 {@code core/terrain.fsh} vertex color modulation of the albedo sample. */
+	private static final String TERRAIN_FRAGMENT_TINT = "* vertexColor;";
 	private static final Pattern GLOBALS_UBO_DECL = Pattern.compile("layout\\s*\\(\\s*std140\\s*\\)\\s*uniform\\s+Globals\\s*\\{");
+	/** Camera-relative terrain vertex position; vanilla or rewritten by {@link #patchGlSingleMdiVertex}. */
+	private static final Pattern TERRAIN_POS_DECL = Pattern.compile("\\bvec3\\s+pos\\s*=[^;]*;");
+	private static final Pattern VARYING_LOCATION = Pattern.compile(
+		"layout\\s*\\(\\s*location\\s*=\\s*(\\d+)\\s*\\)\\s*(?:(?:flat|smooth|noperspective|centroid)\\s+)*(in|out)\\b");
+	private static final String CLOUD_MARKER = "// ephemera:cloud-fade-dither";
+	private static final String CLOUD_FADE_LOCAL = "ephemeraCloudFade";
+	/** Vanilla 26.2 {@code rendertype_clouds.fsh} / 26.3 {@code clouds.fsh} distance fade of the cloud alpha. */
+	private static final Pattern CLOUD_FADE = Pattern.compile(
+		"color\\.a\\s*\\*=\\s*(1\\.0f?\\s*-\\s*linear_fog_value\\s*\\(\\s*vertexDistance\\s*,[^;]*FogCloudsEnd\\s*\\))\\s*;");
 
 	private static final Pattern LINEAR_FOG_DECL = Pattern.compile("\\bfloat\\s+linear_fog_value\\s*\\(");
 	private static final Pattern LINEAR_FOG_RETURN = Pattern.compile(
@@ -213,6 +235,44 @@ public final class ShaderSourcePatcher {
 	}
 
 	/**
+	 * Distance fade dithering for the cloud fragment shader (26.2 {@code core/rendertype_clouds},
+	 * 26.3 {@code core/clouds}). Adds triangular-PDF IGN to the cloud alpha only while the distance
+	 * fade is strictly between 0 and 1, so near opaque clouds and fully faded far clouds stay
+	 * bit-for-bit vanilla while the long 8-bit alpha ramp in between stops banding into rings.
+	 * The noise helper has its own name: on 26.3 the patched {@code fog.glsl} include may already
+	 * define {@code ephemera_ign}/{@code ephemera_tpdf}, which this stage source cannot see.
+	 * Returns {@code source} unchanged when the vanilla fade is not found, when
+	 * {@code ditherStrength <= 0}, or when already patched.
+	 */
+	public static String patchCloudFadeDither(String source, float ditherStrength) {
+		if (source == null || !(ditherStrength > 0.0f) || source.contains(CLOUD_MARKER) || !source.startsWith("#version")) {
+			return source;
+		}
+		Matcher m = CLOUD_FADE.matcher(source);
+		int mainAt = mainOutsideComments(source);
+		if (mainAt < 0 || !m.find() || m.start() < mainAt) {
+			return source;
+		}
+		int fadeStart = m.start();
+		int fadeEnd = m.end();
+		String fade = m.group(1);
+		if (m.find()) {
+			return source;
+		}
+		String replacement = "float " + CLOUD_FADE_LOCAL + " = " + fade + ";\n"
+			+ "    color.a *= " + CLOUD_FADE_LOCAL + ";\n"
+			+ "    if (" + CLOUD_FADE_LOCAL + " > 0.0 && " + CLOUD_FADE_LOCAL + " < 1.0) {\n"
+			+ "        color.a = clamp(color.a + ephemera_cloud_tpdf(gl_FragCoord.xy) * " + ditherScale(ditherStrength) + ", 0.0, 1.0);\n"
+			+ "    }";
+		String helper = CLOUD_MARKER + "\n"
+			+ "float ephemera_cloud_tpdf(vec2 p) {\n"
+			+ "    float n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) * 2.0 - 1.0;\n"
+			+ "    return sign(n) * (1.0 - sqrt(1.0 - abs(n)));\n"
+			+ "}\n\n";
+		return source.substring(0, mainAt) + helper + source.substring(mainAt, fadeStart) + replacement + source.substring(fadeEnd);
+	}
+
+	/**
 	 * 26.2 {@code core/terrain.fsh}: keeps chunks within 16 blocks fully opaque and ramps the fade
 	 * in between 16 and 32 blocks, matching 26.3's vertex-stage ramp and the Vulkan mesh path, so a
 	 * section rebuilt right next to the camera never flashes fog-colored. The vanilla visibility
@@ -322,28 +382,50 @@ public final class ShaderSourcePatcher {
 		if (closeBrace <= openBrace) {
 			return source;
 		}
+		int blockEnd = source.indexOf(';', closeBrace);
+		if (blockEnd < 0) {
+			return source;
+		}
+		// The define travels with the members: a fragment stage only reads the held-light varyings
+		// when its Globals carries them, which is exactly when the vertex stage writes them.
 		return source.substring(0, closeBrace)
 			+ "    vec4 " + HELD_LIGHT_POS_UNIFORM + ";\n"
 			+ "    vec4 " + HELD_LIGHT_PARAM_UNIFORM + ";\n"
-			+ source.substring(closeBrace);
+			+ source.substring(closeBrace, blockEnd + 1)
+			+ "\n#define " + HELD_VARYINGS_DEFINE + "\n"
+			+ source.substring(blockEnd + 1);
 	}
 
 	/**
 	 * Patches {@code core/terrain.vsh} to blend the single interpolated held-item light into the
-	 * block-light channel before sampling {@code Sampler2}. Keeps {@code OIT_ALPHA_ONLY} and
-	 * {@code GlSingleMdiTerrain} untouched and stays plain GLSL 330 across OpenGL and Vulkan.
+	 * block-light channel before sampling {@code Sampler2}, and to hand the fragment stage the
+	 * vanilla lightmap color plus the camera-relative position for {@link #patchTerrainHeldLightFragment}.
+	 * Keeps {@code OIT_ALPHA_ONLY} and {@code GlSingleMdiTerrain} untouched and stays plain GLSL 330
+	 * across OpenGL and Vulkan.
 	 *
 	 * <p>Expects {@link #patchGlobalsForHeldLight} to have been applied to {@code Globals} (either
 	 * inline on 26.2 or via the {@code minecraft:globals.glsl} include on 26.3). Returns {@code source}
 	 * unchanged when the vanilla lightmap line is not found.
 	 */
 	public static String patchTerrainHeldLightVertex(String source) {
-		if (source == null || source.isEmpty() || source.contains(HELD_LIGHT_LOCAL)
-			|| !source.contains(VANILLA_TERRAIN_LIGHTMAP) || !source.contains("vec3 pos = ")) {
+		if (source == null || source.isEmpty() || source.contains(HELD_LIGHT_LOCAL) || source.contains(HELD_POS_VARYING)
+			|| count(source, VANILLA_TERRAIN_LIGHTMAP) != 1) {
 			return source;
 		}
+		int mainAt = mainOutsideComments(source);
+		Matcher pos = TERRAIN_POS_DECL.matcher(source);
+		if (mainAt < 0 || !pos.find(mainAt) || source.indexOf(VANILLA_TERRAIN_LIGHTMAP) < pos.end()) {
+			return source;
+		}
+		// Written right after `pos` so every variant (including OIT_ALPHA_ONLY, which skips the
+		// lightmap) defines both varyings; the lightmap branch then overwrites the base color.
+		String out = source.substring(0, pos.end())
+			+ "\n    " + HELD_POS_VARYING + " = pos;\n"
+			+ "    " + HELD_BASE_VARYING + " = Color;"
+			+ source.substring(pos.end());
 		String replacement =
-			"vec2 " + HELD_LIGHT_LOCAL + " = vec2(UV2);\n"
+			HELD_BASE_VARYING + " = Color * sample_lightmap(Sampler2, UV2);\n"
+				+ "    vec2 " + HELD_LIGHT_LOCAL + " = vec2(UV2);\n"
 				+ "    if (" + HELD_LIGHT_PARAM_UNIFORM + ".x > 0.001) {\n"
 				+ "        float ephemeraHeldDist = length(pos - " + HELD_LIGHT_POS_UNIFORM + ".xyz);\n"
 				+ "        float ephemeraHeldT = 1.0 - ephemeraHeldDist * " + HELD_LIGHT_POS_UNIFORM + ".w;\n"
@@ -353,7 +435,108 @@ public final class ShaderSourcePatcher {
 				+ "        }\n"
 				+ "    }\n"
 				+ "    vertexColor = Color * texture(Sampler2, clamp((" + HELD_LIGHT_LOCAL + " / 256.0) + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)));";
-		return source.replace(VANILLA_TERRAIN_LIGHTMAP, replacement);
+		out = out.replace(VANILLA_TERRAIN_LIGHTMAP, replacement);
+		return insertBeforeMain(out, heldVaryingDecls(out, "out"));
+	}
+
+	/**
+	 * Fail-soft companion of {@link #patchTerrainHeldLightVertex} for a vertex shader whose lightmap
+	 * expression was rewritten (e.g. by a resource pack): still declares the held-light varyings and
+	 * zeroes them at the top of {@code main()}, so a patched fragment stage keeps linking. A zero
+	 * position has no derivatives, so the fragment falls back to the plain vertex color. Returns
+	 * {@code source} unchanged when the varyings already exist or {@code main()} is not found.
+	 */
+	public static String patchTerrainHeldLightVaryingsFallback(String source) {
+		if (source == null || source.contains(HELD_POS_VARYING) || !source.startsWith("#version")) {
+			return source;
+		}
+		int mainAt = mainOutsideComments(source);
+		int bodyAt = mainAt < 0 ? -1 : source.indexOf('{', mainAt);
+		if (bodyAt < 0) {
+			return source;
+		}
+		String out = source.substring(0, bodyAt + 1)
+			+ "\n    " + HELD_POS_VARYING + " = vec3(0.0);\n"
+			+ "    " + HELD_BASE_VARYING + " = vec4(0.0);"
+			+ source.substring(bodyAt + 1);
+		return insertBeforeMain(out, heldVaryingDecls(out, "out"));
+	}
+
+	/**
+	 * Fragment half of the held world light: fades the held light by how directly the surface faces
+	 * it, matching the Vulkan mesh path's {@code mix(1, smoothstep(-0.20, 0.25, N.L), smoothstep(0.6,
+	 * 1.6, dist))}, so walls lit from behind (the torch on the far side of a 1-block wall) no longer
+	 * glow. The flat geometric normal comes from {@code cross(dFdx(pos), dFdy(pos))} and is then
+	 * flipped to face the camera, which removes every dependence on the backend's window-space Y
+	 * direction (OpenGL vs Vulkan) and on triangle winding (double-sided foliage).
+	 *
+	 * <p>The varyings and the facing term are compiled in only when {@code Globals} carries
+	 * {@link #HELD_VARYINGS_DEFINE} (see {@link #patchGlobalsForHeldLight}); without it the helper is
+	 * an identity, so the stage interface never references outputs the vertex stage lacks. Returns
+	 * {@code source} unchanged unless the vanilla {@code * vertexColor;} tint is found once in
+	 * {@code main()}.
+	 */
+	public static String patchTerrainHeldLightFragment(String source) {
+		if (source == null || source.contains(HELD_FACING_FN) || !source.startsWith("#version")
+			|| count(source, TERRAIN_FRAGMENT_TINT) != 1) {
+			return source;
+		}
+		int mainAt = mainOutsideComments(source);
+		if (mainAt < 0 || source.indexOf(TERRAIN_FRAGMENT_TINT) < mainAt) {
+			return source;
+		}
+		String helper = HELD_FACING_MARKER + "\n"
+			+ "#ifdef " + HELD_VARYINGS_DEFINE + "\n"
+			+ heldVaryingDecls(source, "in")
+			+ "#endif\n\n"
+			+ "vec4 " + HELD_FACING_FN + "(vec4 litColor) {\n"
+			+ "#if defined(" + HELD_VARYINGS_DEFINE + ") && !defined(OIT_ALPHA_ONLY)\n"
+			// Derivatives first, in uniform control flow (main still runs before any discard).
+			+ "    vec3 ephemeraN = cross(dFdx(" + HELD_POS_VARYING + "), dFdy(" + HELD_POS_VARYING + "));\n"
+			+ "    if (" + HELD_LIGHT_PARAM_UNIFORM + ".x > 0.001) {\n"
+			+ "        float ephemeraNLenSq = dot(ephemeraN, ephemeraN);\n"
+			+ "        vec3 ephemeraToLight = " + HELD_LIGHT_POS_UNIFORM + ".xyz - " + HELD_POS_VARYING + ";\n"
+			+ "        float ephemeraLightDist = length(ephemeraToLight);\n"
+			+ "        if (ephemeraNLenSq > 1e-30 && ephemeraLightDist > 1e-4) {\n"
+			+ "            ephemeraN *= inversesqrt(ephemeraNLenSq);\n"
+			+ "            if (dot(ephemeraN, " + HELD_POS_VARYING + ") > 0.0) {\n"
+			+ "                ephemeraN = -ephemeraN;\n"
+			+ "            }\n"
+			+ "            float ephemeraNdotL = dot(ephemeraN, ephemeraToLight) / ephemeraLightDist;\n"
+			+ "            float ephemeraFacing = mix(1.0, smoothstep(-0.20, 0.25, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist));\n"
+			+ "            return vec4(mix(" + HELD_BASE_VARYING + ".rgb, litColor.rgb, ephemeraFacing), litColor.a);\n"
+			+ "        }\n"
+			+ "    }\n"
+			+ "#endif\n"
+			+ "    return litColor;\n"
+			+ "}\n\n";
+		String out = source.replace(TERRAIN_FRAGMENT_TINT, "* " + HELD_FACING_FN + "(vertexColor);");
+		return insertBeforeMain(out, helper);
+	}
+
+	/**
+	 * Declarations for the two held-light varyings. Shaders with explicit varying locations (26.3)
+	 * get the next two free locations, which line up across stages because vanilla's vertex outputs
+	 * and fragment inputs share one location map; shaders without (26.2) stay unqualified and are
+	 * matched by name on OpenGL and by declaration order (both appended last) on Vulkan.
+	 */
+	private static String heldVaryingDecls(String source, String qualifier) {
+		int next = -1;
+		Matcher m = VARYING_LOCATION.matcher(source);
+		while (m.find()) {
+			if (qualifier.equals(m.group(2))) {
+				next = Math.max(next, Integer.parseInt(m.group(1)) + 1);
+			}
+		}
+		String base = next >= 0 ? "layout(location = " + next + ") " : "";
+		String pos = next >= 0 ? "layout(location = " + (next + 1) + ") " : "";
+		return base + qualifier + " vec4 " + HELD_BASE_VARYING + ";\n"
+			+ pos + qualifier + " vec3 " + HELD_POS_VARYING + ";\n";
+	}
+
+	private static String insertBeforeMain(String source, String text) {
+		int mainAt = mainOutsideComments(source);
+		return source.substring(0, mainAt) + text + "\n" + source.substring(mainAt);
 	}
 
 	/**

@@ -16,6 +16,7 @@ import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.WorldPreparedTextCache;
+import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Util;
@@ -81,6 +82,14 @@ public final class EphemeraPacerRuntime {
 	private static int lastRefreshHz = FALLBACK_REFRESH_RATE;
 	private static boolean lastFrameSoftwarePaced;
 	private static boolean prePresentHookConfirmed;
+	private static boolean framePacingHooksConfirmed;
+	/** Hardware FIFO VSync is requested this frame, so present() blocking feeds the bypass detector. */
+	private static boolean vsyncMonitorActive;
+	/**
+	 * Whether this frame's diagnostics timestamp was recorded. Starts {@code true} so frames whose
+	 * {@code runTick} HEAD hook never ran are left to {@code GuiFrameMetricsMixin}'s fallback.
+	 */
+	private static boolean diagnosticsSampledThisFrame = true;
 
 	private static final long REFRESH_CACHE_TTL_NS = 1_000_000_000L;
 	private static int cachedRefreshRate = FALLBACK_REFRESH_RATE;
@@ -125,6 +134,24 @@ public final class EphemeraPacerRuntime {
 			prePresentHookConfirmed = MixinHealth.isApplied("MinecraftPrePresentPacingMixin");
 		}
 		return prePresentHookConfirmed && !MixinHealth.hasFailed("MinecraftPrePresentPacingMixin");
+	}
+
+	/**
+	 * Whether the frame hooks own diagnostics sampling: one present-cadence timestamp per frame,
+	 * taken after the Stage 2 pre-present wait (two-stage frames), after {@code GpuSurface.present()}
+	 * (VSync, uncapped, post-swap and Aurora frames), or at {@code renderFrame} TAIL when nothing
+	 * was presented. When {@code false}, {@code GuiFrameMetricsMixin} samples at HUD extraction.
+	 */
+	public static boolean ownsFrameDiagnostics() {
+		if (!framePacingHooksConfirmed) {
+			framePacingHooksConfirmed = MixinHealth.isApplied("MinecraftFramePacingMixin");
+		}
+		return framePacingHooksConfirmed && !MixinHealth.hasFailed("MinecraftFramePacingMixin");
+	}
+
+	private static void recordDiagnosticsFrame(long timestampNs) {
+		diagnosticsSampledThisFrame = true;
+		VisualsDiagnostics.onFrame(timestampNs);
 	}
 
 	/**
@@ -262,6 +289,8 @@ public final class EphemeraPacerRuntime {
 		stage1Slept = false;
 		frameHadGameTick = false;
 		frameWorkEnded = false;
+		vsyncMonitorActive = false;
+		diagnosticsSampledThisFrame = false;
 
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			// Aurora owns the blocking wait; Ephemera only updates frame work & budget state.
@@ -283,6 +312,7 @@ public final class EphemeraPacerRuntime {
 		lastRefreshHz = refresh;
 		boolean bypassed = false;
 		if (vsync && !fifoLatestReady) {
+			vsyncMonitorActive = true;
 			boolean wasBypassed = VSYNC_MONITOR.isBypassed();
 			bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced);
 			if (bypassed && !wasBypassed && !vsyncBypassLogged) {
@@ -435,7 +465,11 @@ public final class EphemeraPacerRuntime {
 			long afterPaceNs = System.nanoTime();
 			prePresentWallNs = afterPaceNs;
 			BUDGET.observeCadenceTimestamp(afterPaceNs);
-		} else if (VSYNC_MONITOR.isBypassed()) {
+			// Stage 2 aligned this present to the flat cadence: that is the frame time the player sees.
+			recordDiagnosticsFrame(afterPaceNs);
+		} else if (vsyncMonitorActive) {
+			// Time present() so genuine VBlank blocking can veto (or, once bypassed, clear) the
+			// fast-frame bypass detector even when the reported refresh rate is the wrong monitor's.
 			prePresentWallNs = now;
 		}
 	}
@@ -449,14 +483,22 @@ public final class EphemeraPacerRuntime {
 		postPresentTarget = 0;
 		long preWall = prePresentWallNs;
 		prePresentWallNs = 0L;
-		if (target > 0 || (preWall > 0L && VSYNC_MONITOR.isBypassed())) {
-			long afterPresentNs = System.nanoTime();
-			if (preWall > 0L && VSYNC_MONITOR.isBypassed()) {
-				VSYNC_MONITOR.observePresentBlockWhileBypassed(afterPresentNs - preWall, lastRefreshHz);
+		boolean timePresent = preWall > 0L && vsyncMonitorActive;
+		long afterPresentNs = 0L;
+		if (target > 0 || timePresent) {
+			afterPresentNs = System.nanoTime();
+			if (timePresent) {
+				VSYNC_MONITOR.observePresentBlock(afterPresentNs - preWall, lastRefreshHz);
 			}
 			if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
 				PACER.observePostPresent(afterPresentNs, target);
 			}
+		}
+		if (!diagnosticsSampledThisFrame) {
+			// VSync, uncapped, post-swap and Aurora frames: the swap/present return is the cadence.
+			// While nothing is watching this never reads the clock.
+			recordDiagnosticsFrame(afterPresentNs != 0L || !VisualsDiagnostics.wantsFrames()
+				? afterPresentNs : System.nanoTime());
 		}
 	}
 
@@ -472,6 +514,11 @@ public final class EphemeraPacerRuntime {
 		if (preTarget > 0 && EphemeraCommon.config().framePacerEnabled) {
 			// Surface was not acquired this frame (e.g., minimized/occluded); still honor cadence.
 			PACER.paceTwoStagePrePresent(preTarget, prePresentSpinTailMicros, prePresentCapture);
+			now = System.nanoTime();
+		}
+		if (!diagnosticsSampledThisFrame) {
+			// Nothing was presented (minimized/occluded surface) or the pre-present hook stood down.
+			recordDiagnosticsFrame(now);
 		}
 
 		int target = postSwapTargetWithoutNativeLimiter;

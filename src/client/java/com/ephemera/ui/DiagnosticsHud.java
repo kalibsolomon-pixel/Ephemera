@@ -16,6 +16,8 @@ import java.util.Locale;
 public final class DiagnosticsHud {
 	private static final int MARGIN = 6;
 	private static final int PAD = 3;
+	/** 2 px accent spine inside the card's 1 px border, left of every line of text. */
+	private static final int ACCENT_W = 2;
 	private static final int LOGO_SIZE = 9;
 	private static final int LOGO_GAP = 3;
 	// Re-format the HUD text at 10 Hz instead of every frame: users enable this overlay to measure
@@ -109,16 +111,24 @@ public final class DiagnosticsHud {
 
 		UiTheme.box(g, x, y, boxW, boxH, UiTheme.HUD_BACK);
 		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.BORDER);
+		// The accent spine sits inside the border and every line of text clears it.
+		g.fill(x + 1, y + 1, x + 1 + ACCENT_W, y + boxH - 1, UiTheme.ACCENT);
+		int padX = PAD + ACCENT_W;
 		int ty = y + PAD;
+		int dividerY = 0;
 		for (int i = 0; i < LINES; i++) {
 			int segs = SEG_COUNT[i];
 			if (segs == 0) {
 				continue;
 			}
-			int textX = x + PAD;
+			int textX = x + padX;
 			if (i == 0) {
 				UiTheme.drawLogo(g, textX, ty, LOGO_SIZE);
 				textX += LOGO_SIZE + LOGO_GAP;
+				// Hairline under the identity title row, separating it from the live metrics.
+				if (SEG_COUNT[1] > 0) {
+					dividerY = ty + lineH - 1;
+				}
 			}
 			for (int j = 0; j < segs; j++) {
 				String seg = SEGS[i][j];
@@ -127,8 +137,11 @@ public final class DiagnosticsHud {
 			}
 			ty += lineH;
 		}
+		if (dividerY > 0) {
+			g.fill(x + 1 + ACCENT_W, dividerY, x + boxW - 1, dividerY + 1, UiTheme.DIVIDER);
+		}
 		if (graph) {
-			drawSparkline(g, x + PAD, ty + GRAPH_GAP, boxW - PAD * 2);
+			drawSparkline(g, x + padX, ty + GRAPH_GAP, boxW - padX - PAD);
 		}
 	}
 
@@ -232,12 +245,12 @@ public final class DiagnosticsHud {
 	}
 
 	/**
-	 * Box width quantized to 8 px buckets: growth applies at once (text is never clipped), while
-	 * shrinking waits for a two-bucket drop, so right-anchored corners stop jittering when FPS or
-	 * millisecond digit counts fluctuate frame to frame.
+	 * Box width quantized to 8 px buckets, covering the text, both paddings, and the accent spine:
+	 * growth applies at once (text is never clipped), while shrinking waits for a two-bucket drop,
+	 * so right-anchored corners stop jittering when FPS or millisecond digit counts fluctuate.
 	 */
 	static int snappedBoxWidth(int measuredTextWidth, int current) {
-		int needed = measuredTextWidth + PAD * 2;
+		int needed = measuredTextWidth + PAD * 2 + ACCENT_W;
 		int snapped = Math.max(BOX_W_SNAP, (needed + BOX_W_SNAP - 1) / BOX_W_SNAP * BOX_W_SNAP);
 		if (snapped >= current) {
 			return snapped;

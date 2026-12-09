@@ -167,7 +167,7 @@ abstract class SettingRow {
 
 	// --- section header ---
 
-	/** Group label: a gap above an 18px line of plain text, underlined by a 1px rule. */
+	/** Group label: a gap above an 18px line with a 2x8 px accent pip, underlined by a 1px rule. */
 	static final class Header extends SettingRow {
 		static final int GAP = 6;
 
@@ -189,7 +189,11 @@ abstract class SettingRow {
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
-			g.text(font, UiTheme.fit(font, title.getString(), w - 4), x + 2, UiTheme.centerY(font, y + GAP, HEIGHT) - 1, UiTheme.TEXT, false);
+			int lineY = y + GAP;
+			// The accent pip marks each group so option lists scan at a glance.
+			int textY = UiTheme.centerY(font, lineY, HEIGHT) - 1;
+			g.fill(x + 2, textY, x + 4, textY + 8, UiTheme.ACCENT);
+			g.text(font, UiTheme.fit(font, title.getString(), w - 9), x + 7, textY, UiTheme.TEXT, false);
 			g.fill(x, y + GAP + HEIGHT - 1, x + w, y + GAP + HEIGHT, UiTheme.BORDER);
 		}
 	}

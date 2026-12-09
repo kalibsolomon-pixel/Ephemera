@@ -12,7 +12,8 @@ import net.minecraft.resources.Identifier;
  * Applies the smooth-fog / dithering / horizon patches to core fragment shader sources as they
  * are handed to the GPU backend (OpenGL and Vulkan both go through the same source provider),
  * plus the OpenGL single multi-draw batch lookup and the near-chunk fade ramp to
- * {@code core/terrain}, and gradient-only dithering to {@code core/position_color}.
+ * {@code core/terrain}, gradient-only dithering to {@code core/position_color}, and distance fade
+ * dithering to {@code core/rendertype_clouds}.
  * Config changes take effect the next time shaders compile (resource reload, F3+T).
  */
 public final class ShaderPatchService {
@@ -42,8 +43,10 @@ public final class ShaderPatchService {
 					if (heldLight) {
 						String withLight = ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(patched);
 						// Fail-soft: a resource pack that rewrote the lightmap expression keeps its
-						// vanilla body, but still carries the (unused) Globals members the fragment adds.
-						patched = withLight != patched ? withLight : ShaderSourcePatcher.patchGlobalsForHeldLight(patched);
+						// vanilla body, but still carries the (unused) Globals members and the
+						// (zeroed) held-light varyings the fragment reads.
+						patched = withLight != patched ? withLight : ShaderSourcePatcher.patchTerrainHeldLightVaryingsFallback(
+							ShaderSourcePatcher.patchGlobalsForHeldLight(patched));
 					}
 					return patched;
 				}
@@ -52,7 +55,8 @@ public final class ShaderPatchService {
 						? ShaderSourcePatcher.patchGlSingleMdiFragment(source) : source;
 					GlSingleMdiTerrain.recordFragmentPatched(patched != source);
 					if (heldLight) {
-						patched = ShaderSourcePatcher.patchGlobalsForHeldLight(patched);
+						// Directional held light: fades it on faces turned away from the player.
+						patched = ShaderSourcePatcher.patchTerrainHeldLightFragment(ShaderSourcePatcher.patchGlobalsForHeldLight(patched));
 					}
 					// After the single multi-draw patch so its visibility anchor is still vanilla
 					// (the near-fade rewrite keeps the visibility argument last either way).
@@ -70,6 +74,10 @@ public final class ShaderPatchService {
 				// Sunrise/sunset fan: dither only where the interpolated color varies.
 				return VisualsRuntime.gradientDithering()
 					? ShaderSourcePatcher.patchGradientOnlyFragment(source, cfg.visualDitherStrength) : source;
+			}
+			if ("minecraft".equals(id.getNamespace()) && "core/rendertype_clouds".equals(id.getPath()) && VisualsRuntime.gradientDithering()) {
+				// Breaks up the banded rings of the long cloud distance fade; the fog patch below still applies.
+				source = ShaderSourcePatcher.patchCloudFadeDither(source, cfg.visualDitherStrength);
 			}
 			ShaderSourcePatcher.Options options = new ShaderSourcePatcher.Options(
 				VisualsRuntime.smoothFog(),

@@ -20,10 +20,15 @@ public abstract class WaterFogEnvironmentMixin {
 			return;
 		}
 		float scale = VisualsRuntime.UNDERWATER_CLARITY_SCALE;
-		// Keep the near plane at least 2 blocks out so the stretched end does not smear fog
-		// across the camera at close range.
-		data.environmentalStart = Math.max(data.environmentalStart, 2.0f);
 		data.environmentalEnd *= scale;
+		// Keep the near plane at least 2 blocks out so the stretched end does not smear fog
+		// across the camera at close range, but never lift it past half the (scaled) end: a
+		// biome or data pack with a very short water fog end would otherwise invert the ramp.
+		// Vanilla's own start is never lowered. Render-distance fog needs nothing here: the
+		// shader takes max() of both ramps against one fog color, so they blend seamlessly.
+		if (data.environmentalEnd > 0.0f) {
+			data.environmentalStart = Math.max(data.environmentalStart, Math.min(2.0f, data.environmentalEnd * 0.5f));
+		}
 		data.skyEnd *= scale;
 		data.cloudEnd *= scale;
 	}

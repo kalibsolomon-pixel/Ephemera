@@ -775,6 +775,356 @@ class ShaderSourcePatcherTest {
 			"26.3 shared globals.glsl must match the 26.2 expanded vertex block");
 	}
 
+	/** 26.3 {@code core/terrain.vsh} / {@code core/terrain.fsh} (vanilla, includes unexpanded). */
+	private static final String TERRAIN_VSH_263 = """
+		#version 330
+		#extension GL_ARB_separate_shader_objects : require
+
+		#include <minecraft:globals.glsl>
+
+		layout(location = 0) in vec3 Position;
+		layout(location = 1) in vec4 Color;
+		layout(location = 3) in ivec2 UV2;
+
+		#ifndef OIT_ALPHA_ONLY
+		uniform sampler2D Sampler2;
+		#endif
+
+		layout(location = 0) out float sphericalVertexDistance;
+		layout(location = 1) out float cylindricalVertexDistance;
+		layout(location = 2) out vec4 vertexColor;
+		layout(location = 3) out vec2 texCoord0;
+		layout(location = 4) out float chunkVisibility;
+
+		void main() {
+		    vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;
+		    #ifndef OIT_ALPHA_ONLY
+		    vertexColor = Color * sample_lightmap(Sampler2, UV2);
+		    #else
+		    vertexColor = Color;
+		    #endif
+		}
+		""";
+
+	private static final String TERRAIN_FSH_263 = """
+		#version 330
+		#extension GL_ARB_separate_shader_objects : require
+
+		#include <minecraft:fog.glsl>
+		#include <minecraft:globals.glsl>
+
+		layout(location = 0) in float sphericalVertexDistance;
+		layout(location = 1) in float cylindricalVertexDistance;
+		layout(location = 2) in vec4 vertexColor;
+		layout(location = 3) in vec2 texCoord0;
+		layout(location = 4) in float chunkVisibility;
+
+		#ifndef OIT_ALPHA_ONLY
+		layout(location = 0) out vec4 fragColor;
+		#endif
+
+		void main() {
+		    vec4 color = (UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize)) * vertexColor;
+		    #ifdef OIT_ALPHA_ONLY
+		    executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
+		    #else
+		    fragColor = color;
+		    #endif
+		}
+		""";
+
+	private static final String TERRAIN_FSH_262 = TERRAIN_FSH.replace("vec4 color = vec4(1.0);",
+		"vec4 color = (UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize)) * vertexColor;");
+
+	@Test
+	void heldLightGlobalsCarryTheVaryingsDefineOutsideTheBlock() {
+		String globals = "#version 330\nlayout(std140) uniform Globals {\n    ivec3 CameraBlockPos;\n};\nvoid main() {}\n";
+		String patched = ShaderSourcePatcher.patchGlobalsForHeldLight(globals);
+		int blockEnd = patched.indexOf("};");
+		assertTrue(patched.indexOf("vec4 EphemeraHeldLightParam;") < blockEnd);
+		assertTrue(patched.indexOf("#define " + ShaderSourcePatcher.HELD_VARYINGS_DEFINE) > blockEnd, "define must follow the block, not sit inside it");
+		assertEquals(1, count(patched, "#define " + ShaderSourcePatcher.HELD_VARYINGS_DEFINE));
+	}
+
+	@Test
+	void heldLightVertexWritesFacingVaryingsOn262PlainAndSingleMdi() {
+		String vs262 = """
+			#version 330
+			layout(std140) uniform Globals {
+			    ivec3 CameraBlockPos;
+			    vec3 CameraOffset;
+			};
+			in vec3 Position;
+			in vec4 Color;
+			in ivec2 UV2;
+			uniform sampler2D Sampler2;
+			out vec4 vertexColor;
+
+			void main() {
+			    vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;
+			    gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);
+			    vertexColor = Color * sample_lightmap(Sampler2, UV2);
+			}
+			""";
+		for (String src : new String[] {vs262, ShaderSourcePatcher.patchGlSingleMdiVertex(vs262, 4096)}) {
+			String patched = ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(src);
+			assertNotSame(src, patched);
+			// No explicit varying locations on 26.2: unqualified, matched by name (GL) / order (Vulkan).
+			assertTrue(patched.contains("\nout vec4 ephemeraHeldBaseColor;\nout vec3 ephemeraHeldWorldPos;\n"));
+			assertTrue(patched.indexOf("out vec3 ephemeraHeldWorldPos;") < patched.indexOf("void main()"));
+			int posAt = patched.indexOf("vec3 pos = ");
+			assertTrue(posAt < patched.indexOf("ephemeraHeldWorldPos = pos;"), "position written after it is computed");
+			assertTrue(patched.contains("ephemeraHeldBaseColor = Color * sample_lightmap(Sampler2, UV2);"), "base keeps the vanilla lightmap color");
+			assertTrue(patched.contains("vertexColor = Color * texture(Sampler2, clamp((ephemeraHeldLightUv"), "vertexColor stays the held-lit color");
+			assertTrue(balanced(patched));
+			assertEquals(patched, ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(patched), "idempotent");
+		}
+	}
+
+	@Test
+	void heldLightVertexOn263UsesNextFreeLocationsAndCoversOitAlphaOnly() {
+		String patched = ShaderSourcePatcher.patchTerrainHeldLightVertex(TERRAIN_VSH_263);
+		assertNotSame(TERRAIN_VSH_263, patched);
+		assertTrue(patched.contains("layout(location = 5) out vec4 ephemeraHeldBaseColor;"));
+		assertTrue(patched.contains("layout(location = 6) out vec3 ephemeraHeldWorldPos;"));
+		// Written before the OIT_ALPHA_ONLY split, so the alpha-only variant (no Sampler2) defines them too.
+		int baseInit = patched.indexOf("ephemeraHeldBaseColor = Color;");
+		assertTrue(baseInit > 0 && baseInit < patched.indexOf("#ifndef OIT_ALPHA_ONLY\n    ephemeraHeldBaseColor = Color * sample_lightmap"));
+		assertTrue(patched.contains("#else\n    vertexColor = Color;"));
+		assertEquals(patched, ShaderSourcePatcher.patchTerrainHeldLightVertex(patched), "idempotent");
+
+		String customLight = TERRAIN_VSH_263.replace("sample_lightmap(Sampler2, UV2)", "custom_lightmap(Sampler2, UV2)");
+		assertSame(customLight, ShaderSourcePatcher.patchTerrainHeldLightVertex(customLight), "atomic: no varyings without the lightmap patch");
+	}
+
+	@Test
+	void heldLightVaryingsFallbackZeroesVaryingsForRewrittenVertexShaders() {
+		String vs = "#version 330\nout vec4 vertexColor;\nvoid main() {\n    vertexColor = vec4(1.0);\n}\n";
+		String patched = ShaderSourcePatcher.patchTerrainHeldLightVaryingsFallback(vs);
+		assertTrue(patched.contains("out vec3 ephemeraHeldWorldPos;"));
+		assertTrue(patched.contains("void main() {\n    ephemeraHeldWorldPos = vec3(0.0);\n    ephemeraHeldBaseColor = vec4(0.0);"));
+		assertEquals(patched, ShaderSourcePatcher.patchTerrainHeldLightVaryingsFallback(patched), "idempotent");
+		assertSame(patched, ShaderSourcePatcher.patchTerrainHeldLightVaryingsFallback(patched));
+		String noMain = "#version 330\nvoid ephemeraMain() {}\n";
+		assertSame(noMain, ShaderSourcePatcher.patchTerrainHeldLightVaryingsFallback(noMain));
+	}
+
+	@Test
+	void heldLightFragmentFadesByCameraOrientedFacingOn262And263() {
+		String p262 = ShaderSourcePatcher.patchTerrainHeldLightFragment(TERRAIN_FSH_262);
+		String p263 = ShaderSourcePatcher.patchTerrainHeldLightFragment(TERRAIN_FSH_263);
+		for (String p : new String[] {p262, p263}) {
+			assertTrue(p.contains("* ephemera_held_color(vertexColor);"));
+			assertTrue(p.contains("cross(dFdx(ephemeraHeldWorldPos), dFdy(ephemeraHeldWorldPos))"));
+			assertTrue(p.contains("if (dot(ephemeraN, ephemeraHeldWorldPos) > 0.0)"), "normal is oriented toward the camera");
+			assertTrue(p.contains("mix(1.0, smoothstep(-0.20, 0.25, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist))"),
+				"same facing curve as the Vulkan mesh path");
+			assertTrue(p.contains("litColor.a);"), "alpha (cutout / OIT transmittance) is never changed");
+			assertTrue(p.contains("#if defined(EPHEMERA_HELD_LIGHT_VARYINGS) && !defined(OIT_ALPHA_ONLY)"));
+			// Varyings are guarded by the define the patched Globals carries, after the includes.
+			int ifdef = p.indexOf("#ifdef EPHEMERA_HELD_LIGHT_VARYINGS");
+			assertTrue(ifdef > p.lastIndexOf("Globals") || ifdef > p.indexOf("#include <minecraft:globals.glsl>"));
+			assertTrue(p.indexOf("vec4 ephemera_held_color(") < p.indexOf("void main()"));
+			assertTrue(balanced(p));
+			assertEquals(p, ShaderSourcePatcher.patchTerrainHeldLightFragment(p), "idempotent");
+		}
+		assertTrue(p262.contains("\nin vec4 ephemeraHeldBaseColor;\nin vec3 ephemeraHeldWorldPos;\n"));
+		assertTrue(p263.contains("layout(location = 5) in vec4 ephemeraHeldBaseColor;\nlayout(location = 6) in vec3 ephemeraHeldWorldPos;"));
+
+		// Fails soft without the vanilla tint, and with the tint outside main().
+		assertSame(TERRAIN_FSH, ShaderSourcePatcher.patchTerrainHeldLightFragment(TERRAIN_FSH));
+		String wrapped = TERRAIN_FSH_262.replace("void main()", "void aurora_main()") + "void main() { aurora_main(); }\n";
+		assertSame(wrapped, ShaderSourcePatcher.patchTerrainHeldLightFragment(wrapped));
+	}
+
+	@Test
+	void heldLightFragmentComposesWithGlobalsSingleMdiNearFadeAndFog() {
+		String globals = TERRAIN_FSH_262.replace("#version 330\n",
+			"#version 330\nlayout(std140) uniform Globals {\n    ivec3 CameraBlockPos;\n    int UseRgss;\n};\n");
+		String patched = ShaderSourcePatcher.patchFragment(ShaderSourcePatcher.patchNearChunkFadeFragment(
+			ShaderSourcePatcher.patchTerrainHeldLightFragment(ShaderSourcePatcher.patchGlobalsForHeldLight(
+				ShaderSourcePatcher.patchGlSingleMdiFragment(globals)))), ALL);
+		assertTrue(patched.contains("ephemera_held_color(vertexColor)"));
+		assertTrue(patched.contains("ephemera_near_chunk_fade(sphericalVertexDistance"));
+		assertTrue(patched.contains("ephemeraChunkVisibility);"));
+		assertTrue(patched.contains("vec4 ephemera_vanilla_apply_fog("));
+		assertTrue(patched.indexOf("#define EPHEMERA_HELD_LIGHT_VARYINGS") < patched.indexOf("#ifdef EPHEMERA_HELD_LIGHT_VARYINGS"));
+		assertTrue(balanced(patched));
+	}
+
+	@Test
+	void cameraOrientedDerivativeNormalIsInvariantToBackendYFlipAndWinding() {
+		java.util.Random rnd = new java.util.Random(11);
+		for (int i = 0; i < 1000; i++) {
+			double[] p = {rnd.nextDouble() * 40 - 20, rnd.nextDouble() * 40 - 20, rnd.nextDouble() * 40 - 20};
+			double[] dx = {rnd.nextDouble() - 0.5, rnd.nextDouble() - 0.5, rnd.nextDouble() - 0.5};
+			double[] dy = {rnd.nextDouble() - 0.5, rnd.nextDouble() - 0.5, rnd.nextDouble() - 0.5};
+			double[] gl = orientedNormal(cross(dx, dy), p);
+			// Vulkan's window-space Y runs the other way, negating dFdy; winding swaps dx/dy.
+			double[] vk = orientedNormal(cross(dx, new double[] {-dy[0], -dy[1], -dy[2]}), p);
+			double[] swapped = orientedNormal(cross(dy, dx), p);
+			for (int k = 0; k < 3; k++) {
+				assertEquals(gl[k], vk[k], 1e-12);
+				assertEquals(gl[k], swapped[k], 1e-12);
+			}
+			assertTrue(gl[0] * -p[0] + gl[1] * -p[1] + gl[2] * -p[2] >= 0.0, "faces the camera");
+		}
+	}
+
+	@Test
+	void heldLightFacingDimsWallsLitFromBehindLikeTheVulkanMeshPath() {
+		// Camera at the origin looking at a wall 3 blocks away (+Z); its camera-facing normal is -Z.
+		double[] wallPos = {0.0, 0.0, 3.0};
+		double[] n = orientedNormal(new double[] {0.0, 0.0, 1.0}, wallPos);
+		assertEquals(-1.0, n[2], 1e-12);
+		// Torch on the far side of the wall: no held light bleeds through...
+		assertEquals(0.0, facing(n, wallPos, new double[] {0.0, 0.0, 5.0}), 1e-12);
+		// ...while it is still blended in as it nears the surface, so it never pops.
+		assertEquals(1.0 - smoothstep(0.6, 1.6, 1.0), facing(n, wallPos, new double[] {0.0, 0.0, 4.0}), 1e-12);
+		// Torch in front of the wall, facing it: full held light.
+		assertEquals(1.0, facing(n, wallPos, new double[] {0.0, 0.0, 0.5}), 1e-12);
+		// Within 0.6 blocks of the light the facing term is disabled, like the mesh path.
+		assertEquals(1.0, facing(n, wallPos, new double[] {0.0, 0.0, 3.5}), 1e-12);
+	}
+
+	private static double[] cross(double[] a, double[] b) {
+		return new double[] {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+	}
+
+	/** Mirrors the emitted GLSL: normalize, then flip toward the camera (origin). */
+	private static double[] orientedNormal(double[] n, double[] pos) {
+		double len = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		double[] u = {n[0] / len, n[1] / len, n[2] / len};
+		if (u[0] * pos[0] + u[1] * pos[1] + u[2] * pos[2] > 0.0) {
+			u = new double[] {-u[0], -u[1], -u[2]};
+		}
+		return u;
+	}
+
+	private static double facing(double[] n, double[] pos, double[] light) {
+		double[] l = {light[0] - pos[0], light[1] - pos[1], light[2] - pos[2]};
+		double dist = Math.sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+		double ndotl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]) / dist;
+		double t = smoothstep(0.6, 1.6, dist);
+		return 1.0 + (smoothstep(-0.20, 0.25, ndotl) - 1.0) * t;
+	}
+
+	private static double smoothstep(double e0, double e1, double x) {
+		double t = Math.max(0.0, Math.min(1.0, (x - e0) / (e1 - e0)));
+		return t * t * (3.0 - 2.0 * t);
+	}
+
+	private static final String CLOUDS_FSH_262 = """
+		#version 330
+
+		#moj_import <minecraft:fog.glsl>
+
+
+		in float vertexDistance;
+		in vec4 vertexColor;
+
+		out vec4 fragColor;
+
+		void main() {
+		    vec4 color = vertexColor;
+		    color.a *= 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);
+		    fragColor = color;
+		}
+		""";
+
+	private static final String CLOUDS_FSH_263 = """
+		#version 330
+		#extension GL_ARB_separate_shader_objects : require
+
+		#include <minecraft:fog.glsl>
+		#include <minecraft:oit.glsl>
+
+		layout(location = 0) in float vertexDistance;
+		layout(location = 1) in vec4 vertexColor;
+
+		#ifndef OIT_ALPHA_ONLY
+		layout(location = 0) out vec4 fragColor;
+		#endif
+
+		vec4 calculateFinalColor(vec4 color) {
+		    #ifdef OIT_ACCUMULATE
+		    color = sampleColorForAccumulation(color);
+		    #endif
+		    return color;
+		}
+
+		void main() {
+		    vec4 color = vertexColor;
+		    #ifndef OIT_DEPTH_BOUNDS
+		    color.a *= 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);
+		    #endif
+
+		    #ifdef OIT_ALPHA_ONLY
+		    executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
+		    #else
+		    fragColor = calculateFinalColor(color);
+		    #endif
+		}
+		""";
+
+	@Test
+	void cloudFadeDitherOnlyTouchesThePartiallyFadedBandOn262And263() {
+		for (String src : new String[] {CLOUDS_FSH_262, CLOUDS_FSH_263}) {
+			String p = ShaderSourcePatcher.patchCloudFadeDither(src, 1.0f);
+			assertNotSame(src, p);
+			assertTrue(p.contains("float ephemeraCloudFade = 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);\n    color.a *= ephemeraCloudFade;"));
+			assertTrue(p.contains("if (ephemeraCloudFade > 0.0 && ephemeraCloudFade < 1.0)"), "opaque near and fully faded far clouds stay vanilla");
+			assertTrue(p.contains("ephemera_cloud_tpdf(gl_FragCoord.xy) * 0.003922"));
+			assertTrue(p.contains("clamp(color.a + "));
+			assertTrue(p.indexOf("float ephemera_cloud_tpdf(") < p.indexOf("void main()"));
+			assertFalse(p.contains(ShaderSourcePatcher.MARKER), "own marker so the fog patch still runs");
+			assertTrue(balanced(p));
+			assertEquals(p, ShaderSourcePatcher.patchCloudFadeDither(p, 1.0f), "idempotent");
+		}
+		assertTrue(ShaderSourcePatcher.patchCloudFadeDither(CLOUDS_FSH_263, 1.0f)
+			.contains("#ifndef OIT_DEPTH_BOUNDS\n    float ephemeraCloudFade"), "stays inside the depth-bounds guard");
+	}
+
+	@Test
+	void cloudFadeDitherFailsSoftAndComposesWithTheFogPatch() {
+		assertSame(CLOUDS_FSH_262, ShaderSourcePatcher.patchCloudFadeDither(CLOUDS_FSH_262, 0.0f));
+		assertSame(CLOUDS_FSH_262, ShaderSourcePatcher.patchCloudFadeDither(CLOUDS_FSH_262, Float.NaN));
+		assertNull(ShaderSourcePatcher.patchCloudFadeDither(null, 1.0f));
+		String custom = CLOUDS_FSH_262.replace("FogCloudsEnd", "CustomEnd");
+		assertSame(custom, ShaderSourcePatcher.patchCloudFadeDither(custom, 1.0f));
+		String twice = CLOUDS_FSH_262.replace("    fragColor = color;",
+			"    color.a *= 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);\n    fragColor = color;");
+		assertSame(twice, ShaderSourcePatcher.patchCloudFadeDither(twice, 1.0f), "ambiguous shape");
+
+		// 26.2 sources arrive with fog.glsl inlined; the fog/dither rewrite must still apply and the
+		// cloud helper must not collide with the fog dither's ephemera_ign/ephemera_tpdf.
+		String inlined = SYNTHETIC.replace("void main() {\n    fragColor = apply_fog(vec4(1.0), sphericalVertexDistance, cylindricalVertexDistance, 0.0, FogSkyEnd, FogSkyEnd, FogSkyEnd, FogColor);\n}",
+			"in float vertexDistance;\nin vec4 vertexColor;\nvoid main() {\n    vec4 color = vertexColor;\n    color.a *= 1.0f - linear_fog_value(vertexDistance, 0, FogCloudsEnd);\n    fragColor = color;\n}");
+		String both = ShaderSourcePatcher.patchFragment(ShaderSourcePatcher.patchCloudFadeDither(inlined, 1.0f), ALL);
+		assertTrue(both.contains("ephemeraCloudFade"));
+		assertTrue(both.contains(ShaderSourcePatcher.MARKER + " smooth-fog"));
+		assertEquals(1, count(both, "float ephemera_cloud_tpdf("));
+		assertEquals(1, count(both, "float ephemera_tpdf("));
+		assertTrue(balanced(both));
+	}
+
+	@Test
+	void realVanilla262TerrainAndCloudsPatchForHeldLightAndCloudDither() throws IOException {
+		Path dir = shaderDir();
+		Assumptions.assumeTrue(dir != null, "MC 26.2 shader dump not present");
+		String vsh = expandImports(dir, Files.readString(dir.resolve("core__terrain.vsh"), StandardCharsets.UTF_8));
+		String fsh = expandImports(dir, Files.readString(dir.resolve("core__terrain.fsh"), StandardCharsets.UTF_8));
+		String vs = ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(vsh);
+		String fs = ShaderSourcePatcher.patchTerrainHeldLightFragment(ShaderSourcePatcher.patchGlobalsForHeldLight(fsh));
+		assertTrue(vs.contains("ephemeraHeldWorldPos = pos;"));
+		assertTrue(fs.contains("ephemera_held_color(vertexColor)"));
+		assertEquals(globalsBlock(vs), globalsBlock(fs), "Globals UBO identical across stages");
+		String clouds = expandImports(dir, Files.readString(dir.resolve("core__rendertype_clouds.fsh"), StandardCharsets.UTF_8));
+		String c = ShaderSourcePatcher.patchCloudFadeDither(clouds, 1.0f);
+		assertNotSame(clouds, c, "vanilla 26.2 cloud fade recognised");
+		assertTrue(balanced(c));
+	}
+
 	private static String globalsBlock(String source) {
 		int decl = source.indexOf("uniform Globals {");
 		assertTrue(decl >= 0, "Globals block missing");

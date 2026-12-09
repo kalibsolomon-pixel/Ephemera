@@ -108,6 +108,7 @@
   "ephemera.ui.vanillaScreen": "Vanilla screen...",
   "ephemera.ui.vanillaShort": "Vanilla",
   "ephemera.ui.search": "Search options...",
+  "ephemera.ui.searchHint": "Ctrl+F",
   "ephemera.ui.clearSearch": "Clear Search",
   "ephemera.ui.resetHint": "Shift+Right-Click to reset",
   "ephemera.ui.noResults": "No options match \"%s\"",

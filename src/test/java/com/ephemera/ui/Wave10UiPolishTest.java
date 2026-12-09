@@ -138,8 +138,8 @@ final class Wave10UiPolishTest {
 
 	@Test
 	void hudBoxWidthGrowsAtOnceInEightPixelBuckets() {
-		assertEquals(120, DiagnosticsHud.snappedBoxWidth(110, 0), "text 110 + padding rounds up to a fresh 8 px bucket");
-		assertEquals(112, DiagnosticsHud.snappedBoxWidth(105, 0));
+		assertEquals(120, DiagnosticsHud.snappedBoxWidth(110, 0), "text 110 + padding + accent spine rounds up to a fresh 8 px bucket");
+		assertEquals(120, DiagnosticsHud.snappedBoxWidth(105, 0));
 		assertEquals(8, DiagnosticsHud.snappedBoxWidth(0, 0), "an empty HUD still gets a minimal quantized box");
 		assertEquals(120, DiagnosticsHud.snappedBoxWidth(110, 100), "growth applies immediately: text is never clipped");
 	}
@@ -159,7 +159,7 @@ final class Wave10UiPolishTest {
 		int current = 88;
 		for (int w = 0; w < 400; w += 3) {
 			int next = DiagnosticsHud.snappedBoxWidth(w, current);
-			assertTrue(next >= w + 6, "width " + w + " must fit text plus padding, got " + next);
+			assertTrue(next >= w + 8, "width " + w + " must fit text, padding, and the accent spine, got " + next);
 			current = next;
 		}
 	}

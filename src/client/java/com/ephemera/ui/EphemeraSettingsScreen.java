@@ -32,6 +32,7 @@ import net.minecraft.client.renderer.GpuWarnlistManager;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.util.FormattedCharSequence;
@@ -78,9 +79,15 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int RAIL_FADE_H = 10;
 	private static final int SCROLLBAR_W = 8;
 	private static final int CLEAR_SIZE = 12;
+	/** Pixel-art magnifying glass left of the search text, and the gap between them. */
+	private static final int SEARCH_ICON = 7;
+	private static final int SEARCH_ICON_GAP = 4;
 	private static final int TOOLTIP_LINE_H = 12;
 	private static final long TOOLTIP_DELAY_MS = 350;
 	private static final int EMPTY_CARD_H = 52;
+	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
+	/** Faint keyboard shortcut shown inside an empty, unfocused search bar. */
+	private static final Component SEARCH_HINT = Component.translatable("ephemera.ui.searchHint");
 
 	private static SettingsTab lastTab = SettingsTab.GENERAL;
 	private static boolean openingVanilla;
@@ -127,6 +134,19 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private long tooltipSince;
 	/** Eased tooltip opacity, 0..1, for the ~120 ms fade-in after the hover delay. */
 	private double tooltipAlpha;
+	/** Flat mini-tooltip state for the rail tab subtitles, and for the truncated toolbar status. */
+	private final MiniTip railTip = new MiniTip();
+	private final MiniTip statusTip = new MiniTip();
+	/** Tab whose subtitle mini-tooltip is visible this frame, drawn late so rows never cover it. */
+	private SettingsTab railTipShown;
+	/** Per-tab eased hover highlight, parallel to {@link SettingsTab#values()}. */
+	private final double[] tabHoverAnim = new double[SettingsTab.values().length];
+	/** Per-toolbar-button eased hover highlight, parallel to {@link ToolbarSlot#values()}. */
+	private final double[] toolbarHover = new double[ToolbarSlot.values().length];
+	/** Eased Y of the gliding sidebar selection indicator, in unscrolled rail coordinates. */
+	private double tabIndicatorY;
+	private boolean indicatorSnapped;
+	private SettingsTab indicatorTab;
 	private int lastMouseX;
 	private int lastMouseY;
 
@@ -158,6 +178,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (vanilla.options.improvedTransparency().get()) {
 			gpuWarnings.dismissWarning();
 		}
+		// The Window Mode pill compares against the mode the screen opened with, not the factory
+		// default, so fullscreen players are not permanently "modified".
+		FullscreenModeBinding.captureOpeningMode(minecraft);
 		this.rows = tab.rows(cfg, vanilla);
 		this.shadersDirty = shaderReloadPending();
 	}
@@ -212,14 +235,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		rowsX = frameX + railW + 4;
 		layoutRows();
 
-		EditBox box = new EditBox(font, frameX + 6, searchY + 6, searchBoxW(), font.lineHeight, searchBox,
-			Component.translatable("ephemera.ui.search"));
+		EditBox box = new EditBox(font, frameX + 6 + SEARCH_ICON + SEARCH_ICON_GAP, searchY + 6, searchBoxW(),
+			font.lineHeight, searchBox, SEARCH_LABEL);
 		boolean focused = searchBox != null && searchBox.isFocused();
 		box.setBordered(false);
 		box.setMaxLength(64);
 		box.setTextShadow(false);
 		box.setTextColor(UiTheme.TEXT);
-		box.setHint(Component.translatable("ephemera.ui.search").withStyle(ChatFormatting.GRAY));
+		box.setHint(SEARCH_LABEL.copy().withStyle(ChatFormatting.GRAY));
 		box.setResponder(this::onSearch);
 		searchBox = addRenderableWidget(box);
 		if (focused) {
@@ -246,6 +269,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			railScrollPos = railTargetScroll;
 			railInitialized = true;
 		}
+		// Snap the selection indicator on every init (first open, resize, or GUI-scale change).
+		SettingsTab activeTab = indicatorTab != null ? indicatorTab : tab;
+		tabIndicatorY = navY(activeTab);
+		indicatorSnapped = true;
+		indicatorTab = activeTab;
 	}
 
 	private int railHeight() {
@@ -280,12 +308,15 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private int searchW() {
-		return frameW - (font.width(VisualsDiagnostics.backendName()) + 14) - BUTTON_GAP;
+		return frameW - (font.width(VisualsDiagnostics.backendName()) + 22) - BUTTON_GAP;
 	}
 
-	/** Edit box width: the search field minus padding, the clear button, and the match count. */
+	/**
+	 * Edit box width: the search field minus the icon and its gap, both 6 px text pads, the 6 px
+	 * gap before the clear button, the clear button, and the match count.
+	 */
 	private int searchBoxW() {
-		int w = searchW() - 12 - CLEAR_SIZE - 4;
+		int w = searchW() - (SEARCH_ICON + SEARCH_ICON_GAP + 6) - 6 - CLEAR_SIZE - 4;
 		if (searching()) {
 			// Reserve a two-digit count so typing 9 <-> 10 matches does not jitter the box width;
 			// only a third digit (100+ matches) widens the reservation.
@@ -663,13 +694,18 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		railScrollPos = UiTheme.approach(railScrollPos, railTargetScroll, dt);
 
 		g.fill(0, 0, width, height, UiTheme.BACKDROP);
-		renderTopRow(g, mouseX, mouseY);
-		renderRail(g, mouseX, mouseY);
 		SettingRow hovered = rowAt(mouseX, mouseY);
-		renderRows(g, mouseX, mouseY);
-		renderToolbar(g, mouseX, mouseY);
-		super.extractRenderState(g, mouseX, mouseY, partialTick);
 		SettingRow described = hovered != null ? hovered : focusedRow;
+		// The row description box outranks the rail and toolbar mini-tooltips so they never stack.
+		boolean rowTipPending = dragged == null && !scrollDragging && described != null && described.hasTooltip();
+		renderTopRow(g, mouseX, mouseY);
+		renderRail(g, mouseX, mouseY, rowTipPending);
+		renderRows(g, mouseX, mouseY);
+		renderToolbar(g, mouseX, mouseY, rowTipPending);
+		super.extractRenderState(g, mouseX, mouseY, partialTick);
+		if (railTipShown != null) {
+			renderMiniTip(g, mouseX, mouseY, Component.translatable(railTipShown.subtitleKey()), railTip.alpha);
+		}
 		renderRowTooltip(g, dragged != null || scrollDragging ? null : described);
 	}
 
@@ -682,8 +718,16 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		boolean focused = searchBox.isFocused();
 		boolean hover = inside(mouseX, mouseY, frameX, searchY, sw, TOP_ROW_H);
 		UiTheme.box(g, frameX, searchY, sw, TOP_ROW_H, focused || hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-		if (focused) {
-			UiTheme.outline(g, frameX, searchY, sw, TOP_ROW_H, UiTheme.ACCENT);
+		UiTheme.outline(g, frameX, searchY, sw, TOP_ROW_H, focused ? UiTheme.ACCENT : UiTheme.BORDER);
+		int iconY = UiTheme.centerY(font, searchY, TOP_ROW_H) + (font.lineHeight - SEARCH_ICON) / 2;
+		UiTheme.drawSearchIcon(g, frameX + 6, iconY, focused ? UiTheme.TEXT : UiTheme.TEXT_DIM);
+		if (!focused && !searching()) {
+			// Unfocused and empty: a faint shortcut hint inside the right edge of the field.
+			int hintW = font.width(SEARCH_HINT);
+			int hintX = frameX + sw - 6 - hintW;
+			if (hintX > frameX + 6 + SEARCH_ICON + SEARCH_ICON_GAP + font.width(SEARCH_LABEL) + 6) {
+				g.text(font, SEARCH_HINT, hintX, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT_FAINT, false);
+			}
 		}
 		if (searching()) {
 			int cx = clearX();
@@ -700,33 +744,45 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int chipW = frameW - sw - BUTTON_GAP;
 		int chipX = frameX + frameW - chipW;
 		UiTheme.box(g, chipX, searchY, chipW, TOP_ROW_H, UiTheme.PANEL);
-		g.text(font, backend, chipX + (chipW - font.width(backend)) / 2, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT, false);
+		UiTheme.outline(g, chipX, searchY, chipW, TOP_ROW_H, UiTheme.BORDER);
+		int nameW = font.width(backend);
+		int dot = 4;
+		int startX = chipX + (chipW - nameW - dot - 4) / 2;
+		// Live health dot: red while a mixin failed, amber under external shader packs, else green.
+		int dotColor = MixinHealth.hasAnyFailure() ? UiTheme.BAD
+			: VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.GOOD;
+		int dotY = searchY + (TOP_ROW_H - dot) / 2;
+		g.fill(startX, dotY, startX + dot, dotY + dot, dotColor);
+		g.text(font, backend, startX + dot + 4, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT, false);
 	}
 
 	private int clearX() {
 		return frameX + searchW() - CLEAR_SIZE - 4;
 	}
 
-	private void renderRail(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+	private void renderRail(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int railScroll = (int) Math.round(railScrollPos);
 		g.enableScissor(frameX, contentTop, frameX + railW, contentBottom);
 		boolean overRail = mouseY >= contentTop && mouseY < contentBottom;
 		SettingsTab.Group group = null;
+		SettingsTab railTipTab = null;
 		for (SettingsTab t : SettingsTab.values()) {
 			if (t.group != group) {
 				group = t.group;
 				renderGroupHeader(g, group, groupY(group) - railScroll);
 			}
 			int y = navY(t) - railScroll;
-			if (y + tabH <= contentTop || y >= contentBottom) {
+			boolean visible = y + tabH > contentTop && y < contentBottom;
+			boolean hover = visible && overRail && inside(mouseX, mouseY, frameX, y, railW, tabH);
+			double anim = tabHoverAnim[t.ordinal()];
+			tabHoverAnim[t.ordinal()] = UiTheme.approach(anim, hover ? 1.0 : 0.0, frameDt, 0.005);
+			if (!visible) {
 				continue;
 			}
 			boolean selected = searching() ? t == jumpedTab : t == tab;
-			boolean hover = overRail && inside(mouseX, mouseY, frameX, y, railW, tabH);
-			UiTheme.box(g, frameX, y, railW, tabH, hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
+			UiTheme.box(g, frameX, y, railW, tabH, UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, anim));
 			if (selected) {
 				UiTheme.box(g, frameX, y, railW, tabH, UiTheme.ACCENT_SOFT);
-				g.fill(frameX, y, frameX + 2, y + tabH, UiTheme.ACCENT);
 			}
 			Integer found = matches.get(t);
 			String count = found == null ? "" : Integer.toString(found);
@@ -734,14 +790,33 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			int room = railW - 16 - countW;
 			Component full = Component.translatable(t.titleKey());
 			String label = UiTheme.fit(font, (font.width(full) <= room ? full : Component.translatable(t.shortKey())).getString(), room);
-			int color = selected || hover ? UiTheme.TEXT : searching() && found == null ? UiTheme.TEXT_FAINT : UiTheme.TEXT_DIM;
+			int base = searching() && found == null ? UiTheme.TEXT_FAINT : UiTheme.TEXT_DIM;
+			int color = selected ? UiTheme.TEXT : UiTheme.lerpColor(base, UiTheme.TEXT, anim);
 			int ty = UiTheme.centerY(font, y, tabH);
 			g.text(font, label, frameX + 10, ty, color, false);
 			if (!count.isEmpty()) {
 				g.text(font, count, frameX + railW - 6 - font.width(count), ty, UiTheme.ACCENT_TEXT, false);
 			}
 			if (hover) {
-				g.setTooltipForNextFrame(font, Component.translatable(t.subtitleKey()), mouseX, mouseY);
+				railTipTab = t;
+			}
+		}
+		// The selection indicator glides along the rail's left edge to the selected tab's unscrolled
+		// position; a search jump snaps instead of sliding across the whole rail.
+		SettingsTab selected = searching() ? jumpedTab : tab;
+		if (selected != null) {
+			double targetY = navY(selected);
+			if (selected != indicatorTab || !indicatorSnapped) {
+				indicatorTab = selected;
+				indicatorSnapped = true;
+				if (searching()) {
+					tabIndicatorY = targetY;
+				}
+			}
+			tabIndicatorY = UiTheme.approach(tabIndicatorY, targetY, frameDt);
+			int iy = (int) Math.round(tabIndicatorY) - railScroll;
+			if (iy + tabH > contentTop && iy < contentBottom) {
+				g.fill(frameX, iy, frameX + 2, iy + tabH, UiTheme.ACCENT);
 			}
 		}
 		// Clipped rails fade out at the cut edge with a small arrow pointing at the hidden tabs.
@@ -759,6 +834,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 		}
 		g.disableScissor();
+		// Only advance the fade here; the tooltip itself draws after every panel, so overhanging
+		// into the option rows never gets painted over.
+		SettingsTab tipTarget = rowTipPending ? null : railTipTab;
+		railTipShown = railTip.update(tipTarget, System.currentTimeMillis(), frameDt) ? tipTarget : null;
 	}
 
 	/** Reese's mod header: the name, and its version underneath when there is room. */
@@ -961,9 +1040,65 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			: UiTheme.tr("ephemera.ui.gate.shader", "Shader reload").getString();
 	}
 
+	/**
+	 * The flat dark Ephemera mini-tooltip that replaces vanilla's instant purple-bordered tooltip
+	 * for chrome elements (rail tab subtitles, truncated toolbar status): a {@link UiTheme#TOOLTIP_BACK}
+	 * panel with a {@link UiTheme#TOOLTIP_BORDER} outline near the cursor, fading in with the same
+	 * easing as the row description box.
+	 */
+	private void renderMiniTip(GuiGraphicsExtractor g, int mouseX, int mouseY, Component text, double alpha) {
+		if (text == null || alpha <= 0.0) {
+			return;
+		}
+		List<FormattedCharSequence> lines = font.split(text, Math.min(width - 16, 260));
+		int textW = 0;
+		for (FormattedCharSequence line : lines) {
+			textW = Math.max(textW, font.width(line));
+		}
+		int boxW = textW + 8;
+		int boxH = lines.size() * TOOLTIP_LINE_H + 3;
+		long pos = UiTheme.miniTooltipPos(mouseX, mouseY, boxW, boxH, width, height);
+		int x = (int) (pos >> 32);
+		int y = (int) pos;
+		g.nextStratum();
+		UiTheme.box(g, x, y, boxW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BACK, alpha));
+		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BORDER, alpha));
+		int ty = y + 3;
+		for (FormattedCharSequence line : lines) {
+			g.text(font, line, x + 4, ty, UiTheme.withAlpha(UiTheme.TEXT, alpha), false);
+			ty += TOOLTIP_LINE_H;
+		}
+	}
+
+	/** Hover-delay and fade state for one mini-tooltip anchor (a rail tab, or the toolbar status). */
+	private static final class MiniTip {
+		private static final long DELAY_MS = 250;
+		private static final double EPSILON = 0.02;
+
+		private Object anchor;
+		private long since;
+		private double alpha;
+
+		/** Advances the fade toward {@code current}; true once the tooltip may draw this frame. */
+		boolean update(Object current, long now, double dtSeconds) {
+			if (current != anchor) {
+				anchor = current;
+				since = now;
+				alpha = 0.0;
+				return false;
+			}
+			boolean due = current != null && now - since >= DELAY_MS;
+			alpha = UiTheme.approach(alpha, due ? 1.0 : 0.0, dtSeconds, EPSILON);
+			return due && alpha > 0.0;
+		}
+	}
+
 	// --- toolbar ---
 
-	private record ToolbarButton(int x, int w, Component label, boolean left, boolean primary, boolean warn, boolean enabled, Runnable action) {}
+	/** Stable per-button identity for the hover animation, keyed independently of the current label. */
+	private enum ToolbarSlot { VANILLA, RELOAD, RESET, UNDO, DONE }
+
+	private record ToolbarButton(int x, int w, Component label, ToolbarSlot slot, boolean primary, boolean warn, boolean enabled, Runnable action) {}
 
 	/**
 	 * Done, Undo, Reset Page (and Reload while shaders are stale) right-aligned under the frame,
@@ -976,14 +1111,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int right = frameX + frameW;
 		List<ToolbarButton> buttons = new ArrayList<>(5);
 		int doneW = buttonWidth(done);
-		buttons.add(new ToolbarButton(right - doneW, doneW, done, false, true, false, true, this::onClose));
+		buttons.add(new ToolbarButton(right - doneW, doneW, done, ToolbarSlot.DONE, true, false, true, this::onClose));
 		right -= doneW + BUTTON_GAP;
 		int undoW = buttonWidth(undo);
-		buttons.add(new ToolbarButton(right - undoW, undoW, undo, false, false, false, undoable(), this::onUndo));
+		buttons.add(new ToolbarButton(right - undoW, undoW, undo, ToolbarSlot.UNDO, false, false, undoable(), this::onUndo));
 		right -= undoW + BUTTON_GAP;
 		int resetW = buttonWidth(reset);
 		boolean resettable = !searching() && pageModified();
-		buttons.add(new ToolbarButton(right - resetW, resetW, reset, false, false, resetArmed, resettable || resetArmed, this::onResetPage));
+		buttons.add(new ToolbarButton(right - resetW, resetW, reset, ToolbarSlot.RESET, false, resetArmed, resettable || resetArmed, this::onResetPage));
 		right -= resetW + BUTTON_GAP;
 		if (shadersDirty) {
 			Component reload = UiTheme.tr("ephemera.ui.reloadShort", "Reload");
@@ -992,7 +1127,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			// link, which shortens to "Vanilla" and then yields its space entirely rather than
 			// pushing the reload warning off the toolbar on narrow or GUI-scale-4 windows.
 			if (reloadW >= 24) {
-				buttons.add(new ToolbarButton(right - reloadW, reloadW, reload, false, false, true, true, this::reloadShaders));
+				buttons.add(new ToolbarButton(right - reloadW, reloadW, reload, ToolbarSlot.RELOAD, false, true, true, this::reloadShaders));
 				right -= reloadW + BUTTON_GAP;
 			}
 		}
@@ -1003,7 +1138,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			linkW = font.width(vanillaLink) + 12;
 		}
 		if (frameX + linkW <= right) {
-			buttons.add(new ToolbarButton(frameX, linkW, vanillaLink, true, false, false, true, this::openVanilla));
+			buttons.add(new ToolbarButton(frameX, linkW, vanillaLink, ToolbarSlot.VANILLA, false, false, true, this::openVanilla));
 		}
 		return buttons;
 	}
@@ -1012,52 +1147,73 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return Math.max(BUTTON_MIN_W, font.width(label) + 16);
 	}
 
-	private void renderToolbar(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+	private void renderToolbar(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int leftEnd = frameX;
 		int rightStart = frameX + frameW;
 		for (ToolbarButton b : toolbarButtons()) {
 			boolean hover = b.enabled() && inside(mouseX, mouseY, b.x(), toolbarY, b.w(), TOOLBAR_H);
+			int slot = b.slot().ordinal();
+			toolbarHover[slot] = UiTheme.approach(toolbarHover[slot], hover ? 1.0 : 0.0, frameDt, 0.005);
+			double anim = toolbarHover[slot];
 			int fill = !b.enabled() ? UiTheme.ROW
-				: b.primary() ? (hover ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT)
-				: hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL;
+				: b.primary() ? UiTheme.lerpColor(UiTheme.ACCENT, UiTheme.ACCENT_HOVER, anim)
+				: UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, anim);
 			UiTheme.box(g, b.x(), toolbarY, b.w(), TOOLBAR_H, fill);
 			if (b.warn()) {
 				UiTheme.outline(g, b.x(), toolbarY, b.w(), TOOLBAR_H, UiTheme.WARN);
 			}
 			int color = !b.enabled() ? UiTheme.TEXT_FAINT : b.primary() ? UiTheme.ON_ACCENT : b.warn() ? UiTheme.WARN : UiTheme.TEXT;
 			g.text(font, b.label(), b.x() + (b.w() - font.width(b.label())) / 2, UiTheme.centerY(font, toolbarY, TOOLBAR_H), color, false);
-			if (b.left()) {
+			if (b.slot() == ToolbarSlot.VANILLA) {
 				leftEnd = b.x() + b.w();
 			} else {
 				rightStart = Math.min(rightStart, b.x());
 			}
 		}
 
-		Component status = status();
+		StatusKind kind = statusKind();
+		Component status = status(kind);
+		Object tipAnchor = null;
 		if (status != null) {
 			int sx = leftEnd + 8;
 			int room = rightStart - sx - 8;
 			String full = status.getString();
 			String text = UiTheme.fit(font, full, room);
-			g.text(font, text, sx, UiTheme.centerY(font, toolbarY, TOOLBAR_H), statusColor(), false);
+			g.text(font, text, sx, UiTheme.centerY(font, toolbarY, TOOLBAR_H), statusColor(kind), false);
 			if (!text.equals(full) && inside(mouseX, mouseY, sx, toolbarY, room, TOOLBAR_H)) {
-				g.setTooltipForNextFrame(font, status, mouseX, mouseY);
+				tipAnchor = kind;
 			}
 		}
+		if (statusTip.update(rowTipPending ? null : tipAnchor, System.currentTimeMillis(), frameDt)) {
+			renderMiniTip(g, mouseX, mouseY, status, statusTip.alpha);
+		}
 	}
 
-	private Component status() {
+	/** Which live status the toolbar carries, or null when everything is applied and saved. */
+	private enum StatusKind { RESTART, SHADER, UNSAVED }
+
+	private StatusKind statusKind() {
 		if (restartRequired()) {
-			return Component.translatable("options.restartRequired");
+			return StatusKind.RESTART;
 		}
 		if (shadersDirty) {
-			return Component.translatable("ephemera.ui.shaderReload");
+			return StatusKind.SHADER;
 		}
-		return dirty ? Component.translatable("ephemera.ui.unsaved") : null;
+		return dirty ? StatusKind.UNSAVED : null;
 	}
 
-	private int statusColor() {
-		return restartRequired() || shadersDirty ? UiTheme.WARN : UiTheme.TEXT_DIM;
+	private Component status(StatusKind kind) {
+		if (kind == StatusKind.RESTART) {
+			return Component.translatable("options.restartRequired");
+		}
+		if (kind == StatusKind.SHADER) {
+			return Component.translatable("ephemera.ui.shaderReload");
+		}
+		return kind == StatusKind.UNSAVED ? Component.translatable("ephemera.ui.unsaved") : null;
+	}
+
+	private int statusColor(StatusKind kind) {
+		return kind == StatusKind.RESTART || kind == StatusKind.SHADER ? UiTheme.WARN : UiTheme.TEXT_DIM;
 	}
 
 	private boolean restartRequired() {
