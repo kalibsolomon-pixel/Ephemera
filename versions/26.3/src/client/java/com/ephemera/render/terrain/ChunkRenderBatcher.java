@@ -113,6 +113,8 @@ public final class ChunkRenderBatcher {
 	private int meshSolidTaskCount;
 	private int[] meshCutoutTasks = new int[1024];
 	private int meshCutoutTaskCount;
+	private int[] meshSolidTaskScratch = new int[0];
+	private int[] meshCutoutTaskScratch = new int[0];
 	private int meshSectionCount;
 	private long meshTaskVersion;
 	private int meshActiveLayerMask;
@@ -554,10 +556,6 @@ public final class ChunkRenderBatcher {
 		fadingCount = 0;
 		int prevMeshFadingCount = meshFadingCount;
 		meshFadingCount = 0;
-		meshSolidTaskCount = 0;
-		meshCutoutTaskCount = 0;
-		meshSectionCount = 0;
-		meshActiveLayerMask = 0;
 		int meshVisUpdates = 0;
 		VulkanMeshTerrainEngine meshEngine = meshActive ? VulkanMeshTerrainEngine.get() : null;
 		boolean meshTaskMode = meshEngine != null && meshEngine.usesTaskShader();
@@ -577,7 +575,6 @@ public final class ChunkRenderBatcher {
 		long lastRegionKey = Long.MIN_VALUE;
 		int lastRegionInst = -1;
 
-		boolean doFog = fogCull;
 		double cx = camX;
 		double cy = camY;
 		double cz = camZ;
@@ -587,27 +584,29 @@ public final class ChunkRenderBatcher {
 		double cxMax = cx - (16.0 + FOG_PADDING);
 		double cyMax = cy - (16.0 + FOG_PADDING);
 		double czMax = cz - (16.0 + FOG_PADDING);
-		boolean checkEnvFog = doFog && envEnd < Float.MAX_VALUE;
-		double envSq = checkEnvFog ? (envEnd <= 0.0f ? 0.0 : (double) envEnd * (double) envEnd) : Double.POSITIVE_INFINITY;
-		boolean checkRdFog = doFog && rdEnd < Float.MAX_VALUE;
+		double env = envEnd;
 		double rdVal = rdEnd;
+		boolean checkEnvFog = fogCull && env < Float.MAX_VALUE;
+		boolean checkRdFog = fogCull && rdVal < Float.MAX_VALUE;
+		boolean doFog = checkEnvFog || checkRdFog;
+		double envSq = checkEnvFog ? (env <= 0.0 ? 0.0 : env * env) : Double.POSITIVE_INFINITY;
 		double rdSq = checkRdFog ? (rdVal <= 0.0 ? 0.0 : rdVal * rdVal) : Double.POSITIVE_INFINITY;
 		int fogCulled = 0;
 		int unbakedCount = 0;
 		Object[] elements = visibleSections.elements();
 		int size = visibleSections.size();
+		int[] solidTasks = meshSolidTaskScratch;
+		int[] cutoutTasks = meshCutoutTaskScratch;
 		if (meshEngine != null) {
 			int minCap = Math.max(1024, size + 64);
-			if (meshSolidTasks.length < minCap) {
-				meshSolidTasks = new int[Integer.highestOneBit(minCap - 1) << 1];
+			if (solidTasks.length < minCap) {
+				solidTasks = new int[Integer.highestOneBit(minCap - 1) << 1];
 			}
-			if (meshCutoutTasks.length < minCap) {
-				meshCutoutTasks = new int[Integer.highestOneBit(minCap - 1) << 1];
+			if (meshTaskMode && cutoutTasks.length < minCap) {
+				cutoutTasks = new int[Integer.highestOneBit(minCap - 1) << 1];
 			}
 		}
-		int[] solidTasks = meshSolidTasks;
 		int solidCount = 0;
-		int[] cutoutTasks = meshCutoutTasks;
 		int cutoutCount = 0;
 		int meshSections = 0;
 		int activeMeshMask = 0;
@@ -706,23 +705,25 @@ public final class ChunkRenderBatcher {
 				if (cache == null) {
 					continue;
 				}
-				int mask = cache.ephemera$readyMask(epoch);
+				SectionDrawState state = cache.ephemera$drawState(epoch);
+				int mask = state != null ? state.readyMask : 0;
 				if (mask == 0) {
 					continue;
 				}
 				BlockPos origin = null;
 				VulkanMeshSectionHandle existingMesh = meshEngine != null ? cache.ephemera$meshHandle() : null;
 				boolean meshReady = existingMesh != null && !existingMesh.released && existingMesh.arenaEpoch == meshEpoch;
+				SectionLayout layout = meshReady ? null : cache.ephemera$layout();
 				if (doFog) {
 					int ox, oy, oz;
 					if (meshReady) {
 						ox = existingMesh.sectionX;
 						oy = existingMesh.sectionY;
 						oz = existingMesh.sectionZ;
-					} else if (cache.ephemera$hasSectionCoords()) {
-						ox = cache.ephemera$sectionX();
-						oy = cache.ephemera$sectionY();
-						oz = cache.ephemera$sectionZ();
+					} else if (layout != null) {
+						ox = layout.sectionX;
+						oy = layout.sectionY;
+						oz = layout.sectionZ;
 					} else {
 						origin = section.getRenderOrigin();
 						ox = origin.getX();
@@ -751,23 +752,17 @@ public final class ChunkRenderBatcher {
 						? ((SectionMeshSwapHook) section).ephemera$visibility(now, effectiveFadeMs, smoothFade)
 						: visibility(section, now))
 					: 1.0f;
-				SectionLayout layout = null;
 
 				// Vulkan VK_EXT_mesh_shader fast path for SOLID & CUTOUT.
 				if (meshEngine != null) {
 					VulkanMeshSectionHandle h = meshReady ? existingMesh : null;
-					if (h == null) {
-						layout = cache.ephemera$layout();
-						if (layout != null && layout.hasCpuMeshlets()) {
-							// Never run Vulkan VMA/staging mesh uploads while holding dispatcher.lock();
-							// defer any section that entered visibleSections without a topology bump to
-							// the unlocked frame-head drain while drawing its indexed mesh this frame.
-							double sdx = (layout.sectionX + 8.0) - cx;
-							double sdy = (layout.sectionY + 8.0) - cy;
-							double sdz = (layout.sectionZ + 8.0) - cz;
-							boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
-							enqueuePendingMeshUpload(cache, visibility, near);
-						}
+					if (layout != null && layout.hasCpuMeshlets() && !cache.ephemera$isPendingMeshUpload()) {
+						// Defer newly visible meshlets to the unlocked frame-head upload drain.
+						double sdx = (layout.sectionX + 8.0) - cx;
+						double sdy = (layout.sectionY + 8.0) - cy;
+						double sdz = (layout.sectionZ + 8.0) - cz;
+						boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
+						enqueuePendingMeshUpload(cache, visibility, near);
 					}
 					if (h != null) {
 						int handledLayers = h.layerMask & mask;
@@ -783,9 +778,7 @@ public final class ChunkRenderBatcher {
 							if (!meshTaskMode) {
 								computeSolidMeshlets += h.solidMeshletCount;
 								computeCutoutMeshlets += h.cutoutMeshletCount;
-								if (solidCount == solidTasks.length) {
-									solidTasks = meshSolidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
-								}
+								// Compute fallback emits at most one task per visible section.
 								solidTasks[solidCount++] = h.slot;
 							} else {
 								int prefix = h.slotPrefix;
@@ -793,12 +786,12 @@ public final class ChunkRenderBatcher {
 									int chunks = h.solidTaskChunks;
 									if (chunks == 1) {
 										if (solidCount == solidTasks.length) {
-											solidTasks = meshSolidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
+											solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
 										}
 										solidTasks[solidCount++] = prefix;
 									} else if (chunks > 1) {
 										if (solidCount + chunks > solidTasks.length) {
-											solidTasks = meshSolidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
+											solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
 										}
 										for (int c = 0; c < chunks; c++) {
 											solidTasks[solidCount++] = prefix | c;
@@ -809,12 +802,12 @@ public final class ChunkRenderBatcher {
 									int chunks = h.cutoutTaskChunks;
 									if (chunks == 1) {
 										if (cutoutCount == cutoutTasks.length) {
-											cutoutTasks = meshCutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
+											cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
 										}
 										cutoutTasks[cutoutCount++] = prefix;
 									} else if (chunks > 1) {
 										if (cutoutCount + chunks > cutoutTasks.length) {
-											cutoutTasks = meshCutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
+											cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
 										}
 										for (int c = 0; c < chunks; c++) {
 											cutoutTasks[cutoutCount++] = prefix | c;
@@ -836,8 +829,7 @@ public final class ChunkRenderBatcher {
 				}
 
 				if (mask != 0) {
-					SectionDrawState state = cache.ephemera$drawState(epoch);
-					if (layout == null) {
+					if (meshReady) {
 						layout = cache.ephemera$layout();
 					}
 					boolean regionShared = layout != null && layout.regionRelative && visibility == 1.0f;
@@ -867,7 +859,9 @@ public final class ChunkRenderBatcher {
 						}
 					}
 
-					if ((mask & cullMask) != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
+					int custom = state.customIndexMask;
+					int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
+					if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
 						&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
 						&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
 						state.lastCamX = cx;
@@ -876,7 +870,6 @@ public final class ChunkRenderBatcher {
 						state.validCamLayers = 0;
 					}
 
-					int custom = state.customIndexMask;
 					do {
 						int l = Integer.numberOfTrailingZeros(mask);
 						int bit = 1 << l;
@@ -888,7 +881,7 @@ public final class ChunkRenderBatcher {
 								state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
 							continue;
 						}
-						QuadBuckets buckets = (cullMask & bit) != 0 ? state.cullBuckets[l] : null;
+						QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
 						if (buckets != null) {
 							usedCpuDirCull = true;
 							int spanOff = l * SectionDrawState.SPAN_STRIDE;
@@ -936,15 +929,13 @@ public final class ChunkRenderBatcher {
 			java.util.Arrays.fill(meshFadingHandles, meshFadingCount, prevMeshFadingCount, null);
 		}
 
-		meshSolidTaskCount = solidCount;
-		meshCutoutTaskCount = cutoutCount;
+		updateMeshTaskLists(solidTasks, solidCount, cutoutTasks, cutoutCount);
 		meshSectionCount = meshSections;
 		meshActiveLayerMask = activeMeshMask;
 		if (trackSprites) {
 			lastSpriteStamp = now;
 		}
 		if (meshEngine != null && (meshSolidTaskCount + meshCutoutTaskCount) > 0) {
-			meshTaskVersion++;
 			if (!meshEngine.prepareFrame(
 				meshSolidTasks, meshSolidTaskCount,
 				meshCutoutTasks, meshCutoutTaskCount,
@@ -1023,6 +1014,24 @@ public final class ChunkRenderBatcher {
 		// drain separately at frame head without forcing a full draw-plan rebuild every frame.
 		planValid = true;
 		return result;
+	}
+
+	/** Publish a new ReBAR task-list version only when the ordered GPU input changes. */
+	private void updateMeshTaskLists(int[] solid, int solidCount, int[] cutout, int cutoutCount) {
+		if (meshSolidTaskCount != solidCount || meshCutoutTaskCount != cutoutCount
+			|| !java.util.Arrays.equals(meshSolidTasks, 0, solidCount, solid, 0, solidCount)
+			|| !java.util.Arrays.equals(meshCutoutTasks, 0, cutoutCount, cutout, 0, cutoutCount)) {
+			meshSolidTaskScratch = meshSolidTasks;
+			meshCutoutTaskScratch = meshCutoutTasks;
+			meshSolidTasks = solid;
+			meshCutoutTasks = cutout;
+			meshSolidTaskCount = solidCount;
+			meshCutoutTaskCount = cutoutCount;
+			meshTaskVersion++;
+		} else {
+			meshSolidTaskScratch = solid;
+			meshCutoutTaskScratch = cutout;
+		}
 	}
 
 	private void clearPendingMeshUploads(boolean trim) {

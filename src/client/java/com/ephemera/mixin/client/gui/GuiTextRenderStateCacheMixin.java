@@ -8,7 +8,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.gui.Font;
-import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.state.gui.GuiTextRenderState;
 import net.minecraft.util.FormattedCharSequence;
 import org.joml.Matrix3x2f;
@@ -18,6 +17,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 
 /**
  * Caches immutable {@link Font.PreparedText} instances for HUD/GUI text lines (scoreboard sidebar,
@@ -89,21 +89,21 @@ abstract class GuiTextRenderStateCacheMixin implements OriginNormalizedText {
 		return built;
 	}
 
-	@WrapOperation(
+	// @ModifyArg rather than @WrapOperation: the wrapper allocated an Operation plus a varargs
+	// Object[] per prepared text every frame. The single transformMaxBounds call in ensurePrepared
+	// is identical in 26.2 and 26.3.
+	@ModifyArg(
 		method = "ensurePrepared",
 		at = @At(
 			value = "INVOKE",
 			target = "Lnet/minecraft/client/gui/navigation/ScreenRectangle;transformMaxBounds(Lorg/joml/Matrix3x2fc;)Lnet/minecraft/client/gui/navigation/ScreenRectangle;"
-		)
+		),
+		index = 0
 	)
-	private ScreenRectangle ephemera$translateOriginBounds(
-		ScreenRectangle rect,
-		Matrix3x2fc pose,
-		Operation<ScreenRectangle> original
-	) {
+	private Matrix3x2fc ephemera$translateOriginBounds(Matrix3x2fc pose) {
 		if (this.ephemera$originNormalized) {
-			return original.call(rect, EPHEMERA$SCRATCH_POSE.set(pose).translate(this.x, this.y));
+			return EPHEMERA$SCRATCH_POSE.set(pose).translate(this.x, this.y);
 		}
-		return original.call(rect, pose);
+		return pose;
 	}
 }

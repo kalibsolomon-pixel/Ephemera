@@ -9,7 +9,6 @@ import com.ephemera.core.culling.CullingBounds;
 import com.ephemera.core.culling.ParticleCellOcclusion;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.platform.RenderPlatform;
-import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.mixin.client.culling.LeashDataAccessor;
 import com.ephemera.mixin.client.particle.FrustumAccessor;
@@ -155,7 +154,6 @@ public final class EntityOcclusionManager {
         frustum = camera.getCullFrustum();
         frameActive = true; cameraValid = current != null;
         frame++; now = System.nanoTime();
-        FastCuboidWriter.beginFrame();
         VisualsRuntime.tickFrame(now);
         DynamicLightTracker.tickFrame(current, now);
         occludedEntities = occludedBlockEntities = frameSweepTests = 0;

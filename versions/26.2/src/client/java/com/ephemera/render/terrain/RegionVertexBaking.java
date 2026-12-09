@@ -5,7 +5,7 @@ import com.ephemera.core.terrain.MeshletBaker;
 import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.core.terrain.RegionKey;
 import com.ephemera.core.terrain.SectionVertexBaker;
-import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.MeshData;
@@ -45,7 +45,8 @@ public final class RegionVertexBaking {
 	public static void bake(SectionPos sectionPos, SectionCompiler.Results results) {
 		boolean region = TerrainFeatures.bakeRegionRelative();
 		boolean buckets = TerrainFeatures.bakeDirectionalBuckets();
-		boolean bakeMeshlets = VulkanModernCapabilities.meshShaderSupportedAndEnabled();
+		VulkanMeshTerrainEngine meshEngine = VulkanMeshTerrainEngine.get();
+		boolean bakeMeshlets = meshEngine.isMeshBakingEligible();
 		if ((!region && !buckets && !bakeMeshlets) || !((Object) results instanceof CompileResultsLayout holder)) {
 			return;
 		}
@@ -114,7 +115,7 @@ public final class RegionVertexBaking {
 		}
 
 		BakedSectionMeshlets meshlets = null;
-		if (bakeMeshlets && (solidVerts != null || cutoutVerts != null)) {
+		if (bakeMeshlets && (solidVerts != null || cutoutVerts != null) && !meshEngine.isFailed()) {
 			try {
 				QuadBuckets sb = layout != null ? layout[ChunkSectionLayer.SOLID.ordinal()] : null;
 				QuadBuckets cb = layout != null ? layout[ChunkSectionLayer.CUTOUT.ordinal()] : null;

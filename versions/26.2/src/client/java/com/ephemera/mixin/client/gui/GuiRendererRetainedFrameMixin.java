@@ -47,9 +47,7 @@ abstract class GuiRendererRetainedFrameMixin {
 	@Unique private boolean ephemera$retained;
 	@Unique private boolean ephemera$hitThisFrame;
 	@Unique private boolean ephemera$retainThisFrame;
-	@Unique private int ephemera$windowFrames;
-	@Unique private int ephemera$windowMisses;
-	@Unique private long ephemera$pauseUntilNs;
+	@Unique private final GuiRetainedFrameCache.Backoff ephemera$backoff = new GuiRetainedFrameCache.Backoff();
 
 	@Unique
 	private void ephemera$flushRetained() {
@@ -80,14 +78,8 @@ abstract class GuiRendererRetainedFrameMixin {
 			&& this.renderState.panoramaRenderState == null
 			&& this.oversizedItemRenderers.isEmpty();
 
-		if (enabled && this.ephemera$pauseUntilNs != 0L) {
-			if (System.nanoTime() < this.ephemera$pauseUntilNs) {
-				enabled = false;
-			} else {
-				this.ephemera$pauseUntilNs = 0L;
-				this.ephemera$windowFrames = 0;
-				this.ephemera$windowMisses = 0;
-			}
+		if (enabled && this.ephemera$backoff.isPaused()) {
+			enabled = false;
 		}
 
 		if (enabled && this.ephemera$retained) {
@@ -95,23 +87,15 @@ abstract class GuiRendererRetainedFrameMixin {
 			if (this.ephemera$retainedCache.matches(
 					this.renderState, this.itemAtlas, this.draws, this.vertexBuffer, win, features)) {
 				this.ephemera$hitThisFrame = true;
-				if (++this.ephemera$windowFrames >= 32) {
-					this.ephemera$windowFrames = 0;
-					this.ephemera$windowMisses = 0;
-				}
+				this.ephemera$backoff.recordHit();
 				return;
 			}
-			// Dynamic HUD miss: track miss rate and back off for 2 s when >75% of frames mutate
-			// (e.g. active PvP HUDs), avoiding bimodal match+capture overhead spikes.
-			this.ephemera$windowMisses++;
-			if (++this.ephemera$windowFrames >= 32) {
-				if (this.ephemera$windowMisses > 24) {
-					this.ephemera$pauseUntilNs = System.nanoTime() + 2_000_000_000L;
-					enabled = false;
-				}
-				this.ephemera$windowFrames = 0;
-				this.ephemera$windowMisses = 0;
-			}
+		}
+		// Any enabled non-hit frame is a miss: a failed match, and also frames with nothing retained
+		// because the last capture() or finishCaptureAfterPrepare() failed (PiP screens such as the
+		// inventory). Back off for 2 s when >75% of frames miss, avoiding match+capture overhead spikes.
+		if (enabled && this.ephemera$backoff.recordMiss()) {
+			enabled = false;
 		}
 
 		// Miss: fence and release any previously retained GPU buffers before rebuilding.
@@ -135,7 +119,8 @@ abstract class GuiRendererRetainedFrameMixin {
 		}
 		if (candidate && this.oversizedItemRenderers.isEmpty() && !this.draws.isEmpty()) {
 			this.ephemera$retainThisFrame = this.ephemera$retainedCache.finishCaptureAfterPrepare(this.itemAtlas);
-		} else {
+		} else if (candidate) {
+			// Non-candidate frames are already invalid (flushRetained, or capture() rejected the frame).
 			this.ephemera$retainedCache.invalidate();
 		}
 	}

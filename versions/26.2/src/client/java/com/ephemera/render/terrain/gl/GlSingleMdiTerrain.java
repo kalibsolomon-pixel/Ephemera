@@ -89,6 +89,7 @@ public final class GlSingleMdiTerrain {
 	private int frameSlot;
 	private int entryCount;
 	private boolean slotDrawn;
+	private boolean slotAcquisitionBlocked;
 
 	private GlSingleMdiTerrain() {}
 
@@ -279,6 +280,7 @@ public final class GlSingleMdiTerrain {
 
 	/** Whether this frame's terrain may use single multi-draw. Call once per frame before building. */
 	public boolean beginFrame() {
+		slotAcquisitionBlocked = false;
 		if (failed) {
 			return false;
 		}
@@ -358,28 +360,41 @@ public final class GlSingleMdiTerrain {
 	}
 
 	private boolean advanceToWritableSlot() {
-		if (ready && slotDrawn) {
-			int prevSlot = frameSlot;
-			long prev = slotFences[prevSlot];
-			if (prev != 0L) {
-				GL32C.glDeleteSync(prev);
+		if (!ready || slotAcquisitionBlocked) {
+			return false;
+		}
+		if (!slotDrawn && slotFences[frameSlot] == 0L) {
+			return true;
+		}
+		if (slotDrawn) {
+			long fence = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+			if (fence == 0L) {
+				// Keep the slot marked in use so a later frame retries fencing it before writing.
+				slotAcquisitionBlocked = true;
+				return false;
 			}
-			slotFences[prevSlot] = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+			slotFences[frameSlot] = fence;
 			slotDrawn = false;
 		}
-		frameSlot = (frameSlot + 1) % FRAMES;
-		return waitSlotReady(frameSlot);
+		for (int i = 1; i <= FRAMES; i++) {
+			int slot = (frameSlot + i) % FRAMES;
+			if (pollSlotReady(slot)) {
+				frameSlot = slot;
+				return true;
+			}
+		}
+		// A fading-plan reuse miss can trigger a rebuild in the same frame. Let that build
+		// use regional uniforms immediately when the ring is still in flight.
+		slotAcquisitionBlocked = true;
+		return false;
 	}
 
-	private boolean waitSlotReady(int slot) {
+	private boolean pollSlotReady(int slot) {
 		long fence = slotFences[slot];
 		if (fence == 0L) {
 			return true;
 		}
 		int status = GL32C.glClientWaitSync(fence, 0, 0L);
-		for (int i = 0; i < 4 && status == GL32C.GL_TIMEOUT_EXPIRED; i++) {
-			status = GL32C.glClientWaitSync(fence, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000L);
-		}
 		if (status != GL32C.GL_ALREADY_SIGNALED && status != GL32C.GL_CONDITION_SATISFIED) {
 			return false;
 		}

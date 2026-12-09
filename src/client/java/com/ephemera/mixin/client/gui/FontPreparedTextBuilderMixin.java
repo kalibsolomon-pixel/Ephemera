@@ -6,15 +6,13 @@ import com.ephemera.render.gui.PreparedTextCacheable;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.gui.font.TextRenderable;
-import net.minecraft.client.gui.font.glyphs.BakedGlyph;
 import net.minecraft.client.gui.font.glyphs.EffectGlyph;
 import net.minecraft.network.chat.Style;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,11 +36,14 @@ abstract class FontPreparedTextBuilderMixin implements PreparedTextCacheable {
 	@Unique private TextRenderable ephemera$lastUnderline;
 	@Unique private boolean ephemera$hasObfuscated;
 
-	@Inject(method = ACCEPT, at = @At("HEAD"))
-	private void ephemera$trackObfuscated(int pos, Style style, BakedGlyph glyph, CallbackInfoReturnable<Boolean> cir) {
+	// Pass-through @ModifyVariable instead of @Inject: runs on every glyph, and an @Inject on this
+	// boolean method allocated a CallbackInfoReturnable per glyph. Descriptor is identical in 26.2 and 26.3.
+	@ModifyVariable(method = ACCEPT, at = @At("HEAD"), argsOnly = true)
+	private Style ephemera$trackObfuscated(Style style) {
 		if (style.isObfuscated()) {
 			ephemera$hasObfuscated = true;
 		}
+		return style;
 	}
 
 	@Override

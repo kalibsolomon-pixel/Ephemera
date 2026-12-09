@@ -115,7 +115,7 @@ public abstract class ClientLevelCullingMixin {
 			maxBudgetNs = EPHEMERA$LIGHT_DRAIN_MAX_NS;
 			target = Math.max(EPHEMERA$LIGHT_DRAIN_MIN_ITEMS, size / 8);
 		}
-		long streamingDeadline = EphemeraPacerRuntime.currentStreamingDeadlineNs();
+		long streamingDeadline = EphemeraPacerRuntime.peekStreamingDeadlineNs(startNs);
 		long deadlineNs = Math.min(startNs + maxBudgetNs, streamingDeadline);
 		int done = 0;
 		while (done < target) {

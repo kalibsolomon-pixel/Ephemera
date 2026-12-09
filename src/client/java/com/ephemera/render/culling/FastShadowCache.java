@@ -80,6 +80,43 @@ public final class FastShadowCache {
     private static final BlockPos.MutableBlockPos BELOW = new BlockPos.MutableBlockPos();
     private static final BlockPos.MutableBlockPos PROBE_POS = new BlockPos.MutableBlockPos();
 
+    // 2-way set-associative per-column ground/brightness cache for MOVING entities: the whole-entity
+    // geometry cache keys on exact position bit patterns, which churn every frame while a mob walks,
+    // forcing a full block-column rescan (JFR: ArrayList.grow 36 MB + repeated chunk/light probes).
+    // Columns are keyed by (bx, bz, y0, y1, skyDarken, epoch); emits recompute only the relative
+    // (rx, ry, rz) and pow-dependent alpha from the cached ground cells.
+    private static final int COL_SETS = 1024;
+    private static final int COL_SET_MASK = COL_SETS - 1;
+    private static final int COL_SLOTS = COL_SETS * 2;
+    private static final int COL_MAX_Y = 40; // vanilla y0..y1 span: floor(y) - floor(y - min(pow*2-1, radius)); radius <= 32
+    private static final int[] COL_BX = new int[COL_SLOTS];
+    private static final int[] COL_BZ = new int[COL_SLOTS];
+    private static final int[] COL_Y0 = new int[COL_SLOTS];
+    private static final int[] COL_Y1 = new int[COL_SLOTS];
+    private static final int[] COL_SKY = new int[COL_SLOTS];
+    private static final long[] COL_EPOCH = new long[COL_SLOTS];
+    private static final ColGround[] COL_VAL = new ColGround[COL_SLOTS];
+    private static final byte[] COL_VICTIM = new byte[COL_SETS];
+    // Per-column population scratch (render thread only, non-reentrant inside the scan loop).
+    private static final byte[] COL_SCAN_FLAGS = new byte[COL_MAX_Y];
+    private static final float[] COL_SCAN_BRI = new float[COL_MAX_Y];
+
+    static final class ColGround {
+        final int y0;
+        final int yRange;
+        final int pieces;
+        final byte[] pieceAt;
+        final float[] brightness;
+
+        ColGround(int y0, int yRange, int pieces, byte[] pieceAt, float[] brightness) {
+            this.y0 = y0;
+            this.yRange = yRange;
+            this.pieces = pieces;
+            this.pieceAt = pieceAt;
+            this.brightness = brightness;
+        }
+    }
+
     private static final long FULL_CUBE = 1, INVISIBLE = 2, FALLBACK = 3;
     private static final AABB UNIT_BOUNDS = new AABB(0, 0, 0, 1, 1, 1);
 
@@ -135,6 +172,8 @@ public final class FastShadowCache {
         Arrays.fill(GEOM_VAL, null);
         Arrays.fill(GEOM_EPOCH, 0L);
         Arrays.fill(BRIGHT_EPOCH, 0L);
+        Arrays.fill(COL_VAL, null);
+        Arrays.fill(COL_EPOCH, 0L);
         shadowTerrainEpoch++;
         shadowLightEpoch++;
         combinedEpoch++;
@@ -217,6 +256,103 @@ public final class FastShadowCache {
         return new EntityRenderState.ShadowPiece(rx, ry, rz, Shapes.block(), alpha);
     }
 
+    /** Exact alpha parity with the scan path: {@code clamp((pow - dy * 0.5) * 0.5 * brightness, 0, 1)}. */
+    static float columnAlpha(float pow, float dy, float brightness) {
+        return Mth.clamp((pow - dy * 0.5f) * 0.5f * brightness, 0.0f, 1.0f);
+    }
+
+    private static int mixColKey(int bx, int bz, int y0, int y1, int skyDarken) {
+        long h = (bx * 0x9E3779B97F4A7C15L) ^ (bz * 0xBF58476D1CE4E5B9L)
+            ^ (((long) y0 << 20) | ((long) y1 << 6) ^ ((long) skyDarken << 36));
+        h ^= h >>> 33;
+        h *= 0xFF51AFD7ED558CCDL;
+        return (int) (h ^ (h >>> 33));
+    }
+
+    private static int colSetFor(int bx, int bz, int y0, int y1, int skyDarken) {
+        return mixColKey(bx, bz, y0, y1, skyDarken) & COL_SET_MASK;
+    }
+
+    private static boolean colKeyMatches(int s, int bx, int bz, int y0, int y1, int skyDarken, long epoch) {
+        return COL_EPOCH[s] == epoch && COL_BX[s] == bx && COL_BZ[s] == bz
+            && COL_Y0[s] == y0 && COL_Y1[s] == y1 && COL_SKY[s] == skyDarken;
+    }
+
+    /** Promoted (2-hit) payload lookup; touches the victim bit like the other 2-way tables. */
+    static ColGround lookupColumn(int bx, int bz, int y0, int y1, int skyDarken, long epoch) {
+        int set = colSetFor(bx, bz, y0, y1, skyDarken);
+        int s0 = set << 1;
+        if (colKeyMatches(s0, bx, bz, y0, y1, skyDarken, epoch)) {
+            COL_VICTIM[set] = 1;
+            return COL_VAL[s0];
+        }
+        int s1 = s0 + 1;
+        if (colKeyMatches(s1, bx, bz, y0, y1, skyDarken, epoch)) {
+            COL_VICTIM[set] = 0;
+            return COL_VAL[s1];
+        }
+        return null;
+    }
+
+    /**
+     * Records a fully-scanned column. First sight under the epoch claims a victim slot (payload
+     * null); the second hit promotes the {@link ColGround} payload, so a mob walking straight
+     * across stable ground starts hitting the column cache on the frame after its first pass.
+     */
+    static void recordColumn(int bx, int bz, int y0, int y1, int skyDarken, long epoch, int pieces) {
+        int set = colSetFor(bx, bz, y0, y1, skyDarken);
+        int s0 = set << 1;
+        int s1 = s0 + 1;
+        if (colKeyMatches(s0, bx, bz, y0, y1, skyDarken, epoch)) {
+            if (COL_VAL[s0] == null) {
+                COL_VAL[s0] = newColGround(y0, y1, pieces);
+            }
+            return;
+        }
+        if (colKeyMatches(s1, bx, bz, y0, y1, skyDarken, epoch)) {
+            if (COL_VAL[s1] == null) {
+                COL_VAL[s1] = newColGround(y0, y1, pieces);
+            }
+            return;
+        }
+        int victim = COL_VICTIM[set] & 1;
+        int slot = s0 + victim;
+        COL_VICTIM[set] = (byte) (victim ^ 1);
+        COL_BX[slot] = bx;
+        COL_BZ[slot] = bz;
+        COL_Y0[slot] = y0;
+        COL_Y1[slot] = y1;
+        COL_SKY[slot] = skyDarken;
+        COL_EPOCH[slot] = epoch;
+        COL_VAL[slot] = null;
+    }
+
+    private static ColGround newColGround(int y0, int y1, int pieces) {
+        int yRange = y1 - y0 + 1;
+        return new ColGround(y0, yRange, pieces,
+            java.util.Arrays.copyOf(COL_SCAN_FLAGS, yRange),
+            java.util.Arrays.copyOf(COL_SCAN_BRI, yRange));
+    }
+
+    /** Emits one cached column's pieces in exact scan-loop order with only relative math. */
+    static void emitColumn(List<EntityRenderState.ShadowPiece> out, EntityRenderState state,
+                                   float pow, int bx, int bz, ColGround col) {
+        if (col == null || col.pieces == 0) {
+            return;
+        }
+        float rx = (float) (bx - state.x);
+        float rz = (float) (bz - state.z);
+        int y = col.y0;
+        byte[] pieceAt = col.pieceAt;
+        float[] bri = col.brightness;
+        for (int i = 0; i < col.yRange; i++, y++) {
+            if (pieceAt[i] != 0) {
+                float dy = (float) (state.y - y);
+                out.add(internPiece(rx, (float) (y - state.y), rz, columnAlpha(pow, dy, bri[i])));
+            }
+        }
+    }
+
     /**
      * Camera-distance-independent whole-entity shadow geometry cache + fast static ground path.
      *
@@ -268,6 +404,36 @@ public final class FastShadowCache {
             }
         }
 
+        // Moving-entity column fast path: when every footprint column has a promoted payload for
+        // this (y0, y1, skyDarken, epoch), emit with only relative math and one capacity growth.
+        boolean colCacheable = y1 - y0 < COL_MAX_Y;
+        List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
+        if (colCacheable) {
+            int totalPieces = 0;
+            boolean allPresent = true;
+            for (int z = z0; z <= z1 && allPresent; z++) {
+                for (int x = x0; x <= x1; x++) {
+                    ColGround col = lookupColumn(x, z, y0, y1, skyDarken, epoch);
+                    if (col == null) {
+                        allPresent = false;
+                        break;
+                    }
+                    totalPieces += col.pieces;
+                }
+            }
+            if (allPresent) {
+                if (totalPieces > 0 && out instanceof ArrayList<?> al) {
+                    al.ensureCapacity(totalPieces);
+                }
+                for (int z = z0; z <= z1; z++) {
+                    for (int x = x0; x <= x1; x++) {
+                        emitColumn(out, state, pow, x, z, lookupColumn(x, z, y0, y1, skyDarken, epoch));
+                    }
+                }
+                return true;
+            }
+        }
+
         // Cache miss (or 2nd-hit promotion): scan in exact vanilla z -> x -> y loop order.
         long tStamp = shadowTerrainEpoch;
         DimensionType dimType = clientLevel.dimensionType();
@@ -276,7 +442,9 @@ public final class FastShadowCache {
         int cachedChunkX = Integer.MIN_VALUE;
         int cachedChunkZ = Integer.MIN_VALUE;
         ChunkAccess chunk = null;
-        List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
+        // Upper bound of emitted pieces; one capacity growth covers oversized groups instead of
+        // ArrayList.grow reallocations streaming past the 16-piece scratch (JFR: 36 MB).
+        int footprintCells = (x1 - x0 + 1) * (z1 - z0 + 1) * (y1 - y0 + 1);
 
         for (int z = z0; z <= z1; z++) {
             int cz = SectionPos.blockToSectionCoord(z);
@@ -287,6 +455,7 @@ public final class FastShadowCache {
                     cachedChunkX = cx;
                     cachedChunkZ = cz;
                 }
+                int colPieces = 0;
                 for (int y = y0; y <= y1; y++) {
                     int by = y - 1;
                     long surface = CACHE.get(x, by, z, tStamp);
@@ -309,6 +478,7 @@ public final class FastShadowCache {
                         return false;
                     }
                     if (surface == INVISIBLE) {
+                        if (colCacheable) COL_SCAN_FLAGS[y - y0] = 0;
                         continue;
                     }
                     PROBE_POS.set(x, y, z);
@@ -316,11 +486,15 @@ public final class FastShadowCache {
                     if (light > 3) {
                         float dy = (float) (state.y - y);
                         float brightness = Lightmap.getBrightness(dimType, light);
-                        float power = pow - dy * 0.5f;
-                        float alpha = Mth.clamp(power * 0.5f * brightness, 0.0f, 1.0f);
+                        float alpha = columnAlpha(pow, dy, brightness);
                         float rx = (float) (x - state.x);
                         float ry = (float) (y - state.y);
                         float rz = (float) (z - state.z);
+                        if (colCacheable) {
+                            COL_SCAN_FLAGS[y - y0] = 1;
+                            COL_SCAN_BRI[y - y0] = brightness;
+                            colPieces++;
+                        }
                         if (count < MAX_GEOM_PIECES) {
                             SCRATCH_RX[count] = rx;
                             SCRATCH_RY[count] = ry;
@@ -331,17 +505,22 @@ public final class FastShadowCache {
                         } else {
                             if (canPromote) {
                                 if (out instanceof ArrayList<?> al) {
-                                    al.ensureCapacity(count + 4);
+                                    al.ensureCapacity(footprintCells);
                                 }
                                 for (int k = 0; k < count; k++) {
-                                    float a = Mth.clamp((pow - SCRATCH_DY[k] * 0.5f) * 0.5f * SCRATCH_BRI[k], 0.0f, 1.0f);
-                                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k], a));
+                                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
+                                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k])));
                                 }
                                 canPromote = false;
                             }
                             out.add(internPiece(rx, ry, rz, alpha));
                         }
+                    } else if (colCacheable) {
+                        COL_SCAN_FLAGS[y - y0] = 0;
                     }
+                }
+                if (colCacheable) {
+                    recordColumn(x, z, y0, y1, skyDarken, epoch, colPieces);
                 }
             }
         }
@@ -352,8 +531,8 @@ public final class FastShadowCache {
                     al.ensureCapacity(count);
                 }
                 for (int k = 0; k < count; k++) {
-                    float a = Mth.clamp((pow - SCRATCH_DY[k] * 0.5f) * 0.5f * SCRATCH_BRI[k], 0.0f, 1.0f);
-                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k], a));
+                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
+                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k])));
                 }
             }
             if (matchedSlot >= 0) {
@@ -411,9 +590,7 @@ public final class FastShadowCache {
         if (geom.fillingPieces) {
             // Reentrant invocation while filling or emitting: bypass piece reuse and emit directly.
             for (int i = 0; i < count; i++) {
-                float power = pow - dy[i] * 0.5f;
-                float alpha = Mth.clamp(power * 0.5f * bri[i], 0.0f, 1.0f);
-                out.add(internPiece(rx[i], ry[i], rz[i], alpha));
+                out.add(internPiece(rx[i], ry[i], rz[i], columnAlpha(pow, dy[i], bri[i])));
             }
             return;
         }
@@ -425,9 +602,7 @@ public final class FastShadowCache {
         geom.fillingPieces = true;
         try {
             for (int i = 0; i < count; i++) {
-                float power = pow - dy[i] * 0.5f;
-                float alpha = Mth.clamp(power * 0.5f * bri[i], 0.0f, 1.0f);
-                cached[i] = internPiece(rx[i], ry[i], rz[i], alpha);
+                cached[i] = internPiece(rx[i], ry[i], rz[i], columnAlpha(pow, dy[i], bri[i]));
             }
             geom.lastPowBits = powBits;
             geom.lastPiecesValid = true;

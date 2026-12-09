@@ -79,18 +79,41 @@ public final class ParticleCullingManager {
     private static float lastExtractedQuadSize;
     // 2-entry MRU so alternating particle classes (e.g. Flame + Smoke) avoid ClassValue lookups.
     private static Class<?> lastQuadClass0, lastQuadClass1;
-    private static byte lastQuadFlags0, lastQuadFlags1;
+    private static short lastQuadFlags0, lastQuadFlags1;
     /** Single-reference positive-only rotation reuse cache (atomic reference read, zero off-thread tearing). */
     private static Class<?> lastSafeRotClass;
     private static SingleQuadParticle.Layer lastSheetLayer;
     private static int lastSheetIdx;
-    private static final byte FLAG_STANDARD = 1;
-    private static final byte FLAG_VANILLA_LIGHT = 2;
-    private static final byte FLAG_VANILLA_FACING = 4;
-    private static final byte FLAG_INLINE_CLASS_CLEAN = 8;
-    private static final byte FLAG_VANILLA_UV = 16;
-    private static final byte FLAG_VANILLA_QUAD_SIZE = 32;
-    private static final byte FLAG_CONST_LAYER = 64;
+    private static final short FLAG_STANDARD = 1;
+    private static final short FLAG_VANILLA_LIGHT = 2;
+    private static final short FLAG_VANILLA_FACING = 4;
+    private static final short FLAG_INLINE_CLASS_CLEAN = 8;
+    private static final short FLAG_VANILLA_UV = 16;
+    private static final short FLAG_VANILLA_QUAD_SIZE = 32;
+    private static final short FLAG_CONST_LAYER = 64;
+    private static final short FLAG_INLINE_LIGHT = 128;
+    // Inline light transform codes stored in the QUAD_FLAGS high byte (below). Each code replicates
+    // the named vanilla subclass's getLightCoords override bit-exactly on top of a single
+    // lightDirectRenderThread base lookup, verified against MC 26.2 and MC 26.3 bytecode (the bodies
+    // are identical in both jars). Classes reading a per-subclass {@code isGlowing} field
+    // (DripParticle, FlyTowardsPositionParticle, EmissiveRisingParticle/SoulParticle) and
+    // FireflyParticle stay on the virtual path: no shared accessor exists for their state.
+    private static final byte XFORM_NONE = 0;
+    private static final byte XFORM_FULLBRIGHT = 2;
+    private static final byte XFORM_WITH_BLOCK_15 = 3;
+    private static final byte XFORM_FLAME = 4;
+    private static final byte XFORM_PORTAL = 5;
+    static final int FULLBRIGHT_LIGHT = 15728880;
+    private static final Set<String> XFORM_FULLBRIGHT_CLASSES = Set.of(
+        "AttackSweepParticle", "GustParticle", "HugeExplosionParticle",
+        "SimpleAnimatedParticle", "TrailParticle"
+    );
+    private static final Set<String> XFORM_WITH_BLOCK_15_CLASSES = Set.of(
+        "LavaParticle", "SculkChargeParticle", "SculkChargePopParticle", "ShriekParticle",
+        "TrialSpawnerDetectionParticle", "VibrationSignalParticle", "FlyStraightTowardsParticle"
+    );
+    private static final Set<String> XFORM_FLAME_CLASSES = Set.of("FlameParticle", "GlowParticle");
+    private static final Set<String> XFORM_PORTAL_CLASSES = Set.of("PortalParticle");
     // Bytecode-verified vanilla SingleQuadParticle subclasses whose getLayer() returns a constant
     // SingleQuadParticle.Layer static field (union of MC 26.2 and MC 26.3). Excludes instance-dependent
     // layers (BlockMarker, BreakingItemParticle, TerrainParticle, FlyTowardsPositionParticle).
@@ -148,15 +171,17 @@ public final class ParticleCullingManager {
     private static volatile int particleClassCleanGate = -1;
     private static volatile int frustumSnapshotGate = -1;
     // Only inherited vanilla quad extraction has the size contract used for the envelope.
-    private static final ClassValue<Byte> QUAD_FLAGS = new ClassValue<>() {
-        @Override protected Byte computeValue(Class<?> type) {
-            if (!type.getName().startsWith("net.minecraft.client.particle.")) return (byte) 0;
+    // Low byte: FLAG_* bits; high byte: inline light transform code (XFORM_*).
+    private static final ClassValue<Short> QUAD_FLAGS = new ClassValue<>() {
+        @Override protected Short computeValue(Class<?> type) {
+            if (!type.getName().startsWith("net.minecraft.client.particle.")) return (short) 0;
             try {
                 boolean std = true;
                 boolean vanillaLight = true;
                 boolean vanillaUv = true;
                 boolean cleanHierarchy = true;
                 Class<?> layerDeclarer = null;
+                Class<?> lightDeclarer = null;
                 for (Class<?> c = type; c != null && c != SingleQuadParticle.class; c = c.getSuperclass()) {
                     if (cleanHierarchy && ClientMixinIntrospection.hasForeignMixins(c)) {
                         cleanHierarchy = false;
@@ -170,6 +195,7 @@ public final class ParticleCullingManager {
                                 && params == 1
                                 && method.getParameterTypes()[0] == float.class) {
                             vanillaLight = false;
+                            if (lightDeclarer == null) lightDeclarer = c;
                         } else if (params == 0 && (name.equals("getU0") || name.equals("getU1")
                                 || name.equals("getV0") || name.equals("getV1"))) {
                             vanillaUv = false;
@@ -184,7 +210,7 @@ public final class ParticleCullingManager {
                         Camera.class, float.class).getDeclaringClass() != SingleQuadParticle.class) {
                     std = false;
                 }
-                if (!std) return (byte) 0;
+                if (!std) return (short) 0;
                 // Also inspect SingleQuadParticle -> Particle superclass chain for protected getLightCoords overrides.
                 if (vanillaLight) {
                     for (Class<?> c = SingleQuadParticle.class; c != null && c != Particle.class; c = c.getSuperclass()) {
@@ -209,10 +235,70 @@ public final class ParticleCullingManager {
                 if (cleanHierarchy && layerDeclarer != null && CONSTANT_LAYER_CLASSES.contains(layerDeclarer.getName())) {
                     flags |= FLAG_CONST_LAYER;
                 }
-                return (byte) flags;
-            } catch (ReflectiveOperationException e) { return (byte) 0; }
+                // Inline light: the most-derived getLightCoords(float) declarer above Particle is the
+                // one virtual dispatch resolves to; only a bytecode-verified pure transform over the
+                // standard chain may be inlined, and only with a mixin-clean hierarchy.
+                byte xform = XFORM_NONE;
+                if (cleanHierarchy && !vanillaLight && lightDeclarer != null) {
+                    xform = lightXformFor(lightDeclarer.getSimpleName());
+                }
+                if (xform != XFORM_NONE) flags |= FLAG_INLINE_LIGHT;
+                return (short) (flags | ((xform & 0xFF) << 8));
+            } catch (ReflectiveOperationException e) { return (short) 0; }
         }
     };
+
+    private static byte lightXformFor(String declarerSimpleName) {
+        if (XFORM_FULLBRIGHT_CLASSES.contains(declarerSimpleName)) return XFORM_FULLBRIGHT;
+        if (XFORM_WITH_BLOCK_15_CLASSES.contains(declarerSimpleName)) return XFORM_WITH_BLOCK_15;
+        if (XFORM_FLAME_CLASSES.contains(declarerSimpleName)) return XFORM_FLAME;
+        if (XFORM_PORTAL_CLASSES.contains(declarerSimpleName)) return XFORM_PORTAL;
+        return XFORM_NONE;
+    }
+
+    /**
+     * {@code FlameParticle}/{@code GlowParticle} emission progress, replicating vanilla's
+     * {@code ((float) age + partialTick) / (float) lifetime} operation order bit-exactly.
+     */
+    static float flameEmissionProgress(int age, float partialTick, int lifetime) {
+        return (age + partialTick) / lifetime;
+    }
+
+    /**
+     * {@code PortalParticle} quartic fade, replicating vanilla's
+     * {@code f = age / (float) lifetime; f *= f; f *= f;} operation order bit-exactly.
+     */
+    static float portalEmissionFade(int age, int lifetime) {
+        float f = age / (float) lifetime;
+        f *= f;
+        f *= f;
+        return f;
+    }
+
+    /**
+     * Applies the bytecode-verified inline light transform over the {@code lightDirectRenderThread}
+     * base lookup, matching the effective vanilla override bit-exactly. Falls back to the virtual
+     * call only for codes outside the verified table (cannot happen for flag-derived inputs).
+     */
+    private static int inlineLight(SingleQuadParticle particle, ParticleAccessor p, short flags,
+                                   float tick, ClientLevel level, double px, double py, double pz) {
+        byte xform = (byte) (flags >>> 8);
+        if (xform == XFORM_FULLBRIGHT) {
+            return FULLBRIGHT_LIGHT;
+        }
+        int base = lightDirectRenderThread((Particle) particle, level, px, py, pz);
+        switch (xform) {
+            case XFORM_WITH_BLOCK_15: return LightCoordsUtil.withBlock(base, 15);
+            case XFORM_FLAME:
+                return LightCoordsUtil.addSmoothBlockEmission(
+                    base, flameEmissionProgress(p.ephemera$age(), tick, p.ephemera$lifetime()));
+            case XFORM_PORTAL:
+                return LightCoordsUtil.addSmoothBlockEmission(
+                    base, portalEmissionFade(p.ephemera$age(), p.ephemera$lifetime()));
+            default: return p.ephemera$lightCoords(tick);
+        }
+    }
+
     private static boolean anyModLoaded(String... modIds) {
         FabricLoader loader = FabricLoader.getInstance();
         for (String id : modIds) {
@@ -666,19 +752,19 @@ public final class ParticleCullingManager {
         // with zero static writes or Thread.currentThread() calls. Active class is always in slot 0 so
         // constant-layer hits read layer0 directly without a megamorphic getLayer() virtual dispatch.
         Class<?> cls0 = lastQuadClass0, cls1 = lastQuadClass1;
-        byte flags0 = lastQuadFlags0, flags1 = lastQuadFlags1;
+        short flags0 = lastQuadFlags0, flags1 = lastQuadFlags1;
         SingleQuadParticle.Layer layer0 = null, layer1 = null;
         groupDepth = 1;
         lastExtractedParticle = null;
         try {
             for (SingleQuadParticle particle : particles) {
                 Class<?> cls = particle.getClass();
-                byte flags;
+                short flags;
                 if (cls == cls0) {
                     flags = flags0;
                 } else if (cls == cls1) {
                     Class<?> tmpC = cls0; cls0 = cls1; cls1 = tmpC;
-                    byte tmpF = flags0; flags0 = flags1; flags1 = tmpF;
+                    short tmpF = flags0; flags0 = flags1; flags1 = tmpF;
                     SingleQuadParticle.Layer tmpL = layer0; layer0 = layer1; layer1 = tmpL;
                     flags = flags0;
                 } else {
@@ -877,9 +963,22 @@ public final class ParticleCullingManager {
                                     }
                                     qx = rot.x; qy = rot.y; qz = rot.z; qw = rot.w;
                                 }
-                                int light = (directLight && (flags & FLAG_VANILLA_LIGHT) != 0 && p.ephemera$level() == cachedLevel)
-                                    ? lightDirectRenderThread(particle, cachedLevel, px, py, pz)
-                                    : p.ephemera$lightCoords(tick);
+                                int light;
+                                if (directLight && p.ephemera$level() == cachedLevel) {
+                                    if ((flags & FLAG_VANILLA_LIGHT) != 0) {
+                                        light = lightDirectRenderThread(particle, cachedLevel, px, py, pz);
+                                    } else if ((flags & FLAG_INLINE_LIGHT) != 0) {
+                                        // Verified vanilla override (Flame/Glow/Lava/Portal/fullbright
+                                        // families): one base lookup + static transform instead of the
+                                        // virtual getLightCoords -> acquireLightPos -> hasChunkOrCacheHit
+                                        // -> getCachedLightCoords redirect chain.
+                                        light = inlineLight(particle, p, flags, tick, cachedLevel, px, py, pz);
+                                    } else {
+                                        light = p.ephemera$lightCoords(tick);
+                                    }
+                                } else {
+                                    light = p.ephemera$lightCoords(tick);
+                                }
                                 int color = ARGB.colorFromFloat(
                                     sqp.ephemera$alpha(), sqp.ephemera$rCol(), sqp.ephemera$gCol(), sqp.ephemera$bCol());
                                 float u0, u1, v0, v1;

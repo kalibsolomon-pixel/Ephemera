@@ -6,7 +6,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.state.gui.ScreenArea;
 
-import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 
@@ -30,13 +29,20 @@ public final class GuiLayerIndex {
 	};
 
 	private static final int MIN_INDEXED_SIZE = 8;
-	private static final int MAX_POOLED_LISTS = 64;
+	// HUD + inventory frames (gui_pvp_hud) open well over 64 layer nodes; at 64 the overflow allocated
+	// fresh IndexedRectList + GuiBoundsIndex arrays every frame.
+	private static final int MAX_POOLED_LISTS = 512;
 	private static final int MAX_POOLED_RECT_CAPACITY = 256;
 
 	// Render-thread frame-scoped pool for IndexedRectList instances created by GuiRenderState$Node.
-	// Eliminates ~70 MB of per-frame GuiBoundsIndex int[] + ArrayList Object[] churn.
-	private static final ArrayList<IndexedRectList<ScreenArea>> FREE_LISTS = new ArrayList<>(MAX_POOLED_LISTS);
-	private static final ArrayList<IndexedRectList<ScreenArea>> IN_USE_LISTS = new ArrayList<>(MAX_POOLED_LISTS);
+	// Eliminates ~70 MB of per-frame GuiBoundsIndex int[] + ArrayList Object[] churn. Flat arrays + int
+	// counts: no ArrayList bounds/modCount bookkeeping on the per-node borrow path.
+	@SuppressWarnings("unchecked")
+	private static final IndexedRectList<ScreenArea>[] FREE_LISTS = new IndexedRectList[MAX_POOLED_LISTS];
+	@SuppressWarnings("unchecked")
+	private static final IndexedRectList<ScreenArea>[] IN_USE_LISTS = new IndexedRectList[MAX_POOLED_LISTS];
+	private static int freeCount;
+	private static int inUseCount;
 	private static boolean framePoolReady;
 
 	public static IndexedRectList<ScreenArea> borrowList() {
@@ -45,14 +51,14 @@ public final class GuiLayerIndex {
 			return new IndexedRectList<>(AREA_BOUNDS);
 		}
 		IndexedRectList<ScreenArea> list;
-		int freeCount = FREE_LISTS.size();
 		if (freeCount > 0) {
-			list = FREE_LISTS.remove(freeCount - 1);
+			list = FREE_LISTS[--freeCount];
+			FREE_LISTS[freeCount] = null;
 		} else {
 			list = new IndexedRectList<>(AREA_BOUNDS);
 		}
-		if (IN_USE_LISTS.size() < MAX_POOLED_LISTS) {
-			IN_USE_LISTS.add(list);
+		if (inUseCount < MAX_POOLED_LISTS) {
+			IN_USE_LISTS[inUseCount++] = list;
 		}
 		return list;
 	}
@@ -64,13 +70,15 @@ public final class GuiLayerIndex {
 			return;
 		}
 		framePoolReady = true;
-		for (int i = IN_USE_LISTS.size() - 1; i >= 0; i--) {
-			IndexedRectList<ScreenArea> list = IN_USE_LISTS.remove(i);
+		for (int i = inUseCount - 1; i >= 0; i--) {
+			IndexedRectList<ScreenArea> list = IN_USE_LISTS[i];
+			IN_USE_LISTS[i] = null;
 			list.clear();
-			if (FREE_LISTS.size() < MAX_POOLED_LISTS && list.indexBackingCapacity() <= MAX_POOLED_RECT_CAPACITY) {
-				FREE_LISTS.add(list);
+			if (freeCount < MAX_POOLED_LISTS && list.indexBackingCapacity() <= MAX_POOLED_RECT_CAPACITY) {
+				FREE_LISTS[freeCount++] = list;
 			}
 		}
+		inUseCount = 0;
 	}
 
 	private final IdentityHashMap<List<?>, Entry> lists = new IdentityHashMap<>();

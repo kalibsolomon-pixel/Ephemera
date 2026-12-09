@@ -32,6 +32,7 @@ public final class SectionVertexBaker {
 	public static final float PLANE_EPSILON = 1.0e-5f;
 
 	private static final VarHandle FLOAT = MethodHandles.byteArrayViewVarHandle(float[].class, ByteOrder.nativeOrder());
+	private static final VarHandle BUFFER_FLOAT = MethodHandles.byteBufferViewVarHandle(float[].class, ByteOrder.nativeOrder());
 
 	private byte[] src = new byte[0];
 	private byte[] dst = new byte[0];
@@ -60,17 +61,21 @@ public final class SectionVertexBaker {
 		if (buffer.limit() - base < bytes) {
 			throw new IllegalArgumentException("buffer holds " + (buffer.limit() - base) + " bytes, need " + bytes);
 		}
+		if (!sort) {
+			for (int p = base, end = base + bytes; p < end; p += stride) {
+				BUFFER_FLOAT.set(buffer, p, (float) BUFFER_FLOAT.get(buffer, p) + dx);
+				BUFFER_FLOAT.set(buffer, p + 4, (float) BUFFER_FLOAT.get(buffer, p + 4) + dy);
+				BUFFER_FLOAT.set(buffer, p + 8, (float) BUFFER_FLOAT.get(buffer, p + 8) + dz);
+			}
+			return null;
+		}
 		byte[] in = grow(src, bytes);
 		src = in;
 		buffer.get(base, in, 0, bytes);
 
-		byte[] out = in;
-		QuadBuckets result = null;
-		if (sort) {
-			out = grow(dst, bytes);
-			dst = out;
-			result = reorder(in, out, vertexCount / VERTICES_PER_QUAD, stride);
-		}
+		byte[] out = grow(dst, bytes);
+		dst = out;
+		QuadBuckets result = reorder(in, out, vertexCount / VERTICES_PER_QUAD, stride);
 		if (offset) {
 			for (int v = 0, p = 0; v < vertexCount; v++, p += stride) {
 				FLOAT.set(out, p, (float) FLOAT.get(out, p) + dx);

@@ -17,8 +17,15 @@ import org.joml.Matrix4fc;
  * defensively at {@code runTick} HEAD), when every storage for that frame has completed rendering.
  */
 public final class FrameSubmitMatrixPool {
-	private static final int MAX_POSES = 4096;
-	private static final int MAX_MATRICES = 2048;
+	// Dense crowds (dense_world_crowd) overflow the previous 4096/2048 caps and fall back to heap
+	// allocation, which JFR showed as Matrix4f being the #2 Render-thread allocation class at
+	// 248 MB. The caps bound the pooled footprint at ~16384 * Pose + 8192 * Matrix4f (~4 MB heap);
+	// idleFrames tracks quiet frames so a one-off spike does not retain it forever.
+	private static final int MAX_POSES = 16384;
+	private static final int MAX_MATRICES = 8192;
+	private static final int TRIM_POSES = 256;
+	private static final int TRIM_MATRICES = 128;
+	private static final int IDLE_FRAMES_BEFORE_TRIM = 600; // ~10 s at 60 fps
 
 	private static PoseStack.Pose[] poses = new PoseStack.Pose[128];
 	private static int poseUsed;
@@ -27,6 +34,8 @@ public final class FrameSubmitMatrixPool {
 	private static Matrix4f[] matrices = new Matrix4f[128];
 	private static int matrixUsed;
 	private static int matrixAllocated;
+
+	private static int idleFrames;
 
 	private static volatile Thread renderThread;
 
@@ -98,8 +107,28 @@ public final class FrameSubmitMatrixPool {
 		return dst;
 	}
 
-	/** Rewinds the frame arena once all top-level storages for the frame have finished rendering. */
+	/**
+	 * Rewinds the frame arena once all top-level storages for the frame have finished rendering.
+	 * After a sustained quiet stretch the backing arrays shrink back to the trim baseline so a
+	 * one-off dense-crowd spike does not retain its peak footprint forever; entries are dead at
+	 * rewind, so the trimmed arrays re-populate lazily on the next busy frame.
+	 */
 	public static void resetFrame() {
+		if (poseUsed <= TRIM_POSES && matrixUsed <= TRIM_MATRICES) {
+			if (++idleFrames >= IDLE_FRAMES_BEFORE_TRIM) {
+				idleFrames = 0;
+				if (poses.length > TRIM_POSES) {
+					poses = new PoseStack.Pose[TRIM_POSES];
+					poseAllocated = 0;
+				}
+				if (matrices.length > TRIM_MATRICES) {
+					matrices = new Matrix4f[TRIM_MATRICES];
+					matrixAllocated = 0;
+				}
+			}
+		} else {
+			idleFrames = 0;
+		}
 		poseUsed = 0;
 		matrixUsed = 0;
 	}
@@ -110,6 +139,7 @@ public final class FrameSubmitMatrixPool {
 		poseAllocated = 0;
 		matrixUsed = 0;
 		matrixAllocated = 0;
+		idleFrames = 0;
 		if (poses.length > 256) {
 			poses = new PoseStack.Pose[128];
 		} else {

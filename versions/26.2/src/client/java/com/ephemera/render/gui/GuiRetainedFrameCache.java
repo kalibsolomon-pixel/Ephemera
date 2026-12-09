@@ -10,6 +10,7 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
@@ -35,7 +36,8 @@ import org.joml.Matrix3x2fc;
  * replay. All mutable poses, node lists, text sequences, and item identity lists are copied into
  * reusable flat arrays (zero per-frame allocations after warmup). Never retains frames containing
  * custom modded {@code GuiElementRenderState}s, picture-in-picture renderers, oversized items,
- * obfuscated ({@code §k}) text, or closed textures.
+ * obfuscated ({@code §k}) text, or closed textures. A cheap structural pre-scan rejects such frames
+ * before any deep copying, and {@link Backoff} stops attempting capture for 2 s once most frames miss.
  */
 public final class GuiRetainedFrameCache {
 	private static final int KIND_BLIT = 0;
@@ -159,6 +161,69 @@ public final class GuiRetainedFrameCache {
 			}
 			cursor++;
 			return true;
+		}
+	}
+
+	/**
+	 * Miss-rate back-off: once more than 24 of a 32-frame window miss (dynamic PvP HUDs, or screens
+	 * that can never retain such as the inventory's player model), capture and matching pause for 2 s
+	 * so those frames stop paying match + capture overhead. Every enabled frame records exactly one
+	 * outcome: a hit, or a miss for a failed match, capture or post-prepare finish.
+	 */
+	public static final class Backoff {
+		static final int WINDOW_FRAMES = 32;
+		static final int MAX_WINDOW_MISSES = 24;
+		static final long PAUSE_NS = 2_000_000_000L;
+
+		private final LongSupplier clock;
+		private int windowFrames;
+		private int windowMisses;
+		private long pauseUntilNs;
+		private boolean paused;
+
+		public Backoff() {
+			this(System::nanoTime);
+		}
+
+		Backoff(LongSupplier clock) {
+			this.clock = clock;
+		}
+
+		/** Returns {@code true} while paused; resets the window when the pause expires. */
+		public boolean isPaused() {
+			if (!paused) {
+				return false;
+			}
+			if (clock.getAsLong() - pauseUntilNs < 0L) {
+				return true;
+			}
+			paused = false;
+			windowFrames = 0;
+			windowMisses = 0;
+			return false;
+		}
+
+		public void recordHit() {
+			if (++windowFrames >= WINDOW_FRAMES) {
+				windowFrames = 0;
+				windowMisses = 0;
+			}
+		}
+
+		/** Records a miss; returns {@code true} if this miss started a pause. */
+		public boolean recordMiss() {
+			windowMisses++;
+			if (++windowFrames < WINDOW_FRAMES) {
+				return false;
+			}
+			boolean pause = windowMisses > MAX_WINDOW_MISSES;
+			if (pause) {
+				pauseUntilNs = clock.getAsLong() + PAUSE_NS;
+				paused = true;
+			}
+			windowFrames = 0;
+			windowMisses = 0;
+			return pause;
 		}
 	}
 
@@ -405,8 +470,12 @@ public final class GuiRetainedFrameCache {
 		WindowRenderState win,
 		GuiFeatures features
 	) {
-		invalidate();
-		if (!(renderState instanceof GuiRenderStateAccess rsAccess)) {
+		// The caller normally flushes (and so invalidates) right before capturing; only reset if dirty.
+		if (valid || capturing || nodeCount != 0 || elemCount != 0 || itemCount != 0 || textCount != 0
+				|| itemIdTotal != 0 || textCharTotal != 0) {
+			invalidate();
+		}
+		if (!(renderState instanceof GuiRenderStateAccess rsAccess) || !prescan(rsAccess.ephemera$strata())) {
 			return false;
 		}
 		winWidth = win.width;
@@ -423,30 +492,14 @@ public final class GuiRetainedFrameCache {
 			Object nodeObj = strata.get(s);
 			boolean stratumStart = true;
 			while (nodeObj != null) {
-				if (!(nodeObj instanceof GuiRenderStateNodeAccess node)) {
-					invalidate();
-					return false;
-				}
-				List<PictureInPictureRenderState> pips = node.ephemera$picturesInPictureStates();
-				if (pips != null && !pips.isEmpty()) {
-					invalidate();
-					return false;
-				}
-				List<GuiElementRenderState> glyphs = node.ephemera$glyphStates();
-				if (glyphs != null && !glyphs.isEmpty()) {
-					invalidate();
-					return false;
-				}
+				// prescan() already verified node types, PiP/glyph absence and size limits.
+				GuiRenderStateNodeAccess node = (GuiRenderStateNodeAccess) nodeObj;
 				List<GuiElementRenderState> elems = node.ephemera$elementStates();
 				List<GuiItemRenderState> items = node.ephemera$itemStates();
 				List<GuiTextRenderState> texts = node.ephemera$textStates();
 				int ec = elems != null ? elems.size() : 0;
 				int ic = items != null ? items.size() : 0;
 				int tc = texts != null ? texts.size() : 0;
-				if (elemCount + ec > MAX_ELEMENTS || itemCount + ic > MAX_ITEMS || textCount + tc > MAX_TEXTS) {
-					invalidate();
-					return false;
-				}
 				ensureNodeCap(nodeCount + 1);
 				int nOff = nodeCount << 2;
 				nodeShape[nOff] = stratumStart ? 1 : 0;
@@ -477,12 +530,75 @@ public final class GuiRetainedFrameCache {
 				nodeObj = node.ephemera$up();
 			}
 		}
-		if (elemCount == 0 && itemCount == 0 && textCount == 0) {
-			invalidate();
-			return false;
-		}
 		this.capturing = true;
 		return true;
+	}
+
+	/**
+	 * Read-only walk rejecting frames that can never be retained (picture-in-picture renderers such as
+	 * the inventory player model, glyph states, unsupported element classes, oversized or untracked items,
+	 * obfuscated text, size limits, empty frames) before {@link #capture} deep-copies anything.
+	 * {@code ensurePrepared()} is memoized on the state and {@code prepare()} calls it anyway.
+	 */
+	private static boolean prescan(List<?> strata) {
+		int elems = 0, items = 0, texts = 0;
+		for (int s = 0, sc = strata.size(); s < sc; s++) {
+			Object nodeObj = strata.get(s);
+			while (nodeObj != null) {
+				if (!(nodeObj instanceof GuiRenderStateNodeAccess node)) {
+					return false;
+				}
+				List<PictureInPictureRenderState> pips = node.ephemera$picturesInPictureStates();
+				if (pips != null && !pips.isEmpty()) {
+					return false;
+				}
+				List<GuiElementRenderState> glyphs = node.ephemera$glyphStates();
+				if (glyphs != null && !glyphs.isEmpty()) {
+					return false;
+				}
+				List<GuiElementRenderState> elemList = node.ephemera$elementStates();
+				List<GuiItemRenderState> itemList = node.ephemera$itemStates();
+				List<GuiTextRenderState> textList = node.ephemera$textStates();
+				int ec = elemList != null ? elemList.size() : 0;
+				int ic = itemList != null ? itemList.size() : 0;
+				int tc = textList != null ? textList.size() : 0;
+				elems += ec;
+				items += ic;
+				texts += tc;
+				if (elems > MAX_ELEMENTS || items > MAX_ITEMS || texts > MAX_TEXTS) {
+					return false;
+				}
+				for (int j = 0; j < ec; j++) {
+					GuiElementRenderState elem = elemList.get(j);
+					Class<?> cls = elem != null ? elem.getClass() : null;
+					if (cls != BlitRenderState.class && cls != ColoredRectangleRenderState.class
+							&& cls != TiledBlitRenderState.class) {
+						return false;
+					}
+				}
+				for (int j = 0; j < ic; j++) {
+					GuiItemRenderState item = itemList.get(j);
+					if (item == null || item.oversizedItemBounds() != null) {
+						return false;
+					}
+					var stackState = item.itemStackRenderState();
+					if (stackState == null || stackState.isOversizedInGui()
+							|| !(stackState instanceof TrackingItemStackRenderStateAccess)) {
+						return false;
+					}
+				}
+				for (int j = 0; j < tc; j++) {
+					GuiTextRenderState text = textList.get(j);
+					if (text == null || !((Object) text instanceof GuiTextRenderStateAccess)
+							|| !(text.ensurePrepared() instanceof PreparedTextCacheable cacheable)
+							|| !cacheable.ephemera$isCacheable()) {
+						return false;
+					}
+				}
+				nodeObj = node.ephemera$up();
+			}
+		}
+		return elems != 0 || items != 0 || texts != 0;
 	}
 
 	private boolean captureElement(GuiElementRenderState elem) {

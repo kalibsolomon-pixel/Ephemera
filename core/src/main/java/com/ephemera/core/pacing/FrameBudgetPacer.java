@@ -336,26 +336,9 @@ public final class FrameBudgetPacer {
 			}
 			long clamped = Math.max(0L, Math.min(computed, maxBudgetNs));
 			frameStreamingBudgetNs = clamped;
-			if (targetFps > 0) {
-				long periodNs = 1_000_000_000L / targetFps;
-				long safetyCushionNs = Math.min(1_500_000L, Math.max(400_000L, periodNs / 6L));
-				long byBudget = nowNs + clamped;
-				long byPeriod;
-				if (frameLatchedPresentTargetNs > 0L) {
-					// Anchor directly to Stage 2's exact present deadline using the Stage-2 spin
-					// cushion (Stage 1 already slept away idle slack, so subtracting the full
-					// single-stage 1.5 ms cushion would immediately expire streaming on entry).
-					long twoStageCushionNs = Math.min(350_000L, Math.max(150_000L, periodNs / 12L));
-					byPeriod = Math.max(nowNs, frameLatchedPresentTargetNs - twoStageCushionNs);
-				} else if (currentFrameWorkStartNs != 0L) {
-					byPeriod = Math.max(nowNs, currentFrameWorkStartNs + periodNs - safetyCushionNs);
-				} else {
-					byPeriod = byBudget;
-				}
-				frameStreamingDeadlineNs = Math.min(byBudget, byPeriod);
-			} else {
-				frameStreamingDeadlineNs = Long.MAX_VALUE;
-			}
+			frameStreamingDeadlineNs = targetFps > 0
+				? Math.min(nowNs + clamped, cappedPeriodDeadlineNs(nowNs, targetFps))
+				: Long.MAX_VALUE;
 			frameStreamingDeadlineSet = true;
 		} else {
 			// Stage 2 re-entry (Vulkan mesh upload drain): re-seed from the caller's fresh
@@ -365,6 +348,33 @@ public final class FrameBudgetPacer {
 			frameStreamingSpentAtClockNs = frameStreamingSpentNs;
 		}
 		return frameStreamingDeadlineNs;
+	}
+
+	/**
+	 * Reads the current deadline, or the capped frame's outer deadline before streaming begins.
+	 * Early work can respect present timing while leaving snapshots and uploads their own budget.
+	 */
+	public long peekStreamingDeadlineNs(long nowNs) {
+		return frameStreamingDeadlineSet
+			? frameStreamingDeadlineNs
+			: cappedPeriodDeadlineNs(nowNs, effectiveTargetFps);
+	}
+
+	private long cappedPeriodDeadlineNs(long nowNs, int targetFps) {
+		if (targetFps <= 0) {
+			return Long.MAX_VALUE;
+		}
+		long periodNs = 1_000_000_000L / targetFps;
+		if (frameLatchedPresentTargetNs > 0L) {
+			// Stage 1 already slept away idle slack. Only reserve the Stage 2 spin cushion.
+			long cushionNs = Math.min(350_000L, Math.max(150_000L, periodNs / 12L));
+			return Math.max(nowNs, frameLatchedPresentTargetNs - cushionNs);
+		}
+		if (currentFrameWorkStartNs != 0L) {
+			long cushionNs = Math.min(1_500_000L, Math.max(400_000L, periodNs / 6L));
+			return Math.max(nowNs, currentFrameWorkStartNs + periodNs - cushionNs);
+		}
+		return Long.MAX_VALUE;
 	}
 
 	/**

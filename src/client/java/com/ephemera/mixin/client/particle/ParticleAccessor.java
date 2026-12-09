@@ -15,5 +15,7 @@ public interface ParticleAccessor {
     @Accessor("xo") double ephemera$xo();
     @Accessor("yo") double ephemera$yo();
     @Accessor("zo") double ephemera$zo();
+    @Accessor("age") int ephemera$age();
+    @Accessor("lifetime") int ephemera$lifetime();
     @Invoker("getLightCoords") int ephemera$lightCoords(float partialTick);
 }

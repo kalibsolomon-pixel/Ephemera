@@ -80,6 +80,7 @@ public final class EphemeraPacerRuntime {
 	private static long prePresentWallNs;
 	private static int lastRefreshHz = FALLBACK_REFRESH_RATE;
 	private static boolean lastFrameSoftwarePaced;
+	private static boolean prePresentHookConfirmed;
 
 	private static final long REFRESH_CACHE_TTL_NS = 1_000_000_000L;
 	private static int cachedRefreshRate = FALLBACK_REFRESH_RATE;
@@ -107,8 +108,8 @@ public final class EphemeraPacerRuntime {
 	}
 
 	public static void setAuroraLimits(IntUnaryOperator cap, BooleanSupplier forceVsyncOff) {
-		if (MixinHealth.applied().contains("MinecraftFramePacingMixin")
-			&& MixinHealth.applied().contains("FramerateLimiterPacingMixin")) {
+		if (MixinHealth.isApplied("MinecraftFramePacingMixin")
+			&& MixinHealth.isApplied("FramerateLimiterPacingMixin")) {
 			auroraLimits = new AuroraLimits(cap, forceVsyncOff);
 		}
 	}
@@ -120,8 +121,10 @@ public final class EphemeraPacerRuntime {
 	}
 
 	private static boolean isPrePresentHookApplied() {
-		return MixinHealth.applied().contains("MinecraftPrePresentPacingMixin")
-			&& !MixinHealth.hasFailed("MinecraftPrePresentPacingMixin");
+		if (!prePresentHookConfirmed) {
+			prePresentHookConfirmed = MixinHealth.isApplied("MinecraftPrePresentPacingMixin");
+		}
+		return prePresentHookConfirmed && !MixinHealth.hasFailed("MinecraftPrePresentPacingMixin");
 	}
 
 	/**
@@ -645,6 +648,11 @@ public final class EphemeraPacerRuntime {
 			captureMaxNs,
 			System.nanoTime()
 		);
+	}
+
+	/** Read-only deadline for pre-streaming work such as queued light updates. */
+	public static long peekStreamingDeadlineNs(long nowNs) {
+		return BUDGET.peekStreamingDeadlineNs(nowNs);
 	}
 
 	/** Human-readable status summary for Diagnostics HUD / Settings. */

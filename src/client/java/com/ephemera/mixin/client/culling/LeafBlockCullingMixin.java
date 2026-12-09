@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.render.culling.BlockStateCullingManager;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.BlockQuadOutput;
 import net.minecraft.client.renderer.block.ModelBlockRenderer;
@@ -14,7 +15,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(ModelBlockRenderer.class)
 public abstract class LeafBlockCullingMixin {
@@ -26,11 +26,15 @@ public abstract class LeafBlockCullingMixin {
         if (cull && BlockStateCullingManager.enclosedLeaf(world, pos, state)) ci.cancel();
     }
 
-    @Inject(method = "shouldRenderFace", at = @At("HEAD"), cancellable = true)
-    private void ephemera$cullLeafFace(BlockAndTintGetter world, BlockState state, Direction direction,
-                                       BlockPos neighborPos, CallbackInfoReturnable<Boolean> cir) {
-        if (cull && BlockStateCullingManager.cullLeafFace(world, state, direction, neighborPos)) {
-            cir.setReturnValue(false);
-        }
+    /**
+     * Result-mode leaf-face culling: drops the per-face {@code CallbackInfoReturnable} allocation
+     * from chunk meshing. {@code original && !(cull && cullFace(...))} short-circuits, so the cull
+     * query only runs where vanilla would render the face — identical results to the previous
+     * cancellable HEAD injection with strictly fewer {@code BlockStateCullingManager} calls.
+     */
+    @ModifyReturnValue(method = "shouldRenderFace", at = @At("RETURN"))
+    private boolean ephemera$cullLeafFace(boolean original, BlockAndTintGetter world, BlockState state,
+                                          Direction direction, BlockPos neighborPos) {
+        return original && !(cull && BlockStateCullingManager.cullLeafFace(world, state, direction, neighborPos));
     }
 }

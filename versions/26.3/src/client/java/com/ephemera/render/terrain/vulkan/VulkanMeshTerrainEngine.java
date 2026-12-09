@@ -151,8 +151,13 @@ public final class VulkanMeshTerrainEngine {
 	/** True when {@code VK_EXT_mesh_shader} is enabled, ready, and no external shaders are active. */
 	public boolean isAvailable() {
 		GpuDevice gpu = RenderSystem.tryGetDevice();
-		return !failed && gpu != null && "Vulkan".equals(gpu.getDeviceInfo().backendName())
-			&& VulkanModernCapabilities.meshShaderSupportedAndEnabled() && !VisualsRuntime.externalShadersActive();
+		return gpu != null && "Vulkan".equals(gpu.getDeviceInfo().backendName())
+			&& isMeshBakingEligible() && !VisualsRuntime.externalShadersActive();
+	}
+
+	/** Worker-safe meshlet bake gate, backed by the volatile failure and device capability state. */
+	public boolean isMeshBakingEligible() {
+		return !failed && VulkanModernCapabilities.meshShaderSupportedAndEnabled();
 	}
 
 	/**

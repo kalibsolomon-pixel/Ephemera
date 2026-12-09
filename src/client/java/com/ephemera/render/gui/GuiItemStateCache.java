@@ -1,8 +1,11 @@
 package com.ephemera.render.gui;
 
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 
 import java.util.Arrays;
@@ -15,7 +18,8 @@ import java.util.Arrays;
  * change when the tick counter advances or the stack itself changes. An entry is reused only while the tick
  * counter, level, owner and seed match and the stack still has the same count and component patch;
  * everything is dropped when the tick advances. A stack that its owner is currently using is never cached,
- * so charge, pull and use animations resolve every frame.
+ * so charge, pull and use animations resolve every frame. Compasses are never cached either: their needle
+ * follows the owner's per-frame view rotation, so a tick-scoped entry would step it at 20 Hz.
  * <p>
  * Lookups allocate nothing and copy nothing: the table is 2-way set-associative by stack identity (the
  * creative inventory's ~75 stacks produce ~5-6 birthday-paradox collision pairs per frame at 1-way
@@ -62,7 +66,8 @@ public final class GuiItemStateCache {
 	}
 
 	public static void store(ItemStack stack, Level level, LivingEntity owner, int seed, TrackingItemStackRenderState state) {
-		if (!(stack.getComponents() instanceof GuiPatchSnapshot components) || isBeingUsed(owner, stack)) {
+		if (!(stack.getComponents() instanceof GuiPatchSnapshot components) || isBeingUsed(owner, stack)
+			|| tracksViewRotation(stack)) {
 			return;
 		}
 		long tick = GuiItemBakingManager.textureTicks();
@@ -92,6 +97,12 @@ public final class GuiItemStateCache {
 	/** Use animations (bow draw, eating, shield raise) advance with the owner, not with the stack. */
 	private static boolean isBeingUsed(LivingEntity owner, ItemStack stack) {
 		return owner != null && owner.isUsingItem() && owner.getUseItem().getItem() == stack.getItem();
+	}
+
+	/** Compass-angle models (compass, recovery and lodestone compasses) resolve against the live camera yaw. */
+	private static boolean tracksViewRotation(ItemStack stack) {
+		Item item = stack.getItem();
+		return item == Items.COMPASS || item == Items.RECOVERY_COMPASS || stack.has(DataComponents.LODESTONE_TRACKER);
 	}
 
 	private record Entry(ItemStack stack, Level level, LivingEntity owner, int seed, int count, Object patch,

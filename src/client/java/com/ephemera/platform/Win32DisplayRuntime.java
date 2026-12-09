@@ -263,8 +263,7 @@ public final class Win32DisplayRuntime {
 			// via signal; the timeout is only a tight safety net (was: +50 ms with a 10 ms floor,
 			// which could park the render thread tens of milliseconds on a timer-path misfire).
 			// On a >2 s chunk timeout the timer is still armed, so just wait on it again without
-			// re-setting it; any other anomaly reports failure so the caller falls back to
-			// LockSupport.parkNanos for whatever is left.
+			// re-setting it. A short timeout has already covered the entire requested park.
 			long remainingNanos = nanos;
 			while (true) {
 				long timeoutMs = Math.min(2000L, Math.max(1L, remainingNanos / 1_000_000L + 2L));
@@ -272,8 +271,11 @@ public final class Win32DisplayRuntime {
 				if ((waitRes & 0xFFFFFFFFL) == WAIT_OBJECT_0) {
 					return true;
 				}
-				if ((waitRes & 0xFFFFFFFFL) != WAIT_TIMEOUT || timeoutMs < 2000L) {
+				if ((waitRes & 0xFFFFFFFFL) != WAIT_TIMEOUT) {
 					return false;
+				}
+				if (timeoutMs < 2000L) {
+					return true;
 				}
 				remainingNanos = deadline - System.nanoTime();
 				if (remainingNanos <= 0L) {
@@ -538,15 +540,7 @@ public final class Win32DisplayRuntime {
 		if (nanos <= 0L) {
 			return;
 		}
-		if (runtimeEnabled && EphemeraCommon.config().windowsLowLatencyRuntime) {
-			long deadline = System.nanoTime() + nanos;
-			if (WAIT_TIMER.tryParkNanos(nanos, Thread.currentThread())) {
-				return;
-			}
-			long remaining = deadline - System.nanoTime();
-			if (remaining > 0L) {
-				LockSupport.parkNanos(remaining);
-			}
+		if (runtimeEnabled && WAIT_TIMER.tryParkNanos(nanos, Thread.currentThread())) {
 			return;
 		}
 		LockSupport.parkNanos(nanos);
