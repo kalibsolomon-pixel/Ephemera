@@ -41,7 +41,7 @@ public final class ClientMixinIntrospection {
 	 * standard Fabric launches do not disable Ephemera's direct model/texture fast paths, while
 	 * still failing closed if Fabric adds any new hook method to these classes in a future release.
 	 */
-	private static boolean isAllowedFabricMixinMethod(String targetName, String mixinName, String methodName) {
+	static boolean isAllowedFabricMixinMethod(String targetName, String mixinName, String methodName) {
 		if ("net.minecraft.client.model.Model".equals(targetName)
 				&& "net.fabricmc.fabric.mixin.client.rendering.ModelMixin".equals(mixinName)) {
 			// ModelMixin (fabric-rendering-v1) only populates childPartMap at <init> TAIL and
@@ -63,6 +63,18 @@ public final class ClientMixinIntrospection {
 				&& "net.fabricmc.fabric.mixin.resource.client.KeyedClientResourceReloadListenerMixin".equals(mixinName)) {
 			// KeyedClientResourceReloadListenerMixin (fabric-resource-loader-v1) only adds fabric$getId().
 			return "fabric$getId".equals(methodName);
+		}
+		if ("net.minecraft.client.gui.GuiGraphicsExtractor".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.client.rendering.GuiGraphicsExtractorMixin".equals(mixinName)) {
+			// GuiGraphicsExtractorMixin (fabric-rendering-v1, MC 26.2 and 26.3) only injects
+			// drawStackOverlay at itemDecorations RETURN to fire ExtractItemDecorationsCallback;
+			// it never touches <init>, pose or the Matrix3x2fStack.
+			return "drawStackOverlay".equals(methodName) || methodName.endsWith("$drawStackOverlay");
+		}
+		if ("net.minecraft.client.renderer.StagedVertexBuffer$Draw".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.client.rendering.StagedVertexBufferDrawAccessor".equals(mixinName)) {
+			// StagedVertexBufferDrawAccessor (fabric-rendering-v1) only declares @Accessor("indexCount").
+			return "fabric$indexCount".equals(methodName);
 		}
 		return false;
 	}

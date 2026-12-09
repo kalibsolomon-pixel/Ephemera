@@ -13,6 +13,7 @@
     "backend.FrontendRenderPipelineMixin",
     "backend.GlCommandEncoderMixin",
     "backend.GlDeviceNoErrorMixin",
+    "backend.GlDirectBufferFlushMixin",
     "backend.GlRenderPassMixin",
     "backend.GlSamplerCacheMixin",
     "backend.GlStateManagerCacheMixin",

@@ -11,6 +11,7 @@
     "backend.StagedVertexBufferBuilderPoolMixin",
     "backend.StagedVertexBufferDrawMixin",
     "backend.StagedVertexBufferEndDrawMixin",
+    "backend.StagedVertexBufferSortFastMixin",
     "backend.StagedVertexBufferUploadMixin",
     "culling.BlockEntityOcclusionMixin",
     "culling.BlockEntityRendererCacheMixin",
