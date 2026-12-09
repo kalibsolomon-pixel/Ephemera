@@ -14,7 +14,7 @@ public final class MappedViewSlotIndex {
 
 	/** Slot index for {@code [offset, offset + length)}, or -1 when the range is uncacheable. */
 	public static int index(long offset, long length) {
-		if (length <= 0L) {
+		if (length <= 0L || offset < 0L) {
 			return -1;
 		}
 		long index;

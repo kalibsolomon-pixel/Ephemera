@@ -38,7 +38,7 @@ import org.spongepowered.asm.mixin.Unique;
  */
 @Mixin(GlBuffer.Direct.class)
 abstract class GlDirectBufferFlushMixin extends GlBuffer {
-	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = 2048;
+	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = MappedViewSlotIndex.MAX_SLOTS;
 
 	@Shadow @Final private DirectStateAccess dsa;
 	@Shadow @Final protected int mappingFlags;

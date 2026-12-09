@@ -372,6 +372,10 @@ abstract class FrontendRenderPassMixin {
 		if (slice.offset() % align > 0L) {
 			throw new IllegalArgumentException("Uniform buffer offset must be aligned to " + align);
 		}
+		if (ephemera$cacheEnabled) {
+			ephemera$putUniform(ephemera$findUniform(name), name, slice);
+			return;
+		}
 		this.setUniform(name, (Object) slice);
 	}
 

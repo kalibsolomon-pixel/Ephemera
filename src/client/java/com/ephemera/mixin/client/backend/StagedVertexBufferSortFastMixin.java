@@ -77,7 +77,9 @@ abstract class StagedVertexBufferSortFastMixin {
 				&& !ClientMixinIntrospection.hasForeignMixins(StagedVertexBuffer.Draw.class)
 				&& !ClientMixinIntrospection.hasForeignMixins(MeshData.class)
 				&& !ClientMixinIntrospection.hasForeignMixins(MeshData.SortState.class)
-				&& !ClientMixinIntrospection.hasForeignMixins(CompactVectorArray.class) ? 1 : 0;
+				&& !ClientMixinIntrospection.hasForeignMixins(CompactVectorArray.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(ByteBufferBuilder.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(ByteBufferBuilder.Result.class) ? 1 : 0;
 			ephemera$sortGate = gate;
 		}
 		return gate == 1;
