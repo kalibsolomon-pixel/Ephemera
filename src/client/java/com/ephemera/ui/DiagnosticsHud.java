@@ -179,7 +179,7 @@ public final class DiagnosticsHud {
 		}
 	}
 
-	/** Live color-coded frametime bars in a sunken trough, over faint 120 and 60 FPS hairlines. */
+	/** Live unfilled frametime point-line trace in a sunken trough, over faint 120 and 60 FPS hairlines. */
 	private static void drawSparkline(GuiGraphicsExtractor g, int gx, int gy, int gw) {
 		int n = VisualsDiagnostics.copyRecentFrameMs(FRAME_MS, GRAPH_BARS);
 		// The 1 px trough border leaves a 2 px-wider interior; nothing to plot inside a thinner strip.
@@ -203,11 +203,24 @@ public final class DiagnosticsHud {
 		g.fill(gx + 1, y120, gx + 1 + columns, y120 + 1, UiTheme.GRID);
 		g.fill(gx + 1, y60, gx + 1 + columns, y60 + 1, UiTheme.TEXT_FAINT);
 		int painted = aggregateSparkColumns(FRAME_MS, n, GRAPH_BARS, columns, innerH, scale, GOOD_MS, WARN_MS, COL_H, COL_COLOR);
+		int prevY = -1;
+		int prevColor = 0;
 		for (int x = 0; x < painted; x++) {
 			if (COL_H[x] <= 0) {
+				prevY = -1;
 				continue;
 			}
-			g.fill(gx + 1 + x, bottom - COL_H[x], gx + 2 + x, bottom, COL_COLOR[x]);
+			int y = bottom - COL_H[x];
+			int color = COL_COLOR[x];
+			if (prevY >= 0 && y != prevY) {
+				int topY = Math.min(y, prevY);
+				int botY = Math.max(y, prevY);
+				int edgeColor = UiTheme.withAlpha(y < prevY ? color : prevColor, 0.72);
+				g.fill(gx + 1 + x, topY, gx + 2 + x, botY + 1, edgeColor);
+			}
+			g.fill(gx + 1 + x, y, gx + 2 + x, y + 1, color);
+			prevY = y;
+			prevColor = color;
 		}
 	}
 

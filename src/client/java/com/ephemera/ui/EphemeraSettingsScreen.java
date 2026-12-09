@@ -74,6 +74,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int GROUP_H = 22;
 	private static final int COMPACT_H = 16;
 	private static final int GROUP_GAP = 4;
+	private static final int MAX_FRAME_W = 520;
 	private static final int RAIL_MIN_W = 120;
 	private static final int RAIL_MAX_W = 220;
 	private static final int RAIL_FADE_H = 10;
@@ -198,14 +199,20 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	// --- layout ---
 
 	/**
-	 * Reese's frame: at most 16:9 wide and centered, inset 1/40 of that width per side, with the
-	 * search row above and the toolbar below mirroring each other's margins.
+	 * Centered settings frame: capped at {@link #MAX_FRAME_W} so wide displays stay focused and
+	 * scannable, with generous horizontal margins that shrink gracefully on smaller windows.
 	 */
+	static int frameWidth(int screenW, int screenH) {
+		int full = Math.min(screenW, (int) (screenH * 16.0 / 9.0));
+		int margin = Math.max(16, full / 14);
+		int target = Math.min(MAX_FRAME_W, full - margin * 2);
+		return Math.max(Math.min(Math.max(1, screenW - 16), 280), target);
+	}
+
 	@Override
 	protected void init() {
-		int full = Math.min(width, (int) (height * 16.0 / 9.0));
-		frameX = (width - full) / 2 + full / 40;
-		frameW = full - full / 20;
+		frameW = frameWidth(width, height);
+		frameX = (width - frameW) / 2;
 		frameY = Math.max(TOP_ROW_H + 8, height / 8);
 		searchY = frameY - TOP_ROW_H - 6;
 		toolbarY = height - searchY - TOOLBAR_H;

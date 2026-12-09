@@ -102,4 +102,26 @@ final class Wave11UiCraftTest {
 			current = next;
 		}
 	}
+
+	// --- narrower settings frame & point-line graph plotting ---
+
+	@Test
+	void settingsFrameWidthStaysCompactOnWideScreensAndFitsSmallWindows() {
+		assertEquals(520, EphemeraSettingsScreen.frameWidth(800, 450), "1600x900 @ GUI scale 2 caps at 520 px");
+		assertEquals(520, EphemeraSettingsScreen.frameWidth(960, 540), "1920x1080 @ GUI scale 2 stays centered at 520 px");
+		assertEquals(520, EphemeraSettingsScreen.frameWidth(640, 360), "1280x720 @ GUI scale 2 fits 520 px comfortably");
+		int small = EphemeraSettingsScreen.frameWidth(427, 240);
+		assertTrue(small >= 280 && small < 427 - 32, "small window shrinks smoothly with margins: " + small);
+		int tiny = EphemeraSettingsScreen.frameWidth(240, 180);
+		assertTrue(tiny > 0 && tiny <= 224, "tiny window never overflows screen width: " + tiny);
+	}
+
+	@Test
+	void frametimeGraphPlotYMapsAndClampsWithinPlotBounds() {
+		assertEquals(40, SettingRow.FrametimeGraph.plotY(0f, 20f, 10, 40), "0 ms sits on the bottom baseline");
+		assertEquals(10, SettingRow.FrametimeGraph.plotY(20f, 20f, 10, 40), "full scale sits on the top bound");
+		assertEquals(25, SettingRow.FrametimeGraph.plotY(10f, 20f, 10, 40), "half scale sits midway");
+		assertEquals(10, SettingRow.FrametimeGraph.plotY(99f, 20f, 10, 40), "spikes above scale clamp to yMin");
+		assertEquals(40, SettingRow.FrametimeGraph.plotY(-5f, 20f, 10, 40), "negative inputs clamp to yMax");
+	}
 }

@@ -843,13 +843,14 @@ abstract class SettingRow {
 	}
 
 	/**
-	 * Live frame-time sparkline: one bar per recent frame colored by budget (120/60 FPS), faint
-	 * reference lines at 8.33 ms and 16.67 ms plus the active FPS cap when one is set, and a
-	 * one-line Avg / 1% / 0.1% / p99 / peak summary. Reuses one sample buffer, so drawing
-	 * allocates nothing beyond the summary refresh.
+	 * Live frame-time point-line graph: recent frames plotted as an unfilled polyline with diamond
+	 * point markers colored by budget (120/60 FPS), over faint reference lines at 8.33 ms, 16.67 ms,
+	 * and the active FPS cap when one is set, plus a one-line Avg / 1% / 0.1% / p99 / peak summary.
+	 * Reuses one sample buffer, so drawing allocates nothing beyond the summary refresh.
 	 */
 	static final class FrametimeGraph extends SettingRow {
 		static final int GRAPH_H = 50;
+		private static final int POINT_STEP = 5;
 		private static final float[] SAMPLES = new float[180];
 		private static final float MIN_SCALE_MS = 20f;
 		private static final float MAX_SCALE_MS = 66.7f;
@@ -877,6 +878,12 @@ abstract class SettingRow {
 			return Math.max(MIN_SCALE_MS, Math.min(MAX_SCALE_MS, peakMs * 1.15f));
 		}
 
+		/** Plots a frame time in ms onto pixel row {@code yMin..yMax} (higher ms sits higher up). */
+		static int plotY(float ms, float scale, int yMin, int yMax) {
+			float clamped = Math.max(0f, Math.min(1f, ms / scale));
+			return yMax - Math.round(clamped * (yMax - yMin));
+		}
+
 		private String summary(float peakMs) {
 			FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
 			if (s != summarized) {
@@ -901,9 +908,10 @@ abstract class SettingRow {
 			int gh = y + GRAPH_H - 4 - gy;
 			int innerW = gw - 2;
 			int innerH = gh - 2;
-			int barW = innerW > 0 ? Math.max(1, innerW / SAMPLES.length) : 1;
-			int n = innerW > 0 && innerH > 2
-				? VisualsDiagnostics.copyRecentFrameMs(SAMPLES, Math.min(SAMPLES.length, innerW / barW))
+			int availW = Math.max(0, innerW - 3);
+			int maxPoints = Math.min(SAMPLES.length, availW / POINT_STEP + 1);
+			int n = innerW > 2 && innerH > 2
+				? VisualsDiagnostics.copyRecentFrameMs(SAMPLES, maxPoints)
 				: 0;
 			float peak = 0f;
 			for (int i = 0; i < n; i++) {
@@ -914,7 +922,7 @@ abstract class SettingRow {
 			int nameEnd = x + 6 + font.width(name) + 8;
 			String stats = UiTheme.fit(font, summary(peak), x + w - 6 - nameEnd);
 			g.text(font, stats, x + w - 6 - font.width(stats), y + 3, UiTheme.TEXT_DIM, false);
-			if (innerW <= 0 || innerH <= 2) {
+			if (innerW <= 2 || innerH <= 2) {
 				return;
 			}
 
@@ -924,24 +932,46 @@ abstract class SettingRow {
 			int plotRight = gx + gw - 1;
 			int plotTop = gy + 1;
 			int bottom = gy + gh - 1;
-			int bx = plotRight - n * barW;
-			for (int i = 0; i < n; i++, bx += barW) {
-				float ms = SAMPLES[i];
-				int bh = Math.max(1, Math.min(innerH, Math.round(ms / scale * innerH)));
-				g.fill(bx, bottom - bh, bx + barW, bottom, UiTheme.frameTimeColor(ms));
-			}
-			int y60 = Math.max(plotTop, Math.min(bottom - 1, bottom - Math.round(1000f / 60f / scale * innerH)));
-			int y120 = Math.max(plotTop, Math.min(bottom - 1, bottom - Math.round(1000f / 120f / scale * innerH)));
+			// Inset by 1 px so the 3x3 diamond point markers stay cleanly inside the outer border.
+			int yMin = plotTop + 1;
+			int yMax = bottom - 2;
+			int y60 = plotY(1000f / 60f, scale, yMin, yMax);
+			int y120 = plotY(1000f / 120f, scale, yMin, yMax);
 			g.fill(plotLeft, y60, plotRight, y60 + 1, UiTheme.GRID);
 			g.fill(plotLeft, y120, plotRight, y120 + 1, UiTheme.GRID);
 			int capFps = host.targetFpsCap();
 			if (capFps > 0) {
-				int yCap = bottom - Math.round(1000f / capFps / scale * innerH);
-				// The user cap only helps as a reference when it sits inside the plotted range,
-				// clear of the fixed 60/120 marks it would otherwise be drawn over.
-				if (yCap >= plotTop && yCap < bottom && yCap != y60 && yCap != y120) {
-					g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.55));
+				float capMs = 1000f / capFps;
+				if (capMs <= scale) {
+					int yCap = plotY(capMs, scale, yMin, yMax);
+					// The user cap only helps as a reference when it sits inside the plotted range,
+					// clear of the fixed 60/120 marks it would otherwise be drawn over.
+					if (yCap != y60 && yCap != y120) {
+						g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.45));
+					}
 				}
+			}
+			int rightPx = plotRight - 2;
+			// Pass 1: unfilled connecting lines between consecutive samples.
+			if (n > 1) {
+				int prevX = rightPx - (n - 1) * POINT_STEP;
+				int prevY = plotY(SAMPLES[0], scale, yMin, yMax);
+				for (int i = 1; i < n; i++) {
+					int px = rightPx - (n - 1 - i) * POINT_STEP;
+					int py = plotY(SAMPLES[i], scale, yMin, yMax);
+					int segColor = UiTheme.withAlpha(UiTheme.frameTimeColor(Math.max(SAMPLES[i - 1], SAMPLES[i])), 0.72);
+					UiTheme.drawLine(g, prevX, prevY, px, py, segColor);
+					prevX = px;
+					prevY = py;
+				}
+			}
+			// Pass 2: crisp 3x3 diamond point markers on top of the connecting line.
+			for (int i = 0; i < n; i++) {
+				int px = rightPx - (n - 1 - i) * POINT_STEP;
+				int py = plotY(SAMPLES[i], scale, yMin, yMax);
+				int color = UiTheme.frameTimeColor(SAMPLES[i]);
+				g.fill(px - 1, py, px + 2, py + 1, color);
+				g.fill(px, py - 1, px + 1, py + 2, color);
 			}
 			UiTheme.outline(g, gx, gy, gw, gh, UiTheme.BORDER);
 			int lx = x + w - 6;
