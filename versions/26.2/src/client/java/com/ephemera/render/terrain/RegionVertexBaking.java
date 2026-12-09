@@ -10,11 +10,11 @@ import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.MeshData;
 import com.mojang.blaze3d.vertex.VertexFormat;
-import java.nio.ByteBuffer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
 import net.minecraft.core.SectionPos;
 
+import java.nio.ByteBuffer;
 import java.util.Map;
 
 /**
@@ -72,13 +72,17 @@ public final class RegionVertexBaking {
 		float dz = region ? sz - RegionKey.originBlockZ(sz) : 0f;
 		SectionVertexBaker baker = BAKERS.get();
 		QuadBuckets[] layout = null;
-		ByteBuffer solidVerts = null;
-		int solidVertCount = 0;
-		ByteBuffer cutoutVerts = null;
-		int cutoutVertCount = 0;
+		MeshletBaker meshletBaker = bakeMeshlets && !meshEngine.isFailed() ? MESHLET_BAKERS.get() : null;
+		if (meshletBaker != null) {
+			meshletBaker.beginSection();
+		}
 
-		for (Map.Entry<ChunkSectionLayer, MeshData> e : layers.entrySet()) {
-			MeshData mesh = e.getValue();
+		// Pack SOLID before CUTOUT so the scratch payload has the final layer order.
+		for (ChunkSectionLayer layer : LAYERS) {
+			MeshData mesh = layers.get(layer);
+			if (mesh == null) {
+				continue;
+			}
 			MeshData.DrawState state = mesh.drawState();
 			VertexFormat format = state.format();
 			if (!isBlockFormat(format)) {
@@ -86,41 +90,43 @@ public final class RegionVertexBaking {
 			}
 			boolean sequentialQuads = state.primitiveTopology() == PrimitiveTopology.QUADS && mesh.indexBuffer() == null;
 			boolean reorder = buckets && sequentialQuads;
+			int stride = format.getVertexSize();
+			int vertexCount = state.vertexCount();
+			boolean packMeshlets = meshletBaker != null && sequentialQuads && stride == MeshletBaker.BLOCK_STRIDE
+				&& (layer == ChunkSectionLayer.SOLID || layer == ChunkSectionLayer.CUTOUT)
+				&& vertexCount > 0 && vertexCount % MeshletBaker.VERTICES_PER_QUAD == 0;
+			ByteBuffer vertices = mesh.vertexBuffer();
 			QuadBuckets b;
 			try {
-				b = baker.bake(mesh.vertexBuffer(), state.vertexCount(), format.getVertexSize(), dx, dy, dz, reorder);
+				b = baker.bake(vertices, vertexCount, stride, dx, dy, dz, reorder, packMeshlets);
 			} catch (Throwable t) {
 				// The baker writes back only on success, so the layer is still untouched here.
 				TerrainFeatures.disableBaking(t);
 				b = null;
 				if (region) {
-					baker.bake(mesh.vertexBuffer(), state.vertexCount(), format.getVertexSize(), dx, dy, dz, false);
+					baker.bake(vertices, vertexCount, stride, dx, dy, dz, false);
 				}
 			}
 			if (b != null) {
 				if (layout == null) {
 					layout = new QuadBuckets[LAYERS.length];
 				}
-				layout[e.getKey().ordinal()] = b;
+				layout[layer.ordinal()] = b;
 			}
-			if (bakeMeshlets && sequentialQuads && format.getVertexSize() == MeshletBaker.BLOCK_STRIDE) {
-				if (e.getKey() == ChunkSectionLayer.SOLID) {
-					solidVerts = mesh.vertexBuffer();
-					solidVertCount = state.vertexCount();
-				} else if (e.getKey() == ChunkSectionLayer.CUTOUT) {
-					cutoutVerts = mesh.vertexBuffer();
-					cutoutVertCount = state.vertexCount();
+			if (packMeshlets) {
+				try {
+					meshletBaker.bakeLayer(vertices, vertexCount, b,
+						layer == ChunkSectionLayer.SOLID ? 0 : 1, dx, dy, dz, baker);
+				} catch (Throwable t) {
+					meshletBaker = null;
 				}
 			}
 		}
 
 		BakedSectionMeshlets meshlets = null;
-		if (bakeMeshlets && (solidVerts != null || cutoutVerts != null) && !meshEngine.isFailed()) {
+		if (meshletBaker != null && !meshEngine.isFailed()) {
 			try {
-				QuadBuckets sb = layout != null ? layout[ChunkSectionLayer.SOLID.ordinal()] : null;
-				QuadBuckets cb = layout != null ? layout[ChunkSectionLayer.CUTOUT.ordinal()] : null;
-				meshlets = MESHLET_BAKERS.get().bakePooled(sx, sy, sz, dx, dy, dz,
-					solidVerts, solidVertCount, sb, cutoutVerts, cutoutVertCount, cb);
+				meshlets = meshletBaker.finishPooled(sx, sy, sz);
 			} catch (Throwable t) {
 				meshlets = null;
 			}

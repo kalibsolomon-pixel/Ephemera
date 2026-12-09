@@ -18,16 +18,19 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.DynamicUniformStorage;
 import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import org.joml.Matrix4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
@@ -78,6 +81,67 @@ public final class RegionalChunkBatchPlan {
 	/** Pooled batches kept per layer between frames (covers worlds where most sections still fade in). */
 	private static final int MAX_POOLED = 4096;
 	private static final int MIN_DIRECT_COMMANDS = 1024;
+
+	/** Mutable slots written in bulk by CountedUniformStorage into vanilla's mapped ring. */
+	static final class SectionUniform implements DynamicUniformStorage.DynamicUniform {
+		static final int SIZE = 96;
+		private final Matrix4fc modelView;
+		private int x;
+		private int y;
+		private int z;
+		private float visibility;
+		private int atlasWidth;
+		private int atlasHeight;
+
+		SectionUniform(Matrix4fc modelView) {
+			this.modelView = modelView;
+		}
+
+		void set(int x, int y, int z, float visibility, int atlasWidth, int atlasHeight) {
+			this.x = x;
+			this.y = y;
+			this.z = z;
+			this.visibility = visibility;
+			this.atlasWidth = atlasWidth;
+			this.atlasHeight = atlasHeight;
+		}
+
+		@Override
+		public void write(ByteBuffer out) {
+			// Match ChunkSectionInfo.write's std140 offsets and preserve the padding.
+			int start = out.position();
+			modelView.get(start, out);
+			out.putFloat(start + 64, visibility);
+			out.putInt(start + 72, atlasWidth);
+			out.putInt(start + 76, atlasHeight);
+			out.putInt(start + 80, x);
+			out.putInt(start + 84, y);
+			out.putInt(start + 88, z);
+			out.position(start + SIZE);
+		}
+	}
+
+	private SectionUniform[] sectionUniforms = new SectionUniform[64];
+
+	void setSectionUniform(int slot, Matrix4fc modelView, int x, int y, int z,
+						   float visibility, int atlasWidth, int atlasHeight) {
+		if (slot >= sectionUniforms.length) {
+			sectionUniforms = Arrays.copyOf(sectionUniforms, Math.max(slot + 1, sectionUniforms.length * 2));
+		}
+		SectionUniform uniform = sectionUniforms[slot];
+		if (uniform == null) {
+			sectionUniforms[slot] = uniform = new SectionUniform(modelView);
+		}
+		uniform.set(x, y, z, visibility, atlasWidth, atlasHeight);
+	}
+
+	void updateSectionVisibility(int slot, float visibility) {
+		sectionUniforms[slot].visibility = visibility;
+	}
+
+	GpuBufferSlice[] uploadSectionUniforms(CountedUniformStorage storage, int count) {
+		return count == 0 ? NO_SLICES : storage.ephemera$writeUniforms(sectionUniforms, count);
+	}
 
 	static final class Batch {
 		int ubo;
@@ -560,6 +624,9 @@ public final class RegionalChunkBatchPlan {
 	/** Drops the frame and releases GPU buffers and client-memory draw arrays (dispatcher disposal). */
 	void release() {
 		begin();
+		if (sectionUniforms.length > 256) {
+			sectionUniforms = new SectionUniform[64];
+		}
 		for (Layer layer : layers) {
 			layer.pool.clear();
 			layer.pool.trim();

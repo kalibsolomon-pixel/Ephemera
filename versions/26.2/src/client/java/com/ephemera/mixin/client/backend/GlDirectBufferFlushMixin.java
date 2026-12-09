@@ -40,6 +40,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	@Unique private static final int EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT = 16;
 	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = 2048;
 	@Unique private static int ephemera$amdVendorState; // 0 = unknown, 1 = AMD/ATI, -1 = other
+	@Unique private static volatile Thread ephemera$renderThread;
 
 	@Unique
 	private static boolean ephemera$isAmdOpenGl() {
@@ -146,14 +147,36 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	/**
 	 * Claims the cached view slot for {@code [offset, offset + length)}, populating it on first
 	 * use, or returns -1 when the range is not cacheable or its slot is still owned by an open view.
+	 *
+	 * <p>Runs on every uniform map, so it checks the render thread with a cached {@code Thread}
+	 * identity first (same latch pattern as {@code ParticleCullingManager}) and replaces the two
+	 * 64-bit divisions for power-of-two lengths — every {@code DynamicUniformStorage} 256-byte
+	 * UBO block — with a shift and a mask test.
 	 */
 	@Unique
-	private int ephemera$acquireViewSlot(long offset, long length) {
-		if (this.ephemera$viewCacheDisabled || length <= 0L || offset % length != 0L
-				|| !RenderSystem.isOnRenderThread()) {
+	int ephemera$acquireViewSlot(long offset, long length) {
+		if (this.ephemera$viewCacheDisabled || length <= 0L) {
 			return -1;
 		}
-		long index = offset / length;
+		Thread cur = Thread.currentThread();
+		if (cur != ephemera$renderThread) {
+			if (ephemera$renderThread != null || !RenderSystem.isOnRenderThread()) {
+				return -1;
+			}
+			ephemera$renderThread = cur;
+		}
+		long index;
+		if ((length & (length - 1L)) == 0L) {
+			if ((offset & (length - 1L)) != 0L) {
+				return -1;
+			}
+			index = offset >>> Long.numberOfTrailingZeros(length);
+		} else {
+			if (offset % length != 0L) {
+				return -1;
+			}
+			index = offset / length;
+		}
 		if (index >= EPHEMERA$MAX_CACHED_VIEWS) {
 			return -1;
 		}

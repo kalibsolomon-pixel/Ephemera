@@ -134,6 +134,7 @@ public final class ChunkRenderBatcher {
 	private final int[] vertexSizes = new int[LAYER_COUNT];
 	private final boolean[] cullLayer = new boolean[LAYER_COUNT];
 	private final RegionalChunkBatchPlan plan = new RegionalChunkBatchPlan();
+	private @Nullable CountedUniformStorage regionalUniformStorage;
 	private final Long2IntOpenHashMap regionUbos = new Long2IntOpenHashMap();
 	/** Region uniform records, reused across frames while the atlas size is unchanged. */
 	private final Long2ObjectOpenHashMap<DynamicUniforms.ChunkSectionInfo> regionInfos = new Long2ObjectOpenHashMap<>();
@@ -291,6 +292,7 @@ public final class ChunkRenderBatcher {
 	/** Drops frame state and GPU command buffers; called when the section dispatcher is disposed. */
 	public void release() {
 		plan.release();
+		regionalUniformStorage = null;
 		GlSingleMdiTerrain.get().release();
 		VulkanMeshTerrainEngine.get().resetSections();
 		com.ephemera.core.terrain.MeshletBaker.clearPool();
@@ -566,7 +568,7 @@ public final class ChunkRenderBatcher {
 			|| trackSprites != planTrackSprites || direct != planDirect || meshActive != planMeshActive
 			|| glSingleMdi != planGlSingleMdi
 			|| (glSingleMdi && GlSingleMdiTerrain.get().supportsTranslucent() != planGlSingleMdiTranslucent)
-			|| !plan.reusable()) {
+			|| !plan.reusable() || regionalUniformStorage != directRegionalUniformStorage()) {
 			return false;
 		}
 		int size = visibleSections.size();
@@ -617,12 +619,16 @@ public final class ChunkRenderBatcher {
 				anySettled = true;
 			}
 			int ubo = fadingUbos[i];
-			DynamicUniforms.ChunkSectionInfo existing = infos[ubo];
-			if (existing == null || existing.modelView() != frameModelView
-				|| Float.compare(existing.visibility(), vis) != 0
-				|| existing.textureAtlasWidth() != atlasWidth
-				|| existing.textureAtlasHeight() != atlasHeight) {
-				infos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
+			if (regionalUniformStorage != null) {
+				plan.updateSectionVisibility(ubo, vis);
+			} else {
+				DynamicUniforms.ChunkSectionInfo existing = infos[ubo];
+				if (existing == null || existing.modelView() != frameModelView
+					|| Float.compare(existing.visibility(), vis) != 0
+					|| existing.textureAtlasWidth() != atlasWidth
+					|| existing.textureAtlasHeight() != atlasHeight) {
+					infos[ubo] = sectionInfo(fadingCaches[i], fadingLayouts[i], fadingOrigins[i], vis);
+				}
 			}
 		}
 		if (anySettled) {
@@ -661,7 +667,7 @@ public final class ChunkRenderBatcher {
 				return null;
 			}
 		}
-		GpuBufferSlice[] slices = uploadSectionInfos(infos, uboCount);
+		GpuBufferSlice[] slices = uploadRegionalSectionInfos();
 		if (!plan.reuse(blockAtlas, slices)) {
 			return null;
 		}
@@ -798,6 +804,7 @@ public final class ChunkRenderBatcher {
 		}
 		uboCount = 0;
 		plan.begin();
+		regionalUniformStorage = directRegionalUniformStorage();
 		regionUbos.clear();
 		spriteSections.clear();
 		long lastRegionKey = Long.MIN_VALUE;
@@ -820,7 +827,11 @@ public final class ChunkRenderBatcher {
 			}
 			translucentEntries = singleMdi.supportsTranslucent();
 			// Slot 0: shared by every batch-entry draw, whose origin and visibility come from the entry.
-			putInfo(uboCount++, glSingleMdiFrameInfo());
+			if (regionalUniformStorage != null) {
+				putRegionalSectionUniform(uboCount++, 0, 0, 0, 1.0f);
+			} else {
+				putInfo(uboCount++, glSingleMdiFrameInfo());
+			}
 		}
 		double cx = camX;
 		double cy = camY;
@@ -1136,7 +1147,14 @@ public final class ChunkRenderBatcher {
 							if (origin == null && layout == null) {
 								origin = section.getRenderOrigin();
 							}
-							addSectionInfo(cache, ubo, layout, origin, visibility);
+							if (regionalUniformStorage != null) {
+								putRegionalSectionUniform(ubo,
+									layout != null ? layout.originX : origin.getX(),
+									layout != null ? layout.originY : origin.getY(),
+									layout != null ? layout.originZ : origin.getZ(), visibility);
+							} else {
+								addSectionInfo(cache, ubo, layout, origin, visibility);
+							}
 							if (visibility != 1.0f) {
 								trackFading(section, cache, layout, origin, ubo);
 							}
@@ -1255,7 +1273,7 @@ public final class ChunkRenderBatcher {
 			TerrainFeatures.LOGGER.info("TerrainDiag: visible={} fogCulled={} meshSec={} meshTasks={}/{} ubos={} mdiEntries={} batches={} cmds={} fading={} mdiFading={} unbaked={} reused={} rebuilt={}",
 				size, fogCulled, meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, uboCount, lastBatchEntries, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, glMdiFadingCount, unbakedCount, reusedFrames, rebuiltFrames);
 		}
-		GpuBufferSlice[] slices = uploadSectionInfos(infos, uboCount);
+		GpuBufferSlice[] slices = uploadRegionalSectionInfos();
 		plan.finish(blockAtlas, slices, direct, singleMdi != null);
 		// Vanilla's body never runs for this object (the renderGroup hook takes it), but keep the
 		// draw groups valid and empty for anything else that inspects them.
@@ -1490,7 +1508,7 @@ public final class ChunkRenderBatcher {
 		return entry;
 	}
 
-	/** UBO slot shared by every settled region-baked section of a region; its info record is reused across frames. */
+	/** UBO slot shared by every settled region-baked section of a region. */
 	private int regionUbo(SectionLayout layout) {
 		long key = layout.regionKey;
 		int slot = regionUbos.get(key);
@@ -1498,6 +1516,11 @@ public final class ChunkRenderBatcher {
 			return slot;
 		}
 		slot = uboCount++;
+		regionUbos.put(key, slot);
+		if (regionalUniformStorage != null) {
+			putRegionalSectionUniform(slot, layout.originX, layout.originY, layout.originZ, 1.0f);
+			return slot;
+		}
 		DynamicUniforms.ChunkSectionInfo info = regionInfos.get(key);
 		if (info == null || info.textureAtlasWidth() != atlasWidth || info.textureAtlasHeight() != atlasHeight) {
 			if (regionInfos.size() >= MAX_REGION_INFOS) {
@@ -1510,7 +1533,6 @@ public final class ChunkRenderBatcher {
 			regionInfos.put(key, info);
 		}
 		putInfo(slot, info);
-		regionUbos.put(key, slot);
 		return slot;
 	}
 
@@ -1663,6 +1685,22 @@ public final class ChunkRenderBatcher {
 			infos = java.util.Arrays.copyOf(infos, infos.length * 2);
 		}
 		infos[uboIndex] = info;
+	}
+
+	private static @Nullable CountedUniformStorage directRegionalUniformStorage() {
+		// Only the 26.2 ChunkSection block is supported by the direct writer.
+		return DynamicUniforms.CHUNK_SECTION_UBO_SIZE == RegionalChunkBatchPlan.SectionUniform.SIZE
+			&& RenderSystem.getDynamicUniforms().chunkSections instanceof CountedUniformStorage storage ? storage : null;
+	}
+
+	private void putRegionalSectionUniform(int slot, int x, int y, int z, float visibility) {
+		// All slots reference the same matrix, which prepare() refreshes before a plan is reused.
+		plan.setSectionUniform(slot, frameModelView, x, y, z, visibility, atlasWidth, atlasHeight);
+	}
+
+	private GpuBufferSlice[] uploadRegionalSectionInfos() {
+		CountedUniformStorage storage = regionalUniformStorage;
+		return storage != null ? plan.uploadSectionUniforms(storage, uboCount) : uploadSectionInfos(infos, uboCount);
 	}
 
 	private static GpuBufferSlice[] uploadSectionInfos(DynamicUniforms.ChunkSectionInfo[] infos, int count) {

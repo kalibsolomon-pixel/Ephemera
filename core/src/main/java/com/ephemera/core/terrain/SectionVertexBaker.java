@@ -36,6 +36,7 @@ public final class SectionVertexBaker {
 
 	private byte[] src = new byte[0];
 	private byte[] dst = new byte[0];
+	private byte[] bakedBytes;
 	private byte[] quadBucket = new byte[0];
 	private final int[] counts = new int[DirectionalFaceMask.BUCKET_COUNT];
 	private final int[] cursor = new int[DirectionalFaceMask.BUCKET_COUNT];
@@ -48,6 +49,16 @@ public final class SectionVertexBaker {
 	 * @return the bucket layout when quads were reordered, otherwise null
 	 */
 	public QuadBuckets bake(ByteBuffer buffer, int vertexCount, int stride, float dx, float dy, float dz, boolean reorder) {
+		return bake(buffer, vertexCount, stride, dx, dy, dz, reorder, false);
+	}
+
+	/**
+	 * With {@code retainBakedBytes}, passes the rebased and/or sorted scratch bytes to the
+	 * meshlet baker. They are valid only until the next call to this baker.
+	 */
+	public QuadBuckets bake(ByteBuffer buffer, int vertexCount, int stride, float dx, float dy, float dz,
+							boolean reorder, boolean retainBakedBytes) {
+		bakedBytes = null;
 		if (stride < 12 || vertexCount <= 0) {
 			return null;
 		}
@@ -61,7 +72,7 @@ public final class SectionVertexBaker {
 		if (buffer.limit() - base < bytes) {
 			throw new IllegalArgumentException("buffer holds " + (buffer.limit() - base) + " bytes, need " + bytes);
 		}
-		if (!sort) {
+		if (!sort && !retainBakedBytes) {
 			for (int p = base, end = base + bytes; p < end; p += stride) {
 				BUFFER_FLOAT.set(buffer, p, (float) BUFFER_FLOAT.get(buffer, p) + dx);
 				BUFFER_FLOAT.set(buffer, p + 4, (float) BUFFER_FLOAT.get(buffer, p + 4) + dy);
@@ -73,9 +84,13 @@ public final class SectionVertexBaker {
 		src = in;
 		buffer.get(base, in, 0, bytes);
 
-		byte[] out = grow(dst, bytes);
-		dst = out;
-		QuadBuckets result = reorder(in, out, vertexCount / VERTICES_PER_QUAD, stride);
+		byte[] out = in;
+		QuadBuckets result = null;
+		if (sort) {
+			out = grow(dst, bytes);
+			dst = out;
+			result = reorder(in, out, vertexCount / VERTICES_PER_QUAD, stride);
+		}
 		if (offset) {
 			for (int v = 0, p = 0; v < vertexCount; v++, p += stride) {
 				FLOAT.set(out, p, (float) FLOAT.get(out, p) + dx);
@@ -84,7 +99,14 @@ public final class SectionVertexBaker {
 			}
 		}
 		buffer.put(base, out, 0, bytes);
+		if (retainBakedBytes) {
+			bakedBytes = out;
+		}
 		return result;
+	}
+
+	byte[] bakedBytes() {
+		return bakedBytes;
 	}
 
 	private QuadBuckets reorder(byte[] in, byte[] out, int quads, int stride) {

@@ -11,6 +11,8 @@ import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.opengl.Uniform;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.systems.ScissorState;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Map;
@@ -25,6 +27,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -51,6 +54,9 @@ abstract class GlCommandEncoderMixin {
 	@Unique private GlUniformEntrySet<Map.Entry<String, Uniform>> ephemera$textureUniformArraySet;
 	@Unique private boolean ephemera$setupDispatch;
 	@Unique private Object ephemera$setupPass;
+	@Unique private boolean ephemera$passOpen;
+	@Unique private boolean ephemera$hadOpenPass;
+	@Unique private ScissorState ephemera$lentDefaultScissor;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
@@ -90,11 +96,47 @@ abstract class GlCommandEncoderMixin {
 	/**
 	 * Also reset and refresh live shader ownership per pass: mods that set raw GL state or
 	 * activate an Iris shader pack between passes take effect before the first draw.
+	 *
+	 * <p>Vanilla's frontend {@code CommandEncoder} throws "Close the existing render pass before
+	 * creating a new one!" while {@code isInRenderPass} is set, so passes on one encoder never
+	 * overlap: by the time this backend method runs, the previous pass has run
+	 * {@code submitRenderPass} and its lent default {@code ScissorState} is dead. A second frontend
+	 * {@code CommandEncoder} sharing this backend instance (GlDevice caches it) sets
+	 * {@code ephemera$hadOpenPass}, which forces the scissor redirect below to fall back to fresh
+	 * allocations for the whole overlapping stretch.
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
+		ephemera$hadOpenPass = ephemera$passOpen;
+		ephemera$passOpen = true;
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	/**
+	 * Replaces {@code createRenderPass}'s per-pass {@code new ScissorState()} — the
+	 * {@code GlRenderPass.defaultScissorState}, the remaining half of OpenGL's ScissorState churn —
+	 * with a per-encoder reusable instance. Vanilla immediately overwrites every field via
+	 * {@code enable(renderArea)} right after allocation, and afterwards the state is read-only
+	 * (read back by the constructor's {@code setFrom} and by {@code disableScissor}), so reuse is
+	 * exact. The previous owner cannot observe the reuse: {@code ephemera$hadOpenPass} is only
+	 * false when its pass already ran {@code submitRenderPass}.
+	 */
+	@Redirect(method = "createRenderPass",
+		at = @At(value = "NEW", target = "Lcom/mojang/blaze3d/systems/ScissorState;"))
+	private ScissorState ephemera$reuseDefaultScissor() {
+		if (!ephemera$hadOpenPass && DispatchSettings.glDispatch() && RenderSystem.isOnRenderThread()) {
+			ScissorState state = ephemera$lentDefaultScissor;
+			if (state == null) {
+				state = new ScissorState();
+				ephemera$lentDefaultScissor = state;
+			}
+			return state;
+		}
+		// Overlapping open passes (a second frontend CommandEncoder sharing this backend): hand out
+		// a private instance and drop the stale lend so it is never lent to two live passes.
+		ephemera$lentDefaultScissor = null;
+		return new ScissorState();
 	}
 
 	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)
@@ -287,6 +329,7 @@ abstract class GlCommandEncoderMixin {
 	private void ephemera$onSubmitRenderPass(CallbackInfo ci) {
 		ephemera$drawBuffersPass = null;
 		ephemera$setupPass = null;
+		ephemera$passOpen = false;
 	}
 
 	@Inject(method = "clearDepthTexture", at = @At("HEAD"))

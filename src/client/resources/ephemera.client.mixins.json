@@ -16,6 +16,7 @@
     "culling.ClientLevelCullingMixin",
     "culling.ClientPacketCullingMixin",
     "culling.CloudFaceCullingMixin",
+    "culling.EntityLightProbeFastMixin",
     "culling.EntityRendererCacheMixin",
     "culling.EntityRendererOcclusionFlagsMixin",
     "culling.LeafBlockCullingMixin",

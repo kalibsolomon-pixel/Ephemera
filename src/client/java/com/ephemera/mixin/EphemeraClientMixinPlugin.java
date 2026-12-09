@@ -209,6 +209,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		// Visuals
 		registerYield("EntityRendererLightMixin",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights", "optifabric");
+		registerYield("EntityLightProbeFastMixin",
+			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights", "optifabric");
 		registerYield("GlobalSettingsUniformMixin",
 			"sodium", "vulkanmod", "canvas", "nvidium", "optifabric",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights");

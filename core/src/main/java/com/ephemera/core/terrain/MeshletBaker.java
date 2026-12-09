@@ -145,6 +145,10 @@ public final class MeshletBaker {
 	private byte[] scratchBytes = new byte[0];
 	private int[] scratchQuads = new int[0];
 	private int[] scratchMeshlets = new int[0];
+	private final float[] mergedPlanes = new float[DirectionalFaceMask.FACING_COUNT];
+	private int totalQuads;
+	private int solidMeshlets;
+	private int cutoutMeshlets;
 
 	/**
 	 * Bakes up to two opaque layers (SOLID and/or CUTOUT) of one section into a single
@@ -176,77 +180,85 @@ public final class MeshletBaker {
 											  ByteBuffer solidVerts, int solidVertCount, QuadBuckets solidBuckets,
 											  ByteBuffer cutoutVerts, int cutoutVertCount, QuadBuckets cutoutBuckets,
 											  boolean pooled) {
-		int solidQuads = usableQuads(solidVerts, solidVertCount);
-		int cutoutQuads = usableQuads(cutoutVerts, cutoutVertCount);
-		if (solidQuads == 0 && cutoutQuads == 0) {
-			return null;
-		}
-		int maxQuads = solidQuads + cutoutQuads;
-		int maxMeshlets = estimateMaxMeshlets(solidQuads, solidBuckets) + estimateMaxMeshlets(cutoutQuads, cutoutBuckets);
-		int[] qOut = ensureInts(scratchQuads, maxQuads * INTS_PER_QUAD);
-		scratchQuads = qOut;
-		int[] mOut = ensureInts(scratchMeshlets, maxMeshlets * INTS_PER_MESHLET);
-		scratchMeshlets = mOut;
+		beginSection();
+		bakeLayer(solidVerts, solidVertCount, solidBuckets, 0, subtractDx, subtractDy, subtractDz, null);
+		bakeLayer(cutoutVerts, cutoutVertCount, cutoutBuckets, 1, subtractDx, subtractDy, subtractDz, null);
+		return finishSection(sectionX, sectionY, sectionZ, pooled);
+	}
 
-		float[] mergedPlanes = new float[DirectionalFaceMask.FACING_COUNT];
+	/** Resets the scratch payload before packing this section's opaque layers. */
+	public void beginSection() {
+		totalQuads = 0;
+		solidMeshlets = 0;
+		cutoutMeshlets = 0;
 		for (int b = 0; b < DirectionalFaceMask.FACING_COUNT; b++) {
 			mergedPlanes[b] = DirectionalFaceMask.isPositive(b) ? Float.POSITIVE_INFINITY : Float.NEGATIVE_INFINITY;
 		}
+	}
 
-		int layerMask = 0;
-		int totalQuads = 0;
-		int solidMeshlets = 0;
-		int cutoutMeshlets = 0;
-
-		if (solidQuads > 0) {
-			int m = packLayer(solidVerts, solidQuads, solidBuckets, 0, subtractDx, subtractDy, subtractDz,
-				qOut, totalQuads, mOut, 0, mergedPlanes);
-			if (m > 0) {
-				layerMask |= BakedSectionMeshlets.LAYER_SOLID_BIT;
-				totalQuads += solidQuads;
-				solidMeshlets = m;
-			}
+	/**
+	 * Packs the layer immediately after its vertex bake. Pass SOLID (0) before CUTOUT (1).
+	 * If the vertex baker has no retained bytes, reads the original buffer.
+	 */
+	public void bakeLayer(ByteBuffer buffer, int vertexCount, QuadBuckets buckets, int layerIndex,
+						  float subDx, float subDy, float subDz, SectionVertexBaker vertexBaker) {
+		int quadCount = usableQuads(buffer, vertexCount);
+		if (quadCount == 0 || vertexCount > buffer.remaining() / BLOCK_STRIDE) {
+			return;
 		}
 
-		if (cutoutQuads > 0) {
-			int m = packLayer(cutoutVerts, cutoutQuads, cutoutBuckets, 1, subtractDx, subtractDy, subtractDz,
-				qOut, totalQuads, mOut, solidMeshlets, mergedPlanes);
-			if (m > 0) {
-				layerMask |= BakedSectionMeshlets.LAYER_CUTOUT_BIT;
-				totalQuads += cutoutQuads;
-				cutoutMeshlets = m;
-			}
+		byte[] raw = vertexBaker == null ? null : vertexBaker.bakedBytes();
+		if (raw == null) {
+			int bytes = vertexCount * BLOCK_STRIDE;
+			raw = scratchBytes.length >= bytes ? scratchBytes
+				: (scratchBytes = new byte[Math.max(bytes, scratchBytes.length + (scratchBytes.length >> 1))]);
+			buffer.get(buffer.position(), raw, 0, bytes);
 		}
 
-		if (layerMask == 0 || totalQuads == 0) {
+		int meshletBase = solidMeshlets + cutoutMeshlets;
+		scratchQuads = ensureInts(scratchQuads, (totalQuads + quadCount) * INTS_PER_QUAD, totalQuads * INTS_PER_QUAD);
+		scratchMeshlets = ensureInts(scratchMeshlets,
+			(meshletBase + estimateMaxMeshlets(quadCount, buckets)) * INTS_PER_MESHLET, meshletBase * INTS_PER_MESHLET);
+		int packed = packLayer(raw, quadCount, buckets, layerIndex, subDx, subDy, subDz,
+			scratchQuads, totalQuads, scratchMeshlets, meshletBase, mergedPlanes);
+		if (packed > 0) {
+			totalQuads += quadCount;
+			if (layerIndex == 0) {
+				solidMeshlets = packed;
+			} else {
+				cutoutMeshlets = packed;
+			}
+		}
+	}
+
+	/** Copies the completed section out of scratch storage into pooled arrays. */
+	public BakedSectionMeshlets finishPooled(int sectionX, int sectionY, int sectionZ) {
+		return finishSection(sectionX, sectionY, sectionZ, true);
+	}
+
+	private BakedSectionMeshlets finishSection(int sectionX, int sectionY, int sectionZ, boolean pooled) {
+		if (totalQuads == 0) {
 			return null;
 		}
 
+		int layerMask = (solidMeshlets > 0 ? BakedSectionMeshlets.LAYER_SOLID_BIT : 0)
+			| (cutoutMeshlets > 0 ? BakedSectionMeshlets.LAYER_CUTOUT_BIT : 0);
 		int qLen = totalQuads * INTS_PER_QUAD;
 		int[] finalQuads = pooled ? borrowInts(qLen) : new int[qLen];
-		System.arraycopy(qOut, 0, finalQuads, 0, qLen);
+		System.arraycopy(scratchQuads, 0, finalQuads, 0, qLen);
 		int totalMeshlets = solidMeshlets + cutoutMeshlets;
 		int mLen = totalMeshlets * INTS_PER_MESHLET;
 		int[] finalMeshlets = pooled ? borrowInts(mLen) : new int[mLen];
-		System.arraycopy(mOut, 0, finalMeshlets, 0, mLen);
+		System.arraycopy(scratchMeshlets, 0, finalMeshlets, 0, mLen);
 
 		return new BakedSectionMeshlets(sectionX, sectionY, sectionZ, layerMask,
-			totalQuads, finalQuads, solidMeshlets, cutoutMeshlets, finalMeshlets, mergedPlanes);
+			totalQuads, finalQuads, solidMeshlets, cutoutMeshlets, finalMeshlets, mergedPlanes.clone());
 	}
 
-	private int packLayer(ByteBuffer buffer, int quadCount, QuadBuckets buckets, int layerIndex,
+	private static int packLayer(byte[] raw, int quadCount, QuadBuckets buckets, int layerIndex,
 						  float subDx, float subDy, float subDz,
 						  int[] qOut, int quadBase, int[] mOut, int meshletBase,
 						  float[] mergedPlanes) {
-		int bytes = quadCount * VERTICES_PER_QUAD * BLOCK_STRIDE;
-		int pos = buffer.position();
-		if (buffer.limit() - pos < bytes) {
-			return 0;
-		}
-		byte[] raw = scratchBytes.length >= bytes ? scratchBytes
-			: (scratchBytes = new byte[Math.max(bytes, scratchBytes.length + (scratchBytes.length >> 1))]);
-		buffer.get(pos, raw, 0, bytes);
-
 		// Pack all vertices first; abort cleanly if any vertex falls outside exact packed bounds.
 		int qWrite = quadBase * INTS_PER_QUAD;
 		for (int v = 0, off = 0, nVerts = quadCount * VERTICES_PER_QUAD; v < nVerts; v++, off += BLOCK_STRIDE) {
@@ -383,10 +395,12 @@ public final class MeshletBaker {
 		return v < 0 ? 0 : Math.min(255, v);
 	}
 
-	private static int[] ensureInts(int[] arr, int needed) {
+	private static int[] ensureInts(int[] arr, int needed, int used) {
 		if (arr.length >= needed) {
 			return arr;
 		}
-		return new int[Math.max(needed, arr.length + (arr.length >> 1))];
+		int[] grown = new int[Math.max(needed, arr.length + (arr.length >> 1))];
+		System.arraycopy(arr, 0, grown, 0, used);
+		return grown;
 	}
 }
