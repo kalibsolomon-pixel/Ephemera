@@ -192,7 +192,7 @@ abstract class SettingRow {
 			int lineY = y + GAP;
 			// The accent pip marks each group so option lists scan at a glance.
 			int textY = UiTheme.centerY(font, lineY, HEIGHT) - 1;
-			g.fill(x + 2, textY, x + 4, textY + 8, UiTheme.ACCENT);
+			g.fill(x + 2, textY, x + 4, textY + 8, UiTheme.ACCENT_LINE);
 			g.text(font, UiTheme.fit(font, title.getString(), w - 9), x + 7, textY, UiTheme.TEXT, false);
 			g.fill(x, y + GAP + HEIGHT - 1, x + w, y + GAP + HEIGHT, UiTheme.BORDER);
 		}
@@ -317,7 +317,7 @@ abstract class SettingRow {
 			if (!on) {
 				return UiTheme.TEXT_FAINT;
 			}
-			return gatePending(host) ? UiTheme.WARN : UiTheme.ACCENT;
+			return gatePending(host) ? UiTheme.WARN : UiTheme.ACCENT_LINE;
 		}
 
 		static int controlX(int x, int w) {
@@ -533,7 +533,7 @@ abstract class SettingRow {
 			int center = knobCenter(tx, tw, frac);
 			UiTheme.box(g, tx, cy - 2, tw, 4, UiTheme.TRACK);
 			UiTheme.box(g, tx, cy - 2, center - tx, 4,
-				active ? UiTheme.lerpColor(UiTheme.SLIDER_FILL, UiTheme.ACCENT_HOVER, dragGlow) : UiTheme.TICK);
+				active ? UiTheme.lerpColor(UiTheme.SLIDER_FILL, UiTheme.SLIDER_FILL_HOVER, dragGlow) : UiTheme.TICK);
 			int stops = model.stops();
 			if (stops > 2) {
 				for (int i = 0; i < stops; i++) {
@@ -940,7 +940,7 @@ abstract class SettingRow {
 				// The user cap only helps as a reference when it sits inside the plotted range,
 				// clear of the fixed 60/120 marks it would otherwise be drawn over.
 				if (yCap >= plotTop && yCap < bottom && yCap != y60 && yCap != y120) {
-					g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT, 0.6));
+					g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.55));
 				}
 			}
 			UiTheme.outline(g, gx, gy, gw, gh, UiTheme.BORDER);

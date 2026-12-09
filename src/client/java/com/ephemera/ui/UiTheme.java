@@ -5,7 +5,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
-/** Flat gray-and-black palette with a cool-blue accent, shared by the settings screen and the diagnostics HUD (ARGB). */
+/** Flat monotone gray-and-black palette shared by the settings screen and the diagnostics HUD (ARGB). */
 final class UiTheme {
 	/** Light scrim over vanilla's blurred menu background; the panels carry their own translucency. */
 	static final int BACKDROP = 0x50000000;
@@ -23,16 +23,19 @@ final class UiTheme {
 	static final int BORDER = 0xFF2E2E2E;
 	static final int TRACK = 0xFF303030;
 	static final int TICK = 0xFF4C4C4C;
-	/** Blue fill for active controls (switch on, selected segment, primary button, focus ring). */
-	static final int ACCENT = 0xFF2F6FED;
-	static final int ACCENT_HOVER = 0xFF4785FF;
-	/** Translucent accent wash behind selected rail tabs. */
-	static final int ACCENT_SOFT = 0x333B82F6;
-	/** Search-match tint for label text. */
-	static final int ACCENT_TEXT = 0xFF8AB4FF;
+	/** Dark gray fill for active controls (switch on, selected segment, primary button). */
+	static final int ACCENT = 0xFF4A4A4A;
+	static final int ACCENT_HOVER = 0xFF5C5C5C;
+	/** Crisp light-gray accent for thin 1-2 px lines (focus ring, rail indicator, pips, HUD spine). */
+	static final int ACCENT_LINE = 0xFFD0D0D0;
+	/** Translucent neutral wash behind selected rail tabs. */
+	static final int ACCENT_SOFT = 0x1EFFFFFF;
+	/** Crisp white highlight for search matches and tab counts. */
+	static final int ACCENT_TEXT = 0xFFFFFFFF;
 	/** Text and knobs drawn on an {@link #ACCENT} fill. */
 	static final int ON_ACCENT = 0xFFF2F2F2;
-	static final int SLIDER_FILL = 0xFF3B82F6;
+	static final int SLIDER_FILL = 0xFF808080;
+	static final int SLIDER_FILL_HOVER = 0xFF9C9C9C;
 	/** Faint rule between flush option rows. */
 	static final int DIVIDER = 0x14FFFFFF;
 	/** Frame-time graph reference lines. */
@@ -44,7 +47,7 @@ final class UiTheme {
 	static final int GOOD = 0xFF34D399;
 	static final int WARN = 0xFFFBBF24;
 	static final int BAD = 0xFFF87171;
-	static final int HUD_BACK = 0x90080A10;
+	static final int HUD_BACK = 0x900A0A0A;
 	static final int LOGO_BG = 0xFF000000;
 	static final int LOGO_FG = 0xFFFFFFFF;
 

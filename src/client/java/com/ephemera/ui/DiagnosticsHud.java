@@ -112,7 +112,7 @@ public final class DiagnosticsHud {
 		UiTheme.box(g, x, y, boxW, boxH, UiTheme.HUD_BACK);
 		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.BORDER);
 		// The accent spine sits inside the border and every line of text clears it.
-		g.fill(x + 1, y + 1, x + 1 + ACCENT_W, y + boxH - 1, UiTheme.ACCENT);
+		g.fill(x + 1, y + 1, x + 1 + ACCENT_W, y + boxH - 1, UiTheme.ACCENT_LINE);
 		int padX = PAD + ACCENT_W;
 		int ty = y + PAD;
 		int dividerY = 0;

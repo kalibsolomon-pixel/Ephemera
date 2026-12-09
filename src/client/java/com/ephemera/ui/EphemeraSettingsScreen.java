@@ -718,7 +718,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		boolean focused = searchBox.isFocused();
 		boolean hover = inside(mouseX, mouseY, frameX, searchY, sw, TOP_ROW_H);
 		UiTheme.box(g, frameX, searchY, sw, TOP_ROW_H, focused || hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-		UiTheme.outline(g, frameX, searchY, sw, TOP_ROW_H, focused ? UiTheme.ACCENT : UiTheme.BORDER);
+		UiTheme.outline(g, frameX, searchY, sw, TOP_ROW_H, focused ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
 		int iconY = UiTheme.centerY(font, searchY, TOP_ROW_H) + (font.lineHeight - SEARCH_ICON) / 2;
 		UiTheme.drawSearchIcon(g, frameX + 6, iconY, focused ? UiTheme.TEXT : UiTheme.TEXT_DIM);
 		if (!focused && !searching()) {
@@ -816,7 +816,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			tabIndicatorY = UiTheme.approach(tabIndicatorY, targetY, frameDt);
 			int iy = (int) Math.round(tabIndicatorY) - railScroll;
 			if (iy + tabH > contentTop && iy < contentBottom) {
-				g.fill(frameX, iy, frameX + 2, iy + tabH, UiTheme.ACCENT);
+				g.fill(frameX, iy, frameX + 2, iy + tabH, UiTheme.ACCENT_LINE);
 			}
 		}
 		// Clipped rails fade out at the cut edge with a small arrow pointing at the hidden tabs.
@@ -911,7 +911,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				boolean hovered = dragged == row || dragged == null && !scrollDragging && isHover(mouseX, mouseY, y, h);
 				row.render(this, g, rowsX, y, rowsW, mouseX, mouseY, hovered);
 				if (row == focusedRow) {
-					UiTheme.outline(g, rowsX, y, rowsW, h, UiTheme.ACCENT);
+					UiTheme.outline(g, rowsX, y, rowsW, h, UiTheme.ACCENT_LINE);
 				}
 			}
 			y += h;
