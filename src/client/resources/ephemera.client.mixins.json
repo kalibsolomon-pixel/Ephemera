@@ -8,6 +8,8 @@
     "backend.BufferBuilderResetAccess",
     "backend.ByteBufferBuilderResultMixin",
     "backend.ByteBufferBuilderValidInvoker",
+    "backend.PhaseSubmitGrouperPoolMixin",
+    "backend.PreparedFrameListRecycleMixin",
     "backend.StagedVertexBufferBuilderPoolMixin",
     "backend.StagedVertexBufferDrawMixin",
     "backend.StagedVertexBufferEndDrawMixin",

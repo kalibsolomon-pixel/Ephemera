@@ -84,6 +84,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("StagedVertexBufferUploadMixin", "vulkanmod");
 		registerYield("StagedVertexBufferBuilderPoolMixin", "vulkanmod");
 		registerYield("StagedVertexBufferSortFastMixin", "vulkanmod");
+		registerYield("PhaseSubmitGrouperPoolMixin", "vulkanmod");
+		registerYield("PreparedFrameListRecycleMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
@@ -242,7 +244,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "ByteBufferBuilderResultMixin", "ByteBufferBuilderValidInvoker",
 				 "StagedVertexBufferPoolMixin", "StagedVertexBufferDrawMixin",
 				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin",
-				 "StagedVertexBufferBuilderPoolMixin", "StagedVertexBufferSortFastMixin", "BufferBuilderResetAccess" ->
+				 "StagedVertexBufferBuilderPoolMixin", "StagedVertexBufferSortFastMixin", "BufferBuilderResetAccess",
+				 "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;

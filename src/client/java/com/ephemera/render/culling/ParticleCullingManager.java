@@ -620,6 +620,11 @@ public final class ParticleCullingManager {
      * Direct render-thread lightmap lookup at uninterpolated particle coordinates {@code (px, py, pz)}
      * matching {@code Particle.getLightCoords(float)} exactly. Cold lookups on the vanilla level
      * read the scratch position synchronously and use a separate position from the redirects.
+     *
+     * <p>The body keeps only the per-particle-cache and MRU checks inline ({@code dense_world_crowd}
+     * is C2 code-size sensitive): the 4096-slot table probe and the synchronous level read live in
+     * {@link #lightSlowLoad}, whose branch is profiled as rarely executed so C2 applies its
+     * small-method limit there instead of fusing the level-read tail into the hot loop.
      */
     private static int lightDirectRenderThread(ParticleOcclusionCacheAccess cache, ClientLevel level,
                                                long epoch, double px, double py, double pz) {
@@ -634,6 +639,12 @@ public final class ParticleCullingManager {
             }
             return val;
         }
+        return lightSlowLoad(cache, level, epoch, bx, by, bz);
+    }
+
+    /** Cold tail of {@link #lightDirectRenderThread}: table probe, synchronous level read, writebacks. */
+    private static int lightSlowLoad(ParticleOcclusionCacheAccess cache, ClientLevel level,
+                                     long epoch, int bx, int by, int bz) {
         long key = BlockPos.asLong(bx, by, bz);
         int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
         long est = LIGHT_EPOCHS[s];
@@ -1007,7 +1018,16 @@ public final class ParticleCullingManager {
         }
     }
 
-    private static int fastFloor(double v) {
+    /**
+     * Bit-identical to vanilla {@code Mth.floor} for every input the cell-key guard admits
+     * (and everywhere in {@code [-2^31, 2^31)}): the truncation-then-adjust pattern matches
+     * {@code (int) Math.floor(v)} exactly, including {@code -0.0}, NaN and values above
+     * {@code Integer.MAX_VALUE} (both saturate to {@code Integer.MAX_VALUE}). They diverge only
+     * below {@code -2^31}, where this wraps to {@code Integer.MAX_VALUE} while {@code Mth.floor}
+     * saturates — unreachable because {@code packCellKey} callers guard {@code |x|, |z| < 30M}
+     * and {@code |y| < 2048}.
+     */
+    static int fastFloor(double v) {
         int i = (int) v;
         return v < i ? i - 1 : i;
     }
