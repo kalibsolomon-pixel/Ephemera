@@ -7,7 +7,10 @@ import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.DirectStateAccess;
 import com.mojang.blaze3d.opengl.GlBuffer;
 import com.mojang.blaze3d.opengl.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.system.MemoryUtil;
 import org.spongepowered.asm.mixin.Final;
@@ -24,10 +27,18 @@ import org.spongepowered.asm.mixin.Unique;
  * partial-range flush stalls in {@code glClientWaitSync}/{@code submit()}) only on writable maps
  * while eliminating both {@code GpuBufferSlice} allocations in the unmap callback and preserving
  * one-shot close and {@code unmap()}.
+ *
+ * <p>Persistently mapped buffers keep their mapping for their whole lifetime, so render-thread maps
+ * of block-aligned ranges (the {@code DynamicUniformStorage.writeUniform} pattern) reuse a cached
+ * immutable {@code GpuBufferSlice} and a cached {@code ByteBuffer} view of the same bytes instead
+ * of allocating both per map. A view slot is exclusively owned from {@code map} until its
+ * {@code MappedView} closes; overlapping or nested maps of a busy slot fall back to fresh
+ * allocations, and every reused view is reset to position 0, full limit and the mapping's order.
  */
 @Mixin(GlBuffer.Direct.class)
 abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	@Unique private static final int EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT = 16;
+	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = 2048;
 	@Unique private static int ephemera$amdVendorState; // 0 = unknown, 1 = AMD/ATI, -1 = other
 
 	@Unique
@@ -50,6 +61,14 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	@Shadow protected ByteBuffer mappedBuffer;
 	@Shadow private void unmap() { throw new AssertionError(); }
 
+	// Render-thread-only view cache indexed by offset / length; see class javadoc.
+	@Unique private GpuBufferSlice[] ephemera$cachedSlices;
+	@Unique private ByteBuffer[] ephemera$cachedViews;
+	@Unique private boolean[] ephemera$busyViews;
+	@Unique private ByteBuffer ephemera$cachedMapping;
+	@Unique private ByteOrder ephemera$cachedOrder;
+	@Unique private boolean ephemera$viewCacheDisabled;
+
 	protected GlDirectBufferFlushMixin(int usage, long size, int handle, boolean canPersistentMap) {
 		super(usage, size, handle, canPersistentMap);
 	}
@@ -58,7 +77,8 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	 * @author Ephemera
 	 * @reason Eliminates two {@code GpuBufferSlice} allocations inside {@code Direct$1.run()} and
 	 *         skips explicit buffer flushes on read-only maps, while keeping full-buffer
-	 *         {@code (0L, size)} flushes on writable maps for AMD OpenGL driver stability.
+	 *         {@code (0L, size)} flushes on writable maps for AMD OpenGL driver stability. Reuses
+	 *         cached slice and {@code ByteBuffer} views for persistently mapped buffers.
 	 */
 	@Overwrite
 	public GpuBufferSlice.MappedView map(long offset, long length, boolean read, boolean write) {
@@ -91,52 +111,151 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 				throw new IllegalStateException("Failed to map buffer");
 			}
 		}
-		this.mappingRefCount++;
 		boolean optimizeFlush = EphemeraCommon.config().backendGlDispatchCache;
-		long fullSize = this.size();
+		// Persistently mapped GlBuffer.Direct holds 1 permanent mappingRefCount from <init>, so a
+		// single active caller has mappingRefCount == 2 (non-persistent == 1).
+		boolean persistent = this.canPersistentMap
+			&& (this.usage() & (GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_MAP_WRITE)) != 0;
+		// Everything that can throw runs before mappingRefCount++, so a failed map never leaks a ref.
+		// The permanent <init> map (refcount 0) is never closed, so it must not claim a view slot.
+		int slot = optimizeFlush && persistent && this.mappingRefCount > 0
+			? ephemera$acquireViewSlot(offset, length) : -1;
+		GpuBufferSlice slice;
+		ByteBuffer data;
+		if (slot >= 0) {
+			slice = this.ephemera$cachedSlices[slot];
+			data = this.ephemera$cachedViews[slot];
+		} else {
+			slice = this.slice(offset, length);
+			data = MemoryUtil.memSlice(this.mappedBuffer, (int) offset, (int) length);
+		}
+		this.mappingRefCount++;
 		// AMD OpenGL drivers can stall on partial-range flushes during glClientWaitSync/submit;
 		// use full-range flush ONLY on single-caller AMD buffers and exact (offset, length)
 		// flushes everywhere else (NVIDIA/Intel/Mesa or concurrently mapped buffers).
-		// Note: persistently mapped GlBuffer.Direct holds 1 permanent mappingRefCount from <init>,
-		// so a single active caller has mappingRefCount == 2 (non-persistent == 1).
-		int singleCallerRefCount = (this.canPersistentMap
-			&& (this.usage() & (GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_MAP_WRITE)) != 0) ? 2 : 1;
+		int singleCallerRefCount = persistent ? 2 : 1;
 		boolean useFullRange = optimizeFlush && ephemera$isAmdOpenGl() && this.mappingRefCount <= singleCallerRefCount;
-		long flushOffset = useFullRange ? 0L : offset;
-		long flushLength = useFullRange ? fullSize : length;
+		long flushLength = useFullRange ? this.size() : length;
 		boolean shouldFlush = (this.mappingFlags & EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT) != 0
 			&& (!optimizeFlush || (write && flushLength > 0L));
 		return new GpuBufferSlice.MappedView(
-			this.slice(offset, length),
-			MemoryUtil.memSlice(this.mappedBuffer, (int) offset, (int) length),
-			new RangeUnmap(this, this.dsa, this.handle(), this.usage(), flushOffset, flushLength, shouldFlush)
+			slice, data, new RangeUnmap(this, (int) offset, (int) length, slot, shouldFlush, useFullRange)
 		);
 	}
 
+	/**
+	 * Claims the cached view slot for {@code [offset, offset + length)}, populating it on first
+	 * use, or returns -1 when the range is not cacheable or its slot is still owned by an open view.
+	 */
 	@Unique
-	void ephemera$unmapDirect() {
-		this.unmap();
+	private int ephemera$acquireViewSlot(long offset, long length) {
+		if (this.ephemera$viewCacheDisabled || length <= 0L || offset % length != 0L
+				|| !RenderSystem.isOnRenderThread()) {
+			return -1;
+		}
+		long index = offset / length;
+		if (index >= EPHEMERA$MAX_CACHED_VIEWS) {
+			return -1;
+		}
+		ByteBuffer mapping = this.mappedBuffer;
+		if (this.ephemera$cachedMapping != mapping) {
+			if (this.ephemera$cachedMapping != null) {
+				// A persistent mapping never moves; if it somehow did, stop caching rather than
+				// risk handing out views of stale memory.
+				this.ephemera$viewCacheDisabled = true;
+				this.ephemera$cachedSlices = null;
+				this.ephemera$cachedViews = null;
+				this.ephemera$busyViews = null;
+				this.ephemera$cachedMapping = null;
+				return -1;
+			}
+			this.ephemera$cachedMapping = mapping;
+		}
+		int slot = (int) index;
+		ephemera$ensureViewCapacity(slot + 1);
+		if (this.ephemera$busyViews[slot]) {
+			return -1;
+		}
+		GpuBufferSlice slice = this.ephemera$cachedSlices[slot];
+		if (slice == null || slice.length() != length) {
+			this.ephemera$cachedSlices[slot] = this.slice(offset, length);
+		}
+		ByteBuffer view = this.ephemera$cachedViews[slot];
+		if (view == null || view.capacity() != (int) length) {
+			view = MemoryUtil.memSlice(mapping, (int) offset, (int) length);
+			if (this.ephemera$cachedOrder == null) {
+				this.ephemera$cachedOrder = view.order();
+			}
+			this.ephemera$cachedViews[slot] = view;
+		}
+		view.clear();
+		view.order(this.ephemera$cachedOrder);
+		this.ephemera$busyViews[slot] = true;
+		return slot;
 	}
 
+	@Unique
+	private void ephemera$ensureViewCapacity(int required) {
+		boolean[] busy = this.ephemera$busyViews;
+		if (busy != null && busy.length >= required) {
+			return;
+		}
+		int capacity = busy == null ? 16 : busy.length;
+		while (capacity < required) {
+			capacity <<= 1;
+		}
+		capacity = Math.min(capacity, EPHEMERA$MAX_CACHED_VIEWS);
+		if (busy == null) {
+			this.ephemera$cachedSlices = new GpuBufferSlice[capacity];
+			this.ephemera$cachedViews = new ByteBuffer[capacity];
+			this.ephemera$busyViews = new boolean[capacity];
+		} else {
+			this.ephemera$cachedSlices = Arrays.copyOf(this.ephemera$cachedSlices, capacity);
+			this.ephemera$cachedViews = Arrays.copyOf(this.ephemera$cachedViews, capacity);
+			this.ephemera$busyViews = Arrays.copyOf(busy, capacity);
+		}
+	}
+
+	@Unique
+	void ephemera$finishView(int offset, int length, int slot, boolean shouldFlush, boolean fullRange) {
+		try {
+			if (shouldFlush) {
+				if (fullRange) {
+					this.dsa.flushMappedBufferRange(this.handle(), 0L, this.size(), this.usage());
+				} else {
+					this.dsa.flushMappedBufferRange(this.handle(), offset, length, this.usage());
+				}
+			}
+		} finally {
+			boolean[] busy = this.ephemera$busyViews;
+			if (slot >= 0 && busy != null && slot < busy.length) {
+				busy[slot] = false;
+			}
+			this.unmap();
+		}
+	}
+
+	/**
+	 * One-shot per-view close callback. One is still allocated per map, so the flush range is
+	 * packed into ints (map() rejects ranges past 2 GB) and buffer state is read from the owner.
+	 */
 	private static final class RangeUnmap implements Runnable {
 		private final GlDirectBufferFlushMixin owner;
-		private final DirectStateAccess dsa;
-		private final int handle;
-		private final int usage;
-		private final long offset;
-		private final long length;
+		private final int offset;
+		private final int length;
+		private final int slot;
 		private final boolean shouldFlush;
+		private final boolean fullRange;
 		private boolean closed;
 
-		RangeUnmap(GlDirectBufferFlushMixin owner, DirectStateAccess dsa, int handle, int usage,
-				long offset, long length, boolean shouldFlush) {
+		RangeUnmap(GlDirectBufferFlushMixin owner, int offset, int length, int slot,
+				boolean shouldFlush, boolean fullRange) {
 			this.owner = owner;
-			this.dsa = dsa;
-			this.handle = handle;
-			this.usage = usage;
 			this.offset = offset;
 			this.length = length;
+			this.slot = slot;
 			this.shouldFlush = shouldFlush;
+			this.fullRange = fullRange;
 		}
 
 		@Override
@@ -145,13 +264,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 				return;
 			}
 			closed = true;
-			try {
-				if (shouldFlush) {
-					dsa.flushMappedBufferRange(handle, offset, length, usage);
-				}
-			} finally {
-				owner.ephemera$unmapDirect();
-			}
+			owner.ephemera$finishView(offset, length, slot, shouldFlush, fullRange);
 		}
 	}
 }

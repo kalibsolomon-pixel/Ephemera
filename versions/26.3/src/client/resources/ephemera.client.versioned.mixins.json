@@ -78,6 +78,7 @@
     "item.CuboidItemModelAabbMixin",
     "item.ItemStackRenderStateAabbMixin",
     "terrain.BlockModelLighterCacheFastMixin",
+    "terrain.FluidRendererNeighborPosMixin",
     "terrain.LevelExtractorBlockEntityFastMixin",
     "terrain.LevelExtractorSectionUpdatesMixin",
     "terrain.LevelRendererTransientBlockCullMixin",

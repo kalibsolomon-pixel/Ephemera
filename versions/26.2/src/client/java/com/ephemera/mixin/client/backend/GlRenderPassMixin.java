@@ -14,6 +14,7 @@ import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTextureView;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import java.util.Collection;
@@ -43,6 +44,8 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Shadow @Final @Mutable protected Set<String> dirtyUniforms;
 	@Shadow @Final @Mutable protected GpuBufferSlice[] vertexBuffers;
 	@Shadow @Final protected int colorAttachmentCount;
+	@Shadow @Final @Mutable private ScissorState scissorState;
+	@Shadow @Final private ScissorState defaultScissorState;
 	@Shadow public abstract boolean isScissorEnabled();
 	@Shadow public abstract int getScissorX();
 	@Shadow public abstract int getScissorY();
@@ -53,6 +56,8 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private static final HashMap<String, Object> EPHEMERA_DETACHED_SAMPLERS = new HashMap<>(0);
 	@Unique private static final Set<String> EPHEMERA_DETACHED_DIRTY = Set.of();
 	@Unique private static final GpuBufferSlice[] EPHEMERA_DETACHED_VERTEX_BUFFERS = new GpuBufferSlice[16];
+	// Only closed passes can reach it, so stray post-close scissor writes never touch a live pass.
+	@Unique private static final ScissorState EPHEMERA_DETACHED_SCISSOR = new ScissorState();
 
 	@Unique private SmallNameSet ephemera$dirtyDynamicUniforms;
 	@Unique private boolean ephemera$pooledUniforms;
@@ -61,6 +66,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private boolean ephemera$pooledDynamicDirty;
 	@Unique private boolean ephemera$pooledVertexBuffers;
 	@Unique private boolean ephemera$poolVertexBuffers;
+	@Unique private boolean ephemera$pooledScissor;
 	@Unique private boolean ephemera$detached;
 
 	@Unique
@@ -87,6 +93,16 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 			return GlRenderPassPool.acquireSamplerMap();
 		}
 		return new HashMap<>();
+	}
+
+	@Redirect(method = "<init>", at = @At(value = "NEW", target = "()Lcom/mojang/blaze3d/systems/ScissorState;"))
+	private ScissorState ephemera$acquireScissorState() {
+		// The constructor immediately overwrites every field via setFrom(defaultScissorState).
+		if (ephemera$canPool()) {
+			ephemera$pooledScissor = true;
+			return GlRenderPassPool.acquireScissorState();
+		}
+		return new ScissorState();
 	}
 
 	@Unique private static final HashSet<String> EPHEMERA_SENTINEL_HASH_SET = new HashSet<>(0);
@@ -143,6 +159,11 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		if (vertexBuffers == EPHEMERA_DETACHED_VERTEX_BUFFERS) {
 			vertexBuffers = new GpuBufferSlice[16];
 		}
+		if (scissorState == EPHEMERA_DETACHED_SCISSOR) {
+			ScissorState reattached = new ScissorState();
+			reattached.setFrom(defaultScissorState);
+			scissorState = reattached;
+		}
 	}
 
 	@Override
@@ -179,6 +200,13 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 			vertexBuffers = EPHEMERA_DETACHED_VERTEX_BUFFERS;
 			ephemera$detached = true;
 			GlRenderPassPool.releaseVertexBuffers(released);
+		}
+		if (ephemera$pooledScissor) {
+			ephemera$pooledScissor = false;
+			ScissorState released = scissorState;
+			scissorState = EPHEMERA_DETACHED_SCISSOR;
+			ephemera$detached = true;
+			GlRenderPassPool.releaseScissorState(released);
 		}
 		if (ephemera$dirtyDynamicUniforms != null) {
 			SmallNameSet released = ephemera$dirtyDynamicUniforms;

@@ -361,7 +361,7 @@ public final class FastCuboidWriter {
 			return false;
 		}
 		CuboidScratch sc = scratch();
-		long frameId = (Thread.currentThread() == renderThread) ? activeVanillaModelFrameId : 0L;
+		long frameId = sc == RENDER_SCRATCH ? activeVanillaModelFrameId : 0L;
 		CompiledCuboid singleCube = null;
 		CompiledCuboid[] partBuf = null;
 		int totalVertices;
@@ -479,6 +479,9 @@ public final class FastCuboidWriter {
 		}
 
 		int stride = layout.stride;
+		int stride2 = stride * 2;
+		int stride3 = stride * 3;
+		int faceStride = stride * 4;
 		int packedColor = FastVertexBuffer.packColor(color);
 		int packedLight = FastVertexBuffer.packUv(light);
 		int packedOverlay = FastVertexBuffer.packUv(overlay);
@@ -489,14 +492,12 @@ public final class FastCuboidWriter {
 		float[] px = sc.px, py = sc.py, pz = sc.pz;
 		long[] pxy = sc.pxy, pzc = sc.pzc;
 
-		for (int ci = 0; ci < cubeCount; ci++) {
-			CompiledCuboid c;
-			if (singleCube != null) {
-				c = singleCube;
-			} else {
-				c = partBuf[ci];
-				partBuf[ci] = null;
-			}
+		CompiledCuboid c = singleCube;
+		if (partBuf != null) {
+			c = partBuf[0];
+			partBuf[0] = null;
+		}
+		for (int ci = 0; ; ) {
 			float cx0, cy0, cz0, exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ;
 			if (identity) {
 				cx0 = c.x0; cy0 = c.y0; cz0 = c.z0;
@@ -543,25 +544,19 @@ public final class FastCuboidWriter {
 				pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
 
 				long[] packedUvs = c.packedUvs;
-				for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
-					int normal = normals[normalCodes[f]] & 0x00FFFFFF;
+				for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4, address += faceStride) {
+					// The axis-normal packers already produce exactly 24 bits.
+					int normal = normals[normalCodes[f]];
 					int pack = cornerPacks[f];
 
 					int i0 = pack & 7;
 					FastVertexBuffer.vertexEntityPacked(address, pxy[i0], pzc[i0], packedUvs[puvOff], overlayAndLight, normal);
-					address += stride;
-
 					int i1 = (pack >>> 4) & 7;
-					FastVertexBuffer.vertexEntityPacked(address, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
-					address += stride;
-
+					FastVertexBuffer.vertexEntityPacked(address + stride, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
 					int i2 = (pack >>> 8) & 7;
-					FastVertexBuffer.vertexEntityPacked(address, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
-					address += stride;
-
+					FastVertexBuffer.vertexEntityPacked(address + stride2, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
 					int i3 = (pack >>> 12) & 7;
-					FastVertexBuffer.vertexEntityPacked(address, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
-					address += stride;
+					FastVertexBuffer.vertexEntityPacked(address + stride3, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
 				}
 			} else {
 				px[0] = cx0;        py[0] = cy0;        pz[0] = cz0;
@@ -593,6 +588,11 @@ public final class FastCuboidWriter {
 					}
 				}
 			}
+			if (++ci == cubeCount) {
+				break;
+			}
+			c = partBuf[ci];
+			partBuf[ci] = null;
 		}
 		FastVertexBuffer.finish(builder, address - stride, totalVertices);
 		return true;

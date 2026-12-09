@@ -43,6 +43,7 @@ public final class ParticleCullingManager {
     private static final SingleQuadParticle.Layer[] SHEETS = new SingleQuadParticle.Layer[64];
     private static final int[] SHEET_COUNTS = new int[64];
     private static final BlockPos.MutableBlockPos LIGHT_POS = new BlockPos.MutableBlockPos();
+    private static final BlockPos.MutableBlockPos DIRECT_LIGHT_POS = new BlockPos.MutableBlockPos();
     private static final Quaternionf RENDER_ROTATION = new Quaternionf();
     private static final ThreadLocal<Quaternionf> ROTATION = ThreadLocal.withInitial(Quaternionf::new);
     private static volatile Thread renderThread;
@@ -104,6 +105,7 @@ public final class ParticleCullingManager {
     private static final byte XFORM_FLAME = 4;
     private static final byte XFORM_PORTAL = 5;
     static final int FULLBRIGHT_LIGHT = 15728880;
+    private static final int UNLOADED_LIGHT = 15728640;
     private static final Set<String> XFORM_FULLBRIGHT_CLASSES = Set.of(
         "AttackSweepParticle", "GustParticle", "HugeExplosionParticle",
         "SimpleAnimatedParticle", "TrailParticle"
@@ -280,13 +282,7 @@ public final class ParticleCullingManager {
      * base lookup, matching the effective vanilla override bit-exactly. Falls back to the virtual
      * call only for codes outside the verified table (cannot happen for flag-derived inputs).
      */
-    private static int inlineLight(SingleQuadParticle particle, ParticleAccessor p, short flags,
-                                   float tick, ClientLevel level, double px, double py, double pz) {
-        byte xform = (byte) (flags >>> 8);
-        if (xform == XFORM_FULLBRIGHT) {
-            return FULLBRIGHT_LIGHT;
-        }
-        int base = lightDirectRenderThread((Particle) particle, level, px, py, pz);
+    private static int inlineLight(ParticleAccessor p, byte xform, float tick, int base) {
         switch (xform) {
             case XFORM_WITH_BLOCK_15: return LightCoordsUtil.withBlock(base, 15);
             case XFORM_FLAME:
@@ -297,6 +293,18 @@ public final class ParticleCullingManager {
                     base, portalEmissionFade(p.ephemera$age(), p.ephemera$lifetime()));
             default: return p.ephemera$lightCoords(tick);
         }
+    }
+
+    // A full int triplet distinguishes positions that alias in BlockPos.asLong.
+    static long cachedLightState(ParticleOcclusionCacheAccess cache, long epoch, int bx, int by, int bz) {
+        if (cache != null) {
+            long state = cache.ephemera$lightState();
+            if ((state >>> 1) == epoch && cache.ephemera$lightX() == bx
+                    && cache.ephemera$lightY() == by && cache.ephemera$lightZ() == bz) {
+                return state;
+            }
+        }
+        return 0L;
     }
 
     private static boolean anyModLoaded(String... modIds) {
@@ -498,13 +506,11 @@ public final class ParticleCullingManager {
         if (extracting && level != null && level == frameLevel && frameLightmapCache
                 && Thread.currentThread() == renderThread && isParticleClassClean()
                 && particle instanceof ParticleOcclusionCacheAccess cache) {
-            long epoch = lightEpoch;
-            long st = cache.ephemera$lightState();
-            if ((st >>> 1) == epoch && cache.ephemera$lightX() == x
-                    && cache.ephemera$lightY() == y && cache.ephemera$lightZ() == z) {
-                LIGHT_POS.set(fastFloor(x), fastFloor(y), fastFloor(z));
-                return LIGHT_POS;
+            int bx = Mth.floor(x), by = Mth.floor(y), bz = Mth.floor(z);
+            if (cachedLightState(cache, lightEpoch, bx, by, bz) != 0L) {
+                return LIGHT_POS.set(bx, by, bz);
             }
+            return new BlockPos(bx, by, bz);
         }
         return BlockPos.containing(x, y, z);
     }
@@ -521,22 +527,13 @@ public final class ParticleCullingManager {
             long epoch = lightEpoch;
             int bx = pos.getX(), by = pos.getY(), bz = pos.getZ();
             ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
-            double px = 0.0, py = 0.0, pz = 0.0;
-            boolean posMatchesParticle = false;
-            if (cache != null) {
-                ParticleAccessor pa = (ParticleAccessor) particle;
-                px = pa.ephemera$x(); py = pa.ephemera$y(); pz = pa.ephemera$z();
-                long st = cache.ephemera$lightState();
-                if ((st >>> 1) == epoch && cache.ephemera$lightX() == px
-                        && cache.ephemera$lightY() == py && cache.ephemera$lightZ() == pz
-                        && fastFloor(px) == bx && fastFloor(py) == by && fastFloor(pz) == bz) {
-                    return (st & 1L) != 0L;
-                }
-                posMatchesParticle = fastFloor(px) == bx && fastFloor(py) == by && fastFloor(pz) == bz;
+            long st = cachedLightState(cache, epoch, bx, by, bz);
+            if (st != 0L) {
+                return (st & 1L) != 0L;
             }
             if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
-                if (cache != null && posMatchesParticle) {
-                    cache.ephemera$setLightCache((epoch << 1) | (lastLightMruLoaded ? 1L : 0L), px, py, pz, lastLightMruValue);
+                if (cache != null) {
+                    cache.ephemera$setLightCache((epoch << 1) | (lastLightMruLoaded ? 1L : 0L), bx, by, bz, lastLightMruValue);
                 }
                 return lastLightMruLoaded;
             }
@@ -553,24 +550,24 @@ public final class ParticleCullingManager {
                 lastLightMruBy = by;
                 lastLightMruBz = bz;
                 lastLightMruValue = val;
-                if (cache != null && posMatchesParticle) {
-                    cache.ephemera$setLightCache(est, px, py, pz, val);
+                if (cache != null) {
+                    cache.ephemera$setLightCache(est, bx, by, bz, val);
                 }
                 return loaded;
             }
             if (!level.hasChunkAt(pos)) {
                 if (lightEpoch == epoch) {
                     long unloadedState = epoch << 1;
-                    LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = unloadedState; LIGHT_VALUES[s] = 15728640;
+                    LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = unloadedState; LIGHT_VALUES[s] = UNLOADED_LIGHT;
                     LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
                     lastLightMruEpoch = epoch;
                     lastLightMruLoaded = false;
                     lastLightMruBx = bx;
                     lastLightMruBy = by;
                     lastLightMruBz = bz;
-                    lastLightMruValue = 15728640;
-                    if (cache != null && posMatchesParticle) {
-                        cache.ephemera$setLightCache(unloadedState, px, py, pz, 15728640);
+                    lastLightMruValue = UNLOADED_LIGHT;
+                    if (cache != null) {
+                        cache.ephemera$setLightCache(unloadedState, bx, by, bz, UNLOADED_LIGHT);
                     }
                 }
                 return false;
@@ -587,23 +584,13 @@ public final class ParticleCullingManager {
             long epoch = lightEpoch;
             int bx = pos.getX(), by = pos.getY(), bz = pos.getZ();
             ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
-            double px = 0.0, py = 0.0, pz = 0.0;
-            boolean posMatchesParticle = false;
-            if (cache != null) {
-                ParticleAccessor pa = (ParticleAccessor) particle;
-                px = pa.ephemera$x(); py = pa.ephemera$y(); pz = pa.ephemera$z();
-                long st = cache.ephemera$lightState();
-                if ((st >>> 1) == epoch && (st & 1L) != 0L && cache.ephemera$lightX() == px
-                        && cache.ephemera$lightY() == py && cache.ephemera$lightZ() == pz
-                        && fastFloor(px) == bx && fastFloor(py) == by && fastFloor(pz) == bz) {
-                    return cache.ephemera$lightValue();
-                }
-                posMatchesParticle = fastFloor(px) == bx && fastFloor(py) == by && fastFloor(pz) == bz;
+            if ((cachedLightState(cache, epoch, bx, by, bz) & 1L) != 0L) {
+                return cache.ephemera$lightValue();
             }
             if (lastLightMruEpoch == epoch && lastLightMruLoaded
                     && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
-                if (cache != null && posMatchesParticle) {
-                    cache.ephemera$setLightCache((epoch << 1) | 1L, px, py, pz, lastLightMruValue);
+                if (cache != null) {
+                    cache.ephemera$setLightCache((epoch << 1) | 1L, bx, by, bz, lastLightMruValue);
                 }
                 return lastLightMruValue;
             }
@@ -620,8 +607,8 @@ public final class ParticleCullingManager {
                 lastLightMruBy = by;
                 lastLightMruBz = bz;
                 lastLightMruValue = value;
-                if (cache != null && posMatchesParticle) {
-                    cache.ephemera$setLightCache(loadedState, px, py, pz, value);
+                if (cache != null) {
+                    cache.ephemera$setLightCache(loadedState, bx, by, bz, value);
                 }
             }
             return value;
@@ -631,24 +618,19 @@ public final class ParticleCullingManager {
 
     /**
      * Direct render-thread lightmap lookup at uninterpolated particle coordinates {@code (px, py, pz)}
-     * matching {@code Particle.getLightCoords(float)} exactly: per-particle O(1) hit first, then
-     * 1-entry MRU, 4096-entry cache, and invocation-owned immutable {@code BlockPos} on cold miss.
+     * matching {@code Particle.getLightCoords(float)} exactly. Cold lookups on the vanilla level
+     * read the scratch position synchronously and use a separate position from the redirects.
      */
-    private static int lightDirectRenderThread(Particle particle, ClientLevel level, double px, double py, double pz) {
-        long epoch = lightEpoch;
-        ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
-        if (cache != null) {
-            long st = cache.ephemera$lightState();
-            if ((st >>> 1) == epoch && cache.ephemera$lightX() == px
-                    && cache.ephemera$lightY() == py && cache.ephemera$lightZ() == pz) {
-                return cache.ephemera$lightValue();
-            }
+    private static int lightDirectRenderThread(ParticleOcclusionCacheAccess cache, ClientLevel level,
+                                               long epoch, double px, double py, double pz) {
+        int bx = Mth.floor(px), by = Mth.floor(py), bz = Mth.floor(pz);
+        if (cachedLightState(cache, epoch, bx, by, bz) != 0L) {
+            return cache.ephemera$lightValue();
         }
-        int bx = fastFloor(px), by = fastFloor(py), bz = fastFloor(pz);
         if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
             int val = lastLightMruValue;
             if (cache != null) {
-                cache.ephemera$setLightCache((epoch << 1) | (lastLightMruLoaded ? 1L : 0L), px, py, pz, val);
+                cache.ephemera$setLightCache((epoch << 1) | (lastLightMruLoaded ? 1L : 0L), bx, by, bz, val);
             }
             return val;
         }
@@ -662,27 +644,26 @@ public final class ParticleCullingManager {
             loaded = (est & 1L) != 0L;
             value = LIGHT_VALUES[s];
         } else {
-            BlockPos pos = new BlockPos(bx, by, bz);
+            BlockPos pos = level.getClass() == ClientLevel.class && isParticleClassClean()
+                ? DIRECT_LIGHT_POS.set(bx, by, bz) : new BlockPos(bx, by, bz);
             loaded = level.hasChunkAt(pos);
-            value = loaded ? LightCoordsUtil.getLightCoords(level, pos) : 15728640;
-            if (lightEpoch == epoch) {
-                LIGHT_KEYS[s] = key;
-                LIGHT_EPOCHS[s] = (epoch << 1) | (loaded ? 1L : 0L);
-                LIGHT_VALUES[s] = value;
-                LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+            value = loaded ? LightCoordsUtil.getLightCoords(level, pos) : UNLOADED_LIGHT;
+            if (lightEpoch != epoch) {
+                return value;
             }
+            LIGHT_KEYS[s] = key;
+            LIGHT_EPOCHS[s] = (epoch << 1) | (loaded ? 1L : 0L);
+            LIGHT_VALUES[s] = value;
+            LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
         }
-        if (lightEpoch == epoch) {
-            long state = (epoch << 1) | (loaded ? 1L : 0L);
-            lastLightMruEpoch = epoch;
-            lastLightMruLoaded = loaded;
-            lastLightMruBx = bx;
-            lastLightMruBy = by;
-            lastLightMruBz = bz;
-            lastLightMruValue = value;
-            if (cache != null) {
-                cache.ephemera$setLightCache(state, px, py, pz, value);
-            }
+        lastLightMruEpoch = epoch;
+        lastLightMruLoaded = loaded;
+        lastLightMruBx = bx;
+        lastLightMruBy = by;
+        lastLightMruBz = bz;
+        lastLightMruValue = value;
+        if (cache != null) {
+            cache.ephemera$setLightCache((epoch << 1) | (loaded ? 1L : 0L), bx, by, bz, value);
         }
         return value;
     }
@@ -878,6 +859,7 @@ public final class ParticleCullingManager {
                                     continue;
                                 }
                             }
+                            ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
                             if (occlusionReady && radius >= 0.0 && radius <= 0.5
                                     && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0) {
                                 if (!occSnapshotValid) {
@@ -907,10 +889,10 @@ public final class ParticleCullingManager {
                                             }
                                         }
                                         if (farEnough) {
-                                            if (particle instanceof ParticleOcclusionCacheAccess occCache) {
+                                            if (cache != null) {
                                                 long cellKey = ParticleCellOcclusion.packCellKey(fastFloor(x), fastFloor(y), fastFloor(z));
-                                                long st = occCache.ephemera$occState();
-                                                if ((st >>> 1) == occEpoch && occCache.ephemera$occKey() == cellKey) {
+                                                long st = cache.ephemera$occState();
+                                                if ((st >>> 1) == occEpoch && cache.ephemera$occKey() == cellKey) {
                                                     if ((st & 1L) != 0L) {
                                                         continue;
                                                     }
@@ -964,18 +946,15 @@ public final class ParticleCullingManager {
                                     qx = rot.x; qy = rot.y; qz = rot.z; qw = rot.w;
                                 }
                                 int light;
-                                if (directLight && p.ephemera$level() == cachedLevel) {
-                                    if ((flags & FLAG_VANILLA_LIGHT) != 0) {
-                                        light = lightDirectRenderThread(particle, cachedLevel, px, py, pz);
-                                    } else if ((flags & FLAG_INLINE_LIGHT) != 0) {
-                                        // Verified vanilla override (Flame/Glow/Lava/Portal/fullbright
-                                        // families): one base lookup + static transform instead of the
-                                        // virtual getLightCoords -> acquireLightPos -> hasChunkOrCacheHit
-                                        // -> getCachedLightCoords redirect chain.
-                                        light = inlineLight(particle, p, flags, tick, cachedLevel, px, py, pz);
-                                    } else {
-                                        light = p.ephemera$lightCoords(tick);
-                                    }
+                                byte xform = (byte) (flags >>> 8);
+                                if (xform == XFORM_FULLBRIGHT) {
+                                    light = FULLBRIGHT_LIGHT;
+                                } else if (directLight && (flags & (FLAG_VANILLA_LIGHT | FLAG_INLINE_LIGHT)) != 0
+                                        && p.ephemera$level() == cachedLevel) {
+                                    // A preceding particle callback can invalidate light during this group.
+                                    long epoch = lightEpoch;
+                                    int base = lightDirectRenderThread(cache, cachedLevel, epoch, px, py, pz);
+                                    light = xform == XFORM_NONE ? base : inlineLight(p, xform, tick, base);
                                 } else {
                                     light = p.ephemera$lightCoords(tick);
                                 }

@@ -1,5 +1,7 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
@@ -74,6 +76,16 @@ public final class VulkanAsyncPresenter {
 	private static volatile boolean workerParked;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
+	/**
+	 * Worker arrival timestamps are only consumed by the emulated Reflex/Ultra low-latency
+	 * anchoring ({@link #submitArrivalNs}); with low latency off (or native driver Reflex
+	 * pacing frames) they are dead traffic, so {@link #runSubmit} skips its three volatile
+	 * writes and {@code System.nanoTime()}. Re-evaluated per present on the render thread and
+	 * force-enabled by any {@link #submitArrivalNs} consumer, so timestamps are exact from the
+	 * first submit after low latency activates (a consumer reading a not-yet-recorded submit
+	 * falls back to its existing conservative estimate, upgraded in place next frame).
+	 */
+	private static volatile boolean recordSubmitArrivals;
 	// Separate writers: direct arrivals are render-thread-only, worker arrivals are shared.
 	private static final VarHandle ARRIVAL_WORD = MethodHandles.arrayElementVarHandle(long[].class);
 	private static final long[] directArriveId = {-1L, -1L, -1L, -1L};
@@ -214,6 +226,7 @@ public final class VulkanAsyncPresenter {
 		slotPreAcquire[i] = preAcquire;
 		slotAcquireSem[i] = nextAcquireSemaphore;
 		slotPresentId[i] = presentId;
+		refreshArrivalRecording();
 		tail = t + 1;
 		Thread w = ensureWorker();
 		if (workerParked) {
@@ -233,6 +246,9 @@ public final class VulkanAsyncPresenter {
 		if (submitIndex < 0L) {
 			return 0L;
 		}
+		// A consumer exists, so keep recording exact worker arrivals even if the config flipped
+		// on since the last per-present refresh.
+		recordSubmitArrivals = true;
 		int s = (int) (submitIndex & 3L);
 		if (directArriveId[s] == submitIndex) {
 			return directArriveNs[s];
@@ -340,6 +356,21 @@ public final class VulkanAsyncPresenter {
 			throw e;
 		}
 		throw new RuntimeException("Async Vulkan queue submission failed", err);
+	}
+
+	/**
+	 * Render thread, once per present: worker arrival timestamps are only read by Ephemera's
+	 * emulated Reflex/Ultra pre-frame anchoring, so enable recording exactly when that path can
+	 * consume them (driver-native Reflex paces frames itself and never reads them).
+	 */
+	private static void refreshArrivalRecording() {
+		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
+		boolean need = mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX
+			|| mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
+		if (need && VulkanNativeLowLatency.available()) {
+			need = false;
+		}
+		recordSubmitArrivals = need;
 	}
 
 	private static boolean conditionMet(int cond, long arg) {
@@ -467,10 +498,17 @@ public final class VulkanAsyncPresenter {
 		if (VulkanDiagTracker.ENABLED) {
 			VulkanDiagTracker.recordWorkerSubmit(System.nanoTime() - t0);
 		}
-		int s = (int) (submitIndex & 3L);
-		ARRIVAL_WORD.setVolatile(workerArriveId, s, -1L);
-		ARRIVAL_WORD.setVolatile(workerArriveNs, s, System.nanoTime());
-		ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
+		// Publishing the arrival costs two fences plus a nanoTime(); skip entirely unless an
+		// emulated Reflex/Ultra consumer is anchored to these timestamps. Slots hold past
+		// submit indexes until their 4-entry cycle rewrites them, and submit indexes are
+		// monotonically increasing per encoder (reset only on encoder destroy), so a disabled
+		// gap can never serve a stale timestamp to a later submitIndex query.
+		if (recordSubmitArrivals) {
+			int s = (int) (submitIndex & 3L);
+			ARRIVAL_WORD.setVolatile(workerArriveId, s, -1L);
+			ARRIVAL_WORD.setVolatile(workerArriveNs, s, System.nanoTime());
+			ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
+		}
 		lastSubmittedIndex = submitIndex;
 	}
 

@@ -122,10 +122,11 @@ public final class ShaderSourcePatcher {
 		if (o.atmosphericHorizon()) {
 			// Warm the distance haze only mid-fade of render-distance fog (never underwater / in lava).
 			// The bell 4t(1-t) is zero at rdFog = 1, so fully fogged chunks meet the exact sky color
-			// with no seam; weighting by fog luminance keeps night and End fog untinted.
-			sb.append("    float ephemeraHaze = 4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog)")
-				.append(" * dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
-				.append("    fogRgb *= 1.0 + vec3(0.040, 0.016, -0.026) * ephemeraHaze;\n");
+			// with no seam. Written in standard GLSL 330 arithmetic (no fma(), which requires
+			// GL_ARB_gpu_shader5 on #version 330 core shaders) while still lowering cleanly to FMAs.
+			sb.append("    float ephemeraLuma = dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+				.append("    float ephemeraHaze = 4.0 * rdFog * (1.0 - rdFog) * (ephemeraLuma - envFog * ephemeraLuma);\n")
+				.append("    fogRgb += fogRgb * (vec3(0.040, 0.016, -0.026) * ephemeraHaze);\n");
 		}
 		sb.append("    vec3 rgb = mix(inColor.rgb, fogRgb, fogValue * fogColor.a);\n");
 		if (o.ditherActive()) {

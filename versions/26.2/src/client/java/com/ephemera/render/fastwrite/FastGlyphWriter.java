@@ -4,7 +4,10 @@ import com.mojang.blaze3d.vertex.VertexConsumer;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 
+import static java.lang.Float.floatToRawIntBits;
 import static org.joml.Math.fma;
+import static org.lwjgl.system.MemoryUtil.memPutFloat;
+import static org.lwjgl.system.MemoryUtil.memPutInt;
 
 public final class FastGlyphWriter {
 	/** Accessor implemented by {@code AuroraSdfCellMixin} on Aurora's {@code SdfAtlas$Cell}. */
@@ -140,22 +143,7 @@ public final class FastGlyphWriter {
 			FastVertexBuffer.position(a2, fma(m00, cx, fma(m10, y1, m30)), fma(m01, cx, fma(m11, y1, m31)), fma(m02, cx, fma(m12, y1, m32)));
 			FastVertexBuffer.position(a3, fma(m00, dx, fma(m10, y0, m30)), fma(m01, dx, fma(m11, y0, m31)), fma(m02, dx, fma(m12, y0, m32)));
 		}
-		if (layout == FastVertexLayout.COLOR_FIRST_TEXT) {
-			FastVertexBuffer.attributesBlock(address, packedColor, u0, v0, packedLight);
-			FastVertexBuffer.attributesBlock(a1, packedColor, u0, v1, packedLight);
-			FastVertexBuffer.attributesBlock(a2, packedColor, u1, v1, packedLight);
-			FastVertexBuffer.attributesBlock(a3, packedColor, u1, v0, packedLight);
-		} else if (layout == FastVertexLayout.UI_TEXT) {
-			FastVertexBuffer.attributesUiText(address, u0, v0, packedColor);
-			FastVertexBuffer.attributesUiText(a1, u0, v1, packedColor);
-			FastVertexBuffer.attributesUiText(a2, u1, v1, packedColor);
-			FastVertexBuffer.attributesUiText(a3, u1, v0, packedColor);
-		} else {
-			FastVertexBuffer.attributesWorldText(address, u0, v0, packedLight, packedColor);
-			FastVertexBuffer.attributesWorldText(a1, u0, v1, packedLight, packedColor);
-			FastVertexBuffer.attributesWorldText(a2, u1, v1, packedLight, packedColor);
-			FastVertexBuffer.attributesWorldText(a3, u1, v0, packedLight, packedColor);
-		}
+		writeQuadAttributes(address, a1, a2, a3, layout, u0, u1, v0, v1, packedColor, packedLight);
 		return a3 + stride;
 	}
 
@@ -202,26 +190,45 @@ public final class FastGlyphWriter {
 			FastVertexBuffer.position(a3, fma(m00, dx, fma(m10, dy, tz0)), fma(m01, dx, fma(m11, dy, tz1)), fma(m02, dx, fma(m12, dy, tz2)));
 		}
 
-		if (layout == FastVertexLayout.UI_TEXT) {
-			FastVertexBuffer.attributesUiText(address, u0, v0, packedColor);
-			FastVertexBuffer.attributesUiText(a1, u0, v1, packedColor);
-			FastVertexBuffer.attributesUiText(a2, u1, v1, packedColor);
-			FastVertexBuffer.attributesUiText(a3, u1, v0, packedColor);
-		} else {
-			int packedLight = FastVertexBuffer.packUv(light);
-			if (layout == FastVertexLayout.WORLD_TEXT) {
-				FastVertexBuffer.attributesWorldText(address, u0, v0, packedLight, packedColor);
-				FastVertexBuffer.attributesWorldText(a1, u0, v1, packedLight, packedColor);
-				FastVertexBuffer.attributesWorldText(a2, u1, v1, packedLight, packedColor);
-				FastVertexBuffer.attributesWorldText(a3, u1, v0, packedLight, packedColor);
-			} else {
-				FastVertexBuffer.attributesBlock(address, packedColor, u0, v0, packedLight);
-				FastVertexBuffer.attributesBlock(a1, packedColor, u0, v1, packedLight);
-				FastVertexBuffer.attributesBlock(a2, packedColor, u1, v1, packedLight);
-				FastVertexBuffer.attributesBlock(a3, packedColor, u1, v0, packedLight);
-			}
-		}
+		int packedLight = layout.light >= 0 ? FastVertexBuffer.packUv(light) : 0;
+		writeQuadAttributes(address, a1, a2, a3, layout, u0, u1, v0, v1, packedColor, packedLight);
 		FastVertexBuffer.finish(builder, a3, 4);
 		return true;
+	}
+
+	private static void writeQuadAttributes(long a0, long a1, long a2, long a3, FastVertexLayout layout,
+			float u0, float u1, float v0, float v1, int packedColor, int packedLight) {
+		int uv = layout.uv;
+		if (FastVertexBuffer.LITTLE_ENDIAN) {
+			long u0Bits = Integer.toUnsignedLong(floatToRawIntBits(u0));
+			long u1Bits = Integer.toUnsignedLong(floatToRawIntBits(u1));
+			long v0Bits = (long) floatToRawIntBits(v0) << 32;
+			long v1Bits = (long) floatToRawIntBits(v1) << 32;
+			FastVertexLayout.putLongUnaligned(a0 + uv, u0Bits | v0Bits);
+			FastVertexLayout.putLongUnaligned(a1 + uv, u0Bits | v1Bits);
+			FastVertexLayout.putLongUnaligned(a2 + uv, u1Bits | v1Bits);
+			FastVertexLayout.putLongUnaligned(a3 + uv, u1Bits | v0Bits);
+		} else {
+			memPutFloat(a0 + uv, u0);
+			memPutFloat(a0 + uv + 4, v0);
+			memPutFloat(a1 + uv, u0);
+			memPutFloat(a1 + uv + 4, v1);
+			memPutFloat(a2 + uv, u1);
+			memPutFloat(a2 + uv + 4, v1);
+			memPutFloat(a3 + uv, u1);
+			memPutFloat(a3 + uv + 4, v0);
+		}
+		int color = layout.color;
+		memPutInt(a0 + color, packedColor);
+		memPutInt(a1 + color, packedColor);
+		memPutInt(a2 + color, packedColor);
+		memPutInt(a3 + color, packedColor);
+		int light = layout.light;
+		if (light >= 0) {
+			memPutInt(a0 + light, packedLight);
+			memPutInt(a1 + light, packedLight);
+			memPutInt(a2 + light, packedLight);
+			memPutInt(a3 + light, packedLight);
+		}
 	}
 }

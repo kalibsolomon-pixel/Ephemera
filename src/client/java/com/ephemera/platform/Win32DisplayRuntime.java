@@ -543,6 +543,19 @@ public final class Win32DisplayRuntime {
 		if (runtimeEnabled && WAIT_TIMER.tryParkNanos(nanos, Thread.currentThread())) {
 			return;
 		}
+		if (runtimeEnabled && WAIT_TIMER.isActive()) {
+			// The timer is live but this attempt failed before waiting (instantaneous
+			// WAIT_FAILED, or a shutdown race holding the guard's write lock): keep the
+			// fallback park short so no failure mode can ever double the sleep past the
+			// caller's deadline and a racing shutdown drains quickly. The pacer re-parks
+			// (bounded retries) and spins to the exact deadline, so the early wake is
+			// corrected without any nanoTime() on the hot success path.
+			LockSupport.parkNanos(Math.min(nanos, 1_000_000L));
+			return;
+		}
+		// Timer never initialized (pre-1803 Windows / runtime off): keep the full-length
+		// vanilla-style park — LockSupport's tick overshoot here is what the high-resolution
+		// timer path exists to avoid, but capping would wake the frame pacer early every frame.
 		LockSupport.parkNanos(nanos);
 	}
 

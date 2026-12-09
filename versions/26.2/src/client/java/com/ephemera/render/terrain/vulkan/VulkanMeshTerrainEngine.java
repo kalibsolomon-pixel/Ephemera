@@ -1104,7 +1104,13 @@ public final class VulkanMeshTerrainEngine {
 			LOGGER.error("Ephemera VK_EXT_mesh_shader terrain engine failed; falling back to regional multi-draw indirect", t);
 			VulkanDevice current = device;
 			if (current != null) {
-				closeDevice(current);
+				// The fallback path must stay usable even if teardown itself faults (e.g. a device
+				// already going away): a double fault here must never escape and crash the frame.
+				try {
+					closeDevice(current);
+				} catch (Throwable t2) {
+					LOGGER.warn("Ephemera VK_EXT_mesh_shader teardown failed after fallback", t2);
+				}
 			}
 		}
 	}

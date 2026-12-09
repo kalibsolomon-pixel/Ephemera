@@ -85,6 +85,7 @@
     "item.ItemSubmitFastTranslucencyMixin",
     "item.LayerRenderStateSharedQuadsMixin",
     "terrain.BlockModelLighterCacheFastMixin",
+    "terrain.FluidRendererNeighborPosMixin",
     "terrain.GlDeviceTerrainPatchMixin",
     "terrain.GlProgramTerrainBatchMixin",
     "terrain.LevelExtractorBlockEntityFastMixin",

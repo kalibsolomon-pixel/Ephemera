@@ -6,6 +6,7 @@ import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.opengl.GlTextureView;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.systems.ScissorState;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -17,7 +18,8 @@ import java.util.HashMap;
  * Render-thread-only pool for MC 26.2 {@code GlRenderPass} backing storage: node-free flat-array
  * {@link SmallStringMap} instances for {@code uniforms} and {@code samplers} (eliminating
  * {@code HashMap$Node} churn on every pass) plus a node-free array-backed {@link SmallNameSet}
- * for {@code dirtyUniforms}, pooled 16-slot {@code vertexBuffers} arrays, and a set-associative
+ * for {@code dirtyUniforms}, pooled 16-slot {@code vertexBuffers} arrays and per-pass
+ * {@code ScissorState}s, and a set-associative
  * cache of the immutable {@code TextureViewAndSampler} records that every {@code bindTexture}
  * would otherwise allocate.
  */
@@ -38,6 +40,9 @@ public final class GlRenderPassPool {
 
 	private static final GpuBufferSlice[][] VERTEX_BUFFER_POOL = new GpuBufferSlice[MAX_POOL][];
 	private static int vertexBufferCount;
+
+	private static final ScissorState[] SCISSOR_POOL = new ScissorState[MAX_POOL];
+	private static int scissorCount;
 
 	// Render-thread-only identity cache for immutable GlRenderPass$TextureViewAndSampler records:
 	// 64 sets x 4 ways, round-robin replacement, closed entries reused first. The previous 16-slot
@@ -196,6 +201,30 @@ public final class GlRenderPassPool {
 		Arrays.fill(buffers, null);
 		if (vertexBufferCount < MAX_POOL) {
 			VERTEX_BUFFER_POOL[vertexBufferCount++] = buffers;
+		}
+	}
+
+	/**
+	 * A {@code GlRenderPass.scissorState} instance. Render thread only; the pass constructor
+	 * overwrites every field via {@code setFrom(defaultScissorState)} right after allocation, and
+	 * the pass hands it back through {@link #releaseScissorState} once closed.
+	 */
+	public static ScissorState acquireScissorState() {
+		if (scissorCount > 0) {
+			ScissorState state = SCISSOR_POOL[--scissorCount];
+			SCISSOR_POOL[scissorCount] = null;
+			return state;
+		}
+		return new ScissorState();
+	}
+
+	public static void releaseScissorState(ScissorState state) {
+		if (state == null) {
+			return;
+		}
+		state.disable();
+		if (scissorCount < MAX_POOL) {
+			SCISSOR_POOL[scissorCount++] = state;
 		}
 	}
 

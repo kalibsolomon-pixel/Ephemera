@@ -35,6 +35,7 @@ abstract class ClientLevelTickFastMixin implements FastChunkLookup {
 	@Shadow protected abstract void tickPassenger(Entity vehicle, Entity passenger);
 
 	@Unique private int ephemera$collidableEntities;
+	@Unique private int ephemera$recountCountdown;
 
 	@Override
 	public @Nullable LevelChunk ephemera$getLoadedChunk(int chunkX, int chunkZ) {
@@ -54,20 +55,30 @@ abstract class ClientLevelTickFastMixin implements FastChunkLookup {
 	}
 
 	/**
-	 * Authoritative per-tick recount. {@code addEntity}/{@code removeEntity} keep the counter
-	 * live between ticks, but client-side {@code Entity.discard()} unwinds through
+	 * Authoritative recount, run at most once every 20 ticks (~1 Hz) and skipped entirely while
+	 * the counter is zero. {@code addEntity}/{@code removeEntity} keep the counter live between
+	 * recounts, but client-side {@code Entity.discard()} unwinds through
 	 * {@code EntityInLevelCallback.onRemove} into the section manager without ever calling
-	 * {@code ClientLevel.removeEntity(int, RemovalReason)} (only packet-driven removals do), so
-	 * a missed decrement would silently disable the empty-entity-collision fast path for the
-	 * rest of the session. Chunk unload only calls {@code entityStorage.stopTicking} and never
-	 * removes entities, so it cannot drift the counter. Recounting every tick bounds any drift
-	 * to a single tick; the scan is a ConcurrentHashMap lookup per entity (~µs per tick).
+	 * {@code ClientLevel.removeEntity(int, RemovalReason)} (only packet-driven removals do), so a
+	 * missed decrement would silently disable the empty-entity-collision fast path for the rest
+	 * of the session. Removals are the only drift direction: the counter can only end up too
+	 * HIGH (safe — the fast path just stands down), never too LOW, because every entity enters
+	 * through {@code addEntity}. So {@code collidableEntities == 0} is authoritative and needs no
+	 * scan at all, and a positive counter only needs periodic correction of discard() drift —
+	 * recovered within one second instead of per-tick entity iteration.
 	 */
 	@Inject(method = "tick(Ljava/util/function/BooleanSupplier;)V", at = @At("HEAD"))
 	private void ephemera$reconcileCollidableEntities(BooleanSupplier shouldTickTime, CallbackInfo ci) {
 		if (!EphemeraCommon.config().engineFastCollisions) {
 			return;
 		}
+		if (this.ephemera$collidableEntities == 0) {
+			return;
+		}
+		if (this.ephemera$recountCountdown-- > 0) {
+			return;
+		}
+		this.ephemera$recountCountdown = 20;
 		int count = 0;
 		for (Entity entity : this.entityStorage.getEntityGetter().getAll()) {
 			if (!entity.isRemoved() && EntityClassIndex.canCollideOverride(entity.getClass())) {

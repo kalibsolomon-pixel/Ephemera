@@ -901,7 +901,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		Component vanillaLink = Component.translatable("ephemera.ui.vanillaScreen");
 		int linkW = buttonWidth(vanillaLink);
 		if (frameX + linkW > right) {
-			vanillaLink = Component.literal("Vanilla");
+			vanillaLink = UiTheme.tr("ephemera.ui.vanillaShort", "Vanilla");
 			linkW = font.width(vanillaLink) + 12;
 		}
 		if (frameX + linkW <= right) {
@@ -1019,6 +1019,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			"memoryDeduplicateModels", "memoryTrimNativeBuffers", "loadingNonBlockingReload",
 			"engineFastMath", "engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
 			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
+			"engineLightmapCaching", "engineIdleShortCircuits",
 			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",
 			"modStandDownEnabled");
 		private static final Field[] FIELDS = resolve();

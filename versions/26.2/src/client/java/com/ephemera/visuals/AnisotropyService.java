@@ -208,6 +208,31 @@ public final class AnisotropyService {
 		return null;
 	}
 
+	/**
+	 * Device teardown: closes every sampler this service created on {@code closing} and clears
+	 * all cached state, so nothing outlives the device. The borrowed {@code vanillaSampler} is
+	 * never closed here — vanilla (or another mod) owns it. A no-op when the closing device is
+	 * not the one currently cached. Called from {@code VulkanDevicePipelineCacheSaveMixin} while
+	 * the device is still alive.
+	 */
+	public static void onDeviceClose(GpuDevice closing) {
+		if (closing == null || closing != cacheDevice) {
+			return;
+		}
+		for (GpuSampler sampler : CACHE.values()) {
+			try {
+				if (!isSamplerClosed(sampler)) {
+					sampler.close();
+				}
+			} catch (Throwable ignored) {}
+		}
+		CACHE.clear();
+		RETIRED.clear();
+		activeSampler = null;
+		vanillaSampler = null;
+		cacheDevice = null;
+	}
+
 	/** Vanilla's last atlas sampler, falling back to the incoming one, then vanilla's upload default. */
 	private static GpuSampler vanilla(GpuSampler current) {
 		if (vanillaSampler != null && !isSamplerClosed(vanillaSampler)) {

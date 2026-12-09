@@ -294,9 +294,13 @@ class ShaderSourcePatcherTest {
 	@Test
 	void horizonTintOnlyWeightsRenderDistanceFog() {
 		String patched = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(false, false, 1.0f, true));
-		assertTrue(patched.contains("4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog)"));
+		// Seamless bell curve stays intact so rdFog == 0 and rdFog == 1 both carry zero tint.
+		assertTrue(patched.contains("4.0 * rdFog * (1.0 - rdFog)"));
+		assertTrue(patched.contains("(ephemeraLuma - envFog * ephemeraLuma)"));
 		assertTrue(patched.contains("dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722))"), "tint must scale with fog luminance");
+		assertFalse(patched.contains("fma("), "GLSL 330 core shaders must not require GL_ARB_gpu_shader5 fma()");
 		assertFalse(patched.contains("(rdFog * (1.0 - envFog))"), "linear ramp leaves a seam at rdFog == 1");
+		assertTrue(patched.contains("fogRgb += fogRgb * (vec3(0.040, 0.016, -0.026) * ephemeraHaze);"));
 		assertFalse(patched.contains("ephemera_ign"), "dither must stay off");
 	}
 
@@ -311,7 +315,7 @@ class ShaderSourcePatcherTest {
 	}
 
 	private static double horizonHaze(double rdFog, double envFog, double fogLuminance) {
-		return 4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog) * fogLuminance;
+		return 4.0 * rdFog * (1.0 - rdFog) * (fogLuminance - envFog * fogLuminance);
 	}
 
 	@Test

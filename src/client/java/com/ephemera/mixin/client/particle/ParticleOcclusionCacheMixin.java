@@ -10,9 +10,9 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 	@Unique private long ephemera$occKey;
 	@Unique private long ephemera$occState;
 	@Unique private long ephemera$lightState;
-	@Unique private double ephemera$lightX;
-	@Unique private double ephemera$lightY;
-	@Unique private double ephemera$lightZ;
+	@Unique private int ephemera$lightX;
+	@Unique private int ephemera$lightY;
+	@Unique private int ephemera$lightZ;
 	@Unique private int ephemera$lightValue;
 
 	@Override
@@ -37,17 +37,17 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 	}
 
 	@Override
-	public double ephemera$lightX() {
+	public int ephemera$lightX() {
 		return this.ephemera$lightX;
 	}
 
 	@Override
-	public double ephemera$lightY() {
+	public int ephemera$lightY() {
 		return this.ephemera$lightY;
 	}
 
 	@Override
-	public double ephemera$lightZ() {
+	public int ephemera$lightZ() {
 		return this.ephemera$lightZ;
 	}
 
@@ -57,7 +57,7 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 	}
 
 	@Override
-	public void ephemera$setLightCache(long state, double x, double y, double z, int value) {
+	public void ephemera$setLightCache(long state, int x, int y, int z, int value) {
 		this.ephemera$lightState = state;
 		this.ephemera$lightX = x;
 		this.ephemera$lightY = y;
