@@ -207,9 +207,9 @@ public final class MeshletBaker {
 			return;
 		}
 
+		int bytes = vertexCount * BLOCK_STRIDE;
 		byte[] raw = vertexBaker == null ? null : vertexBaker.bakedBytes();
-		if (raw == null) {
-			int bytes = vertexCount * BLOCK_STRIDE;
+		if (raw == null || raw.length < bytes) {
 			raw = scratchBytes.length >= bytes ? scratchBytes
 				: (scratchBytes = new byte[Math.max(bytes, scratchBytes.length + (scratchBytes.length >> 1))]);
 			buffer.get(buffer.position(), raw, 0, bytes);

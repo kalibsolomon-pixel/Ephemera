@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.gui;
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.GuiItemStateCache;
+import com.ephemera.render.gui.GuiSharedPoseStack;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -40,13 +41,9 @@ abstract class GuiGraphicsExtractorMixin {
 
 	@Unique private Matrix3x2f ephemera$lastPoseSnapshot;
 
-	// Gui.extractRenderState constructs exactly one GuiGraphicsExtractor per frame (the only
-	// construction site in the vanilla jar, in both MC 26.2 and 26.3) and discards it after
-	// applyCursor, so its Matrix3x2fStack can be lent across frames: every handout clears the
-	// stack back to identity, which also repairs any depth left behind by an exception
-	// mid-extraction. GuiRenderState only ever receives copies of the pose values, so nothing
-	// retains the shared stack past the extraction.
-	@Unique private static Matrix3x2fStack ephemera$sharedPoseStack;
+	// Gui.extractRenderState constructs vanilla's single outer GuiGraphicsExtractor per frame
+	// and discards it after applyCursor. Lending is scoped via GuiSharedPoseStack so any nested
+	// or out-of-band extractor constructed by a third-party mod always receives a private stack.
 	@Unique private static volatile Thread ephemera$renderThread;
 	@Unique private static int ephemera$stackGate = -1; // -1 = unknown, 1 = allowed, 0 = foreign mixins
 
@@ -68,10 +65,10 @@ abstract class GuiGraphicsExtractorMixin {
 	}
 
 	/**
-	 * Returns a reusable {@link Matrix3x2fStack} for {@code new Matrix3x2fStack(16)} in the
-	 * extractor constructor, eliminating its eager {@code Matrix3x2f[15]} + 15-entry churn on
-	 * every frame. {@code clear()} resets the stack pointer to 0 and the matrix to identity —
-	 * exactly a fresh stack's state.
+	 * Returns a reusable {@link Matrix3x2fStack} for {@code new Matrix3x2fStack(16)} during
+	 * vanilla's outer {@code Gui.extractRenderState} call, eliminating its eager
+	 * {@code Matrix3x2f[15]} + 15-entry churn on every frame while giving nested or third-party
+	 * extractors fresh private stacks.
 	 */
 	@Redirect(
 		method = "<init>(Lnet/minecraft/client/Minecraft;Lnet/minecraft/client/renderer/state/gui/GuiRenderState;II)V",
@@ -79,15 +76,7 @@ abstract class GuiGraphicsExtractorMixin {
 		require = 1
 	)
 	private static Matrix3x2fStack ephemera$reuseMatrixStack(int stackSize) {
-		if (stackSize != 16 || !ephemera$stackAllowed()) {
-			return new Matrix3x2fStack(stackSize);
-		}
-		Matrix3x2fStack shared = ephemera$sharedPoseStack;
-		if (shared == null) {
-			shared = new Matrix3x2fStack(16);
-			ephemera$sharedPoseStack = shared;
-		}
-		return shared.clear();
+		return GuiSharedPoseStack.acquire(stackSize, ephemera$stackAllowed());
 	}
 
 	/**
