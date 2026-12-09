@@ -132,6 +132,28 @@ final class VanillaVideoOptions {
 		return false;
 	}
 
+	/** Current value of every option, to tell later which ones another screen changed. */
+	Map<OptionInstance<?>, Object> values() {
+		Map<OptionInstance<?>, Object> values = new LinkedHashMap<>();
+		for (OptionInstance<?> option : snapshot.keySet()) {
+			values.put(option, option.get());
+		}
+		return values;
+	}
+
+	/**
+	 * Accepts what vanilla Video Settings saved: options that changed since {@code before} take
+	 * their new value as the open-time value, so Undo keeps them and close does not redo their work.
+	 */
+	void adoptChangesSince(Map<OptionInstance<?>, Object> before) {
+		for (Map.Entry<OptionInstance<?>, Object> e : before.entrySet()) {
+			Object now = e.getKey().get();
+			if (!now.equals(e.getValue())) {
+				snapshot.put(e.getKey(), now);
+			}
+		}
+	}
+
 	@SuppressWarnings({"unchecked", "rawtypes"})
 	void revert() {
 		boolean wasFullscreen = options.fullscreen().get();
@@ -205,12 +227,16 @@ final class VanillaVideoOptions {
 
 	// --- screen-local options ---
 
-	/** Mirrors the "Fullscreen Resolution" slider vanilla builds in {@code VideoSettingsScreen.addOptions}. */
+	/**
+	 * Mirrors the "Fullscreen Resolution" slider vanilla builds in {@code VideoSettingsScreen.addOptions}.
+	 * Its default is "Current" (-1), as in vanilla; the open-time mode is then set without re-applying it.
+	 */
 	private static OptionInstance<Integer> createFullscreenResolution(Window window) {
 		Monitor monitor = window.findBestMonitor();
 		int modes = monitor == null ? 0 : monitor.modeCount();
 		int current = monitor == null ? -1 : window.getPreferredFullscreenVideoMode().map(monitor::indexOfMode).orElse(-1);
-		return new OptionInstance<>(
+		boolean[] live = {false};
+		OptionInstance<Integer> option = new OptionInstance<>(
 			"options.fullscreen.resolution",
 			OptionInstance.noTooltip(),
 			(caption, index) -> {
@@ -226,12 +252,15 @@ final class VanillaVideoOptions {
 					mode.getRedBits() + mode.getGreenBits() + mode.getBlueBits()));
 			},
 			new OptionInstance.IntRange(-1, modes - 1),
-			current,
+			-1,
 			index -> {
-				if (monitor != null) {
+				if (live[0] && monitor != null) {
 					window.setPreferredFullscreenVideoMode(index == -1 ? Optional.empty() : Optional.of(monitor.mode(index)));
 				}
 			});
+		option.set(current);
+		live[0] = true;
+		return option;
 	}
 
 	/** Whole refresh rates print as integers, fractional ones (SDL reports 59.94) with two decimals. */

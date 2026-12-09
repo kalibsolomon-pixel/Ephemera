@@ -23,15 +23,14 @@ public final class VisualsDiagnostics {
 	private static long cachedAtNs;
 	private static boolean cacheInitialized;
 	private static String backend;
+	/** Sampling state as of the previous {@link #onFrame()}; drives fresh-window resets. */
+	private static boolean wasSampling;
 
 	private VisualsDiagnostics() {}
 
 	/** A screen or overlay calls this while it needs live data; pair with {@link #release()}. */
 	public static void acquire() {
-		if (viewers++ == 0) {
-			METRICS.reset();
-			cacheInitialized = false;
-		}
+		viewers++;
 	}
 
 	public static void release() {
@@ -46,9 +45,32 @@ public final class VisualsDiagnostics {
 
 	/** Called once per rendered frame. */
 	public static void onFrame() {
-		if (wantsFrames()) {
+		boolean wants = wantsFrames();
+		if (wants != wasSampling) {
+			wasSampling = wants;
+			if (wants) {
+				// Fresh window only when sampling actually starts. Opening the settings screen while
+				// the HUD overlay is already watching must not wipe the live stats it is showing, and
+				// a fresh start must not fold the idle gap into its first sample (a stale
+				// lastFrameNs would otherwise record a multi-minute "frame").
+				METRICS.reset();
+				cacheInitialized = false;
+			}
+		}
+		if (wants) {
 			METRICS.recordTimestamp(System.nanoTime());
 		}
+	}
+
+	/**
+	 * Copies the most recent frame durations (ms, oldest to newest) into {@code dst} for
+	 * sparklines, returning how many were written. Zero-allocation.
+	 */
+	public static int copyRecentFrameMs(float[] dst, int maxCount) {
+		if (dst == null || maxCount <= 0) {
+			return 0;
+		}
+		return METRICS.copyRecentMs(dst, maxCount);
 	}
 
 	public static FrameMetrics.Snapshot snapshot() {

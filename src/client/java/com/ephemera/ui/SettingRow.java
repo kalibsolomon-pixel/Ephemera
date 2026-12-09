@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import com.ephemera.core.diagnostics.FrameMetrics;
+import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -7,6 +9,7 @@ import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -28,6 +31,16 @@ abstract class SettingRow {
 
 		/** The user changed {@code binding}'s value. */
 		void changed(Binding<?> binding);
+
+		/** Current search query; matching words in row labels are tinted. Empty when not searching. */
+		default String highlight() {
+			return "";
+		}
+
+		/** Shader-backed visuals changed since the last reload. */
+		default boolean shadersDirty() {
+			return false;
+		}
 	}
 
 	private BooleanSupplier enabled = () -> true;
@@ -50,9 +63,14 @@ abstract class SettingRow {
 		return nudge(host, 1);
 	}
 
-	/** Arrow-key adjustment while hovered; {@code dir} is -1 or +1. */
+	/** Arrow-key adjustment while hovered or focused; {@code dir} is -1 or +1. */
 	boolean nudge(Host host, int dir) {
 		return false;
+	}
+
+	/** Arrow-key adjustment; {@code coarse} (Shift) takes bigger steps where the control has them. */
+	boolean nudge(Host host, int dir, boolean coarse) {
+		return nudge(host, dir);
 	}
 
 	/** Title of the description panel, or null when the row has nothing to describe. */
@@ -67,6 +85,11 @@ abstract class SettingRow {
 	/** "Default: ..." text for the description panel, or null. */
 	Component defaultText() {
 		return null;
+	}
+
+	/** Whether hovering the row shows the description panel. */
+	boolean hasTooltip() {
+		return title() != null;
 	}
 
 	final SettingRow enabledWhen(BooleanSupplier condition) {
@@ -87,11 +110,45 @@ abstract class SettingRow {
 		return Math.max(96, Math.min(170, rowW * 2 / 5));
 	}
 
+	/** Live frame-time graph card for the Diagnostics page. */
+	static SettingRow frametimeGraph() {
+		return new FrametimeGraph();
+	}
+
+	/**
+	 * Draws {@code text} and re-tints every case-insensitive occurrence of each word of
+	 * {@code query} in the accent color, underlined.
+	 */
+	static void drawHighlighted(Font font, GuiGraphicsExtractor g, String text, int x, int y, int color, String query) {
+		g.text(font, text, x, y, color, false);
+		if (query.isEmpty() || text.isEmpty()) {
+			return;
+		}
+		int start = 0;
+		while (start < query.length()) {
+			int end = query.indexOf(' ', start);
+			if (end < 0) {
+				end = query.length();
+			}
+			if (end > start) {
+				String word = query.substring(start, end);
+				for (int at = UiTheme.indexOfIgnoreCase(text, word, 0); at >= 0; at = UiTheme.indexOfIgnoreCase(text, word, at + word.length())) {
+					int mx = x + font.width(text.substring(0, at));
+					String match = text.substring(at, at + word.length());
+					int mw = font.width(match);
+					g.text(font, match, mx, y, UiTheme.ACCENT_TEXT, false);
+					g.fill(mx, y + font.lineHeight - 1, mx + mw, y + font.lineHeight, UiTheme.ACCENT_TEXT);
+				}
+			}
+			start = end + 1;
+		}
+	}
+
 	// --- section header ---
 
-	/** Group label: a 4px gap above an 18px line of plain text. */
+	/** Group label: a gap above an 18px line of plain text, underlined by a 1px rule. */
 	static final class Header extends SettingRow {
-		static final int GAP = 4;
+		static final int GAP = 6;
 
 		final Component title;
 
@@ -111,7 +168,8 @@ abstract class SettingRow {
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
-			g.text(font, UiTheme.fit(font, title.getString(), w - 4), x + 2, UiTheme.centerY(font, y + GAP, HEIGHT), UiTheme.TEXT, false);
+			g.text(font, UiTheme.fit(font, title.getString(), w - 4), x + 2, UiTheme.centerY(font, y + GAP, HEIGHT) - 1, UiTheme.TEXT, false);
+			g.fill(x, y + GAP + HEIGHT - 1, x + w, y + GAP + HEIGHT, UiTheme.BORDER);
 		}
 	}
 
@@ -162,20 +220,30 @@ abstract class SettingRow {
 			}
 		}
 
+		/** Puts the option back to its default; false when it already is or the row is disabled. */
+		boolean reset(Host host) {
+			if (!enabled() || !binding.modified()) {
+				return false;
+			}
+			set(host, binding.defaultValue());
+			return true;
+		}
+
 		/**
-		 * Row backdrop, hover bar, modified dot, and the label, which is cut short so it ends before
-		 * {@code valueW} pixels of value text left of the control.
+		 * Row backdrop, hover bar, divider, modified pill, and the label, which is cut short so it
+		 * ends at {@code labelRight}.
 		 */
-		void frame(Host host, GuiGraphicsExtractor g, int x, int y, int w, boolean hovered, int valueW) {
+		void frame(Host host, GuiGraphicsExtractor g, int x, int y, int w, boolean hovered, int labelRight) {
 			boolean on = enabled();
 			UiTheme.box(g, x, y, w, BOX_H, hovered && on ? UiTheme.PANEL_HOVER : UiTheme.ROW);
+			g.fill(x, y + BOX_H - 1, x + w, y + BOX_H, UiTheme.DIVIDER);
 			if (binding.modified()) {
-				g.fill(x + 5, y + BOX_H / 2 - 1, x + 7, y + BOX_H / 2 + 1, on ? UiTheme.TEXT : UiTheme.TEXT_FAINT);
+				g.fill(x, y + BOX_H / 2 - 4, x + 2, y + BOX_H / 2 + 4, on ? UiTheme.ACCENT : UiTheme.TEXT_FAINT);
 			}
 			Font font = host.font();
-			int labelW = controlX(x, w) - x - 11 - 8 - (valueW > 0 ? valueW + 8 : 0);
-			String text = UiTheme.fit(font, binding.label().getString(), labelW);
-			g.text(font, text, x + 11, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
+			String text = UiTheme.fit(font, binding.label().getString(), labelRight - (x + 11));
+			drawHighlighted(font, g, text, x + 11, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT,
+				on ? host.highlight() : "");
 		}
 
 		static int controlX(int x, int w) {
@@ -209,14 +277,16 @@ abstract class SettingRow {
 			Font font = host.font();
 			Component state = Component.translatable(on ? "ephemera.ui.on" : "ephemera.ui.off");
 			int tx = x + w - TRACK_W - 8;
-			frame(host, g, x, y, w, hovered, Math.max(0, font.width(state) - (tx - 6 - controlX(x, w))));
+			int stateX = tx - 6 - font.width(state);
+			// The switch is narrower than the control column, so long labels may run up to the state text.
+			frame(host, g, x, y, w, hovered, stateX - 8);
 			int ty = y + (BOX_H - TRACK_H) / 2;
 			int track = !active ? UiTheme.TRACK : on ? (hovered ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT) : UiTheme.TRACK;
 			UiTheme.box(g, tx, ty, TRACK_W, TRACK_H, track);
 			int knob = TRACK_H - 4;
 			int kx = on ? tx + TRACK_W - knob - 2 : tx + 2;
 			UiTheme.box(g, kx, ty + 2, knob, knob, !active ? UiTheme.TEXT_FAINT : on ? UiTheme.ON_ACCENT : UiTheme.KNOB);
-			g.text(font, state, tx - 6 - font.width(state), UiTheme.centerY(font, y, BOX_H),
+			g.text(font, state, stateX, UiTheme.centerY(font, y, BOX_H),
 				!active ? UiTheme.TEXT_FAINT : on ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
 		}
 
@@ -317,6 +387,10 @@ abstract class SettingRow {
 	}
 
 	static final class Slider<T> extends OptionRow<T> {
+		static final int KNOB_W = 6;
+		/** Shift+arrow moves this many steps. */
+		private static final int COARSE_STEPS = 5;
+
 		private final SliderModel<T> model;
 		private final boolean deferred;
 		private boolean dragging;
@@ -340,6 +414,16 @@ abstract class SettingRow {
 			return controlWidth(w) - 6;
 		}
 
+		/** Knob center for {@code frac}: the knob stays fully on the track at both ends. */
+		static int knobCenter(int tx, int tw, double frac) {
+			return tx + KNOB_W / 2 + (int) Math.round(frac * (tw - KNOB_W));
+		}
+
+		/** Inverse of {@link #knobCenter}: the knob centers under the cursor, no end dead zones. */
+		static double fractionAt(double mouseX, int tx, int tw) {
+			return Math.max(0.0, Math.min(1.0, (mouseX - tx - KNOB_W / 2.0) / Math.max(1, tw - KNOB_W)));
+		}
+
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			boolean active = enabled();
@@ -347,29 +431,28 @@ abstract class SettingRow {
 			T value = shown();
 			String valueText = binding.format(value).getString();
 			int valueRight = controlX(x, w) - 8;
-			frame(host, g, x, y, w, hovered, valueWidth(font, valueText, x, valueRight));
+			int valueW = valueWidth(font, valueText, x, valueRight);
+			frame(host, g, x, y, w, hovered, valueRight - (valueW > 0 ? valueW + 8 : 0));
 			drawValue(host, g, x, y, valueRight, valueText,
 				!active ? UiTheme.TEXT_FAINT : dragging ? UiTheme.TEXT : UiTheme.TEXT_DIM);
 			int tx = trackX(x, w);
 			int tw = trackW(w);
 			int cy = y + BOX_H / 2;
 			double frac = Math.max(0.0, Math.min(1.0, model.toFraction(value)));
-			int filled = (int) Math.round(frac * tw);
+			int center = knobCenter(tx, tw, frac);
 			UiTheme.box(g, tx, cy - 2, tw, 4, UiTheme.TRACK);
-			if (filled > 0) {
-				UiTheme.box(g, tx, cy - 2, Math.max(3, filled), 4, active ? UiTheme.SLIDER_FILL : UiTheme.TICK);
-			}
+			UiTheme.box(g, tx, cy - 2, center - tx, 4, active ? UiTheme.SLIDER_FILL : UiTheme.TICK);
 			int stops = model.stops();
 			if (stops > 2) {
 				for (int i = 0; i < stops; i++) {
-					int sx = tx + (int) Math.round((double) i * (tw - 1) / (stops - 1));
-					if (sx > tx + filled) {
+					int sx = knobCenter(tx, tw, (double) i / (stops - 1));
+					if (sx > center) {
 						g.fill(sx, cy - 1, sx + 1, cy + 1, UiTheme.TICK);
 					}
 				}
 			}
-			int kx = Math.max(tx, Math.min(tx + tw - 6, tx + filled - 3));
-			UiTheme.box(g, kx, cy - 5, 6, 10, !active ? UiTheme.TEXT_FAINT : dragging || hovered ? 0xFFFFFFFF : UiTheme.KNOB);
+			UiTheme.box(g, center - KNOB_W / 2, cy - 5, KNOB_W, 10,
+				!active ? UiTheme.TEXT_FAINT : dragging || hovered ? 0xFFFFFFFF : UiTheme.KNOB);
 		}
 
 		@Override
@@ -403,16 +486,28 @@ abstract class SettingRow {
 
 		@Override
 		boolean nudge(Host host, int dir) {
+			return nudge(host, dir, false);
+		}
+
+		@Override
+		boolean nudge(Host host, int dir, boolean coarse) {
 			if (!enabled()) {
 				return false;
 			}
-			set(host, model.step(binding.get(), dir));
+			T value = binding.get();
+			for (int i = coarse ? COARSE_STEPS : 1; i > 0; i--) {
+				T next = model.step(value, dir);
+				if (Objects.equals(next, value)) {
+					break;
+				}
+				value = next;
+			}
+			set(host, value);
 			return true;
 		}
 
 		private void setFromMouse(Host host, int x, int w, double mouseX) {
-			double frac = Math.max(0.0, Math.min(1.0, (mouseX - trackX(x, w)) / trackW(w)));
-			T next = model.fromFraction(frac);
+			T next = model.fromFraction(fractionAt(mouseX, trackX(x, w), trackW(w)));
 			if (deferred) {
 				pending = next;
 			} else {
@@ -423,9 +518,12 @@ abstract class SettingRow {
 
 	/**
 	 * Picks one of a short list. Up to three values that fit show as a segmented control; longer
-	 * lists cycle (left click forward, right click back).
+	 * lists cycle: the left arrow steps back, the rest of the control (or a right click) forward.
 	 */
 	static final class Choice<T> extends OptionRow<T> {
+		/** Width of the left-arrow hit region of a cycling control. */
+		static final int ARROW_HIT = 18;
+
 		private final Supplier<List<T>> values;
 
 		Choice(Binding<T> binding, Supplier<List<T>> values) {
@@ -437,8 +535,18 @@ abstract class SettingRow {
 			this(binding, () -> values);
 		}
 
+		/** Step direction for a left click on a cycling control at {@code mouseX}. */
+		static int clickDirection(double mouseX, int cx) {
+			return mouseX < cx + ARROW_HIT ? -1 : 1;
+		}
+
+		/** Index {@code dir} steps from {@code index}, wrapping; -1 for an empty list. */
+		static int stepIndex(int index, int dir, int size) {
+			return size <= 0 ? -1 : Math.floorMod(Math.max(0, index) + dir, size);
+		}
+
 		private boolean segmented(Font font, List<T> list, int cw) {
-			if (list.size() > 3) {
+			if (list.isEmpty() || list.size() > 3) {
 				return false;
 			}
 			int seg = cw / list.size();
@@ -452,11 +560,11 @@ abstract class SettingRow {
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
-			frame(host, g, x, y, w, hovered, 0);
+			int cx = controlX(x, w);
+			frame(host, g, x, y, w, hovered, cx - 8);
 			Font font = host.font();
 			List<T> list = values.get();
-			boolean active = enabled();
-			int cx = controlX(x, w);
+			boolean active = enabled() && !list.isEmpty();
 			int cw = controlWidth(w);
 			int cy = y + 2;
 			int ch = BOX_H - 4;
@@ -481,10 +589,11 @@ abstract class SettingRow {
 				}
 				return;
 			}
-			int arrow = active && hovered ? UiTheme.TEXT : UiTheme.TEXT_FAINT;
+			boolean over = active && hovered && mouseY >= cy && mouseY < cy + ch && mouseX >= cx && mouseX < cx + cw;
+			boolean overLeft = over && clickDirection(mouseX, cx) < 0;
 			int ty = UiTheme.centerY(font, cy, ch);
-			g.text(font, "<", cx + 5, ty, arrow, false);
-			g.text(font, ">", cx + cw - 5 - font.width(">"), ty, arrow, false);
+			g.text(font, "<", cx + 5, ty, overLeft ? UiTheme.ACCENT_TEXT : active && hovered ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
+			g.text(font, ">", cx + cw - 5 - font.width(">"), ty, over && !overLeft ? UiTheme.ACCENT_TEXT : active && hovered ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
 			String text = UiTheme.fit(font, binding.format(current).getString(), cw - 26);
 			g.text(font, text, cx + (cw - font.width(text)) / 2, ty, active ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
 		}
@@ -495,6 +604,9 @@ abstract class SettingRow {
 				return false;
 			}
 			List<T> list = values.get();
+			if (list.isEmpty()) {
+				return false;
+			}
 			int cx = controlX(x, w);
 			int cw = controlWidth(w);
 			if (button == 0 && segmented(host.font(), list, cw) && mouseX >= cx && mouseX < cx + cw) {
@@ -502,7 +614,10 @@ abstract class SettingRow {
 				set(host, list.get(idx));
 				return true;
 			}
-			return nudge(host, button == 0 ? 1 : -1);
+			if (button == 1) {
+				return nudge(host, -1);
+			}
+			return nudge(host, mouseX >= cx ? clickDirection(mouseX, cx) : 1);
 		}
 
 		@Override
@@ -511,8 +626,11 @@ abstract class SettingRow {
 				return false;
 			}
 			List<T> list = values.get();
-			int idx = Math.max(0, list.indexOf(binding.get()));
-			set(host, list.get(Math.floorMod(idx + dir, list.size())));
+			int idx = stepIndex(list.indexOf(binding.get()), dir, list.size());
+			if (idx < 0) {
+				return false;
+			}
+			set(host, list.get(idx));
 			return true;
 		}
 	}
@@ -520,11 +638,13 @@ abstract class SettingRow {
 	// --- non-option rows ---
 
 	static final class Action extends SettingRow {
+		private final String id;
 		private final Component label;
 		private final Component description;
 		private final Consumer<Host> action;
 
 		Action(String id, Consumer<Host> action) {
+			this.id = id;
 			this.label = Component.translatable("ephemera.action." + id);
 			String tooltip = "ephemera.tooltip." + id;
 			this.description = Language.getInstance().has(tooltip) ? Component.translatable(tooltip) : null;
@@ -553,10 +673,13 @@ abstract class SettingRow {
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
+			boolean pending = "reloadShaders".equals(id) && host.shadersDirty();
 			UiTheme.box(g, x, y, w, BOX_H, hovered ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-			UiTheme.outline(g, x, y, w, BOX_H, hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
+			UiTheme.outline(g, x, y, w, BOX_H, pending ? UiTheme.WARN : hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
 			Font font = host.font();
-			g.text(font, label, x + (w - font.width(label)) / 2, UiTheme.centerY(font, y, BOX_H), UiTheme.TEXT, false);
+			String text = UiTheme.fit(font, label.getString(), w - 12);
+			drawHighlighted(font, g, text, x + (w - font.width(text)) / 2, UiTheme.centerY(font, y, BOX_H),
+				pending ? UiTheme.WARN : UiTheme.TEXT, host.highlight());
 		}
 
 		@Override
@@ -576,6 +699,8 @@ abstract class SettingRow {
 		private final Component label;
 		private final Supplier<String> value;
 		private final Supplier<Integer> color;
+		private String fullValue = "";
+		private boolean truncated;
 
 		Stat(String key, Supplier<String> value, Supplier<Integer> color) {
 			this.label = Component.translatable(key);
@@ -588,15 +713,134 @@ abstract class SettingRow {
 			return HEIGHT;
 		}
 
+		/** Only a truncated line has more to show than the row itself. */
+		@Override
+		boolean hasTooltip() {
+			return truncated;
+		}
+
+		@Override
+		Component description() {
+			return truncated ? Component.literal(label.getString() + ": " + fullValue) : null;
+		}
+
+		/** Label width cap: its full width when both fit, otherwise never more than the value leaves (at least half). */
+		static int labelRoom(int labelW, int valueW, int avail) {
+			if (labelW + valueW <= avail) {
+				return labelW;
+			}
+			return Math.min(labelW, Math.max(avail / 2, avail - valueW));
+		}
+
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
 			int ty = UiTheme.centerY(font, y, HEIGHT);
-			UiTheme.box(g, x, y, w, HEIGHT, UiTheme.ROW);
-			g.text(font, label, x + 6, ty, UiTheme.TEXT_DIM, false);
-			int labelW = font.width(label) + 16;
-			String text = UiTheme.fit(font, value.get(), w - labelW - 8);
-			g.text(font, text, x + w - 4 - font.width(text), ty, color.get(), false);
+			UiTheme.box(g, x, y, w, HEIGHT, hovered && truncated ? UiTheme.PANEL : UiTheme.ROW);
+			g.fill(x, y + HEIGHT - 1, x + w, y + HEIGHT, UiTheme.DIVIDER);
+			String labelText = label.getString();
+			fullValue = value.get();
+			int avail = w - 6 - 4 - 12;
+			int labelW = font.width(labelText);
+			String shownLabel = UiTheme.fit(font, labelText, labelRoom(labelW, font.width(fullValue), avail));
+			String shownValue = UiTheme.fit(font, fullValue, avail - font.width(shownLabel));
+			truncated = !shownLabel.equals(labelText) || !shownValue.equals(fullValue);
+			g.text(font, shownLabel, x + 6, ty, UiTheme.TEXT_DIM, false);
+			g.text(font, shownValue, x + w - 4 - font.width(shownValue), ty, color.get(), false);
+		}
+	}
+
+	/**
+	 * Live frame-time sparkline: one bar per recent frame colored by budget (120/60 FPS), faint
+	 * reference lines at 8.33 ms and 16.67 ms, and a one-line Avg / 1% / 0.1% / p99 summary.
+	 * Reuses one sample buffer, so drawing allocates nothing beyond the summary refresh.
+	 */
+	static final class FrametimeGraph extends SettingRow {
+		static final int GRAPH_H = 50;
+		private static final float[] SAMPLES = new float[180];
+		private static final float MIN_SCALE_MS = 20f;
+		private static final float MAX_SCALE_MS = 66.7f;
+
+		private FrameMetrics.Snapshot summarized;
+		private String summary = "";
+
+		@Override
+		int height() {
+			return GRAPH_H;
+		}
+
+		@Override
+		Component title() {
+			return UiTheme.tr("ephemera.stat.frameTime", "Frame Time");
+		}
+
+		@Override
+		boolean hasTooltip() {
+			return false;
+		}
+
+		/** Vertical scale in ms: a little headroom over the slowest frame, within 20..66.7 ms. */
+		static float scaleMs(float peakMs) {
+			return Math.max(MIN_SCALE_MS, Math.min(MAX_SCALE_MS, peakMs * 1.15f));
+		}
+
+		private String summary() {
+			FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
+			if (s != summarized) {
+				summarized = s;
+				summary = s.samples() == 0 ? "" : String.format(Locale.ROOT, "Avg %.0f  1%% %.0f  0.1%% %.0f  p99 %.1f ms",
+					s.avgFps(), s.onePercentLowFps(), s.pointOnePercentLowFps(), s.p99Ms());
+			}
+			return summary;
+		}
+
+		@Override
+		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
+			Font font = host.font();
+			UiTheme.box(g, x, y, w, GRAPH_H, UiTheme.PANEL);
+			g.fill(x, y + GRAPH_H - 1, x + w, y + GRAPH_H, UiTheme.DIVIDER);
+			String name = title().getString();
+			g.text(font, name, x + 6, y + 3, UiTheme.TEXT, false);
+			int nameEnd = x + 6 + font.width(name) + 8;
+			String stats = UiTheme.fit(font, summary(), x + w - 6 - nameEnd);
+			g.text(font, stats, x + w - 6 - font.width(stats), y + 3, UiTheme.TEXT_DIM, false);
+
+			int labelW = font.width("120") + 6;
+			int gx = x + 6;
+			int gy = y + 4 + font.lineHeight + 2;
+			int gw = w - 12 - labelW;
+			int gh = y + GRAPH_H - 4 - gy;
+			if (gw <= 0 || gh <= 4) {
+				return;
+			}
+			UiTheme.box(g, gx, gy, gw, gh, UiTheme.SURFACE_SUNKEN);
+			int barW = Math.max(1, gw / SAMPLES.length);
+			int n = VisualsDiagnostics.copyRecentFrameMs(SAMPLES, Math.min(SAMPLES.length, gw / barW));
+			float peak = 0f;
+			for (int i = 0; i < n; i++) {
+				peak = Math.max(peak, SAMPLES[i]);
+			}
+			float scale = scaleMs(peak);
+			int bottom = gy + gh;
+			int bx = gx + gw - n * barW;
+			for (int i = 0; i < n; i++, bx += barW) {
+				float ms = SAMPLES[i];
+				int bh = Math.max(1, Math.min(gh, Math.round(ms / scale * gh)));
+				g.fill(bx, bottom - bh, bx + barW, bottom, UiTheme.frameTimeColor(ms));
+			}
+			int y60 = bottom - Math.round(1000f / 60f / scale * gh);
+			int y120 = bottom - Math.round(1000f / 120f / scale * gh);
+			g.fill(gx, y60, gx + gw, y60 + 1, UiTheme.GRID);
+			g.fill(gx, y120, gx + gw, y120 + 1, UiTheme.GRID);
+			int lx = x + w - 6;
+			g.text(font, "60", lx - font.width("60"), y60 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
+			if (y120 - y60 >= font.lineHeight) {
+				g.text(font, "120", lx - font.width("120"), y120 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
+			}
+			if (n == 0) {
+				String waiting = "...";
+				g.text(font, waiting, gx + (gw - font.width(waiting)) / 2, UiTheme.centerY(font, gy, gh), UiTheme.TEXT_FAINT, false);
+			}
 		}
 	}
 }

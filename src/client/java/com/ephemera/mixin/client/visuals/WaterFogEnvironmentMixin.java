@@ -20,6 +20,9 @@ public abstract class WaterFogEnvironmentMixin {
 			return;
 		}
 		float scale = VisualsRuntime.UNDERWATER_CLARITY_SCALE;
+		// Keep the near plane at least 2 blocks out so the stretched end does not smear fog
+		// across the camera at close range.
+		data.environmentalStart = Math.max(data.environmentalStart, 2.0f);
 		data.environmentalEnd *= scale;
 		data.skyEnd *= scale;
 		data.cloudEnd *= scale;

@@ -53,6 +53,8 @@ final class EphemeraClientBridge implements EphemeraSettingsBridge {
 
 	static EphemeraClientBridge register(String version, Supplier<String> backendSupplier) {
 		EphemeraClientBridge bridge = new EphemeraClientBridge(version, backendSupplier);
+		// The values mixins were applied with, so restart warnings compare against them.
+		EphemeraSettingsScreen.RestartGate.capture(EphemeraCommon.config());
 		ObjectShare share = FabricLoader.getInstance().getObjectShare();
 
 		Map<String, MethodHandle> fastWrite = RenderPlatform.fastWriteHandles();
@@ -112,36 +114,40 @@ final class EphemeraClientBridge implements EphemeraSettingsBridge {
 		EphemeraConfig c = EphemeraCommon.config();
 		return List.of(
 			new EphemeraOptionDescriptor("terrainEngineEnabled", "Regional Terrain Engine",
-				"Batches visible terrain sections by region with multi-draw submission.", "Terrain", c.terrainEngineEnabled, false),
+				"Batches visible terrain sections by region with multi-draw submission.", "Terrain", c.terrainEngineEnabled, restart("terrainEngineEnabled")),
 			new EphemeraOptionDescriptor("terrainVulkanMeshShaders", "Vulkan Mesh Shaders",
-				"Single-pass VK_EXT_mesh_shader Task+Mesh GPU terrain pipeline on supported GPUs.", "Terrain", c.terrainVulkanMeshShaders, false),
+				"Single-pass VK_EXT_mesh_shader Task+Mesh GPU terrain pipeline on supported GPUs.", "Terrain", c.terrainVulkanMeshShaders, restart("terrainVulkanMeshShaders")),
 			new EphemeraOptionDescriptor("terrainDirectionalFaceCulling", "Directional Face Culling",
-				"Skips terrain face buckets facing away from the camera before draw submission.", "Terrain", c.terrainDirectionalFaceCulling, false),
+				"Skips terrain face buckets facing away from the camera before draw submission.", "Terrain", c.terrainDirectionalFaceCulling, restart("terrainDirectionalFaceCulling")),
 			new EphemeraOptionDescriptor("terrainFogOcclusion", "Fog Occlusion Culling",
-				"Skips terrain sections completely obscured by environmental or render-distance fog.", "Terrain", c.terrainFogOcclusion, false),
+				"Skips terrain sections completely obscured by environmental or render-distance fog.", "Terrain", c.terrainFogOcclusion, restart("terrainFogOcclusion")),
 			new EphemeraOptionDescriptor("terrainAnimateOnlyVisibleTextures", "Animate Visible Sprites Only",
-				"Uploads animated block-atlas textures only when visible in drawn sections or items.", "Terrain", c.terrainAnimateOnlyVisibleTextures, false),
+				"Uploads animated block-atlas textures only when visible in drawn sections or items.", "Terrain", c.terrainAnimateOnlyVisibleTextures, restart("terrainAnimateOnlyVisibleTextures")),
 			new EphemeraOptionDescriptor("entityOcclusionCulling", "Entity Occlusion Culling",
-				"Skips rendering entities hidden behind solid terrain.", "Culling", c.entityOcclusionCulling, false),
+				"Skips rendering entities hidden behind solid terrain.", "Culling", c.entityOcclusionCulling, restart("entityOcclusionCulling")),
 			new EphemeraOptionDescriptor("blockEntityOcclusionCulling", "Block Entity Occlusion Culling",
-				"Skips rendering chests and other block entities hidden behind solid terrain.", "Culling", c.blockEntityOcclusionCulling, false),
+				"Skips rendering chests and other block entities hidden behind solid terrain.", "Culling", c.blockEntityOcclusionCulling, restart("blockEntityOcclusionCulling")),
 			new EphemeraOptionDescriptor("particleCulling", "Particle Frustum & Occlusion Culling",
-				"Skips particles outside the view frustum or occluded behind solid blocks.", "Culling", c.particleCulling, false),
+				"Skips particles outside the view frustum or occluded behind solid blocks.", "Culling", c.particleCulling, restart("particleCulling")),
 			new EphemeraOptionDescriptor("framePacerEnabled", "Adaptive Frame Pacer & Upload Budget",
-				"Smooths frame cadence and paces chunk uploads to eliminate frametime spikes (cooperates with Aurora Client).", "Pacing", c.framePacerEnabled, false),
+				"Smooths frame cadence and paces chunk uploads to eliminate frametime spikes (cooperates with Aurora Client).", "Pacing", c.framePacerEnabled, restart("framePacerEnabled")),
 			new EphemeraOptionDescriptor("memoryLeakGuard", "Memory Leak Guard & Deduplication",
-				"Deduplicates block states/models, shrinks bloated off-heap buffers, and sweeps caches on world unload.", "Memory", c.memoryLeakGuard, false),
+				"Deduplicates block states/models, shrinks bloated off-heap buffers, and sweeps caches on world unload.", "Memory", c.memoryLeakGuard, restart("memoryLeakGuard")),
 			new EphemeraOptionDescriptor("visualEnhancedAmbientOcclusion", "Enhanced Ambient Occlusion",
-				"Refines block corner ambient occlusion contrast with negligible frame cost.", "Visuals", c.visualEnhancedAmbientOcclusion, false),
+				"Refines block corner ambient occlusion contrast with negligible frame cost.", "Visuals", c.visualEnhancedAmbientOcclusion, restart("visualEnhancedAmbientOcclusion")),
 			new EphemeraOptionDescriptor("visualDynamicLights", "Dynamic Entity Lights",
-				"Smoothly illuminates held light sources and glowing entities without shaders.", "Visuals", c.visualDynamicLights, false),
+				"Smoothly illuminates held light sources and glowing entities without shaders.", "Visuals", c.visualDynamicLights, restart("visualDynamicLights")),
 			new EphemeraOptionDescriptor("visualHeldWorldLight", "Held World Light (Terrain)",
-				"Softly illuminates nearby cave walls around your held light source in the terrain shader with zero chunk rebuilds. Stands down for shader packs and dynamic-light mods.", "Visuals", c.visualHeldWorldLight, false),
+				"Softly illuminates nearby cave walls around your held light source in the terrain shader with zero chunk rebuilds. Stands down for shader packs and dynamic-light mods.", "Visuals", c.visualHeldWorldLight, restart("visualHeldWorldLight")),
 			new EphemeraOptionDescriptor("visualSmoothChunkFade", "Smooth Chunk Fade-In",
-				"Gently fades newly loaded terrain sections into view.", "Visuals", c.visualSmoothChunkFade, false),
+				"Gently fades newly loaded terrain sections into view.", "Visuals", c.visualSmoothChunkFade, restart("visualSmoothChunkFade")),
 			new EphemeraOptionDescriptor("diagnosticsHudOverlay", "Ephemera Diagnostics HUD",
-				"Displays compact frame-time, backend, and terrain batching diagnostics.", "Diagnostics", c.diagnosticsHudOverlay, false)
+				"Displays compact frame-time, backend, and terrain batching diagnostics.", "Diagnostics", c.diagnosticsHudOverlay, restart("diagnosticsHudOverlay"))
 		);
+	}
+
+	private static boolean restart(String key) {
+		return EphemeraSettingsScreen.RestartGate.requiresRestart(key);
 	}
 
 	private List<Map<String, Object>> optionsAsMaps() {

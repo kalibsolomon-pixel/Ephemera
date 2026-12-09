@@ -7,6 +7,9 @@ import java.util.Arrays;
  * average FPS, mean/median/p95/p99 frame times, and 1% / 0.1% low FPS.
  */
 public final class FrameMetrics {
+	/** Gaps longer than this (system sleep, settings re-opened after minutes idle) are never sampled. */
+	static final long MAX_PLAUSIBLE_DT_NS = 5_000_000_000L;
+
 	private final long[] frameNanos;
 	private final long[] scratch;
 	private int cursor;
@@ -27,7 +30,9 @@ public final class FrameMetrics {
 	public void recordTimestamp(long nowNs) {
 		if (lastFrameNs != 0L) {
 			long dt = nowNs - lastFrameNs;
-			if (dt > 0L) {
+			// An implausible gap is a pause in sampling, not a frame time: rebase the origin so it
+			// never poisons the rolling window with a multi-second spike.
+			if (dt > 0L && dt <= MAX_PLAUSIBLE_DT_NS) {
 				frameNanos[cursor] = dt;
 				cursor = (cursor + 1) % frameNanos.length;
 				if (count < frameNanos.length) {
@@ -36,6 +41,24 @@ public final class FrameMetrics {
 			}
 		}
 		lastFrameNs = nowNs;
+	}
+
+	/**
+	 * Copies the most recent {@code min(sampleCount, dst.length, maxCount)} frame durations (in
+	 * milliseconds) into {@code dst}, ordered oldest to newest, and returns how many were copied.
+	 * Zero-allocation: reads straight off the ring buffer.
+	 */
+	public int copyRecentMs(float[] dst, int maxCount) {
+		if (dst == null || maxCount <= 0 || count == 0) {
+			return 0;
+		}
+		int cap = frameNanos.length;
+		int n = Math.min(count, Math.min(dst.length, maxCount));
+		int start = (cursor - n + cap) % cap;
+		for (int i = 0; i < n; i++) {
+			dst[i] = frameNanos[(start + i) % cap] / 1_000_000.0f;
+		}
+		return n;
 	}
 
 	public Snapshot snapshot() {

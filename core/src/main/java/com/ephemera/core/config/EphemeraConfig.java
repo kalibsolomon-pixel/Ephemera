@@ -133,6 +133,9 @@ public final class EphemeraConfig {
 
 	// --- Diagnostics ---
 	public boolean diagnosticsHudOverlay = false;
+	/** Live color-coded frametime sparkline under the diagnostics HUD text. */
+	public boolean diagnosticsHudGraph = true;
+	public DiagnosticsHudCorner diagnosticsHudCorner = DiagnosticsHudCorner.TOP_LEFT;
 	public boolean modStandDownEnabled = true;
 
 	public enum LeavesCullingMode {
@@ -161,5 +164,12 @@ public final class EphemeraConfig {
 		OFF,
 		REFLEX,
 		ULTRA
+	}
+
+	public enum DiagnosticsHudCorner {
+		TOP_LEFT,
+		TOP_RIGHT,
+		BOTTOM_LEFT,
+		BOTTOM_RIGHT
 	}
 }

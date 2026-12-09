@@ -38,6 +38,7 @@ public final class DynamicLightTracker {
 	private static long lastRebuildNs;
 	private static boolean hasRebuilt;
 	private static boolean lastUseCutoff;
+	private static boolean lastUnderwater;
 	private static double lastCamX;
 	private static double lastCamY;
 	private static double lastCamZ;
@@ -98,6 +99,7 @@ public final class DynamicLightTracker {
 		lastRebuildNs = 0L;
 		hasRebuilt = false;
 		lastUseCutoff = false;
+		lastUnderwater = false;
 		lastCamX = 0.0;
 		lastCamY = 0.0;
 		lastCamZ = 0.0;
@@ -131,16 +133,22 @@ public final class DynamicLightTracker {
 		Item mainItem = null;
 		Item offItem = null;
 		int heldLight = 0;
+		boolean underwater = false;
 		if (player != null) {
 			selectedSlot = player.getInventory().getSelectedSlot();
 			ItemStack main = player.getMainHandItem();
 			ItemStack off = player.getOffhandItem();
 			mainItem = (main == ItemStack.EMPTY || main.isEmpty()) ? null : main.getItem();
 			offItem = (off == ItemStack.EMPTY || off.isEmpty()) ? null : off.getItem();
-			heldLight = Math.max(itemLightForItem(mainItem), itemLightForItem(offItem));
+			// HeldWorldLightTracker parity: torches, lanterns, lava buckets and other water-unsafe
+			// emitters go dark while the player is submerged, so hands do not glow underwater.
+			underwater = player.isUnderWater();
+			heldLight = Math.max(heldItemLight(mainItem, underwater), heldItemLight(offItem, underwater));
 		}
 
-		int prevHeldLight = Math.max(itemLightForItem(lastMainHandItem), itemLightForItem(lastOffhandItem));
+		// Compare against the last rebuild's own extinguished values so submerging/emerging with a
+		// torch triggers one rebuild now, but steady underwater frames do not rebuild every frame.
+		int prevHeldLight = Math.max(heldItemLight(lastMainHandItem, lastUnderwater), heldItemLight(lastOffhandItem, lastUnderwater));
 		boolean handChanged = (heldLight != prevHeldLight)
 			|| (heldLight > 0 && (selectedSlot != lastSelectedSlot || mainItem != lastMainHandItem || offItem != lastOffhandItem));
 		boolean levelOrCameraChanged = level != lastLevel || useCutoff != lastUseCutoff;
@@ -164,6 +172,7 @@ public final class DynamicLightTracker {
 		lastRebuildNs = now;
 		hasRebuilt = true;
 		lastUseCutoff = useCutoff;
+		lastUnderwater = underwater;
 		lastCamX = camX;
 		lastCamY = camY;
 		lastCamZ = camZ;
@@ -210,16 +219,27 @@ public final class DynamicLightTracker {
 		if (entity instanceof ItemEntity dropped) {
 			best = Math.max(best, itemLight(dropped.getItem()) - 1);
 		} else if (entity instanceof LivingEntity living) {
-			int main = itemLight(living.getMainHandItem());
+			int main = heldEntityLight(living, living.getMainHandItem());
 			if (main > best) {
 				best = main;
 			}
-			int off = itemLight(living.getOffhandItem());
+			int off = heldEntityLight(living, living.getOffhandItem());
 			if (off > best) {
 				best = off;
 			}
 		}
 		return best;
+	}
+
+	/** Living-entity held light, extinguished underwater for the local player like hand tracking. */
+	private static int heldEntityLight(LivingEntity living, ItemStack stack) {
+		int level = itemLight(stack);
+		LocalPlayer player = Minecraft.getInstance().player;
+		if (level > 0 && player != null && living == player && player.isUnderWater()
+			&& !isWaterSafeLight(stack.getItem())) {
+			return 0;
+		}
+		return level;
 	}
 
 	static int itemLight(ItemStack stack) {
@@ -251,12 +271,49 @@ public final class DynamicLightTracker {
 		return level;
 	}
 
+	/** Held-item emission with the underwater extinguishing of water-unsafe emitters applied. */
+	private static int heldItemLight(Item item, boolean underwater) {
+		int level = itemLightForItem(item);
+		if (level > 0 && underwater && !isWaterSafeLight(item)) {
+			return 0;
+		}
+		return level;
+	}
+
+	private static boolean isWaterSafeLight(Item item) {
+		return item == Items.SEA_LANTERN
+			|| item == Items.GLOWSTONE
+			|| item == Items.SHROOMLIGHT
+			|| item == Items.JACK_O_LANTERN
+			|| item == Items.CONDUIT
+			|| item == Items.OCHRE_FROGLIGHT
+			|| item == Items.VERDANT_FROGLIGHT
+			|| item == Items.PEARLESCENT_FROGLIGHT
+			|| item == Items.MAGMA_BLOCK
+			|| item == Items.BEACON
+			|| item == Items.END_ROD
+			|| item == Items.GLOW_BERRIES
+			|| item == Items.GLOW_LICHEN
+			|| item == Items.SEA_PICKLE
+			|| item == Items.AMETHYST_CLUSTER
+			|| item == Items.CRYING_OBSIDIAN
+			|| item == Items.ENCHANTING_TABLE
+			|| item == Items.ENDER_CHEST;
+	}
+
 	private static int computeItemLight(Item item) {
 		if (item == Items.LAVA_BUCKET) {
 			return 15;
 		}
 		if (item == Items.BLAZE_ROD) {
 			return 10;
+		}
+		if (item == Items.GLOWSTONE_DUST || item == Items.BLAZE_POWDER || item == Items.GLOW_INK_SAC
+			|| item == Items.SPECTRAL_ARROW) {
+			return 8;
+		}
+		if (item == Items.GLOW_ITEM_FRAME) {
+			return 5;
 		}
 		if (item instanceof BlockItem blockItem) {
 			return blockItem.getBlock().defaultBlockState().getLightEmission();

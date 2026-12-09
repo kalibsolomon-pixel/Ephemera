@@ -1,17 +1,19 @@
 package com.ephemera.ui;
 
+import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.memory.MemoryPressurePolicy;
-import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.culling.EphemeraVisibilityService;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
+import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.ToIntFunction;
 
 /** The pages of the settings screen, in sidebar order, and the rows each one shows. */
 enum SettingsTab {
@@ -84,32 +87,41 @@ enum SettingsTab {
 	/** Everything that decides when a frame reaches the screen: pacer, Vulkan latency, window path, capture. */
 	private static void pacing(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
-		toggles(r, c, "framePacerEnabled", "framePacerLowLatency", "framePacerSubMsTimer", "framePacerAdaptiveUploadBudget");
-		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> v.intValue() + " us").enabledWhen(() -> c.framePacerEnabled));
+		toggles(r, c, "framePacerEnabled");
+		r.add(toggle(c, "framePacerLowLatency").enabledWhen(() -> c.framePacerEnabled));
+		toggles(r, c, "framePacerSubMsTimer");
+		r.add(toggle(c, "framePacerAdaptiveUploadBudget").enabledWhen(() -> c.framePacerEnabled));
+		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> text("ephemera.unit.microseconds", v.intValue()))
+			.enabledWhen(() -> c.framePacerEnabled));
 		r.add(new SettingRow.Header("ephemera.section.vulkanPresent"));
 		r.add(choice(c, "backendVulkanLowLatency", List.of(EphemeraConfig.VulkanLowLatencyMode.values()), m -> switch (m) {
-			case OFF -> "Off (Max FPS)";
-			case REFLEX -> "Reflex (Recommended)";
-			case ULTRA -> RenderPlatform.isVulkanNativeLowLatencyActive() ? "Ultra (Reflex Boost)" : "Ultra (1-Frame)";
+			case OFF -> text("ephemera.latency.off");
+			case REFLEX -> text("ephemera.latency.reflex");
+			case ULTRA -> text(RenderPlatform.isVulkanNativeLowLatencyActive()
+				? "ephemera.latency.ultraBoost" : "ephemera.latency.ultra");
 		}));
 		toggles(r, c, "backendVulkanMailboxUncapped");
 		r.add(new SettingRow.Header("ephemera.section.windowsInput"));
-		toggles(r, c, "borderlessFlipOptimization", "windowsLowLatencyRuntime");
+		r.add(toggle(c, "borderlessFlipOptimization").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
+		r.add(toggle(c, "windowsLowLatencyRuntime").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
 		SettingRow.Toggle rawMouse = toggle(c, "windowsBufferedRawMouseInput");
-		if (!RenderPlatform.supportsRawMouseInput()) {
+		rawMouse.enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS && RenderPlatform.supportsRawMouseInput());
+		if (Win32DisplayRuntime.IS_WINDOWS && !RenderPlatform.supportsRawMouseInput()) {
 			rawMouse.disable(Component.translatable("ephemera.tooltip.windowsBufferedRawMouseInput.sdl"));
 		}
 		r.add(rawMouse);
 		r.add(new SettingRow.Header("ephemera.section.capture"));
-		r.add(choice(c, "captureOptimizationMode", List.of(EphemeraConfig.CaptureOptimizationMode.values()), SettingsTab::title));
+		r.add(choice(c, "captureOptimizationMode", List.of(EphemeraConfig.CaptureOptimizationMode.values()),
+			m -> text("ephemera.ui." + m.name().toLowerCase(Locale.ROOT))));
 		r.add(choice(c, "captureFpsCapMode", List.of(EphemeraConfig.CaptureFpsCapMode.values()), m -> switch (m) {
-			case OFF -> "Off";
-			case REFRESH_RATE -> "Refresh Rate";
-			default -> m.name().substring(4) + " fps";
-		}));
+			case OFF -> text("ephemera.ui.off");
+			case REFRESH_RATE -> text("ephemera.capture.refreshRate");
+			default -> text("ephemera.unit.fps", m.name().substring("FPS_".length()));
+		}).enabledWhen(() -> c.framePacerEnabled && c.captureOptimizationMode != EphemeraConfig.CaptureOptimizationMode.OFF));
 		r.add(new SettingRow.Header("ephemera.section.background"));
 		toggles(r, c, "unfocusedFpsLimitEnabled");
-		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> v.intValue() + " fps").enabledWhen(() -> c.unfocusedFpsLimitEnabled));
+		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
+			.enabledWhen(() -> c.unfocusedFpsLimitEnabled));
 	}
 
 	private static void rendering(List<SettingRow> r, EphemeraConfig c) {
@@ -117,12 +129,24 @@ enum SettingsTab {
 		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
 		r.add(new SettingRow.Header("ephemera.section.terrainEngine"));
-		toggles(r, c, "terrainEngineEnabled", "terrainMultiDraw", "terrainDirectionalFaceCulling", "terrainBitmaskMeshing",
-			"terrainFogOcclusion", "terrainAsyncGraphUpdates", "terrainAnimateOnlyVisibleTextures",
-			"terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend", "terrainVulkanMeshShaders", "terrainVulkanGpuCulling");
+		toggles(r, c, "terrainEngineEnabled");
+		r.add(toggle(c, "terrainMultiDraw").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainDirectionalFaceCulling").enabledWhen(() -> c.terrainEngineEnabled));
+		toggles(r, c, "terrainBitmaskMeshing");
+		r.add(toggle(c, "terrainFogOcclusion").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainAsyncGraphUpdates").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainAnimateOnlyVisibleTextures").enabledWhen(() -> c.terrainEngineEnabled));
+		toggles(r, c, "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend");
+		r.add(toggle(c, "terrainFastFrustumAndGrid").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainVulkanMeshShaders").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainVulkanGpuCulling").enabledWhen(() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
 		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
-		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> v.intValue() == 0 ? "Auto" : v.intValue() + " threads"));
-		r.add(slider(c, "maxSectionUploadsPerFrameMs", 1, 32, 1, v -> v.intValue() + " ms"));
+		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> switch (v.intValue()) {
+			case 0 -> text("ephemera.ui.auto");
+			case 1 -> text("ephemera.unit.thread", v.intValue());
+			default -> text("ephemera.unit.threads", v.intValue());
+		}));
+		r.add(slider(c, "maxSectionUploadsPerFrameMs", 1, 32, 1, v -> text("ephemera.unit.milliseconds", v.intValue())));
 	}
 
 	private static void gui(List<SettingRow> r, EphemeraConfig c) {
@@ -130,10 +154,12 @@ enum SettingsTab {
 		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort", "guiHudFrameCache");
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
-		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> v + " px"));
+		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
+			.enabledWhen(() -> c.guiFontAtlasResizing));
 		r.add(new SettingRow.Header("ephemera.section.items"));
 		toggles(r, c, "guiAnimatedItemBaking", "guiGlintRateLimit");
-		r.add(slider(c, "guiGlintFps", 10, 240, 5, v -> v.intValue() + " fps").enabledWhen(() -> c.guiGlintRateLimit));
+		r.add(slider(c, "guiGlintFps", 10, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
+			.enabledWhen(() -> c.guiGlintRateLimit));
 	}
 
 	private static void culling(List<SettingRow> r, EphemeraConfig c) {
@@ -142,8 +168,8 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.blocks"));
 		toggles(r, c, "blockStateCulling");
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
-			m -> m.name().charAt(0) + m.name().substring(1).toLowerCase(Locale.ROOT).replace('_', ' ')));
-		r.add(slider(c, "leavesCullingDepth", 1, 4, 1, v -> v.intValue() + " blocks")
+			m -> text("ephemera.leaves." + m.name().toLowerCase(Locale.ROOT))));
+		r.add(slider(c, "leavesCullingDepth", 1, 4, 1, v -> text(v.intValue() == 1 ? "ephemera.unit.block" : "ephemera.unit.blocks", v.intValue()))
 			.enabledWhen(() -> c.leavesCullingMode == EphemeraConfig.LeavesCullingMode.DEPTH));
 		r.add(new SettingRow.Header("ephemera.section.faces"));
 		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
@@ -160,13 +186,20 @@ enum SettingsTab {
 		toggles(r, c, "loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
 		r.add(new SettingRow.Header("ephemera.section.engine"));
 		toggles(r, c, "engineFastMath", "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
-			"engineFastEntityLookup", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
+			"engineFastEntityLookup", "engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
+			"engineWorkerPriorityIsolation", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
 			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
 		r.add(new SettingRow.Header("ephemera.section.compat"));
 		toggles(r, c, "modStandDownEnabled");
 	}
 
 	private static void visuals(List<SettingRow> r, EphemeraConfig c) {
+		if (VisualsRuntime.externalShadersActive()) {
+			r.add(new SettingRow.Stat("ephemera.stat.builtInVisuals",
+				() -> text("ephemera.status.visuals.shaderPack"), () -> UiTheme.WARN));
+		} else if (VisualsRuntime.heldWorldLightStandDownReason() != null) {
+			r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus, () -> UiTheme.WARN));
+		}
 		r.add(new SettingRow.Header("ephemera.section.atmosphere"));
 		toggles(r, c, "visualSmoothFog", "visualGradientDithering");
 		r.add(slider(c, "visualDitherStrength", 0.0, 2.0, 0.05, v -> String.format(Locale.ROOT, "x%.2f", v))
@@ -175,10 +208,11 @@ enum SettingsTab {
 		r.add(new SettingRow.Action("reloadShaders", SettingRow.Host::reloadShaders));
 		r.add(new SettingRow.Header("ephemera.section.lighting"));
 		toggles(r, c, "visualDynamicLights");
-		r.add(slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4, v -> v.intValue() + " ms")
+		r.add(slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4, v -> text("ephemera.unit.milliseconds", v.intValue()))
 			.enabledWhen(() -> c.visualDynamicLights));
 		toggles(r, c, "visualHeldWorldLight");
-		r.add(slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5, v -> String.format(Locale.ROOT, "%.1f blocks", v))
+		r.add(slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5,
+			v -> text("ephemera.unit.blocks", String.format(Locale.ROOT, "%.1f", v)))
 			.enabledWhen(() -> c.visualHeldWorldLight));
 		r.add(slider(c, "visualHeldWorldLightStrength", 0.25, 1.0, 0.05, v -> String.format(Locale.ROOT, "%.0f%%", v.doubleValue() * 100.0))
 			.enabledWhen(() -> c.visualHeldWorldLight));
@@ -187,14 +221,17 @@ enum SettingsTab {
 			.enabledWhen(() -> c.visualEnhancedAmbientOcclusion));
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
-		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05, v -> String.format(Locale.ROOT, "%.2f s", v))
+		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
+			v -> text("ephemera.unit.seconds", String.format(Locale.ROOT, "%.2f", v)))
 			.enabledWhen(() -> c.visualSmoothChunkFade));
 		toggles(r, c, "visualCrispMipmaps");
-		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? "Off" : v + "x"));
+		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? text("ephemera.ui.off") : v + "x")
+			.enabledWhen(() -> c.visualCrispMipmaps));
 	}
 
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.live"));
+		r.add(SettingRow.frametimeGraph());
 		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> VisualsDiagnostics.frameText().fps(), () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.median", () -> VisualsDiagnostics.frameText().median(), () -> UiTheme.TEXT));
@@ -212,33 +249,41 @@ enum SettingsTab {
 		r.add(new SettingRow.Stat("ephemera.stat.memorySaved", () -> {
 			MemoryPressurePolicy.Snapshot mem = MemoryPressurePolicy.snapshot();
 			double mb = (mem.reclaimedNativeBytes() + mem.reclaimedHeapEstimateBytes()) / (1024.0 * 1024.0);
-			return String.format(Locale.ROOT, "%.1f MB · %,d dedup · %d sweeps", mb, mem.dedupSavedObjects(),
+			return text("ephemera.status.memorySaved", String.format(Locale.ROOT, "%.1f", mb),
+				String.format(Locale.ROOT, "%,d", mem.dedupSavedObjects()),
 				mem.worldUnloadSweeps() + mem.resourceReloadSweeps());
 		}, () -> UiTheme.GOOD));
 		r.add(new SettingRow.Header("ephemera.section.culling"));
-		r.add(new SettingRow.Stat("ephemera.stat.visibleSections", () -> count(provider() == null ? -1 : provider().visibleSectionCount()), () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.occludedEntities", () -> count(provider() == null ? -1 : provider().occludedEntityCount()), () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.occludedBlockEntities", () -> count(provider() == null ? -1 : provider().occludedBlockEntityCount()), () -> UiTheme.TEXT));
+		// The built-in provider only collects rendered section counts while the HUD is enabled.
+		r.add(new SettingRow.Stat("ephemera.stat.visibleSections",
+			() -> visibilityCount("LevelExtractorCullingMixin", c.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount),
+			() -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.occludedEntities",
+			() -> visibilityCount("EntityOcclusionMixin", c.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount),
+			() -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.occludedBlockEntities",
+			() -> visibilityCount("BlockEntityOcclusionMixin", c.blockEntityOcclusionCulling, EphemeraVisibilityProvider::occludedBlockEntityCount),
+			() -> UiTheme.TEXT));
 		r.add(new SettingRow.Header("ephemera.section.health"));
-		r.add(new SettingRow.Stat("ephemera.stat.mixins", MixinHealth::summary, () -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.GOOD));
+		r.add(new SettingRow.Stat("ephemera.stat.mixins",
+			() -> text("ephemera.status.mixins", MixinHealth.applied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()),
+			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.GOOD));
 		r.add(new SettingRow.Stat("ephemera.stat.failedMixins", () -> names(MixinHealth.failed().keySet()),
 			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.TEXT_DIM));
-		r.add(new SettingRow.Stat("ephemera.stat.shaderPack", () -> VisualsRuntime.externalShadersActive() ? "Active (visuals stand down)" : "None",
+		r.add(new SettingRow.Stat("ephemera.stat.shaderPack",
+			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
 			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.TEXT_DIM));
-		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", () -> VisualsRuntime.dynamicLights() ? DynamicLightTracker.emitterCount() + " emitters" : "Off",
+		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", () -> VisualsRuntime.dynamicLights()
+			? text("ephemera.status.lightEmitters", DynamicLightTracker.emitterCount()) : text("ephemera.ui.off"),
 			() -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", () -> {
-			String stoodDown = VisualsRuntime.heldWorldLightStandDownReason();
-			if (stoodDown != null) {
-				return "Stood down (" + stoodDown + ")";
-			}
-			if (!VisualsRuntime.heldWorldLight()) {
-				return "Off";
-			}
-			return HeldWorldLightTracker.isEmitting() ? "Active (emitting)" : "Ready (no held light)";
-		}, () -> VisualsRuntime.heldWorldLightStandDownReason() != null ? UiTheme.WARN : (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
+		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus,
+			() -> VisualsRuntime.heldWorldLightStandDownReason() != null ? UiTheme.WARN : (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
 		r.add(new SettingRow.Header("ephemera.section.overlay"));
 		toggles(r, c, "diagnosticsHudOverlay");
+		r.add(toggle(c, "diagnosticsHudGraph").enabledWhen(() -> c.diagnosticsHudOverlay));
+		r.add(choice(c, "diagnosticsHudCorner", List.of(EphemeraConfig.DiagnosticsHudCorner.values()),
+			corner -> text("ephemera.hud.corner." + corner.name().toLowerCase(Locale.ROOT)))
+			.enabledWhen(() -> c.diagnosticsHudOverlay));
 	}
 
 	/**
@@ -286,7 +331,7 @@ enum SettingsTab {
 	}
 
 	private static SettingRow.Toggle toggle(EphemeraConfig c, String field) {
-		return new SettingRow.Toggle(new Binding.Config<>(c, field, v -> v ? "On" : "Off"));
+		return new SettingRow.Toggle(new Binding.Config<>(c, field, v -> text(v ? "ephemera.ui.on" : "ephemera.ui.off")));
 	}
 
 	private static <T> SettingRow choice(EphemeraConfig c, String field, List<T> values, Function<T, String> format) {
@@ -299,20 +344,45 @@ enum SettingsTab {
 		return new SettingRow.Slider<>(binding, SettingRow.SliderModel.range(min, max, step, integer), false);
 	}
 
-	private static String title(Enum<?> value) {
-		return value.name().charAt(0) + value.name().substring(1).toLowerCase(Locale.ROOT).replace('_', ' ');
+	private static String text(String key, Object... args) {
+		return Component.translatable(key, args).getString();
 	}
 
-	private static EphemeraVisibilityProvider provider() {
-		return VisualsDiagnostics.visibility();
+	private static String heldWorldLightStatus() {
+		String reason = VisualsRuntime.heldWorldLightStandDownReason();
+		if (reason != null) {
+			return switch (reason) {
+				case "shader pack" -> text("ephemera.status.visuals.shaderPack");
+				case "shader hooks" -> text("ephemera.status.visuals.shaderHooks");
+				default -> text("ephemera.status.visuals.mod", reason);
+			};
+		}
+		if (!VisualsRuntime.heldWorldLight()) {
+			return text("ephemera.ui.off");
+		}
+		return text(HeldWorldLightTracker.isEmitting() ? "ephemera.status.heldLightEmitting" : "ephemera.status.heldLightReady");
 	}
 
-	private static String count(int v) {
-		return v < 0 ? "n/a" : String.format(Locale.ROOT, "%,d", v);
+	private static String visibilityCount(String mixin, boolean enabled, ToIntFunction<EphemeraVisibilityProvider> count) {
+		EphemeraVisibilityProvider provider = VisualsDiagnostics.visibility();
+		// The no-op provider publishes revision zero. Ephemera's tracked revisions start at one.
+		if (provider == null || provider.terrainRevisionStamp() == 0L) {
+			return text("ephemera.status.unavailable");
+		}
+		if (provider instanceof EphemeraVisibilityService && (!enabled || Minecraft.getInstance().level == null
+			|| !mixinActive("LevelExtractorCullingMixin") || !mixinActive(mixin))) {
+			return text("ephemera.status.unavailable");
+		}
+		int value = count.applyAsInt(provider);
+		return value < 0 ? text("ephemera.status.unavailable") : String.format(Locale.ROOT, "%,d", value);
+	}
+
+	private static boolean mixinActive(String name) {
+		return MixinHealth.isApplied(name) && !MixinHealth.hasFailed(name);
 	}
 
 	private static String names(java.util.Collection<String> values) {
-		return values.isEmpty() ? "none" : String.join(", ", values);
+		return values.isEmpty() ? text("ephemera.status.none") : String.join(", ", values);
 	}
 
 	private static int lowColor(double fps) {

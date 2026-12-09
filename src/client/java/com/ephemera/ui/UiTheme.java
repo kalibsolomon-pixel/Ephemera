@@ -2,8 +2,10 @@ package com.ephemera.ui;
 
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.locale.Language;
+import net.minecraft.network.chat.Component;
 
-/** Flat gray-and-black palette shared by the settings screen and the diagnostics HUD (ARGB). */
+/** Flat gray-and-black palette with a cool-blue accent, shared by the settings screen and the diagnostics HUD (ARGB). */
 final class UiTheme {
 	/** Light scrim over vanilla's blurred menu background; the panels carry their own translucency. */
 	static final int BACKDROP = 0x50000000;
@@ -21,12 +23,20 @@ final class UiTheme {
 	static final int BORDER = 0xFF2E2E2E;
 	static final int TRACK = 0xFF303030;
 	static final int TICK = 0xFF4C4C4C;
-	/** Dark gray fill for active controls (switch on, selected segment, primary button). */
-	static final int ACCENT = 0xFF4A4A4A;
-	static final int ACCENT_HOVER = 0xFF5C5C5C;
+	/** Blue fill for active controls (switch on, selected segment, primary button, focus ring). */
+	static final int ACCENT = 0xFF2F6FED;
+	static final int ACCENT_HOVER = 0xFF4785FF;
+	/** Translucent accent wash behind selected rail tabs. */
+	static final int ACCENT_SOFT = 0x333B82F6;
+	/** Search-match tint for label text. */
+	static final int ACCENT_TEXT = 0xFF8AB4FF;
 	/** Text and knobs drawn on an {@link #ACCENT} fill. */
 	static final int ON_ACCENT = 0xFFF2F2F2;
-	static final int SLIDER_FILL = 0xFF808080;
+	static final int SLIDER_FILL = 0xFF3B82F6;
+	/** Faint rule between flush option rows. */
+	static final int DIVIDER = 0x14FFFFFF;
+	/** Frame-time graph reference lines. */
+	static final int GRID = 0x26FFFFFF;
 	static final int KNOB = 0xFFF2F2F2;
 	static final int TEXT = 0xFFF2F2F2;
 	static final int TEXT_DIM = 0xFF9C9C9C;
@@ -65,6 +75,48 @@ final class UiTheme {
 			return "";
 		}
 		return font.plainSubstrByWidth(text, room).stripTrailing() + ELLIPSIS;
+	}
+
+	/** Translation of {@code key}, or {@code fallback} when the language file does not have it yet. */
+	static Component tr(String key, String fallback) {
+		return Language.getInstance().has(key) ? Component.translatable(key) : Component.literal(fallback);
+	}
+
+	/** Position of the first case-insensitive occurrence of {@code needle} at or after {@code from}, or -1. */
+	static int indexOfIgnoreCase(String haystack, String needle, int from) {
+		int n = needle.length();
+		if (n == 0) {
+			return -1;
+		}
+		for (int i = Math.max(0, from), last = haystack.length() - n; i <= last; i++) {
+			if (haystack.regionMatches(true, i, needle, 0, n)) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	/** Bar color for one frame time: under 120 FPS good, under 60 FPS warning, slower bad. */
+	static int frameTimeColor(float ms) {
+		return ms < 1000f / 120f ? GOOD : ms < 1000f / 60f ? WARN : BAD;
+	}
+
+	/**
+	 * Top of a popup of height {@code boxH} attached to an anchor spanning {@code anchorTop} to
+	 * {@code anchorBottom}: below it when that fits inside {@code areaTop..areaBottom}, else above,
+	 * else on whichever side has more room; always clamped to {@code [4, screenH - boxH - 4]}.
+	 */
+	static int popupY(int anchorTop, int anchorBottom, int boxH, int areaTop, int areaBottom, int screenH) {
+		int below = areaBottom - anchorBottom;
+		int above = anchorTop - areaTop;
+		int y = boxH <= below || (boxH > above && below >= above) ? anchorBottom : anchorTop - boxH;
+		return Math.max(4, Math.min(screenH - boxH - 4, y));
+	}
+
+	/** Moves {@code current} toward {@code target}, framerate-independently, snapping within half a pixel. */
+	static double approach(double current, double target, double dtSeconds) {
+		double next = current + (target - current) * (1.0 - Math.exp(-dtSeconds * 18.0));
+		return Math.abs(target - next) < 0.5 ? target : next;
 	}
 
 	/** Vertical text offset that centers one line in a box of height {@code h}. */
