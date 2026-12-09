@@ -27,6 +27,12 @@ public final class DiagnosticsHud {
 	private static final int GRAPH_GAP = 2;
 	private static final float GOOD_MS = 8.33f;
 	private static final float WARN_MS = 16.67f;
+	// The box width moves in 8 px buckets so right-anchored corners hold still while digit counts
+	// fluctuate; shrinking also waits for a full two-bucket drop (lazy-shrink hysteresis).
+	private static final int BOX_W_SNAP = 8;
+	private static final int BOX_W_SHRINK = 2 * BOX_W_SNAP;
+	// Per-sparkline-column scratch; far wider than any plausible HUD text, clamped on use.
+	private static final int MAX_SPARK_COLS = 512;
 
 	private static final int LINES = 4;
 	private static final int[] MAX_SEGS = {1, 3, 2, 1};
@@ -34,9 +40,12 @@ public final class DiagnosticsHud {
 	private static final int[][] SEG_COLORS = new int[LINES][];
 	private static final int[] SEG_COUNT = new int[LINES];
 	private static final float[] FRAME_MS = new float[GRAPH_BARS];
+	private static final int[] COL_H = new int[MAX_SPARK_COLS];
+	private static final int[] COL_COLOR = new int[MAX_SPARK_COLS];
 
 	private static String version = "";
 	private static long cachedTextAtNs;
+	private static int boxWidth;
 
 	static {
 		for (int i = 0; i < LINES; i++) {
@@ -86,7 +95,8 @@ public final class DiagnosticsHud {
 			textH += lineH;
 		}
 		boolean graph = cfg.diagnosticsHudGraph;
-		int boxW = width + PAD * 2;
+		boxWidth = snappedBoxWidth(width, boxWidth);
+		int boxW = boxWidth;
 		int boxH = textH + PAD * 2 - 1 + (graph ? GRAPH_GAP + GRAPH_H : 0);
 
 		EphemeraConfig.DiagnosticsHudCorner corner = cfg.diagnosticsHudCorner;
@@ -129,7 +139,9 @@ public final class DiagnosticsHud {
 			// version stays empty and re-checks on the next 10 Hz refresh.
 			version = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("");
 		}
-		setSeg(0, "Ephemera " + version + "  " + VisualsDiagnostics.backendName(), UiTheme.TEXT);
+		String backend = VisualsDiagnostics.backendName();
+		// The version is empty until the API registers, so collapse the gap instead of printing one.
+		setSeg(0, version.isEmpty() ? "Ephemera  " + backend : "Ephemera " + version + "  " + backend, UiTheme.TEXT);
 		if (s.samples() == 0) {
 			setSeg(1, "FPS " + mc.getFps(), UiTheme.TEXT);
 			setSeg(2, "...", UiTheme.TEXT);
@@ -154,10 +166,12 @@ public final class DiagnosticsHud {
 		}
 	}
 
-	/** Live color-coded frametime bars over a faint 60 FPS reference hairline. */
+	/** Live color-coded frametime bars in a sunken trough, over faint 120 and 60 FPS hairlines. */
 	private static void drawSparkline(GuiGraphicsExtractor g, int gx, int gy, int gw) {
 		int n = VisualsDiagnostics.copyRecentFrameMs(FRAME_MS, GRAPH_BARS);
-		if (n <= 0 || gw <= 0) {
+		// The 1 px trough border leaves a 2 px-wider interior; nothing to plot inside a thinner strip.
+		int columns = Math.min(gw - 2, COL_H.length);
+		if (n <= 0 || columns <= 0) {
 			return;
 		}
 		float peak = WARN_MS;
@@ -166,21 +180,69 @@ public final class DiagnosticsHud {
 				peak = FRAME_MS[i];
 			}
 		}
-		float scale = (GRAPH_H - 1) / peak;
+		int innerH = GRAPH_H - 2;
+		float scale = innerH / peak;
+		UiTheme.box(g, gx, gy, gw, GRAPH_H, UiTheme.SURFACE_SUNKEN);
+		UiTheme.outline(g, gx, gy, gw, GRAPH_H, UiTheme.BORDER);
 		int bottom = gy + GRAPH_H - 1;
-		int refY = bottom - Math.round(WARN_MS * scale);
-		g.fill(gx, refY, gx + gw, refY + 1, UiTheme.TEXT_FAINT);
-		for (int i = 0; i < n; i++) {
-			int x0 = gx + (i * gw) / GRAPH_BARS;
-			int x1 = gx + ((i + 1) * gw) / GRAPH_BARS;
-			if (x1 <= x0) {
+		int y120 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(GOOD_MS * scale)));
+		int y60 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(WARN_MS * scale)));
+		g.fill(gx + 1, y120, gx + 1 + columns, y120 + 1, UiTheme.GRID);
+		g.fill(gx + 1, y60, gx + 1 + columns, y60 + 1, UiTheme.TEXT_FAINT);
+		int painted = aggregateSparkColumns(FRAME_MS, n, GRAPH_BARS, columns, innerH, scale, GOOD_MS, WARN_MS, COL_H, COL_COLOR);
+		for (int x = 0; x < painted; x++) {
+			if (COL_H[x] <= 0) {
 				continue;
 			}
-			float ms = FRAME_MS[i];
-			int barH = Math.max(1, Math.min(GRAPH_H - 1, Math.round(ms * scale)));
-			int color = ms < GOOD_MS ? UiTheme.GOOD : ms < WARN_MS ? UiTheme.WARN : UiTheme.BAD;
-			g.fill(x0, bottom - barH + 1, x1, bottom + 1, color);
+			g.fill(gx + 1 + x, bottom - COL_H[x], gx + 2 + x, bottom, COL_COLOR[x]);
 		}
+	}
+
+	/**
+	 * Peak-preserving per-column aggregation for the sparkline: every sample feeds at least one
+	 * output column (the old per-sample loop dropped any stutter whose slice rounded to zero
+	 * pixels), and each column keeps the height and health color of its tallest sample. Writes
+	 * bar heights (in {@code 1..innerH}) and colors into the caller's scratch arrays; entries for
+	 * columns without a sample stay at 0. Returns the number of columns holding at least one sample.
+	 */
+	static int aggregateSparkColumns(float[] frameMs, int n, int bars, int columns, int innerH, float scale,
+		float goodMs, float warnMs, int[] colH, int[] colColor) {
+		java.util.Arrays.fill(colH, 0, columns, 0);
+		java.util.Arrays.fill(colColor, 0, columns, 0);
+		int painted = 0;
+		for (int i = 0; i < n; i++) {
+			int x0 = i * columns / bars;
+			// A sample whose pixel slice rounds to zero still paints its own column, so a stutter
+			// spike can never be silently dropped when the strip is narrower than the sample count.
+			int x1 = Math.min(columns, Math.max(x0 + 1, (i + 1) * columns / bars));
+			float ms = frameMs[i];
+			int h = Math.max(1, Math.min(innerH, Math.round(ms * scale)));
+			int color = ms < goodMs ? UiTheme.GOOD : ms < warnMs ? UiTheme.WARN : UiTheme.BAD;
+			for (int x = x0; x < x1; x++) {
+				if (h >= colH[x]) {
+					colH[x] = h;
+					colColor[x] = color;
+				}
+			}
+			if (x1 > painted) {
+				painted = x1;
+			}
+		}
+		return painted;
+	}
+
+	/**
+	 * Box width quantized to 8 px buckets: growth applies at once (text is never clipped), while
+	 * shrinking waits for a two-bucket drop, so right-anchored corners stop jittering when FPS or
+	 * millisecond digit counts fluctuate frame to frame.
+	 */
+	static int snappedBoxWidth(int measuredTextWidth, int current) {
+		int needed = measuredTextWidth + PAD * 2;
+		int snapped = Math.max(BOX_W_SNAP, (needed + BOX_W_SNAP - 1) / BOX_W_SNAP * BOX_W_SNAP);
+		if (snapped >= current) {
+			return snapped;
+		}
+		return snapped <= current - BOX_W_SHRINK ? snapped : current;
 	}
 
 	private static void setSeg(int line, String text, int color) {

@@ -285,10 +285,292 @@ class ShaderSourcePatcherTest {
 		assertTrue(patched.contains("gl_FragCoord.xy"));
 		assertTrue(patched.contains(String.format(java.util.Locale.ROOT, "%.6f", 2.0f / 255.0f)));
 		assertTrue(patched.contains("if (fogValue > 0.0 && fogValue < 1.0)"), "solid fog must not be dithered");
-		assertTrue(patched.contains("rgb = max(rgb + (ephemera_ign(gl_FragCoord.xy) - 0.5) * "), "dither must clamp at black");
-		assertTrue(patched.contains(", vec3(0.0));"));
+		assertTrue(patched.contains("float ephemeraDither = ephemera_tpdf(gl_FragCoord.xy) * "
+			+ String.format(java.util.Locale.ROOT, "%.6f", 2.0f / 255.0f) + ";"), "triangular-PDF IGN scaled by strength");
+		assertTrue(patched.contains("float n = ephemera_ign(p) * 2.0 - 1.0;\n    return sign(n) * (1.0 - sqrt(1.0 - abs(n)));"));
+		assertFalse(patched.contains("ephemera_ign(gl_FragCoord.xy) - 0.5"), "uniform-PDF IGN must be gone");
+		assertTrue(patched.contains("rgb = max(rgb + ephemeraDither, vec3(0.0));"), "dither must clamp at black");
+		assertEquals(1, count(patched, "float ephemera_ign("));
+		assertEquals(1, count(patched, "float ephemera_tpdf("));
+		assertTrue(patched.indexOf("float ephemera_ign(") < patched.indexOf("float ephemera_tpdf("));
 		assertFalse(patched.contains("0.040, 0.016"), "horizon tint must stay off");
 		assertFalse(patched.contains("ephemeraFogT"), "smooth fog must stay off");
+	}
+
+	@Test
+	void triangularIgnNoiseIsZeroMeanAndTriangular() {
+		// CPU mirror of ephemera_tpdf: n = 2 * ign - 1, sign(n) * (1 - sqrt(1 - |n|)).
+		double sum = 0.0;
+		double min = 1.0;
+		double max = -1.0;
+		int inner = 0;
+		int n = 0;
+		for (int y = 0; y < 256; y++) {
+			for (int x = 0; x < 256; x++) {
+				double t = tpdf(x + 0.5, y + 0.5);
+				sum += t;
+				min = Math.min(min, t);
+				max = Math.max(max, t);
+				if (Math.abs(t) < 0.5) {
+					inner++;
+				}
+				n++;
+			}
+		}
+		assertEquals(0.0, sum / n, 0.01, "zero mean, so dithering never shifts average brightness");
+		assertTrue(min > -1.0 && max < 1.0 && max - min > 1.9, "spans (-1, 1): 2 LSB peak to peak");
+		// Triangular: P(|t| < 0.5) = 0.75 (uniform on (-1, 1) would give 0.5).
+		assertEquals(0.75, (double) inner / n, 0.02);
+	}
+
+	@Test
+	void differencingOffsetIgnSamplesIsNotTriangular() {
+		// IGN is linear in the pixel position, so ign(p + o) is ign(p) shifted by a near-constant:
+		// the difference collapses onto two values (a fixed bias), which is why ephemera_tpdf remaps
+		// a single sample instead.
+		int nearMode = 0;
+		int n = 0;
+		for (int y = 0; y < 128; y++) {
+			for (int x = 0; x < 128; x++) {
+				double d = ign(x + 0.5, y + 0.5) - ign(x + 113.5, y + 71.5);
+				double wrapped = d - Math.floor(d + 0.5);
+				if (Math.abs(wrapped - 0.11) < 0.03) {
+					nearMode++;
+				}
+				n++;
+			}
+		}
+		assertTrue(nearMode > n * 0.95, "offset difference is degenerate: " + nearMode + "/" + n);
+	}
+
+	@Test
+	void ditherIsAlphaWeightedOnlyForOitAccumulation() {
+		String patched = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(false, true, 1.0f, false));
+		String oit = "#ifdef OIT_ACCUMULATE\n        ephemeraDither *= inColor.a;\n#endif\n";
+		assertEquals(1, count(patched, oit), "premultiplied OIT accumulation weights the noise by alpha");
+		assertTrue(patched.indexOf("float ephemeraDither") < patched.indexOf(oit));
+		assertTrue(patched.indexOf(oit) < patched.indexOf("rgb = max(rgb + ephemeraDither"));
+		// Directives must start their own line for GLSL preprocessors.
+		assertTrue(patched.contains("\n#ifdef OIT_ACCUMULATE\n") && patched.contains("\n#endif\n"));
+		String noDither = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(true, false, 1.0f, true));
+		assertFalse(noDither.contains("OIT_ACCUMULATE"));
+	}
+
+	/** Vanilla 26.2 {@code core/position_color.fsh} after {@code dynamictransforms.glsl} expansion. */
+	private static final String POSITION_COLOR_262 = """
+		#version 330
+
+		layout(std140) uniform DynamicTransforms {
+		    mat4 ModelViewMat;
+		    vec4 ColorModulator;
+		    vec3 ModelOffset;
+		    mat4 TextureMat;
+		};
+
+		in vec4 vertexColor;
+
+		out vec4 fragColor;
+
+		void main() {
+		    vec4 color = vertexColor;
+		    if (color.a == 0.0) {
+		        discard;
+		    }
+		    fragColor = color * ColorModulator;
+		}
+		""";
+
+	/** Vanilla 26.3 {@code core/position_color.fsh} (includes resolved by shaderc). */
+	private static final String POSITION_COLOR_263 = """
+		#version 330
+		#extension GL_ARB_separate_shader_objects : require
+
+		#include <minecraft:dynamictransforms.glsl>
+		#include <minecraft:oit.glsl>
+
+		layout(location = 0) in vec4 vertexColor;
+
+		#ifndef OIT_ALPHA_ONLY
+		layout(location = 0) out vec4 fragColor;
+		#endif
+
+		vec4 calculateFinalColor(vec4 color) {
+		    #ifdef OIT_ACCUMULATE
+		    color = sampleColorForAccumulation(color);
+		    #endif
+		    return color;
+		}
+
+		void main() {
+		    vec4 color = vertexColor;
+		    if (color.a == 0.0) {
+		        discard;
+		    }
+
+		    color *= ColorModulator;
+
+		    #ifdef OIT_ALPHA_ONLY
+		    executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
+		    #else
+		    fragColor = calculateFinalColor(color);
+		    #endif
+		}
+		""";
+
+	@Test
+	void positionColorGradientDitherOn262OnlyTouchesVaryingChannels() {
+		String patched = ShaderSourcePatcher.patchGradientOnlyFragment(POSITION_COLOR_262, 1.0f);
+		assertNotSame(POSITION_COLOR_262, patched);
+		assertTrue(patched.startsWith("#version 330\n"));
+		assertTrue(balanced(patched));
+		// Mask comes from the interpolated input before vanilla's discard (derivatives stay defined).
+		int mask = patched.indexOf("bvec4 ephemeraGradientVaries = greaterThan(fwidth(vertexColor), vec4(0.0));");
+		assertTrue(mask > patched.indexOf("vec4 color = vertexColor;"));
+		assertTrue(mask < patched.indexOf("discard;"));
+		// Same modulation, then noise only on channels that vary (alpha included: sunrise fans fade alpha).
+		assertTrue(patched.contains("color *= ColorModulator;\n    if (any(ephemeraGradientVaries)) {"));
+		assertTrue(patched.contains("float ephemeraDither = ephemera_tpdf(gl_FragCoord.xy) * "
+			+ String.format(java.util.Locale.ROOT, "%.6f", 1.0f / 255.0f) + ";"));
+		assertTrue(patched.contains("color = clamp(color + ephemeraDither * vec4(ephemeraGradientVaries), 0.0, 1.0);"));
+		assertTrue(patched.contains("    fragColor = color;\n}"));
+		assertFalse(patched.contains("fragColor = color * ColorModulator;"));
+		assertTrue(patched.indexOf("float ephemera_ign(") < patched.indexOf("float ephemera_tpdf("));
+		assertTrue(patched.indexOf("float ephemera_tpdf(") < patched.indexOf("void main()"));
+		assertTrue(patched.contains("// ephemera:gradient-dither"));
+		assertEquals(patched, ShaderSourcePatcher.patchGradientOnlyFragment(patched, 1.0f), "idempotent");
+	}
+
+	@Test
+	void positionColorGradientDitherOn263KeepsOitBranchesIntact() {
+		String patched = ShaderSourcePatcher.patchGradientOnlyFragment(POSITION_COLOR_263, 2.0f);
+		assertNotSame(POSITION_COLOR_263, patched);
+		assertTrue(patched.startsWith("#version 330\n#extension GL_ARB_separate_shader_objects : require\n"));
+		assertTrue(balanced(patched));
+		int modulate = patched.indexOf("color *= ColorModulator;");
+		int dither = patched.indexOf("if (any(ephemeraGradientVaries))");
+		assertTrue(modulate >= 0 && dither > modulate);
+		assertTrue(dither < patched.indexOf("#ifdef OIT_ALPHA_ONLY\n    executeAlphaOnlyPhase"));
+		assertTrue(patched.contains("fragColor = calculateFinalColor(color);"));
+		// The helper lands after the includes and the calculateFinalColor helper, before main.
+		assertTrue(patched.indexOf("float ephemera_ign(") > patched.indexOf("vec4 calculateFinalColor("));
+		assertTrue(patched.indexOf("float ephemera_ign(") < patched.indexOf("void main()"));
+		assertEquals(patched, ShaderSourcePatcher.patchGradientOnlyFragment(patched, 2.0f), "idempotent");
+	}
+
+	@Test
+	void positionColorGradientDitherFailsSoft() {
+		assertSame(POSITION_COLOR_262, ShaderSourcePatcher.patchGradientOnlyFragment(POSITION_COLOR_262, 0.0f), "strength 0 is vanilla");
+		assertSame(POSITION_COLOR_262, ShaderSourcePatcher.patchGradientOnlyFragment(POSITION_COLOR_262, Float.NaN));
+		assertNull(ShaderSourcePatcher.patchGradientOnlyFragment(null, 1.0f));
+		String reshaped = POSITION_COLOR_262.replace("fragColor = color * ColorModulator;", "fragColor = color * ColorModulator * 0.5;");
+		assertSame(reshaped, ShaderSourcePatcher.patchGradientOnlyFragment(reshaped, 1.0f));
+		String noInput = POSITION_COLOR_262.replace("vec4 color = vertexColor;", "vec4 color = vertexColor.bgra;");
+		assertSame(noInput, ShaderSourcePatcher.patchGradientOnlyFragment(noInput, 1.0f));
+		assertSame(SYNTHETIC, ShaderSourcePatcher.patchGradientOnlyFragment(SYNTHETIC, 1.0f), "other shaders untouched");
+		assertSame(TERRAIN_FSH, ShaderSourcePatcher.patchGradientOnlyFragment(TERRAIN_FSH, 1.0f));
+	}
+
+	@Test
+	void positionColorGradientDitherReusesExistingIgnHelper() {
+		String withIgn = POSITION_COLOR_262.replace("in vec4 vertexColor;",
+			"float ephemera_ign(vec2 p) {\n    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));\n}\n\nin vec4 vertexColor;");
+		String patched = ShaderSourcePatcher.patchGradientOnlyFragment(withIgn, 1.0f);
+		assertNotSame(withIgn, patched);
+		assertEquals(1, count(patched, "float ephemera_ign("), "no duplicate helper definition");
+		assertEquals(1, count(patched, "float ephemera_tpdf("));
+	}
+
+	@Test
+	void nearChunkFadeKeepsCloseChunksOpaqueAndRampsTo32Blocks() {
+		String patched = ShaderSourcePatcher.patchNearChunkFadeFragment(TERRAIN_FSH);
+		assertNotSame(TERRAIN_FSH, patched);
+		assertTrue(patched.startsWith("#version 330\n"));
+		assertTrue(balanced(patched));
+		assertTrue(patched.contains("return mix(fogged, color, mix(1.0, visibility, clamp((dist - 16.0) * 0.0625, 0.0, 1.0)));"));
+		assertTrue(patched.contains(
+			"color = ephemera_near_chunk_fade(sphericalVertexDistance, FogColor * vec4(1, 1, 1, color.a), color, ChunkVisibility);"));
+		assertTrue(patched.indexOf("vec4 ephemera_near_chunk_fade(") < patched.indexOf("void main()"));
+		assertFalse(ShaderSourcePatcher.isPatched(patched), "fog/dither rewrite must still run afterwards");
+		assertFalse(patched.contains("color = mix(FogColor * vec4(1, 1, 1, color.a), color, ChunkVisibility);"));
+		assertEquals(patched, ShaderSourcePatcher.patchNearChunkFadeFragment(patched), "idempotent");
+		// Composes with the fog/dither rewrite.
+		Result r = ShaderSourcePatcher.patch(patched, ALL);
+		assertTrue(r.smoothFogApplied() && r.applyFogRewritten());
+		assertTrue(r.source().contains("ephemera_near_chunk_fade(sphericalVertexDistance"));
+	}
+
+	@Test
+	void nearChunkFadeRampMatchesVulkanMeshAndVanilla263() {
+		// CPU mirror of mix(1.0, vis, clamp((d - 16) / 16, 0, 1)).
+		assertEquals(1.0f, nearVisibility(0.0f, 0.0f));
+		assertEquals(1.0f, nearVisibility(16.0f, 0.0f), "fully opaque inside 16 blocks");
+		assertEquals(0.5f, nearVisibility(24.0f, 0.0f), 1.0e-6f);
+		assertEquals(0.25f, nearVisibility(32.0f, 0.25f), 1.0e-6f, "vanilla fade from 32 blocks on");
+		assertEquals(0.25f, nearVisibility(200.0f, 0.25f), 1.0e-6f);
+		assertEquals(1.0f, nearVisibility(40.0f, 1.0f), "a settled section is never changed");
+	}
+
+	@Test
+	void nearChunkFadeComposesWithSingleMdiInEitherOrder() {
+		String mdiFirst = ShaderSourcePatcher.patchNearChunkFadeFragment(ShaderSourcePatcher.patchGlSingleMdiFragment(TERRAIN_FSH));
+		String nearFirst = ShaderSourcePatcher.patchGlSingleMdiFragment(ShaderSourcePatcher.patchNearChunkFadeFragment(TERRAIN_FSH));
+		String expected = "color = ephemera_near_chunk_fade(sphericalVertexDistance, FogColor * vec4(1, 1, 1, color.a), color, ephemeraChunkVisibility);";
+		for (String s : new String[] {mdiFirst, nearFirst}) {
+			assertTrue(s.contains(expected), s);
+			assertEquals(1, count(s, "flat in float ephemeraChunkVisibility;"));
+			assertEquals(1, count(s, "vec4 ephemera_near_chunk_fade("));
+			assertFalse(s.contains(", ChunkVisibility);"));
+			assertTrue(balanced(s));
+			assertTrue(s.indexOf("flat in float ephemeraChunkVisibility;") < s.indexOf("void main()"));
+		}
+		// ShaderPatchService order (MDI, then near fade, then fog) stays stable on re-patching.
+		String full = ShaderSourcePatcher.patchFragment(mdiFirst, ALL);
+		assertEquals(full, ShaderSourcePatcher.patchFragment(ShaderSourcePatcher.patchNearChunkFadeFragment(
+			ShaderSourcePatcher.patchGlSingleMdiFragment(full)), ALL));
+	}
+
+	@Test
+	void nearChunkFadeLeaves263AndModifiedShadersAlone() {
+		// 26.3 mixes with an already-ramped chunkVisibility varying.
+		String vanilla263 = TERRAIN_FSH.replace(", ChunkVisibility);", ", chunkVisibility);");
+		assertSame(vanilla263, ShaderSourcePatcher.patchNearChunkFadeFragment(vanilla263));
+		String modified = TERRAIN_FSH.replace(", ChunkVisibility);", ", clamp(ChunkVisibility, 0.0, 1.0));");
+		assertSame(modified, ShaderSourcePatcher.patchNearChunkFadeFragment(modified));
+		assertSame(SYNTHETIC, ShaderSourcePatcher.patchNearChunkFadeFragment(SYNTHETIC));
+		assertNull(ShaderSourcePatcher.patchNearChunkFadeFragment(null));
+	}
+
+	@Test
+	void realVanillaTerrainAndPositionColorPatchFor262() throws IOException {
+		Path dir = shaderDir();
+		Assumptions.assumeTrue(dir != null, "MC 26.2 shader dump not present");
+		String fsh = expandImports(dir, Files.readString(dir.resolve("core__terrain.fsh"), StandardCharsets.UTF_8));
+		String near = ShaderSourcePatcher.patchNearChunkFadeFragment(ShaderSourcePatcher.patchGlSingleMdiFragment(fsh));
+		assertTrue(near.contains("ephemera_near_chunk_fade(sphericalVertexDistance, FogColor * vec4(1, 1, 1, color.a), color, ephemeraChunkVisibility);"));
+		assertTrue(balanced(near));
+		Path pc = dir.resolve("core__position_color.fsh");
+		Assumptions.assumeTrue(Files.exists(pc), "position_color dump not present");
+		String pcSrc = expandImports(dir, Files.readString(pc, StandardCharsets.UTF_8));
+		String patched = ShaderSourcePatcher.patchGradientOnlyFragment(pcSrc, 1.0f);
+		assertNotSame(pcSrc, patched, "vanilla 26.2 position_color shape recognised");
+		assertTrue(balanced(patched));
+	}
+
+	private static float nearVisibility(float dist, float vis) {
+		float t = Math.max(0.0f, Math.min(1.0f, (dist - 16.0f) * 0.0625f));
+		return 1.0f + (vis - 1.0f) * t;
+	}
+
+	private static double tpdf(double x, double y) {
+		double n = ign(x, y) * 2.0 - 1.0;
+		return Math.signum(n) * (1.0 - Math.sqrt(1.0 - Math.abs(n)));
+	}
+
+	private static double ign(double x, double y) {
+		double inner = x * 0.06711056 + y * 0.00583715;
+		inner -= Math.floor(inner);
+		double v = 52.9829189 * inner;
+		return v - Math.floor(v);
 	}
 
 	@Test

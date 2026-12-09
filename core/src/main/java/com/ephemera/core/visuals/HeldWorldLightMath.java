@@ -16,8 +16,68 @@ public final class HeldWorldLightMath {
 	/** Exponential smoothing time constant (~65 ms) for held-item hotbar switches. */
 	private static final float FADE_TAU_SECONDS = 0.065f;
 	private static final float EPSILON = 0.01f;
+	/** Time constant (~50 ms) for gliding the light origin across hand switches and wall probes. */
+	public static final float POSITION_TAU_SECONDS = 0.050f;
+	/** Origin jumps farther than this (teleport, respawn, dimension change) snap instead of gliding. */
+	public static final double SNAP_DISTANCE = 4.0;
+	/** Probe fractions from the eye (0) toward the hand (1), furthest first; the eye itself is last. */
+	private static final double[] WALL_PROBE_T = {1.0, 0.6, 0.25, 0.0};
+	public static final int WALL_PROBE_STEPS = WALL_PROBE_T.length;
+
+	/** Solid-block test used by {@link #probeWallSafe}; implementations must not allocate. */
+	@FunctionalInterface
+	public interface SolidProbe {
+		boolean solidAt(double x, double y, double z);
+	}
 
 	private HeldWorldLightMath() {}
+
+	/**
+	 * Frame-rate-independent exponential blend weight toward a target for a frame of
+	 * {@code dtSeconds} with time constant {@code tauSeconds}: 0 for no time, 1 for long stalls.
+	 */
+	public static double dampAlpha(float dtSeconds, float tauSeconds) {
+		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
+			return 0.0;
+		}
+		if (dtSeconds >= 0.5f || !(tauSeconds > 0.0f)) {
+			return 1.0;
+		}
+		return 1.0 - Math.exp(-dtSeconds / tauSeconds);
+	}
+
+	/** True when the origin moved too far to glide (teleport, respawn, dimension change). */
+	public static boolean shouldSnap(double dx, double dy, double dz) {
+		double d2 = dx * dx + dy * dy + dz * dz;
+		return !(d2 <= SNAP_DISTANCE * SNAP_DISTANCE);
+	}
+
+	/** Probe fraction for {@code step} in {@code [0, WALL_PROBE_STEPS)}. */
+	public static double wallProbeT(int step) {
+		return WALL_PROBE_T[step];
+	}
+
+	/**
+	 * Picks the furthest point from the eye toward the hand (fractions 1, 0.6, 0.25) that is not
+	 * inside a solid block, falling back to the eye itself. Walking up to a wall pulls the light
+	 * in step by step instead of jumping straight back to the eye. Writes {@code x, y, z} into
+	 * {@code out} and returns the chosen fraction.
+	 */
+	public static double probeWallSafe(double eyeX, double eyeY, double eyeZ, double handX, double handY, double handZ,
+			SolidProbe solid, double[] out) {
+		double t = 0.0;
+		for (int step = 0; step < WALL_PROBE_STEPS - 1; step++) {
+			double candidate = WALL_PROBE_T[step];
+			if (!solid.solidAt(eyeX + (handX - eyeX) * candidate, eyeY + (handY - eyeY) * candidate, eyeZ + (handZ - eyeZ) * candidate)) {
+				t = candidate;
+				break;
+			}
+		}
+		out[0] = eyeX + (handX - eyeX) * t;
+		out[1] = eyeY + (handY - eyeY) * t;
+		out[2] = eyeZ + (handZ - eyeZ) * t;
+		return t;
+	}
 
 	public static float clampRadius(float radius) {
 		if (!Float.isFinite(radius) || radius <= 0.0f) {

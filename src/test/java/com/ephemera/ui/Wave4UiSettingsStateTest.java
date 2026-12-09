@@ -61,4 +61,46 @@ final class Wave4UiSettingsStateTest {
 		cfg.visualDitherStrength += 0.25f;
 		assertTrue(EphemeraSettingsScreen.ShaderSettings.needsReload(on, EphemeraSettingsScreen.ShaderSettings.from(cfg), false));
 	}
+
+	/**
+	 * {@link EphemeraSettingsScreen.RestartGate#required} is the single source of truth: a changed
+	 * restart-gated field asks for a restart unless it is the HUD cache another mod blocks, and the
+	 * stood-down HUD cache mixin still catches its opt-in flip.
+	 */
+	@Test
+	void hudCacheRestartGateHasASingleSourceOfTruth() throws ReflectiveOperationException {
+		EphemeraSettingsScreen.RestartGate.capture(new EphemeraConfig());
+		var startupField = EphemeraSettingsScreen.RestartGate.class.getDeclaredField("startupConfig");
+		startupField.setAccessible(true);
+		EphemeraConfig originalStartup = (EphemeraConfig) startupField.get(null);
+		EphemeraConfig cacheOnStartup = new EphemeraConfig();
+		cacheOnStartup.guiHudFrameCache = true;
+		startupField.set(null, cacheOnStartup);
+		try {
+			EphemeraConfig other = new EphemeraConfig();
+			other.terrainEngineEnabled = !other.terrainEngineEnabled;
+			// Any other restart-gated change asks for a restart regardless of the HUD cache state.
+			assertTrue(EphemeraSettingsScreen.RestartGate.required(other, null, true));
+			assertTrue(EphemeraSettingsScreen.RestartGate.required(other, null, false));
+
+			EphemeraConfig hudOn = new EphemeraConfig();
+			hudOn.guiHudFrameCache = true;
+			// With startup pinned to cache-on, no field changed, isolating the stood-down term:
+			// its mixin stood down at startup for config reasons, so opting in needs a restart...
+			assertTrue(EphemeraSettingsScreen.RestartGate.required(hudOn, "config", false));
+			// ...unless another mod blocks the cache, in which case flipping it changes nothing.
+			assertFalse(EphemeraSettingsScreen.RestartGate.required(hudOn, "config", true));
+			// With the mixin applied, the same unchanged config does not restart.
+			assertFalse(EphemeraSettingsScreen.RestartGate.required(hudOn, null, false));
+
+			// Back to the normal boot, where the cache starts off and stays off.
+			startupField.set(null, new EphemeraConfig());
+			assertFalse(EphemeraSettingsScreen.RestartGate.required(new EphemeraConfig(), "config", false));
+			// Opting in now changes a restart-gated field: a restart is asked for unless blocked.
+			assertTrue(EphemeraSettingsScreen.RestartGate.required(hudOn, "config", false));
+			assertFalse(EphemeraSettingsScreen.RestartGate.required(hudOn, "config", true));
+		} finally {
+			startupField.set(null, originalStartup);
+		}
+	}
 }

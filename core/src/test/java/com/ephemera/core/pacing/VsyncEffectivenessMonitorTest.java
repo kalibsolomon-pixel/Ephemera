@@ -6,6 +6,39 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class VsyncEffectivenessMonitorTest {
 	@Test
+	void fifoLatestReadyUncappedDefersToPresentAndNeverAutoCapsToRefresh() {
+		// FIFO_LATEST_READY with Unlimited cap: yield to the presentation engine, even if the
+		// fast-frame detector would report "bypassed" (present() never blocks in that mode).
+		assertTrue(VsyncEffectivenessMonitor.defersToVsync(true, true, false, 0));
+		assertTrue(VsyncEffectivenessMonitor.defersToVsync(true, true, true, 0));
+		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(true, true, false, 0));
+		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(true, true, true, 0));
+	}
+
+	@Test
+	void fifoLatestReadyWithExplicitCapIsSoftwarePacedAtThatCap() {
+		assertFalse(VsyncEffectivenessMonitor.defersToVsync(true, true, false, 120));
+		assertFalse(VsyncEffectivenessMonitor.defersToVsync(true, true, false, 300));
+		// The explicit cap stands as-is; never replaced by the refresh rate.
+		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(true, true, false, 120));
+	}
+
+	@Test
+	void standardFifoKeepsBypassDetectionAndRefreshSafetyCap() {
+		// Working FIFO VSync defers regardless of cap.
+		assertTrue(VsyncEffectivenessMonitor.defersToVsync(true, false, false, 0));
+		assertTrue(VsyncEffectivenessMonitor.defersToVsync(true, false, false, 120));
+		// Bypassed FIFO VSync: software pacing, and an uncapped frame is capped to refresh.
+		assertFalse(VsyncEffectivenessMonitor.defersToVsync(true, false, true, 0));
+		assertTrue(VsyncEffectivenessMonitor.capsToRefresh(true, false, false, 0));
+		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(true, false, false, 144));
+		// VSync off: never defers, never auto-caps.
+		assertFalse(VsyncEffectivenessMonitor.defersToVsync(false, false, false, 0));
+		assertFalse(VsyncEffectivenessMonitor.defersToVsync(false, true, false, 0));
+		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(false, false, false, 0));
+	}
+
+	@Test
 	void workingHardwareVsyncNeverTrips() {
 		VsyncEffectivenessMonitor monitor = new VsyncEffectivenessMonitor();
 		long t = 1_000_000_000L;

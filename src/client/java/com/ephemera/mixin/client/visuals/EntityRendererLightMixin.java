@@ -16,7 +16,7 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(EntityRenderer.class)
 public abstract class EntityRendererLightMixin {
 	@ModifyReturnValue(method = "getPackedLightCoords", at = @At("RETURN"))
-	private int ephemera$dynamicLight(int base, @Local(argsOnly = true) Entity entity) {
-		return DynamicLightTracker.apply(entity, base);
+	private int ephemera$dynamicLight(int base, @Local(argsOnly = true) Entity entity, @Local(argsOnly = true) float partialTick) {
+		return DynamicLightTracker.apply(entity, base, partialTick);
 	}
 }

@@ -270,22 +270,25 @@ public final class EphemeraPacerRuntime {
 			lastFrameSoftwarePaced = false;
 			int effective = BUDGET.effectiveTargetFps(now, activeLimit);
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.AURORA, effective);
+			BUDGET.clearCadence();
 			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
 
 		boolean vsync = usesVsync(mc, managedAurora);
+		// FIFO_LATEST_READY never blocks in present(), so the fast-frame bypass detector would
+		// always trip there and lock in a software refresh cap that drifts against VBlank.
+		boolean fifoLatestReady = vsync && RenderPlatform.isVulkanFifoLatestReadyActive();
 		int refresh = safeRefreshRate(mc, now);
 		lastRefreshHz = refresh;
-		boolean effectiveVsync = false;
-		if (vsync) {
+		boolean bypassed = false;
+		if (vsync && !fifoLatestReady) {
 			boolean wasBypassed = VSYNC_MONITOR.isBypassed();
-			boolean bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced);
+			bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced);
 			if (bypassed && !wasBypassed && !vsyncBypassLogged) {
 				vsyncBypassLogged = true;
 				LOGGER.info("Hardware VSync appears bypassed by driver/WSI (presenting above {} Hz with VSync On); engaging Ephemera software frame pacer", refresh);
 			}
-			effectiveVsync = !bypassed;
 		} else {
 			VSYNC_MONITOR.reset();
 			vsyncBypassLogged = false;
@@ -296,8 +299,10 @@ public final class EphemeraPacerRuntime {
 			// Adaptive Frame Pacer is disabled: yield standard caps to vanilla/VSync, while still
 			// honoring Ephemera's extended cap (>= 260 fps) via vanilla's FramerateLimiter.
 			PACER.reset();
+			BUDGET.clearCadence();
+			boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(vsync, fifoLatestReady, bypassed, activeLimit);
 			int fallbackTarget = activeLimit;
-			if (vsync && !effectiveVsync && fallbackTarget <= 0) {
+			if (VsyncEffectivenessMonitor.capsToRefresh(vsync, fifoLatestReady, effectiveVsync, fallbackTarget)) {
 				fallbackTarget = refresh;
 			}
 			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF
@@ -321,10 +326,12 @@ public final class EphemeraPacerRuntime {
 		}
 		int spinTailMicros = CapturePacingPolicy.effectiveSpinTailMicros(
 			cfg.framePacerSpinTailMicros, captureActive, Win32DisplayRuntime.isHighResTimerActive());
+		boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(vsync, fifoLatestReady, bypassed, target);
 		if (effectiveVsync) {
 			// Never sleep before render or before present under working VSync: present already
 			// blocks on VBlank, so pre-frame/pre-present waits phase-lock into missed VBlanks.
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
+			BUDGET.clearCadence();
 			int effectiveBudgetFps = target > 0 ? Math.min(target, refresh) : refresh;
 			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && target > 0 && target < refresh) {
 				postSwapTargetWithoutNativeLimiter = target;
@@ -335,13 +342,18 @@ public final class EphemeraPacerRuntime {
 			return;
 		}
 
-		if (vsync && target <= 0) {
+		if (VsyncEffectivenessMonitor.capsToRefresh(vsync, fifoLatestReady, effectiveVsync, target)) {
 			// VSync is On with Unlimited cap, but hardware VSync is bypassed: cap to display refresh.
 			target = refresh;
 		}
 
 		BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, target);
-		if (target > 0 && isPrePresentHookApplied()) {
+		boolean twoStage = target > 0 && isPrePresentHookApplied();
+		if (!twoStage) {
+			// Only two-stage frames feed present-anchored cadence timestamps.
+			BUDGET.clearCadence();
+		}
+		if (twoStage) {
 			long nsUntilTick = nsUntilNextGameTick(mc);
 			long beforeStage1 = now;
 			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive);
@@ -381,6 +393,16 @@ public final class EphemeraPacerRuntime {
 	private static void beginCpuWorkAfterLowLatencySync(long currentNow) {
 		frameWorkStartNs = currentNow;
 		BUDGET.beginFrameWork(currentNow);
+	}
+
+	/**
+	 * Timestamp {@code DeltaTracker.Timer.advanceGameTime} should sample interpolated game time at
+	 * this frame. On two-stage capped frames this is the pacer's stable sample point (a fixed
+	 * lead ahead of the present cadence), so 20 Hz tick frames that wake Stage 1 early still
+	 * advance {@code partialTick} uniformly; otherwise {@code nowNs}.
+	 */
+	public static long gameTimeSampleNs(long nowNs) {
+		return prePresentTarget > 0 ? PACER.stableSampleNs(nowNs) : nowNs;
 	}
 
 	/** Timestamp when the current frame's CPU work began (after pre-frame waits), for Reflex timing. */
@@ -496,7 +518,10 @@ public final class EphemeraPacerRuntime {
 			return false;
 		}
 		boolean vsync = usesVsync(mc, managedAurora);
-		boolean effectiveVsync = vsync && !VSYNC_MONITOR.isBypassed();
+		// Same deferral rule as onFrameHead: under FIFO_LATEST_READY an explicit cap is software
+		// paced (resetting the pacer here would drop the frame-head cadence every frame).
+		boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(
+			vsync, vsync && RenderPlatform.isVulkanFifoLatestReadyActive(), VSYNC_MONITOR.isBypassed(), active);
 		if (effectiveVsync && active >= safeRefreshRate(mc, now)) {
 			// Working VBlank already caps this frame; neither Ephemera nor vanilla should sleep on top of it.
 			PACER.reset();

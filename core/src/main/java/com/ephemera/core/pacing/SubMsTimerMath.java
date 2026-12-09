@@ -26,19 +26,42 @@ public final class SubMsTimerMath {
 	 * {@code (double)(currentMs - lastMs)} so synthetic clocks work identically to vanilla.
 	 */
 	public static double resolveElapsedMs(long currentMs, long lastMs, long nowNs, long lastNs, boolean initialized) {
-		long argDeltaMs = currentMs - lastMs;
-		if (!initialized) {
-			return (double) argDeltaMs;
+		if (!initialized || !wallClockAgrees(currentMs, lastMs, nowNs, lastNs)) {
+			return (double) (currentMs - lastMs);
 		}
+		return (nowNs - lastNs) * 1.0e-6;
+	}
+
+	/**
+	 * Like {@link #resolveElapsedMs} but measures elapsed time between game-time sample points
+	 * ({@code sampleNs}) that may sit slightly ahead of wall time, such as the frame pacer's
+	 * stable two-stage sample. Synthetic-clock detection still compares the caller's ms delta
+	 * against real wall time ({@code wallNs}), so a shifted sample never trips the fallback.
+	 */
+	public static double resolveSampledElapsedMs(long currentMs, long lastMs, long wallNs, long lastWallNs,
+												 long sampleNs, long lastSampleNs, boolean initialized) {
+		if (!initialized || !wallClockAgrees(currentMs, lastMs, wallNs, lastWallNs)) {
+			return (double) (currentMs - lastMs);
+		}
+		return Math.max(0L, sampleNs - lastSampleNs) * 1.0e-6;
+	}
+
+	/**
+	 * Game-time sample timestamp for this frame: {@code candidateNs} (wall time or the pacer's
+	 * stable sample), never earlier than the previous sample so game time cannot run backwards
+	 * when switching between capped and uncapped pacing.
+	 */
+	public static long monotonicSampleNs(long candidateNs, long lastSampleNs, boolean initialized) {
+		return initialized ? Math.max(lastSampleNs, candidateNs) : candidateNs;
+	}
+
+	private static boolean wallClockAgrees(long currentMs, long lastMs, long nowNs, long lastNs) {
 		long nsDelta = nowNs - lastNs;
 		if (nsDelta < 0L || nsDelta > MAX_WALL_STEP_NS) {
-			return (double) argDeltaMs;
+			return false;
 		}
 		long wallDeltaMs = nsDelta / 1_000_000L;
-		if (Math.abs(argDeltaMs - wallDeltaMs) > WALL_CLOCK_TOLERANCE_MS) {
-			return (double) argDeltaMs;
-		}
-		return nsDelta * 1.0e-6;
+		return Math.abs((currentMs - lastMs) - wallDeltaMs) <= WALL_CLOCK_TOLERANCE_MS;
 	}
 
 	/**

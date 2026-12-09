@@ -121,6 +121,16 @@ public final class FrameBudgetPacer {
 		lastCadenceRefNs = presentNs;
 	}
 
+	/**
+	 * Drops the present-anchored cadence reference so {@link #beginFrameWork(long)} resumes
+	 * driving {@code ewmaFrameNs} / {@code ewmaJitterNs}. Call on every frame that is not
+	 * two-stage capped (uncapped, VSync, Aurora, pacer disabled, frame-head fallback); otherwise
+	 * one capped frame would freeze both estimates.
+	 */
+	public void clearCadence() {
+		lastCadenceRefNs = 0L;
+	}
+
 	/** Remaining streaming headroom in nanoseconds for admission checks (always >= 0). */
 	public long remainingStreamingHeadroomNs(long nowNs) {
 		if (!frameStreamingDeadlineSet) {

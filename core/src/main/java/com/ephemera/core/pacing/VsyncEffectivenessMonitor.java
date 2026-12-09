@@ -109,4 +109,26 @@ public final class VsyncEffectivenessMonitor {
 	public boolean isBypassed() {
 		return bypassed;
 	}
+
+	/**
+	 * Whether this frame should yield its cadence to the presentation engine instead of software
+	 * pacing. {@code FIFO_LATEST_READY} never blocks in {@code present()}, so fast frame heads are
+	 * expected there rather than a sign of bypassed VSync: it defers unless an explicit cap is set
+	 * ({@code targetFps > 0}, from the user or capture mode), which is then paced in software.
+	 */
+	public static boolean defersToVsync(boolean vsync, boolean fifoLatestReady, boolean bypassed, int targetFps) {
+		if (!vsync) {
+			return false;
+		}
+		return fifoLatestReady ? targetFps <= 0 : !bypassed;
+	}
+
+	/**
+	 * Whether an uncapped frame should be capped to the display refresh rate in software. Only
+	 * plain FIFO VSync that the driver/WSI bypassed qualifies; a software refresh cap under
+	 * {@code FIFO_LATEST_READY} would drift against VBlank and never recover.
+	 */
+	public static boolean capsToRefresh(boolean vsync, boolean fifoLatestReady, boolean effectiveVsync, int targetFps) {
+		return vsync && !fifoLatestReady && !effectiveVsync && targetFps <= 0;
+	}
 }

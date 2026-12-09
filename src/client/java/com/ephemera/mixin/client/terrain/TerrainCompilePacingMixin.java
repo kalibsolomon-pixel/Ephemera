@@ -1,7 +1,6 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
-import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -20,16 +19,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Prevents synchronous render-thread chunk rebuild storms under vanilla's default
  * {@code PrioritizeChunkUpdates.NEARBY}. Non-player updates (flowing water/lava, redstone, crop
  * ticks, light propagation) offload to chunk builder workers instead of stalling the render thread,
- * while player block edits keep at most one synchronous compile within a tight 1.5 ms guard so
- * breaking/placing feels instant without multi-section corner spikes.
+ * while player block edits compile synchronously within a tight 2.0 ms per-frame guard (always at
+ * least the first one). Mining at a section corner dirties up to 8 sections; compiling them all in
+ * the same frame avoids 1-3 frames of see-through void holes, and non-player streaming cannot
+ * exhaust the player guard.
  */
 @Mixin(LevelRenderer.class)
 abstract class TerrainCompilePacingMixin {
-    @Unique private static final long EPHEMERA_MAX_SYNC_BUDGET_NS = 1_500_000L;
+    @Unique private static final long EPHEMERA_MAX_SYNC_BUDGET_NS = 2_000_000L;
     // Fallback window for when the frame pacing runtime mixins fail to apply entirely and
     // frameSequence never advances (it advances once per frame unconditionally when they do):
     // one sync-compile guard per >= 3 ms instead of per call, so multiple compileSections
-    // invocations within one frame can no longer each spend a fresh 1.5 ms synchronous budget.
+    // invocations within one frame can no longer each spend a fresh 2.0 ms synchronous budget.
     @Unique private static final long EPHEMERA_MIN_WINDOW_NS = 3_000_000L;
     @Unique private int ephemera$syncCompilesThisFrame;
     @Unique private long ephemera$compileStartNs;
@@ -72,14 +73,13 @@ abstract class TerrainCompilePacingMixin {
             return;
         }
         long now = System.nanoTime();
-        FrameBudgetPacer budget = EphemeraPacerRuntime.budget();
-        boolean hasHeadroom = budget.effectiveTargetFps() > 0
-            ? budget.remainingStreamingHeadroomNs(now) >= 300_000L
-            : (now - ephemera$compileStartNs) < EPHEMERA_MAX_SYNC_BUDGET_NS;
-        if (ephemera$syncCompilesThisFrame == 0 && hasHeadroom) {
-            ephemera$syncCompilesThisFrame = 1;
+        // Player edits bypass the shared streaming budget (non-player streaming can exhaust it)
+        // and are bounded only by their own per-frame guard.
+        if (ephemera$syncCompilesThisFrame == 0 || (now - ephemera$compileStartNs) < EPHEMERA_MAX_SYNC_BUDGET_NS) {
+            ephemera$syncCompilesThisFrame++;
             original.call(section, region);
-            budget.recordStreamingWork(System.nanoTime() - now);
+            // Still record the work so later streaming stages see this frame's real cost.
+            EphemeraPacerRuntime.budget().recordStreamingWork(System.nanoTime() - now);
         } else {
             section.compileAsync(region);
         }

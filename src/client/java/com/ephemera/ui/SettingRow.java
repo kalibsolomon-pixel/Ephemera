@@ -11,6 +11,7 @@ import net.minecraft.network.chat.Component;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -40,6 +41,26 @@ abstract class SettingRow {
 		/** Shader-backed visuals changed since the last reload. */
 		default boolean shadersDirty() {
 			return false;
+		}
+
+		/** Whether {@code fieldId} has a restart-gated change pending since startup. */
+		default boolean restartPending(String fieldId) {
+			return false;
+		}
+
+		/** Whether shader-backed {@code fieldId} differs from the currently loaded shaders. */
+		default boolean shaderPending(String fieldId) {
+			return shadersDirty();
+		}
+
+		/** Seconds since the previous frame, for easing row micro-interactions. */
+		default double frameDtSeconds() {
+			return 1.0;
+		}
+
+		/** Effective FPS cap right now (VSync counts as uncapped here), or 0 when uncapped. */
+		default int targetFpsCap() {
+			return 0;
 		}
 	}
 
@@ -176,11 +197,50 @@ abstract class SettingRow {
 	// --- option rows ---
 
 	abstract static class OptionRow<T> extends SettingRow {
+		/** What a pending change on this row still waits for before it takes effect. */
+		enum Gate {
+			NONE, RESTART, SHADER
+		}
+
+		/** Config fields whose change only lands when core shaders reload (see ShaderSettings). */
+		static final Set<String> SHADER_FIELDS = Set.of(
+			"visualSmoothFog", "visualGradientDithering", "visualDitherStrength",
+			"visualAtmosphericHorizon", "visualHeldWorldLight");
+
 		final Binding<T> binding;
+		private final Gate gate;
+		/** Eased hover highlight, 0..1, so fast mouse sweeps glide instead of strobing. */
+		private double hoverAnim;
 		private Component disabledReason;
 
 		OptionRow(Binding<T> binding) {
 			this.binding = binding;
+			this.gate = gateFor(binding.id());
+		}
+
+		/** Whether {@code fieldId} needs a restart, a shader reload, or neither, to apply. */
+		static Gate gateFor(String fieldId) {
+			if (EphemeraSettingsScreen.RestartGate.requiresRestart(fieldId)) {
+				return Gate.RESTART;
+			}
+			return SHADER_FIELDS.contains(fieldId) ? Gate.SHADER : Gate.NONE;
+		}
+
+		/** Which gate this row sits behind, for the tooltip status tag. */
+		Gate gate() {
+			return gate;
+		}
+
+		/** Whether this row's pending change is waiting on a restart or shader reload right now. */
+		boolean gatePending(Host host) {
+			if (!enabled()) {
+				return false;
+			}
+			return switch (gate) {
+				case RESTART -> host.restartPending(binding.id());
+				case SHADER -> host.shaderPending(binding.id());
+				case NONE -> false;
+			};
 		}
 
 		@Override
@@ -231,19 +291,29 @@ abstract class SettingRow {
 
 		/**
 		 * Row backdrop, hover bar, divider, modified pill, and the label, which is cut short so it
-		 * ends at {@code labelRight}.
+		 * ends at {@code labelRight}. The backdrop eases between idle and hover, and the modified
+		 * pill turns amber when the pending change still needs a restart or shader reload.
 		 */
 		void frame(Host host, GuiGraphicsExtractor g, int x, int y, int w, boolean hovered, int labelRight) {
 			boolean on = enabled();
-			UiTheme.box(g, x, y, w, BOX_H, hovered && on ? UiTheme.PANEL_HOVER : UiTheme.ROW);
+			hoverAnim = UiTheme.approach(hoverAnim, hovered && on ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
+			UiTheme.box(g, x, y, w, BOX_H, UiTheme.lerpColor(UiTheme.ROW, UiTheme.PANEL_HOVER, hoverAnim));
 			g.fill(x, y + BOX_H - 1, x + w, y + BOX_H, UiTheme.DIVIDER);
-			if (binding.modified()) {
-				g.fill(x, y + BOX_H / 2 - 4, x + 2, y + BOX_H / 2 + 4, on ? UiTheme.ACCENT : UiTheme.TEXT_FAINT);
+			if (binding.modified() || gatePending(host)) {
+				g.fill(x, y + BOX_H / 2 - 4, x + 2, y + BOX_H / 2 + 4, pillColor(on, host));
 			}
 			Font font = host.font();
 			String text = UiTheme.fit(font, binding.label().getString(), labelRight - (x + 11));
 			drawHighlighted(font, g, text, x + 11, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT,
 				on ? host.highlight() : "");
+		}
+
+		/** The 2 px pill marking a modified or pending-gate option; amber while a restart or shader reload is pending. */
+		private int pillColor(boolean on, Host host) {
+			if (!on) {
+				return UiTheme.TEXT_FAINT;
+			}
+			return gatePending(host) ? UiTheme.WARN : UiTheme.ACCENT;
 		}
 
 		static int controlX(int x, int w) {
@@ -265,9 +335,17 @@ abstract class SettingRow {
 	static final class Toggle extends OptionRow<Boolean> {
 		private static final int TRACK_W = 22;
 		private static final int TRACK_H = 12;
+		// Cached so rendering a switch never allocates (the old code built a Component per frame).
+		private static final Component ON = Component.translatable("ephemera.ui.on");
+		private static final Component OFF = Component.translatable("ephemera.ui.off");
+
+		/** Knob position, 0 = off to 1 = on, eased per frame. */
+		private double knobAnim;
 
 		Toggle(Binding<Boolean> binding) {
 			super(binding);
+			// Start at the current value so freshly built pages do not animate their switches.
+			this.knobAnim = Boolean.TRUE.equals(binding.get()) ? 1.0 : 0.0;
 		}
 
 		@Override
@@ -275,17 +353,19 @@ abstract class SettingRow {
 			boolean on = Boolean.TRUE.equals(binding.get());
 			boolean active = enabled();
 			Font font = host.font();
-			Component state = Component.translatable(on ? "ephemera.ui.on" : "ephemera.ui.off");
+			Component state = on ? ON : OFF;
+			knobAnim = UiTheme.approach(knobAnim, on ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
 			int tx = x + w - TRACK_W - 8;
 			int stateX = tx - 6 - font.width(state);
 			// The switch is narrower than the control column, so long labels may run up to the state text.
 			frame(host, g, x, y, w, hovered, stateX - 8);
 			int ty = y + (BOX_H - TRACK_H) / 2;
-			int track = !active ? UiTheme.TRACK : on ? (hovered ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT) : UiTheme.TRACK;
+			int track = !active ? UiTheme.TRACK
+				: UiTheme.lerpColor(UiTheme.TRACK, hovered ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT, knobAnim);
 			UiTheme.box(g, tx, ty, TRACK_W, TRACK_H, track);
 			int knob = TRACK_H - 4;
-			int kx = on ? tx + TRACK_W - knob - 2 : tx + 2;
-			UiTheme.box(g, kx, ty + 2, knob, knob, !active ? UiTheme.TEXT_FAINT : on ? UiTheme.ON_ACCENT : UiTheme.KNOB);
+			int kx = tx + 2 + Math.round((TRACK_W - knob - 4) * (float) knobAnim);
+			UiTheme.box(g, kx, ty + 2, knob, knob, !active ? UiTheme.TEXT_FAINT : UiTheme.KNOB);
 			g.text(font, state, stateX, UiTheme.centerY(font, y, BOX_H),
 				!active ? UiTheme.TEXT_FAINT : on ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
 		}
@@ -395,6 +475,10 @@ abstract class SettingRow {
 		private final boolean deferred;
 		private boolean dragging;
 		private T pending;
+		/** Eased knob brightness, 0..1, up while hovered or dragged. */
+		private double knobGlow;
+		/** Eased filled-track brighten, 0..1, up while dragging. */
+		private double dragGlow;
 
 		Slider(Binding<T> binding, SliderModel<T> model, boolean deferred) {
 			super(binding);
@@ -435,13 +519,17 @@ abstract class SettingRow {
 			frame(host, g, x, y, w, hovered, valueRight - (valueW > 0 ? valueW + 8 : 0));
 			drawValue(host, g, x, y, valueRight, valueText,
 				!active ? UiTheme.TEXT_FAINT : dragging ? UiTheme.TEXT : UiTheme.TEXT_DIM);
+			double dt = host.frameDtSeconds();
+			knobGlow = UiTheme.approach(knobGlow, active && (dragging || hovered) ? 1.0 : 0.0, dt, 0.005);
+			dragGlow = UiTheme.approach(dragGlow, dragging ? 1.0 : 0.0, dt, 0.005);
 			int tx = trackX(x, w);
 			int tw = trackW(w);
 			int cy = y + BOX_H / 2;
 			double frac = Math.max(0.0, Math.min(1.0, model.toFraction(value)));
 			int center = knobCenter(tx, tw, frac);
 			UiTheme.box(g, tx, cy - 2, tw, 4, UiTheme.TRACK);
-			UiTheme.box(g, tx, cy - 2, center - tx, 4, active ? UiTheme.SLIDER_FILL : UiTheme.TICK);
+			UiTheme.box(g, tx, cy - 2, center - tx, 4,
+				active ? UiTheme.lerpColor(UiTheme.SLIDER_FILL, UiTheme.ACCENT_HOVER, dragGlow) : UiTheme.TICK);
 			int stops = model.stops();
 			if (stops > 2) {
 				for (int i = 0; i < stops; i++) {
@@ -452,7 +540,7 @@ abstract class SettingRow {
 				}
 			}
 			UiTheme.box(g, center - KNOB_W / 2, cy - 5, KNOB_W, 10,
-				!active ? UiTheme.TEXT_FAINT : dragging || hovered ? 0xFFFFFFFF : UiTheme.KNOB);
+				!active ? UiTheme.TEXT_FAINT : UiTheme.lerpColor(UiTheme.KNOB, 0xFFFFFFFF, knobGlow));
 		}
 
 		@Override
@@ -752,8 +840,9 @@ abstract class SettingRow {
 
 	/**
 	 * Live frame-time sparkline: one bar per recent frame colored by budget (120/60 FPS), faint
-	 * reference lines at 8.33 ms and 16.67 ms, and a one-line Avg / 1% / 0.1% / p99 summary.
-	 * Reuses one sample buffer, so drawing allocates nothing beyond the summary refresh.
+	 * reference lines at 8.33 ms and 16.67 ms plus the active FPS cap when one is set, and a
+	 * one-line Avg / 1% / 0.1% / p99 / peak summary. Reuses one sample buffer, so drawing
+	 * allocates nothing beyond the summary refresh.
 	 */
 	static final class FrametimeGraph extends SettingRow {
 		static final int GRAPH_H = 50;
@@ -784,12 +873,13 @@ abstract class SettingRow {
 			return Math.max(MIN_SCALE_MS, Math.min(MAX_SCALE_MS, peakMs * 1.15f));
 		}
 
-		private String summary() {
+		private String summary(float peakMs) {
 			FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
 			if (s != summarized) {
 				summarized = s;
-				summary = s.samples() == 0 ? "" : String.format(Locale.ROOT, "Avg %.0f  1%% %.0f  0.1%% %.0f  p99 %.1f ms",
-					s.avgFps(), s.onePercentLowFps(), s.pointOnePercentLowFps(), s.p99Ms());
+				summary = s.samples() == 0 ? "" : String.format(Locale.ROOT,
+					"Avg %.0f  1%% %.0f  0.1%% %.0f  p99 %.1f  peak %.1f ms",
+					s.avgFps(), s.onePercentLowFps(), s.pointOnePercentLowFps(), s.p99Ms(), peakMs);
 			}
 			return summary;
 		}
@@ -799,39 +889,57 @@ abstract class SettingRow {
 			Font font = host.font();
 			UiTheme.box(g, x, y, w, GRAPH_H, UiTheme.PANEL);
 			g.fill(x, y + GRAPH_H - 1, x + w, y + GRAPH_H, UiTheme.DIVIDER);
-			String name = title().getString();
-			g.text(font, name, x + 6, y + 3, UiTheme.TEXT, false);
-			int nameEnd = x + 6 + font.width(name) + 8;
-			String stats = UiTheme.fit(font, summary(), x + w - 6 - nameEnd);
-			g.text(font, stats, x + w - 6 - font.width(stats), y + 3, UiTheme.TEXT_DIM, false);
 
 			int labelW = font.width("120") + 6;
 			int gx = x + 6;
 			int gy = y + 4 + font.lineHeight + 2;
 			int gw = w - 12 - labelW;
 			int gh = y + GRAPH_H - 4 - gy;
-			if (gw <= 0 || gh <= 4) {
-				return;
-			}
-			UiTheme.box(g, gx, gy, gw, gh, UiTheme.SURFACE_SUNKEN);
-			int barW = Math.max(1, gw / SAMPLES.length);
-			int n = VisualsDiagnostics.copyRecentFrameMs(SAMPLES, Math.min(SAMPLES.length, gw / barW));
+			int innerW = gw - 2;
+			int innerH = gh - 2;
+			int barW = innerW > 0 ? Math.max(1, innerW / SAMPLES.length) : 1;
+			int n = innerW > 0 && innerH > 2
+				? VisualsDiagnostics.copyRecentFrameMs(SAMPLES, Math.min(SAMPLES.length, innerW / barW))
+				: 0;
 			float peak = 0f;
 			for (int i = 0; i < n; i++) {
 				peak = Math.max(peak, SAMPLES[i]);
 			}
+			String name = title().getString();
+			g.text(font, name, x + 6, y + 3, UiTheme.TEXT, false);
+			int nameEnd = x + 6 + font.width(name) + 8;
+			String stats = UiTheme.fit(font, summary(peak), x + w - 6 - nameEnd);
+			g.text(font, stats, x + w - 6 - font.width(stats), y + 3, UiTheme.TEXT_DIM, false);
+			if (innerW <= 0 || innerH <= 2) {
+				return;
+			}
+
 			float scale = scaleMs(peak);
-			int bottom = gy + gh;
-			int bx = gx + gw - n * barW;
+			UiTheme.box(g, gx, gy, gw, gh, UiTheme.SURFACE_SUNKEN);
+			int plotLeft = gx + 1;
+			int plotRight = gx + gw - 1;
+			int plotTop = gy + 1;
+			int bottom = gy + gh - 1;
+			int bx = plotRight - n * barW;
 			for (int i = 0; i < n; i++, bx += barW) {
 				float ms = SAMPLES[i];
-				int bh = Math.max(1, Math.min(gh, Math.round(ms / scale * gh)));
+				int bh = Math.max(1, Math.min(innerH, Math.round(ms / scale * innerH)));
 				g.fill(bx, bottom - bh, bx + barW, bottom, UiTheme.frameTimeColor(ms));
 			}
-			int y60 = bottom - Math.round(1000f / 60f / scale * gh);
-			int y120 = bottom - Math.round(1000f / 120f / scale * gh);
-			g.fill(gx, y60, gx + gw, y60 + 1, UiTheme.GRID);
-			g.fill(gx, y120, gx + gw, y120 + 1, UiTheme.GRID);
+			int y60 = Math.max(plotTop, Math.min(bottom - 1, bottom - Math.round(1000f / 60f / scale * innerH)));
+			int y120 = Math.max(plotTop, Math.min(bottom - 1, bottom - Math.round(1000f / 120f / scale * innerH)));
+			g.fill(plotLeft, y60, plotRight, y60 + 1, UiTheme.GRID);
+			g.fill(plotLeft, y120, plotRight, y120 + 1, UiTheme.GRID);
+			int capFps = host.targetFpsCap();
+			if (capFps > 0) {
+				int yCap = bottom - Math.round(1000f / capFps / scale * innerH);
+				// The user cap only helps as a reference when it sits inside the plotted range,
+				// clear of the fixed 60/120 marks it would otherwise be drawn over.
+				if (yCap >= plotTop && yCap < bottom && yCap != y60 && yCap != y120) {
+					g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT, 0.6));
+				}
+			}
+			UiTheme.outline(g, gx, gy, gw, gh, UiTheme.BORDER);
 			int lx = x + w - 6;
 			g.text(font, "60", lx - font.width("60"), y60 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
 			if (y120 - y60 >= font.lineHeight) {
@@ -839,7 +947,7 @@ abstract class SettingRow {
 			}
 			if (n == 0) {
 				String waiting = "...";
-				g.text(font, waiting, gx + (gw - font.width(waiting)) / 2, UiTheme.centerY(font, gy, gh), UiTheme.TEXT_FAINT, false);
+				g.text(font, waiting, plotLeft + (innerW - font.width(waiting)) / 2, UiTheme.centerY(font, plotTop, innerH), UiTheme.TEXT_FAINT, false);
 			}
 		}
 	}

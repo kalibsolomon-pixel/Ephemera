@@ -11,7 +11,8 @@ import net.minecraft.resources.Identifier;
 /**
  * Applies the smooth-fog / dithering / horizon patches to core fragment shader sources as they
  * are handed to the GPU backend (OpenGL and Vulkan both go through the same source provider),
- * plus the OpenGL single multi-draw batch lookup to {@code core/terrain} when it is usable.
+ * plus the OpenGL single multi-draw batch lookup and the near-chunk fade ramp to
+ * {@code core/terrain}, and gradient-only dithering to {@code core/position_color}.
  * Config changes take effect the next time shaders compile (resource reload, F3+T).
  */
 public final class ShaderPatchService {
@@ -53,6 +54,11 @@ public final class ShaderPatchService {
 					if (heldLight) {
 						patched = ShaderSourcePatcher.patchGlobalsForHeldLight(patched);
 					}
+					// After the single multi-draw patch so its visibility anchor is still vanilla
+					// (the near-fade rewrite keeps the visibility argument last either way).
+					if (VisualsRuntime.smoothChunkFade()) {
+						patched = ShaderSourcePatcher.patchNearChunkFadeFragment(patched);
+					}
 					source = patched;
 				}
 			}
@@ -60,6 +66,11 @@ public final class ShaderPatchService {
 				return source;
 			}
 			EphemeraConfig cfg = VisualsRuntime.cfg();
+			if ("minecraft".equals(id.getNamespace()) && "core/position_color".equals(id.getPath())) {
+				// Sunrise/sunset fan: dither only where the interpolated color varies.
+				return VisualsRuntime.gradientDithering()
+					? ShaderSourcePatcher.patchGradientOnlyFragment(source, cfg.visualDitherStrength) : source;
+			}
 			ShaderSourcePatcher.Options options = new ShaderSourcePatcher.Options(
 				VisualsRuntime.smoothFog(),
 				VisualsRuntime.gradientDithering(),

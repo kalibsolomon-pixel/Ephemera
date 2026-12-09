@@ -61,6 +61,9 @@ public final class EphemeraFramePacer {
 	private static final long REPARK_EXTRA_MARGIN_NS = 750_000L;
 	private static final long CAPTURE_REPARK_EXTRA_MARGIN_NS = 150_000L;
 	private static final int MAX_REPARK_RETRIES = 2;
+	// A Stage 1 wake may trail the stable sample point by this much (park overshoot the Stage 2
+	// slack absorbs) and still sample at it; later wakes are real lateness and sample wall time.
+	private static final long STABLE_SAMPLE_LATE_TOLERANCE_NS = 250_000L;
 
 	private final WaitOps ops;
 
@@ -72,6 +75,7 @@ public final class EphemeraFramePacer {
 	private double nextDeadlineNs;
 	private boolean headWaitedThisFrame;
 	private long stage2TargetDeadlineNs;
+	private long stage1StableSampleNs;
 	private long lastPresentStartNs;
 
 	// Fast-attack / slow-decay CPU work & present-block estimators (nanoseconds) for two-stage predictive pacing.
@@ -97,12 +101,44 @@ public final class EphemeraFramePacer {
 		nextDeadlineNs = 0.0;
 		headWaitedThisFrame = false;
 		stage2TargetDeadlineNs = 0L;
+		stage1StableSampleNs = 0L;
 		lastPresentStartNs = 0L;
 	}
 
 	/** Latched Stage 2 present deadline in {@code nanoTime()} ticks for the active frame, or 0 if uncapped/arming. */
 	public long latchedTargetPresentNs() {
 		return stage2TargetDeadlineNs;
+	}
+
+	/**
+	 * Stable game-time sample point for the active two-stage capped frame:
+	 * {@code targetPresent - normalPredicted}, i.e. the non-tick Stage 1 wake, which sits a fixed
+	 * lead ahead of the present cadence. 0 when uncapped, arming, re-anchoring after a hitch,
+	 * without low-latency Stage 1, or once Stage 2 has run.
+	 */
+	public long latchedStableSampleNs() {
+		return stage1StableSampleNs;
+	}
+
+	/**
+	 * Timestamp to sample interpolated game time at for this frame. On 20 Hz tick frames Stage 1
+	 * wakes {@code tickPredicted - normalPredicted} early while Stage 2 still presents on the
+	 * fixed cadence, so sampling wall time there makes {@code partialTick} lag the presented frame
+	 * by that lead and judder at 20 Hz. Returns the latched stable sample when it lies within
+	 * one period ahead of {@code nowNs} (or a few hundred microseconds behind it), else {@code nowNs}.
+	 */
+	public long stableSampleNs(long nowNs) {
+		long stable = stage1StableSampleNs;
+		int fps = activeFps;
+		if (stable <= 0L || fps <= 0) {
+			return nowNs;
+		}
+		long periodNs = 1_000_000_000L / fps;
+		long lead = stable - nowNs;
+		if (lead > periodNs || lead < -Math.min(STABLE_SAMPLE_LATE_TOLERANCE_NS, periodNs / 8L)) {
+			return nowNs;
+		}
+		return stable;
 	}
 
 	/**
@@ -193,6 +229,7 @@ public final class EphemeraFramePacer {
 	public long paceTwoStageHead(int targetFps, boolean lowLatency, long nsUntilNextTick,
 								 int configuredSpinTailMicros, boolean captureMode) {
 		headWaitedThisFrame = false;
+		stage1StableSampleNs = 0L;
 		if (targetFps <= 0) {
 			if (activeOwner == HookPoint.PRE_PRESENT || activeOwner == HookPoint.FRAME_HEAD) {
 				reset();
@@ -240,6 +277,7 @@ public final class EphemeraFramePacer {
 
 		long normalWake = targetPresent - normalPredictedNs;
 		long tickWake = targetPresent - tickPredictedNs;
+		stage1StableSampleNs = normalWake;
 		long stage1Deadline = normalWake;
 		if (nsUntilNextTick <= 0L) {
 			stage1Deadline = tickWake;
@@ -255,7 +293,10 @@ public final class EphemeraFramePacer {
 			return 0L;
 		}
 		headWaitedThisFrame = true;
-		return waitUntil(stage1Deadline, configuredSpinTailMicros, captureMode, Math.round(periodNs));
+		// Park only: the margin and present pad built into the prediction already leave Stage 2
+		// slack, and Stage 2 spins to the exact present, so a spin tail here only burns CPU that
+		// chunk builders could use.
+		return parkUntilBefore(stage1Deadline, configuredSpinTailMicros, captureMode, Math.round(periodNs));
 	}
 
 	/**
@@ -266,6 +307,7 @@ public final class EphemeraFramePacer {
 	 * @return {@code true} if Ephemera handled this frame's pacing
 	 */
 	public boolean paceTwoStagePrePresent(int targetFps, int configuredSpinTailMicros, boolean captureMode) {
+		stage1StableSampleNs = 0L;
 		if (targetFps <= 0) {
 			if (activeOwner == HookPoint.PRE_PRESENT) {
 				reset();
@@ -339,6 +381,7 @@ public final class EphemeraFramePacer {
 	 */
 	public long paceFrameHead(int targetFps, boolean lowLatency, int configuredSpinTailMicros, boolean captureMode) {
 		headWaitedThisFrame = false;
+		stage1StableSampleNs = 0L;
 		if (targetFps <= 0 || !lowLatency) {
 			if (activeOwner == HookPoint.FRAME_HEAD || activeOwner == HookPoint.PRE_PRESENT) {
 				reset();
@@ -437,14 +480,43 @@ public final class EphemeraFramePacer {
 
 	long waitUntil(long deadlineNs, int configuredSpinTailMicros, boolean captureMode, long periodNs) {
 		long startNs = ops.nanoTime();
-		long remaining = deadlineNs - startNs;
-		if (remaining <= 0L) {
+		if (deadlineNs - startNs <= 0L) {
 			return 0L;
 		}
+		long now = parkPhase(startNs, deadlineNs, configuredSpinTailMicros, captureMode, periodNs, false);
+		while (now < deadlineNs) {
+			ops.onSpinWait();
+			now = ops.nanoTime();
+		}
 
+		return Math.max(0L, now - startNs);
+	}
+
+	/**
+	 * Parks toward {@code deadlineNs} with bounded re-parks like {@link #waitUntil}, but never
+	 * spins: it stops once the remaining time is within the expected OS wake overshoot, so on
+	 * average it wakes at {@code deadlineNs}, occasionally a little before or after. Only for
+	 * waits whose caller already budgets slack after the deadline (two-stage Stage 1).
+	 */
+	long parkUntilBefore(long deadlineNs, int configuredSpinTailMicros, boolean captureMode, long periodNs) {
+		long startNs = ops.nanoTime();
+		if (deadlineNs - startNs <= 0L) {
+			return 0L;
+		}
+		long now = parkPhase(startNs, deadlineNs, configuredSpinTailMicros, captureMode, periodNs, true);
+		return Math.max(0L, now - startNs);
+	}
+
+	/**
+	 * Adaptive park + bounded re-park toward {@code deadlineNs}; returns the clock after the last
+	 * park. {@code parkOnly} stops at the expected wake overshoot instead of the padded spin reserve.
+	 */
+	private long parkPhase(long startNs, long deadlineNs, int configuredSpinTailMicros, boolean captureMode,
+						   long periodNs, boolean parkOnly) {
+		long remaining = deadlineNs - startNs;
 		long minReserve = captureMode ? CAPTURE_MIN_RESERVE_NS : MIN_RESERVE_NS;
 		long baseSpinNs = Math.max(minReserve, configuredSpinTailMicros * 1_000L);
-		long reserveNs = effectiveReserveNs(baseSpinNs, captureMode, periodNs);
+		long reserveNs = parkReserveNs(baseSpinNs, captureMode, periodNs, parkOnly);
 		long reparkMargin = captureMode ? CAPTURE_REPARK_EXTRA_MARGIN_NS : REPARK_EXTRA_MARGIN_NS;
 
 		int parks = 0;
@@ -464,15 +536,17 @@ public final class EphemeraFramePacer {
 			observeParkOvershoot(parkRequest, actualPark);
 			parks++;
 			remaining = deadlineNs - now;
-			reserveNs = effectiveReserveNs(baseSpinNs, captureMode, periodNs);
+			reserveNs = parkReserveNs(baseSpinNs, captureMode, periodNs, parkOnly);
 		}
+		return now;
+	}
 
-		while (now < deadlineNs) {
-			ops.onSpinWait();
-			now = ops.nanoTime();
+	private long parkReserveNs(long baseSpinNs, boolean captureMode, long periodNs, boolean parkOnly) {
+		long reserveNs = effectiveReserveNs(baseSpinNs, captureMode, periodNs);
+		if (!parkOnly) {
+			return reserveNs;
 		}
-
-		return Math.max(0L, now - startNs);
+		return Math.min(reserveNs, Math.max(CAPTURE_MIN_RESERVE_NS, Math.round(overshootEstimateNs)));
 	}
 
 	/**

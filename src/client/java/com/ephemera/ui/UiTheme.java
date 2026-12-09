@@ -115,8 +115,33 @@ final class UiTheme {
 
 	/** Moves {@code current} toward {@code target}, framerate-independently, snapping within half a pixel. */
 	static double approach(double current, double target, double dtSeconds) {
+		return approach(current, target, dtSeconds, 0.5);
+	}
+
+	/** {@link #approach(double, double, double)} with a custom snap distance for 0..1 animation blends. */
+	static double approach(double current, double target, double dtSeconds, double epsilon) {
 		double next = current + (target - current) * (1.0 - Math.exp(-dtSeconds * 18.0));
-		return Math.abs(target - next) < 0.5 ? target : next;
+		return Math.abs(target - next) < epsilon ? target : next;
+	}
+
+	/** Channel-wise ARGB blend of {@code fromArgb} to {@code toArgb} at {@code t} in 0..1 (clamped). */
+	static int lerpColor(int fromArgb, int toArgb, double t) {
+		t = Math.max(0.0, Math.min(1.0, t));
+		int a = lerpChannel(fromArgb >>> 24, toArgb >>> 24, t);
+		int r = lerpChannel(fromArgb >>> 16 & 0xFF, toArgb >>> 16 & 0xFF, t);
+		int gr = lerpChannel(fromArgb >>> 8 & 0xFF, toArgb >>> 8 & 0xFF, t);
+		int b = lerpChannel(fromArgb & 0xFF, toArgb & 0xFF, t);
+		return a << 24 | r << 16 | gr << 8 | b;
+	}
+
+	private static int lerpChannel(int from, int to, double t) {
+		return (int) Math.round(from + (to - from) * t);
+	}
+
+	/** {@code argb} with its alpha channel scaled by {@code factor} in 0..1 (clamped). */
+	static int withAlpha(int argb, double factor) {
+		int a = (int) Math.round((argb >>> 24) * Math.max(0.0, Math.min(1.0, factor)));
+		return a << 24 | argb & 0x00FFFFFF;
 	}
 
 	/** Vertical text offset that centers one line in a box of height {@code h}. */

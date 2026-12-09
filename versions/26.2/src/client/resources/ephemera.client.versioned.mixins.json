@@ -115,6 +115,7 @@
     "ui.WindowBorderlessMixin",
     "visuals.AbstractTextureAccessor",
     "visuals.GlobalSettingsUniformMixin",
+    "visuals.LevelRendererAnisotropyMixin",
     "visuals.RenderSectionFadeMixin",
     "visuals.ShaderSourceMixin",
     "visuals.TextureAtlasAnisotropyMixin"

@@ -8,27 +8,36 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.HumanoidArm;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
 /**
  * Single interpolated held-item light source for Ephemera's optional terrain shader illumination.
  *
- * <p>Tracks only the local player's brighter held light source (main hand or offhand), smoothly
- * interpolates its world position with {@code partialTick}, clamps the hand offset against solid
- * neighbor blocks to limit wall leaking, and eases intensity across hotbar switches. Always outputs
- * zeros immediately when disabled or standing down for shaders / competing mods.
+ * <p>Tracks only the local player's brighter held light source (main hand or offhand). The light
+ * hangs off a smooth eye anchor (the render camera in first person, partial-tick position plus a
+ * damped eye height in third person) and its hand offset is pulled in step by step against solid
+ * blocks to limit wall leaking. Both the offset and the intensity glide with frame-rate-independent
+ * damping, so hand switches, wall probes and crouching never snap. Always outputs zeros immediately
+ * when disabled or standing down for shaders / competing mods.
  *
  * <p>Render-thread only.
  */
 public final class HeldWorldLightTracker {
 	private static final BlockPos.MutableBlockPos PROBE_POS = new BlockPos.MutableBlockPos();
+	private static final double[] PROBE_OUT = new double[3];
+	private static final HeldWorldLightMath.SolidProbe SOLID = HeldWorldLightTracker::isSolidWallBlock;
 
+	private static ClientLevel probeLevel;
 	private static long lastSampleNs;
 	private static float smoothedLevel;
+	/** Damped offset of the light from the eye anchor; NaN until the first emitting frame. */
+	private static double smoothedOffX = Double.NaN;
+	private static double smoothedOffY;
+	private static double smoothedOffZ;
+	/** Damped third-person eye height; NaN when not yet seeded. */
+	private static float smoothedEyeHeight = Float.NaN;
 	private static float relX;
 	private static float relY;
 	private static float relZ;
@@ -40,18 +49,14 @@ public final class HeldWorldLightTracker {
 	/** Updates the cached camera-relative held light for the active frame. */
 	public static void sampleForFrame(Vec3 cameraPos, float partialTick) {
 		if (cameraPos == null || !VisualsRuntime.heldWorldLight()) {
-			zeroOutput();
-			smoothedLevel = 0.0f;
-			lastSampleNs = 0L;
+			clear();
 			return;
 		}
 		Minecraft mc = Minecraft.getInstance();
 		LocalPlayer player = mc.player;
 		ClientLevel level = mc.level;
 		if (player == null || level == null || player.isSpectator()) {
-			zeroOutput();
-			smoothedLevel = 0.0f;
-			lastSampleNs = 0L;
+			clear();
 			return;
 		}
 
@@ -69,29 +74,56 @@ public final class HeldWorldLightTracker {
 		smoothedLevel = HeldWorldLightMath.smoothLevel(smoothedLevel, targetEmission, dtSec);
 		if (smoothedLevel <= 0.001f) {
 			zeroOutput();
+			smoothedOffX = Double.NaN;
 			return;
 		}
 
-		double px = Mth.lerp(partialTick, player.xOld, player.getX());
-		double py = Mth.lerp(partialTick, player.yOld, player.getY()) + player.getEyeHeight();
-		double pz = Mth.lerp(partialTick, player.zOld, player.getZ());
+		// Eye anchor. First person uses the render camera itself (already partial-tick and crouch
+		// smoothed); third person interpolates the feet and damps the eye height so crouching and
+		// swimming glide instead of stepping.
+		double ex;
+		double ey;
+		double ez;
+		if (mc.options.getCameraType().isFirstPerson() && mc.getCameraEntity() == player) {
+			ex = cameraPos.x;
+			ey = cameraPos.y;
+			ez = cameraPos.z;
+			smoothedEyeHeight = Float.NaN;
+		} else {
+			float eyeHeight = player.getEyeHeight();
+			smoothedEyeHeight = Float.isNaN(smoothedEyeHeight)
+				? eyeHeight
+				: smoothedEyeHeight + (eyeHeight - smoothedEyeHeight) * (float) HeldWorldLightMath.dampAlpha(dtSec, HeldWorldLightMath.POSITION_TAU_SECONDS);
+			ex = Mth.lerp(partialTick, player.xOld, player.getX());
+			ey = Mth.lerp(partialTick, player.yOld, player.getY()) + smoothedEyeHeight;
+			ez = Mth.lerp(partialTick, player.zOld, player.getZ());
+		}
 
-		// Subtle offset toward the illuminated hand; falls back to player eye if that cell is solid
-		// so holding a torch right up against a 1-block wall does not poke the light into the wall.
+		// Subtle offset toward the illuminated hand, pulled toward the eye through 0.6 / 0.25 / 0
+		// steps while the hand point is inside a solid block, so walking along walls glides.
 		float yawRad = player.getViewYRot(partialTick) * Mth.DEG_TO_RAD;
 		double fwdX = -Mth.sin(yawRad);
 		double fwdZ = Mth.cos(yawRad);
 		boolean rightSide = (player.getMainArm() == HumanoidArm.RIGHT) == fromMainHand;
 		double sideX = handSideX(fwdX, fwdZ, rightSide);
 		double sideZ = handSideZ(fwdX, fwdZ, rightSide);
-
-		double lx = px + fwdX * 0.28 + sideX * 0.22;
-		double ly = py - 0.24;
-		double lz = pz + fwdZ * 0.28 + sideZ * 0.22;
-		if (isSolidWallBlock(level, lx, ly, lz)) {
-			lx = px;
-			ly = py - 0.15;
-			lz = pz;
+		probeLevel = level;
+		HeldWorldLightMath.probeWallSafe(ex, ey, ez,
+			ex + fwdX * 0.28 + sideX * 0.22, ey - 0.24, ez + fwdZ * 0.28 + sideZ * 0.22, SOLID, PROBE_OUT);
+		probeLevel = null;
+		double targetOffX = PROBE_OUT[0] - ex;
+		double targetOffY = PROBE_OUT[1] - ey;
+		double targetOffZ = PROBE_OUT[2] - ez;
+		if (Double.isNaN(smoothedOffX) || HeldWorldLightMath.shouldSnap(
+				targetOffX - smoothedOffX, targetOffY - smoothedOffY, targetOffZ - smoothedOffZ)) {
+			smoothedOffX = targetOffX;
+			smoothedOffY = targetOffY;
+			smoothedOffZ = targetOffZ;
+		} else {
+			double alpha = HeldWorldLightMath.dampAlpha(dtSec, HeldWorldLightMath.POSITION_TAU_SECONDS);
+			smoothedOffX += (targetOffX - smoothedOffX) * alpha;
+			smoothedOffY += (targetOffY - smoothedOffY) * alpha;
+			smoothedOffZ += (targetOffZ - smoothedOffZ) * alpha;
 		}
 
 		EphemeraConfig cfg = VisualsRuntime.cfg();
@@ -102,9 +134,9 @@ public final class HeldWorldLightTracker {
 			return;
 		}
 
-		relX = (float) (lx - cameraPos.x);
-		relY = (float) (ly - cameraPos.y);
-		relZ = (float) (lz - cameraPos.z);
+		relX = (float) (ex + smoothedOffX - cameraPos.x);
+		relY = (float) (ey + smoothedOffY - cameraPos.y);
+		relZ = (float) (ez + smoothedOffZ - cameraPos.z);
 		invRadius = 1.0f / radius;
 		blockLight240 = light240;
 	}
@@ -133,6 +165,9 @@ public final class HeldWorldLightTracker {
 		zeroOutput();
 		smoothedLevel = 0.0f;
 		lastSampleNs = 0L;
+		smoothedOffX = Double.NaN;
+		smoothedEyeHeight = Float.NaN;
+		probeLevel = null;
 	}
 
 	private static void zeroOutput() {
@@ -148,33 +183,15 @@ public final class HeldWorldLightTracker {
 		if (emission <= 0) {
 			return 0;
 		}
-		if (underwater && !isWaterSafeLight(stack.getItem())) {
+		if (underwater && !DynamicLightTracker.isWaterSafeLight(stack.getItem())) {
 			return 0;
 		}
 		return emission;
 	}
 
-	private static boolean isWaterSafeLight(Item item) {
-		return item == Items.SEA_LANTERN
-			|| item == Items.GLOWSTONE
-			|| item == Items.SHROOMLIGHT
-			|| item == Items.JACK_O_LANTERN
-			|| item == Items.CONDUIT
-			|| item == Items.OCHRE_FROGLIGHT
-			|| item == Items.VERDANT_FROGLIGHT
-			|| item == Items.PEARLESCENT_FROGLIGHT
-			|| item == Items.MAGMA_BLOCK
-			|| item == Items.BEACON
-			|| item == Items.END_ROD
-			|| item == Items.GLOW_BERRIES
-			|| item == Items.GLOW_LICHEN
-			|| item == Items.SEA_PICKLE
-			|| item == Items.AMETHYST_CLUSTER;
-	}
-
-	private static boolean isSolidWallBlock(ClientLevel level, double x, double y, double z) {
+	private static boolean isSolidWallBlock(double x, double y, double z) {
 		PROBE_POS.set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
-		BlockState state = level.getBlockState(PROBE_POS);
+		BlockState state = probeLevel.getBlockState(PROBE_POS);
 		return !state.isAir() && state.isSolidRender();
 	}
 }

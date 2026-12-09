@@ -43,7 +43,13 @@ public final class ShaderPatchService {
 	private ShaderPatchService() {}
 
 	public static String patchStageSource(String shaderName, ShaderType type, String source) {
-		if (source == null || type != ShaderType.VERTEX || shaderName == null || !isTerrainShader(shaderName)) {
+		if (source == null || shaderName == null) {
+			return source;
+		}
+		if (type == ShaderType.FRAGMENT && isMinecraftShader(shaderName, "core/position_color")) {
+			return patchGradientStage(shaderName, source);
+		}
+		if (type != ShaderType.VERTEX || !isTerrainShader(shaderName)) {
 			return source;
 		}
 		try {
@@ -121,12 +127,39 @@ public final class ShaderPatchService {
 		return path.startsWith("core/");
 	}
 
+	/**
+	 * Gradient-only dithering for the {@code core/position_color} fragment stage (sunrise/sunset fan).
+	 * The stage source carries no fog include, so it is patched directly rather than via an include.
+	 */
+	private static String patchGradientStage(String shaderName, String source) {
+		try {
+			VisualsRuntime.init();
+			VisualsRuntime.syncExternalShadersForCompile();
+			if (!VisualsRuntime.gradientDithering()) {
+				return source;
+			}
+			return ShaderSourcePatcher.patchGradientOnlyFragment(source, VisualsRuntime.cfg().visualDitherStrength);
+		} catch (RuntimeException e) {
+			if (!failureLogged) {
+				failureLogged = true;
+				EphemeraClient.LOGGER.warn("Gradient dithering patch failed for {}; using vanilla source: {}", shaderName, e.toString());
+				MixinHealth.recordFailed("ShaderSourceMixin", e.toString());
+			}
+			return source;
+		}
+	}
+
 	private static boolean isTerrainShader(String shaderName) {
+		return isMinecraftShader(shaderName, "core/terrain");
+	}
+
+	/** Matches {@code [minecraft:]<path>} with or without a {@code .vsh}/{@code .fsh} suffix. */
+	private static boolean isMinecraftShader(String shaderName, String path) {
 		int colon = shaderName.indexOf(':');
 		String namespace = colon >= 0 ? shaderName.substring(0, colon) : "minecraft";
-		String path = colon >= 0 ? shaderName.substring(colon + 1) : shaderName;
+		String p = colon >= 0 ? shaderName.substring(colon + 1) : shaderName;
 		return "minecraft".equals(namespace)
-			&& ("core/terrain".equals(path) || "core/terrain.vsh".equals(path) || "core/terrain.fsh".equals(path));
+			&& (path.equals(p) || (path + ".vsh").equals(p) || (path + ".fsh").equals(p));
 	}
 
 	/**

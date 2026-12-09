@@ -308,20 +308,22 @@ final class EphemeraFramePacerTest {
 			pacer.observeCpuWork(2_000_000L, true);
 		}
 
-		// Case 1: Tick is 4.5 ms away (> normalWake + 1 ms) -> must NOT wake early!
+		// Case 1: Tick is 4.5 ms away (> normalWake + 1 ms) -> must NOT wake early! Stage 1 is
+		// park-only, so it stops up to one OS overshoot estimate (~0.35 ms) short of normalWake.
 		long start1 = ops.nowNs;
 		pacer.paceTwoStageHead(fps, true, 4_500_000L, 500, false);
 		long waited1 = ops.nowNs - start1;
-		assertTrue(waited1 > 3_100_000L, "Should wait close to normalWake (~3.4 ms), waited=" + (waited1 / 1000L) + " us");
+		assertTrue(waited1 > 2_950_000L, "Should wait close to normalWake (~3.4 ms), waited=" + (waited1 / 1000L) + " us");
 		ops.nowNs += 400_000L;
 		pacer.paceTwoStagePrePresent(fps, 500, false);
 
 		// Case 2: Tick is 2.6 ms away (after tickWake ~1.8 ms, before normalWake ~3.4 ms) ->
-		// must wait until tickDue + 0.5 ms (~3.1 ms), NOT prematurely at tickWake (~1.8 ms).
+		// must wait until tickDue + 0.5 ms (~3.1 ms, less the park-only overshoot allowance), still
+		// after the tick boundary and NOT prematurely at tickWake (~1.8 ms).
 		long start2 = ops.nowNs;
 		pacer.paceTwoStageHead(fps, true, 2_600_000L, 500, false);
 		long waited2 = ops.nowNs - start2;
-		assertTrue(waited2 >= 3_000_000L && waited2 <= 3_300_000L,
+		assertTrue(waited2 > 2_600_000L && waited2 <= 3_100_000L,
 			"Should wake just after tick boundary (~3.1 ms), waited=" + (waited2 / 1000L) + " us");
 
 		// Case 3: Single 20 ms GC outlier must not blow up predictedTickWorkMs or linger for seconds.
@@ -354,6 +356,88 @@ final class EphemeraFramePacerTest {
 		pacer.paceFrameHead(0, false, 500, false);
 		assertEquals(EphemeraFramePacer.HookPoint.NONE, pacer.activeOwner());
 		assertEquals(0L, pacer.latchedTargetPresentNs());
+	}
+
+	@Test
+	void twoStageHeadParksWithoutSpinningAndStillWakesAheadOfTargetPresent() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		ops.parkOvershootNs = 60_000L;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		int fps = 240;
+
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		for (int f = 0; f < 40; f++) {
+			boolean tick = (f % 12) == 0;
+			ops.spins = 0;
+			long before = ops.nowNs;
+			long waited = pacer.paceTwoStageHead(fps, true, tick ? 0L : Long.MAX_VALUE, 500, false);
+			long target = pacer.latchedTargetPresentNs();
+			assertEquals(0, ops.spins, "Stage 1 must never busy-spin (frame " + f + ")");
+			assertTrue(waited > 0L && ops.nowNs > before, "Stage 1 must still park (frame " + f + ")");
+			assertTrue(target > 0L && ops.nowNs < target, "Stage 1 must wake ahead of targetPresent (frame " + f + ")");
+			ops.nowNs += tick ? 1_500_000L : 400_000L;
+			pacer.observeCpuWork(tick ? 1_500_000L : 400_000L, tick);
+			pacer.paceTwoStagePrePresent(fps, 500, false);
+			assertTrue(ops.nowNs >= target, "Stage 2 keeps the exact spin-tail present alignment");
+		}
+	}
+
+	@Test
+	void stableSampleLatchesNormalWakeAndClearsOutsideTwoStageCappedFrames() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		ops.parkOvershootNs = 0L;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		int fps = 240;
+		long periodNs = 1_000_000_000L / fps;
+
+		// Arming frames never latch a stable sample.
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		assertEquals(0L, pacer.latchedStableSampleNs());
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		for (int i = 0; i < 12; i++) {
+			pacer.observeCpuWork(400_000L, false);
+			pacer.observeCpuWork(2_500_000L, true);
+		}
+
+		// Tick frame: Stage 1 wakes early, but the stable sample stays at the non-tick wake.
+		pacer.paceTwoStageHead(fps, true, 0L, 500, false);
+		long stable = pacer.latchedStableSampleNs();
+		long target = pacer.latchedTargetPresentNs();
+		assertTrue(stable > ops.nowNs + 1_000_000L, "Tick frame woke ~2 ms before the stable sample");
+		assertTrue(stable < target, "Stable sample leads the present target");
+		assertEquals(stable, pacer.stableSampleNs(ops.nowNs));
+		// Outside the sanity window (more than a period ahead, or well behind) falls back to now.
+		assertEquals(stable - periodNs - 1L, pacer.stableSampleNs(stable - periodNs - 1L));
+		assertEquals(stable + 400_000L, pacer.stableSampleNs(stable + 400_000L));
+		// Stage 2 consumes it.
+		ops.nowNs += 2_500_000L;
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		assertEquals(0L, pacer.latchedStableSampleNs());
+
+		// Non-tick frame latches normalWake ~= the wake time.
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		assertTrue(Math.abs(pacer.latchedStableSampleNs() - ops.nowNs) <= 400_000L);
+		ops.nowNs += 400_000L;
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+
+		// Hitch before frame start: re-anchor, no stable sample.
+		ops.nowNs += 3L * periodNs;
+		pacer.paceTwoStageHead(fps, true, 0L, 500, false);
+		assertEquals(0L, pacer.latchedStableSampleNs());
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+
+		// Low latency off, uncapped, and reset all clear it.
+		pacer.paceTwoStageHead(fps, false, 0L, 500, false);
+		assertEquals(0L, pacer.latchedStableSampleNs());
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		pacer.paceTwoStageHead(fps, true, 0L, 500, false);
+		assertTrue(pacer.latchedStableSampleNs() > 0L);
+		pacer.paceTwoStageHead(0, true, 0L, 500, false);
+		assertEquals(0L, pacer.latchedStableSampleNs());
+		assertEquals(ops.nowNs, pacer.stableSampleNs(ops.nowNs));
+		pacer.reset();
+		assertEquals(0L, pacer.latchedStableSampleNs());
 	}
 
 	@Test

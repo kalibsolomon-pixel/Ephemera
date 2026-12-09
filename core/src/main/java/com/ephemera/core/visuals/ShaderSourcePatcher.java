@@ -23,6 +23,15 @@ public final class ShaderSourcePatcher {
 	private static final String MAIN_DECL = "void main()";
 	private static final String VANILLA_TERRAIN_POS = "vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;";
 	private static final String VANILLA_FADE_ARG = ", ChunkVisibility);";
+	/** Prefix of the 26.2 {@code core/terrain.fsh} fade mix; its visibility argument may already be Single-MDI patched. */
+	private static final String VANILLA_FADE_MIX = "color = mix(FogColor * vec4(1, 1, 1, color.a), color, ";
+	private static final String NEAR_FADE_FN = "ephemera_near_chunk_fade";
+	private static final String POSITION_COLOR_INPUT = "vec4 color = vertexColor;";
+	/** 26.2 {@code core/position_color.fsh} output line. */
+	private static final String POSITION_COLOR_OUT_262 = "fragColor = color * ColorModulator;";
+	/** 26.3 {@code core/position_color.fsh} modulation (followed by the OIT / plain output branches). */
+	private static final String POSITION_COLOR_MOD_263 = "color *= ColorModulator;";
+	private static final String GRADIENT_MASK = "ephemeraGradientVaries";
 	private static final String VANILLA_TERRAIN_LIGHTMAP = "vertexColor = Color * sample_lightmap(Sampler2, UV2);";
 	public static final String HELD_LIGHT_POS_UNIFORM = "EphemeraHeldLightPos";
 	public static final String HELD_LIGHT_PARAM_UNIFORM = "EphemeraHeldLightParam";
@@ -106,12 +115,34 @@ public final class ShaderSourcePatcher {
 		return new Result(out, smooth, rewritten);
 	}
 
+	/** Interleaved gradient noise in [0, 1). */
+	private static final String IGN_FN = "float ephemera_ign(vec2 p) {\n"
+		+ "    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));\n"
+		+ "}\n\n";
+
+	/**
+	 * Triangular-PDF IGN in (-1, 1), remapped from a single IGN sample so its spatial structure
+	 * survives. Unlike uniform {@code ign - 0.5}, the error variance does not depend on the signal,
+	 * so gradients show no residual banding or noise "pumping" between quantization steps. (Two IGN
+	 * samples at an offset cannot be differenced instead: IGN is linear in the pixel position, so
+	 * any offset only shifts it by a near-constant and the difference collapses to a fixed bias.)
+	 */
+	private static final String TPDF_FN = "float ephemera_tpdf(vec2 p) {\n"
+		+ "    float n = ephemera_ign(p) * 2.0 - 1.0;\n"
+		+ "    return sign(n) * (1.0 - sqrt(1.0 - abs(n)));\n"
+		+ "}\n\n";
+	private static final String TPDF_NOISE = "ephemera_tpdf(gl_FragCoord.xy)";
+	private static final String NEAR_FADE_MARKER = "// ephemera:near-chunk-fade";
+	private static final String GRADIENT_MARKER = "// ephemera:gradient-dither";
+
+	private static String ditherScale(float ditherStrength) {
+		return String.format(Locale.ROOT, "%.6f", ditherStrength / 255.0f);
+	}
+
 	private static String buildApplyFog(Options o) {
 		StringBuilder sb = new StringBuilder(900);
 		if (o.ditherActive()) {
-			sb.append("float ephemera_ign(vec2 p) {\n")
-				.append("    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));\n")
-				.append("}\n\n");
+			sb.append(IGN_FN).append(TPDF_FN);
 		}
 		sb.append("vec4 apply_fog(vec4 inColor, float sph, float cyl, float envStart, float envEnd, ")
 			.append("float rdStart, float rdEnd, vec4 fogColor) {\n")
@@ -130,15 +161,86 @@ public final class ShaderSourcePatcher {
 		}
 		sb.append("    vec3 rgb = mix(inColor.rgb, fogRgb, fogValue * fogColor.a);\n");
 		if (o.ditherActive()) {
-			// Only dither the gradient itself: flat solid fog (fogValue == 1) stays noise-free.
+			// Only dither the gradient itself: flat solid fog (fogValue == 1) stays noise-free. 26.3
+			// OIT accumulation runs on premultiplied color, so the noise is weighted by alpha there or
+			// low-alpha water and glass would accumulate visible brightening.
 			sb.append("    if (fogValue > 0.0 && fogValue < 1.0) {\n")
-				.append("        rgb = max(rgb + (ephemera_ign(gl_FragCoord.xy) - 0.5) * ")
-				.append(String.format(Locale.ROOT, "%.6f", o.ditherStrength() / 255.0f))
-				.append(", vec3(0.0));\n")
+				.append("        float ephemeraDither = ").append(TPDF_NOISE).append(" * ").append(ditherScale(o.ditherStrength())).append(";\n")
+				.append("#ifdef OIT_ACCUMULATE\n")
+				.append("        ephemeraDither *= inColor.a;\n")
+				.append("#endif\n")
+				.append("        rgb = max(rgb + ephemeraDither, vec3(0.0));\n")
 				.append("    }\n");
 		}
 		sb.append("    return vec4(rgb, inColor.a);\n}");
 		return sb.toString();
+	}
+
+	/**
+	 * Gradient-only dithering for {@code core/position_color} (the sunrise/sunset fan, and any other
+	 * interpolated-color geometry). Only channels whose interpolated value actually varies across the
+	 * pixel quad receive triangular-PDF IGN noise, so flat UI and opaque quads stay bit-for-bit
+	 * vanilla. Alpha counts too: the sunrise fan keeps its RGB constant and fades only alpha. The
+	 * derivative is taken from {@code vertexColor} before vanilla's {@code discard}, where it is
+	 * still defined for the whole quad. Accepts both the 26.2 and 26.3 shapes; returns {@code source}
+	 * unchanged when neither is found, when {@code ditherStrength <= 0}, or when already patched.
+	 */
+	public static String patchGradientOnlyFragment(String source, float ditherStrength) {
+		if (source == null || !(ditherStrength > 0.0f) || source.contains(GRADIENT_MASK) || !source.startsWith("#version")
+			|| count(source, POSITION_COLOR_INPUT) != 1) {
+			return source;
+		}
+		boolean shape263 = count(source, POSITION_COLOR_MOD_263) == 1;
+		boolean shape262 = !shape263 && count(source, POSITION_COLOR_OUT_262) == 1;
+		int mainAt = mainOutsideComments(source);
+		if (!(shape263 || shape262) || mainAt < 0 || source.indexOf(POSITION_COLOR_INPUT) < mainAt) {
+			return source;
+		}
+		String dither = "if (any(" + GRADIENT_MASK + ")) {\n"
+			+ "        float ephemeraDither = " + TPDF_NOISE + " * " + ditherScale(ditherStrength) + ";\n"
+			+ "        color = clamp(color + ephemeraDither * vec4(" + GRADIENT_MASK + "), 0.0, 1.0);\n"
+			+ "    }";
+		String out = source.replace(POSITION_COLOR_INPUT, POSITION_COLOR_INPUT + "\n"
+			+ "    bvec4 " + GRADIENT_MASK + " = greaterThan(fwidth(vertexColor), vec4(0.0));");
+		if (shape263) {
+			out = out.replace(POSITION_COLOR_MOD_263, POSITION_COLOR_MOD_263 + "\n    " + dither);
+		} else {
+			out = out.replace(POSITION_COLOR_OUT_262, POSITION_COLOR_MOD_263 + "\n    " + dither + "\n    fragColor = color;");
+		}
+		String helper = (out.contains("float ephemera_ign(") ? "" : IGN_FN) + (out.contains("float ephemera_tpdf(") ? "" : TPDF_FN);
+		int insertAt = mainOutsideComments(out);
+		return out.substring(0, insertAt) + GRADIENT_MARKER + "\n" + helper + out.substring(insertAt);
+	}
+
+	/**
+	 * 26.2 {@code core/terrain.fsh}: keeps chunks within 16 blocks fully opaque and ramps the fade
+	 * in between 16 and 32 blocks, matching 26.3's vertex-stage ramp and the Vulkan mesh path, so a
+	 * section rebuilt right next to the camera never flashes fog-colored. The vanilla visibility
+	 * argument stays last in the call, so this composes with {@link #patchGlSingleMdiFragment} in
+	 * either order. Returns {@code source} unchanged when the vanilla fade mix is not found.
+	 */
+	public static String patchNearChunkFadeFragment(String source) {
+		if (source == null || source.contains(NEAR_FADE_FN) || !source.startsWith("#version")
+			|| !source.contains("sphericalVertexDistance") || count(source, VANILLA_FADE_MIX) != 1) {
+			return source;
+		}
+		int mainAt = mainOutsideComments(source);
+		int mixAt = source.indexOf(VANILLA_FADE_MIX);
+		// Only the raw ChunkSection uniform (or its single multi-draw replacement); 26.3 passes an
+		// already-ramped chunkVisibility varying here and needs nothing.
+		String visibility = source.substring(mixAt + VANILLA_FADE_MIX.length());
+		if (mainAt < 0 || mixAt < mainAt
+			|| !(visibility.startsWith("ChunkVisibility);") || visibility.startsWith(GL_BATCH_VISIBILITY + ");"))) {
+			return source;
+		}
+		// Own marker, not MARKER: the fog/dither rewrite still has to run on this source afterwards.
+		String helper = NEAR_FADE_MARKER + "\n"
+			+ "vec4 " + NEAR_FADE_FN + "(float dist, vec4 fogged, vec4 color, float visibility) {\n"
+			+ "    return mix(fogged, color, mix(1.0, visibility, clamp((dist - 16.0) * 0.0625, 0.0, 1.0)));\n"
+			+ "}\n\n";
+		String out = source.substring(0, mainAt) + helper + source.substring(mainAt);
+		return out.replace(VANILLA_FADE_MIX,
+			"color = " + NEAR_FADE_FN + "(sphericalVertexDistance, FogColor * vec4(1, 1, 1, color.a), color, ");
 	}
 
 	/**
@@ -321,6 +423,19 @@ public final class ShaderSourcePatcher {
 
 	/** True when a real {@code void main()} declaration exists outside GLSL comments. */
 	private static boolean hasMainOutsideComments(String s) {
+		return mainOutsideComments(s) >= 0;
+	}
+
+	private static int count(String haystack, String needle) {
+		int n = 0;
+		for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + needle.length())) {
+			n++;
+		}
+		return n;
+	}
+
+	/** Index of the first real {@code void main()} declaration outside GLSL comments, or -1. */
+	private static int mainOutsideComments(String s) {
 		int n = s.length();
 		for (int i = 0; i < n; i++) {
 			char c = s.charAt(i);
@@ -329,7 +444,7 @@ public final class ShaderSourcePatcher {
 				if (d == '/') {
 					int eol = s.indexOf('\n', i);
 					if (eol < 0) {
-						return false;
+						return -1;
 					}
 					i = eol;
 					continue;
@@ -337,17 +452,17 @@ public final class ShaderSourcePatcher {
 				if (d == '*') {
 					int end = s.indexOf("*/", i + 2);
 					if (end < 0) {
-						return false;
+						return -1;
 					}
 					i = end + 1;
 					continue;
 				}
 			}
 			if (c == 'v' && s.startsWith(MAIN_DECL, i)) {
-				return true;
+				return i;
 			}
 		}
-		return false;
+		return -1;
 	}
 
 	/** Index of the brace closing the one at {@code open}, skipping comments; -1 if unbalanced. */

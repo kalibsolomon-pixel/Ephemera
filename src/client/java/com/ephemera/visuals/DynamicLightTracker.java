@@ -5,24 +5,35 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.util.LightCoordsUtil;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.IdentityHashMap;
 
 /**
  * Entity-space dynamic lights. Emitters (held light items, burning mobs, spectral arrows, glow
- * squids, dropped glow items) are gathered into a spatial grid at a configurable cadence and
- * folded into the light coords of entities, items, and first-person hands as they render.
- * Terrain lighting is never touched, so there are no chunk rebuilds.
+ * squids, dropped / framed / displayed glow items, falling light blocks, primed TNT, ...) are
+ * gathered into a spatial grid at a configurable cadence and folded into the light coords of
+ * entities, items, and first-person hands as they render. The local player's own light is kept
+ * out of the grid and re-evaluated every frame at its partial-tick position, and receivers are
+ * sampled at their partial-tick positions too, so nothing steps at the 20 Hz tick rate. Terrain
+ * lighting is never touched, so there are no chunk rebuilds.
  *
  * <p>Render-thread only.
  */
@@ -33,20 +44,33 @@ public final class DynamicLightTracker {
 	private static final double TRACK_RADIUS = 128.0;
 	private static final double TRACK_RADIUS_SQ = TRACK_RADIUS * TRACK_RADIUS;
 	private static final double CAM_MOVE_REBUILD_SQ = 64.0;
+	/**
+	 * {@code getCarriedBlock()} on the enderman class, which is {@code EnderMan} on 26.2 and
+	 * {@code Enderman} on 26.3; resolved by name once per class (null when absent).
+	 */
+	private static final ClassValue<MethodHandle> CARRIED_BLOCK = new ClassValue<>() {
+		@Override
+		protected MethodHandle computeValue(Class<?> type) {
+			try {
+				return MethodHandles.publicLookup().findVirtual(type, "getCarriedBlock", MethodType.methodType(BlockState.class));
+			} catch (ReflectiveOperationException | RuntimeException e) {
+				return null;
+			}
+		}
+	};
 
 	private static ClientLevel lastLevel;
 	private static long lastRebuildNs;
 	private static boolean hasRebuilt;
 	private static boolean lastUseCutoff;
-	private static boolean lastUnderwater;
 	private static double lastCamX;
 	private static double lastCamY;
 	private static double lastCamZ;
-	private static int lastSelectedSlot = -1;
-	private static Item lastMainHandItem;
-	private static Item lastOffhandItem;
 	private static boolean frameTicked;
 	private static boolean frameActiveWithEmitters;
+	/** The local player while it emits this frame (kept out of the grid), else null. */
+	private static LocalPlayer localEmitter;
+	private static int localEmission;
 
 	private DynamicLightTracker() {}
 
@@ -58,11 +82,14 @@ public final class DynamicLightTracker {
 			return;
 		}
 		refreshAt(level, nowNs);
-		frameActiveWithEmitters = !GRID.isEmpty();
+		frameActiveWithEmitters = !GRID.isEmpty() || localEmission > 0;
 	}
 
-	/** Returns {@code packedLight} raised to the dynamic light level at the entity, if brighter. */
-	public static int apply(Entity entity, int packedLight) {
+	/**
+	 * Returns {@code packedLight} raised to the dynamic light level at the entity's render position
+	 * for {@code partialTick}, if brighter.
+	 */
+	public static int apply(Entity entity, int packedLight, float partialTick) {
 		if (frameTicked) {
 			if (!frameActiveWithEmitters) {
 				return packedLight;
@@ -74,11 +101,21 @@ public final class DynamicLightTracker {
 				return packedLight;
 			}
 			refreshAt(level, System.nanoTime());
-			if (GRID.isEmpty()) {
+			if (GRID.isEmpty() && localEmission <= 0) {
 				return packedLight;
 			}
 		}
-		float lit = GRID.lightAt(entity.getX(), entity.getY() + entity.getBbHeight() * 0.5, entity.getZ());
+		double x = Mth.lerp(partialTick, entity.xOld, entity.getX());
+		double y = Mth.lerp(partialTick, entity.yOld, entity.getY()) + entity.getBbHeight() * 0.5;
+		double z = Mth.lerp(partialTick, entity.zOld, entity.getZ());
+		float lit = GRID.isEmpty() ? 0.0f : GRID.lightAt(x, y, z);
+		LocalPlayer local = localEmitter;
+		if (local != null && localEmission > lit) {
+			double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
+			double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
+			double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
+			lit = Math.max(lit, DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localEmission));
+		}
 		if (lit <= 0.0f) {
 			return packedLight;
 		}
@@ -99,15 +136,13 @@ public final class DynamicLightTracker {
 		lastRebuildNs = 0L;
 		hasRebuilt = false;
 		lastUseCutoff = false;
-		lastUnderwater = false;
 		lastCamX = 0.0;
 		lastCamY = 0.0;
 		lastCamZ = 0.0;
-		lastSelectedSlot = -1;
-		lastMainHandItem = null;
-		lastOffhandItem = null;
 		frameTicked = false;
 		frameActiveWithEmitters = false;
+		localEmitter = null;
+		localEmission = 0;
 		GRID.clear();
 	}
 
@@ -125,32 +160,13 @@ public final class DynamicLightTracker {
 			camZ = cam.z;
 		}
 
-		// Local hotbar scroll/swap can happen mid-tick via MouseHandler; check in O(1) so held
-		// light changes reflect immediately while skipping full entity scans when swapping between
-		// non-light items (e.g. sword/rod/pot/pearl in PvP).
+		// The local player's own light (hotbar swaps, submerging, catching fire) is re-evaluated
+		// every frame in O(1) and kept out of the grid, so it never waits for a rebuild and follows
+		// the player at render rate instead of stepping with the cadence.
 		LocalPlayer player = mc.player;
-		int selectedSlot = -1;
-		Item mainItem = null;
-		Item offItem = null;
-		int heldLight = 0;
-		boolean underwater = false;
-		if (player != null) {
-			selectedSlot = player.getInventory().getSelectedSlot();
-			ItemStack main = player.getMainHandItem();
-			ItemStack off = player.getOffhandItem();
-			mainItem = (main == ItemStack.EMPTY || main.isEmpty()) ? null : main.getItem();
-			offItem = (off == ItemStack.EMPTY || off.isEmpty()) ? null : off.getItem();
-			// HeldWorldLightTracker parity: torches, lanterns, lava buckets and other water-unsafe
-			// emitters go dark while the player is submerged, so hands do not glow underwater.
-			underwater = player.isUnderWater();
-			heldLight = Math.max(heldItemLight(mainItem, underwater), heldItemLight(offItem, underwater));
-		}
+		localEmission = player != null && player.level() == level ? emission(player) : 0;
+		localEmitter = localEmission > 0 ? player : null;
 
-		// Compare against the last rebuild's own extinguished values so submerging/emerging with a
-		// torch triggers one rebuild now, but steady underwater frames do not rebuild every frame.
-		int prevHeldLight = Math.max(heldItemLight(lastMainHandItem, lastUnderwater), heldItemLight(lastOffhandItem, lastUnderwater));
-		boolean handChanged = (heldLight != prevHeldLight)
-			|| (heldLight > 0 && (selectedSlot != lastSelectedSlot || mainItem != lastMainHandItem || offItem != lastOffhandItem));
 		boolean levelOrCameraChanged = level != lastLevel || useCutoff != lastUseCutoff;
 		if (!levelOrCameraChanged && useCutoff) {
 			double dx = camX - lastCamX;
@@ -161,7 +177,7 @@ public final class DynamicLightTracker {
 			}
 		}
 
-		if (hasRebuilt && !levelOrCameraChanged && !handChanged) {
+		if (hasRebuilt && !levelOrCameraChanged) {
 			long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
 			if (now - lastRebuildNs < interval) {
 				return;
@@ -172,16 +188,15 @@ public final class DynamicLightTracker {
 		lastRebuildNs = now;
 		hasRebuilt = true;
 		lastUseCutoff = useCutoff;
-		lastUnderwater = underwater;
 		lastCamX = camX;
 		lastCamY = camY;
 		lastCamZ = camZ;
-		lastSelectedSlot = selectedSlot;
-		lastMainHandItem = mainItem;
-		lastOffhandItem = offItem;
 
 		GRID.clear();
 		for (Entity entity : level.entitiesForRendering()) {
+			if (entity == player) {
+				continue;
+			}
 			double distSq = 0.0;
 			if (useCutoff) {
 				double dx = entity.getX() - camX;
@@ -215,9 +230,33 @@ public final class DynamicLightTracker {
 			best = Math.max(best, 8);
 		} else if (type == EntityTypes.FIREBALL || type == EntityTypes.SMALL_FIREBALL) {
 			best = Math.max(best, 13);
+		} else if (type == EntityTypes.LIGHTNING_BOLT) {
+			return 15;
+		} else if (type == EntityTypes.WITHER_SKULL || type == EntityTypes.DRAGON_FIREBALL) {
+			best = Math.max(best, 12);
+		} else if (type == EntityTypes.END_CRYSTAL || type == EntityTypes.TNT) {
+			best = Math.max(best, 10);
+		} else if (type == EntityTypes.ENDERMAN) {
+			best = Math.max(best, carriedBlockLight(entity));
 		}
 		if (entity instanceof ItemEntity dropped) {
 			best = Math.max(best, itemLight(dropped.getItem()) - 1);
+		} else if (entity instanceof ItemFrame frame) {
+			// Covers GlowItemFrame too; a glow frame itself glows faintly even when empty.
+			int framed = itemLight(frame.getItem()) - 1;
+			best = Math.max(best, type == EntityTypes.GLOW_ITEM_FRAME ? Math.max(framed, itemLightForItem(Items.GLOW_ITEM_FRAME)) : framed);
+		} else if (entity instanceof FallingBlockEntity falling) {
+			best = Math.max(best, falling.getBlockState().getLightEmission());
+		} else if (entity instanceof Display.BlockDisplay display) {
+			Display.BlockDisplay.BlockRenderState rs = display.blockRenderState();
+			if (rs != null && rs.blockState() != null) {
+				best = Math.max(best, rs.blockState().getLightEmission());
+			}
+		} else if (entity instanceof Display.ItemDisplay display) {
+			Display.ItemDisplay.ItemRenderState rs = display.itemRenderState();
+			if (rs != null) {
+				best = Math.max(best, itemLight(rs.itemStack()) - 1);
+			}
 		} else if (entity instanceof LivingEntity living) {
 			int main = heldEntityLight(living, living.getMainHandItem());
 			if (main > best) {
@@ -229,6 +268,19 @@ public final class DynamicLightTracker {
 			}
 		}
 		return best;
+	}
+
+	private static int carriedBlockLight(Entity enderman) {
+		MethodHandle getter = CARRIED_BLOCK.get(enderman.getClass());
+		if (getter == null) {
+			return 0;
+		}
+		try {
+			BlockState carried = (BlockState) getter.invoke(enderman);
+			return carried == null ? 0 : carried.getLightEmission();
+		} catch (Throwable t) {
+			return 0;
+		}
 	}
 
 	/** Living-entity held light, extinguished underwater for the local player like hand tracking. */
@@ -249,7 +301,7 @@ public final class DynamicLightTracker {
 		return itemLightForItem(stack.getItem());
 	}
 
-	private static int itemLightForItem(Item item) {
+	static int itemLightForItem(Item item) {
 		if (item == null) {
 			return 0;
 		}
@@ -271,16 +323,11 @@ public final class DynamicLightTracker {
 		return level;
 	}
 
-	/** Held-item emission with the underwater extinguishing of water-unsafe emitters applied. */
-	private static int heldItemLight(Item item, boolean underwater) {
-		int level = itemLightForItem(item);
-		if (level > 0 && underwater && !isWaterSafeLight(item)) {
-			return 0;
-		}
-		return level;
-	}
-
-	private static boolean isWaterSafeLight(Item item) {
+	/**
+	 * Light items that keep glowing underwater; everything else (torches, lanterns, lava buckets)
+	 * is extinguished while the player is submerged. Shared with {@link HeldWorldLightTracker}.
+	 */
+	static boolean isWaterSafeLight(Item item) {
 		return item == Items.SEA_LANTERN
 			|| item == Items.GLOWSTONE
 			|| item == Items.SHROOMLIGHT
@@ -314,6 +361,13 @@ public final class DynamicLightTracker {
 		}
 		if (item == Items.GLOW_ITEM_FRAME) {
 			return 5;
+		}
+		// Their default block states emit nothing (no berries / no faces), unlike the placed blocks.
+		if (item == Items.GLOW_BERRIES) {
+			return 14;
+		}
+		if (item == Items.GLOW_LICHEN) {
+			return 7;
 		}
 		if (item instanceof BlockItem blockItem) {
 			return blockItem.getBlock().defaultBlockState().getLightEmission();

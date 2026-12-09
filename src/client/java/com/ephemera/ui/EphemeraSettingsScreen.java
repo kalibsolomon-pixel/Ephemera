@@ -5,6 +5,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.ConfigStore;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.mixin.client.ui.OptionsStartupAccessor;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.RenderPlatform;
@@ -101,7 +102,12 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private double scrollPos;
 	private int targetScroll;
 	private long lastFrameNs;
-	private int railScroll;
+	/** Rendered rail scroll offset, eased toward {@link #railTargetScroll}. */
+	private double railScrollPos;
+	private int railTargetScroll;
+	private boolean railInitialized;
+	/** Seconds since the previous frame, driving row and tooltip easing. */
+	private double frameDt = 1.0;
 	private boolean scrollDragging;
 	private int scrollGrab;
 	private boolean resetArmed;
@@ -119,6 +125,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private SettingsTab jumpedTab;
 	private SettingRow tooltipRow;
 	private long tooltipSince;
+	/** Eased tooltip opacity, 0..1, for the ~120 ms fade-in after the hover delay. */
+	private double tooltipAlpha;
 	private int lastMouseX;
 	private int lastMouseY;
 
@@ -233,6 +241,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (!searching()) {
 			revealTab(tab);
 		}
+		if (!railInitialized) {
+			// Snap the rail to its target on first layout instead of sliding in from the top.
+			railScrollPos = railTargetScroll;
+			railInitialized = true;
+		}
 	}
 
 	private int railHeight() {
@@ -245,16 +258,17 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void clampRailScroll() {
-		railScroll = Math.max(0, Math.min(maxRailScroll(), railScroll));
+		railTargetScroll = Math.max(0, Math.min(maxRailScroll(), railTargetScroll));
+		railScrollPos = Math.max(0, Math.min(maxRailScroll(), railScrollPos));
 	}
 
 	/** Scrolls the rail just enough to show {@code t}. */
 	private void revealTab(SettingsTab t) {
 		int top = navY(t) - frameY;
-		if (top < railScroll) {
-			railScroll = top;
-		} else if (top + tabH > railScroll + frameH) {
-			railScroll = top + tabH - frameH;
+		if (top < railTargetScroll) {
+			railTargetScroll = top;
+		} else if (top + tabH > railTargetScroll + frameH) {
+			railTargetScroll = top + tabH - frameH;
 		}
 		clampRailScroll();
 	}
@@ -273,7 +287,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int searchBoxW() {
 		int w = searchW() - 12 - CLEAR_SIZE - 4;
 		if (searching()) {
-			w -= font.width(matchCount()) + 6;
+			// Reserve a two-digit count so typing 9 <-> 10 matches does not jitter the box width;
+			// only a third digit (100+ matches) widens the reservation.
+			w -= Math.max(font.width("00"), font.width(matchCount())) + 6;
 		}
 		return Math.max(20, w);
 	}
@@ -387,16 +403,30 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			return current.heldWorldLight && !applied.heldWorldLight && !meshShadersActive;
 		}
+
+		/** Whether {@code fieldId} specifically differs from {@code applied} in a way needing a reload. */
+		static boolean fieldNeedsReload(ShaderSettings applied, ShaderSettings current, boolean meshShadersActive, String fieldId) {
+			return switch (fieldId) {
+				case "visualSmoothFog" -> applied.smoothFog != current.smoothFog;
+				case "visualGradientDithering" -> applied.dithering != current.dithering;
+				case "visualDitherStrength" -> Float.compare(applied.ditherStrength, current.ditherStrength) != 0;
+				case "visualAtmosphericHorizon" -> applied.atmosphericHorizon != current.atmosphericHorizon;
+				case "visualHeldWorldLight" -> current.heldWorldLight && !applied.heldWorldLight && !meshShadersActive;
+				default -> false;
+			};
+		}
+	}
+
+	private boolean meshShadersActive() {
+		try {
+			return RenderPlatform.isVulkanMeshShaderActive();
+		} catch (RuntimeException | LinkageError e) {
+			return false;
+		}
 	}
 
 	private boolean shaderReloadPending() {
-		boolean mesh;
-		try {
-			mesh = RenderPlatform.isVulkanMeshShaderActive();
-		} catch (RuntimeException | LinkageError e) {
-			mesh = false;
-		}
-		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), mesh);
+		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
 	}
 
 	@Override
@@ -411,6 +441,39 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	@Override
 	public boolean shadersDirty() {
 		return shadersDirty;
+	}
+
+	@Override
+	public boolean restartPending(String fieldId) {
+		if ("guiHudFrameCache".equals(fieldId)) {
+			if (isHudCacheBlockedByMod()) {
+				return false;
+			}
+			if (cfg.guiHudFrameCache && "config".equals(MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin"))) {
+				return true;
+			}
+		}
+		return RestartGate.changedSinceStartup(cfg).contains(fieldId);
+	}
+
+	@Override
+	public boolean shaderPending(String fieldId) {
+		return shadersDirty && ShaderSettings.fieldNeedsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive(), fieldId);
+	}
+
+	@Override
+	public double frameDtSeconds() {
+		return frameDt;
+	}
+
+	@Override
+	public int targetFpsCap() {
+		// With VSync on the cap is the monitor's refresh rate, which the frametime graph does not
+		// know, so only a real FPS limit draws its reference line.
+		if (vanilla.options.enableVsync().get()) {
+			return 0;
+		}
+		return Math.max(0, FrameRateLimitPolicy.resolveEffectiveLimit(vanilla.options.framerateLimit().get(), cfg.extendedFpsLimit));
 	}
 
 	@Override
@@ -595,7 +658,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		long now = System.nanoTime();
 		double dt = lastFrameNs == 0 ? 1.0 : Math.min(0.25, (now - lastFrameNs) / 1.0e9);
 		lastFrameNs = now;
+		frameDt = dt;
 		scrollPos = scrollDragging ? targetScroll : UiTheme.approach(scrollPos, targetScroll, dt);
+		railScrollPos = UiTheme.approach(railScrollPos, railTargetScroll, dt);
 
 		g.fill(0, 0, width, height, UiTheme.BACKDROP);
 		renderTopRow(g, mouseX, mouseY);
@@ -643,6 +708,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void renderRail(GuiGraphicsExtractor g, int mouseX, int mouseY) {
+		int railScroll = (int) Math.round(railScrollPos);
 		g.enableScissor(frameX, contentTop, frameX + railW, contentBottom);
 		boolean overRail = mouseY >= contentTop && mouseY < contentBottom;
 		SettingsTab.Group group = null;
@@ -715,7 +781,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 	}
 
-	/** Unscrolled top of {@code group}'s header; subtract {@link #railScroll} to draw. */
+	/** Unscrolled top of {@code group}'s header; subtract the drawn rail scroll to place. */
 	private int groupY(SettingsTab.Group group) {
 		int y = frameY;
 		for (SettingsTab.Group other : SettingsTab.Group.values()) {
@@ -727,7 +793,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return y;
 	}
 
-	/** Unscrolled top of {@code t}'s rail tab; subtract {@link #railScroll} to draw. */
+	/** Unscrolled top of {@code t}'s rail tab; subtract the drawn rail scroll to place. */
 	private int navY(SettingsTab t) {
 		int y = groupY(t.group) + groupH;
 		for (SettingsTab other : SettingsTab.values()) {
@@ -761,7 +827,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		for (SettingRow row : rows) {
 			int h = row.height();
 			if (y + h > contentTop && y < contentBottom) {
-				boolean hovered = dragged == row || dragged == null && isHover(mouseX, mouseY, y, h);
+				// No hover highlight while the scrollbar is being dragged: the rows are moving
+				// under a still cursor, so a highlight would flicker across them.
+				boolean hovered = dragged == row || dragged == null && !scrollDragging && isHover(mouseX, mouseY, y, h);
 				row.render(this, g, rowsX, y, rowsW, mouseX, mouseY, hovered);
 				if (row == focusedRow) {
 					UiTheme.outline(g, rowsX, y, rowsW, h, UiTheme.ACCENT);
@@ -771,6 +839,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		g.disableScissor();
 
+		// Fade the cut edges of the scrolled option list, mirroring the sidebar rail's fades.
+		if (scroll() > 0) {
+			g.fillGradient(rowsX, contentTop, rowsX + rowsW, contentTop + RAIL_FADE_H, 0xE0000000, 0x00000000);
+		}
+		if (scroll() < maxScroll()) {
+			g.fillGradient(rowsX, contentBottom - RAIL_FADE_H, rowsX + rowsW, contentBottom, 0x00000000, 0xE0000000);
+		}
 		if (scrollable()) {
 			int barX = scrollbarX();
 			int view = contentBottom - contentTop;
@@ -819,16 +894,21 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	/**
 	 * Reese's option tooltip: after a short hover, the description and default sit in a box as wide
-	 * as the row, directly under it, or above it when that has more room, always on screen.
+	 * as the row, directly under it, or above it when that has more room, always on screen, fading
+	 * in over ~120 ms instead of popping. A modified option that still waits on a restart or
+	 * shader reload carries an amber status tag so its toolbar warning is traceable.
 	 */
 	private void renderRowTooltip(GuiGraphicsExtractor g, SettingRow hovered) {
 		long now = System.currentTimeMillis();
 		if (hovered != tooltipRow) {
 			tooltipRow = hovered;
 			tooltipSince = now;
+			tooltipAlpha = 0.0;
 			return;
 		}
-		if (hovered == null || !hovered.hasTooltip() || now - tooltipSince < TOOLTIP_DELAY_MS) {
+		boolean due = hovered != null && hovered.hasTooltip() && now - tooltipSince >= TOOLTIP_DELAY_MS;
+		tooltipAlpha = UiTheme.approach(tooltipAlpha, due ? 1.0 : 0.0, frameDt, 0.02);
+		if (!due || tooltipAlpha <= 0.0) {
 			return;
 		}
 		int wrapW = Math.max(60, rowsW - 8);
@@ -836,13 +916,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		Component defaults = hovered.defaultText();
 		String hint = hovered instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()
 			? UiTheme.tr("ephemera.ui.resetHint", "Shift+Right-Click to reset").getString() : null;
+		String gateTag = gateTag(hovered);
 		List<FormattedCharSequence> body = description == null ? List.of() : font.split(description, wrapW);
 		String footer = defaults == null ? null : defaults.getString();
 		if (footer != null && hint != null && font.width(footer + "  ·  " + hint) <= wrapW) {
 			footer = footer + "  ·  " + hint;
 			hint = null;
 		}
-		int lines = body.size() + (footer != null ? 1 : 0) + (hint != null ? 1 : 0);
+		int lines = body.size() + (footer != null ? 1 : 0) + (hint != null ? 1 : 0) + (gateTag != null ? 1 : 0);
 		if (lines == 0) {
 			return;
 		}
@@ -850,25 +931,39 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int top = rowTop(hovered);
 		int y = UiTheme.popupY(top, top + hovered.height(), boxH, contentTop, contentBottom, height);
 		g.nextStratum();
-		UiTheme.box(g, rowsX, y, rowsW, boxH, UiTheme.TOOLTIP_BACK);
-		UiTheme.outline(g, rowsX, y, rowsW, boxH, UiTheme.TOOLTIP_BORDER);
+		UiTheme.box(g, rowsX, y, rowsW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BACK, tooltipAlpha));
+		UiTheme.outline(g, rowsX, y, rowsW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BORDER, tooltipAlpha));
 		int ty = y + 3;
 		for (FormattedCharSequence line : body) {
-			g.text(font, line, rowsX + 4, ty, UiTheme.TEXT, false);
+			g.text(font, line, rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (footer != null) {
-			g.text(font, UiTheme.fit(font, footer, wrapW), rowsX + 4, ty, UiTheme.TEXT_DIM, false);
+			g.text(font, UiTheme.fit(font, footer, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT_DIM, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (hint != null) {
-			g.text(font, UiTheme.fit(font, hint, wrapW), rowsX + 4, ty, UiTheme.TEXT_FAINT, false);
+			g.text(font, UiTheme.fit(font, hint, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT_FAINT, tooltipAlpha), false);
+			ty += TOOLTIP_LINE_H;
 		}
+		if (gateTag != null) {
+			g.text(font, UiTheme.fit(font, gateTag, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.WARN, tooltipAlpha), false);
+		}
+	}
+
+	/** "Restart required" / "Shader reload" for a modified option still waiting on its gate. */
+	private String gateTag(SettingRow row) {
+		if (!(row instanceof SettingRow.OptionRow<?> option) || !option.gatePending(this)) {
+			return null;
+		}
+		return option.gate() == SettingRow.OptionRow.Gate.RESTART
+			? UiTheme.tr("ephemera.ui.gate.restart", "Restart required").getString()
+			: UiTheme.tr("ephemera.ui.gate.shader", "Shader reload").getString();
 	}
 
 	// --- toolbar ---
 
-	private record ToolbarButton(int x, int w, Component label, boolean primary, boolean warn, boolean enabled, Runnable action) {}
+	private record ToolbarButton(int x, int w, Component label, boolean left, boolean primary, boolean warn, boolean enabled, Runnable action) {}
 
 	/**
 	 * Done, Undo, Reset Page (and Reload while shaders are stale) right-aligned under the frame,
@@ -881,20 +976,23 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int right = frameX + frameW;
 		List<ToolbarButton> buttons = new ArrayList<>(5);
 		int doneW = buttonWidth(done);
-		buttons.add(new ToolbarButton(right - doneW, doneW, done, true, false, true, this::onClose));
+		buttons.add(new ToolbarButton(right - doneW, doneW, done, false, true, false, true, this::onClose));
 		right -= doneW + BUTTON_GAP;
 		int undoW = buttonWidth(undo);
-		buttons.add(new ToolbarButton(right - undoW, undoW, undo, false, false, undoable(), this::onUndo));
+		buttons.add(new ToolbarButton(right - undoW, undoW, undo, false, false, false, undoable(), this::onUndo));
 		right -= undoW + BUTTON_GAP;
 		int resetW = buttonWidth(reset);
 		boolean resettable = !searching() && pageModified();
-		buttons.add(new ToolbarButton(right - resetW, resetW, reset, false, resetArmed, resettable || resetArmed, this::onResetPage));
+		buttons.add(new ToolbarButton(right - resetW, resetW, reset, false, false, resetArmed, resettable || resetArmed, this::onResetPage));
 		right -= resetW + BUTTON_GAP;
 		if (shadersDirty) {
 			Component reload = UiTheme.tr("ephemera.ui.reloadShort", "Reload");
-			int reloadW = font.width(reload) + 16;
-			if (frameX + reloadW <= right) {
-				buttons.add(new ToolbarButton(right - reloadW, reloadW, reload, false, true, true, this::reloadShaders));
+			int reloadW = Math.min(font.width(reload) + 16, Math.max(0, right - frameX));
+			// The stale-shader Reload button always stays visible: it is placed before the vanilla
+			// link, which shortens to "Vanilla" and then yields its space entirely rather than
+			// pushing the reload warning off the toolbar on narrow or GUI-scale-4 windows.
+			if (reloadW >= 24) {
+				buttons.add(new ToolbarButton(right - reloadW, reloadW, reload, false, false, true, true, this::reloadShaders));
 				right -= reloadW + BUTTON_GAP;
 			}
 		}
@@ -905,7 +1003,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			linkW = font.width(vanillaLink) + 12;
 		}
 		if (frameX + linkW <= right) {
-			buttons.add(new ToolbarButton(frameX, linkW, vanillaLink, false, false, true, this::openVanilla));
+			buttons.add(new ToolbarButton(frameX, linkW, vanillaLink, true, false, false, true, this::openVanilla));
 		}
 		return buttons;
 	}
@@ -928,7 +1026,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			int color = !b.enabled() ? UiTheme.TEXT_FAINT : b.primary() ? UiTheme.ON_ACCENT : b.warn() ? UiTheme.WARN : UiTheme.TEXT;
 			g.text(font, b.label(), b.x() + (b.w() - font.width(b.label())) / 2, UiTheme.centerY(font, toolbarY, TOOLBAR_H), color, false);
-			if (b.x() == frameX) {
+			if (b.left()) {
 				leftEnd = b.x() + b.w();
 			} else {
 				rightStart = Math.min(rightStart, b.x());
@@ -963,16 +1061,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private boolean restartRequired() {
-		boolean hudCacheNeedsRestart = cfg.guiHudFrameCache
-			&& "config".equals(MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin"))
-			&& !isHudCacheBlockedByMod();
-		for (String field : RestartGate.changedSinceStartup(cfg)) {
-			// A HUD cache another mod blocks never applies, so flipping it changes nothing.
-			if (!field.equals("guiHudFrameCache") || !isHudCacheBlockedByMod()) {
-				return true;
-			}
-		}
-		return videoRestartRequired() || hudCacheNeedsRestart;
+		return RestartGate.required(cfg, MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin"), isHudCacheBlockedByMod())
+			|| videoRestartRequired();
 	}
 
 	/**
@@ -1041,6 +1131,22 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		/** Restart-gated fields whose value in {@code cfg} differs from startup. */
 		public static synchronized List<String> changedSinceStartup(EphemeraConfig cfg) {
 			return startupConfig == null ? List.of() : changed(startupConfig, cfg);
+		}
+
+		/**
+		 * Single source of truth for whether {@code cfg} needs a restart over startup: any
+		 * restart-gated field changed, except the HUD cache when another mod blocks it (it never
+		 * applies anyway), plus the HUD cache turned on while its mixin stood down for config
+		 * reasons at startup. {@code hudCacheStandDown} is the GuiRendererRetainedFrameMixin
+		 * stand-down reason, or null when it applied.
+		 */
+		public static synchronized boolean required(EphemeraConfig cfg, String hudCacheStandDown, boolean hudCacheBlockedByMod) {
+			for (String field : changedSinceStartup(cfg)) {
+				if (!field.equals("guiHudFrameCache") || !hudCacheBlockedByMod) {
+					return true;
+				}
+			}
+			return cfg.guiHudFrameCache && "config".equals(hudCacheStandDown) && !hudCacheBlockedByMod;
 		}
 
 		static List<String> changed(EphemeraConfig startup, EphemeraConfig current) {
@@ -1214,6 +1320,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			setFocused(null);
 		}
 		if (inside(mx, my, frameX, contentTop, railW, contentBottom - contentTop)) {
+			int railScroll = (int) Math.round(railScrollPos);
 			for (SettingsTab t : SettingsTab.values()) {
 				if (inside(mx, my, frameX, navY(t) - railScroll, railW, tabH)) {
 					selectTab(t);
@@ -1288,7 +1395,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (mouseY >= contentTop && mouseY < contentBottom) {
 			if (mouseX >= frameX && mouseX < frameX + railW) {
 				if (maxRailScroll() > 0) {
-					railScroll -= (int) Math.round(scrollY * tabH * 2);
+					railTargetScroll -= (int) Math.round(scrollY * tabH * 2);
 					clampRailScroll();
 				}
 				return true;

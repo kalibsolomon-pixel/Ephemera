@@ -12,10 +12,15 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Contrast/gamma polish on the four corner shades smooth lighting computes per quad. */
+/**
+ * Contrast/gamma polish on the four corner shades smooth lighting computes per quad. Runs just
+ * before vanilla multiplies in the directional face shade (the method's single trailing
+ * {@code scaleColor} call), so the curve sees pure occlusion and un-occluded walls and ceilings
+ * are not darkened as if they were occluded corners.
+ */
 @Mixin(BlockModelLighter.class)
 public abstract class BlockModelLighterAoMixin {
-	@Inject(method = "prepareQuadAmbientOcclusion", at = @At("TAIL"))
+	@Inject(method = "prepareQuadAmbientOcclusion", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/QuadInstance;scaleColor(F)V"))
 	private void ephemera$aoContrast(BlockAndTintGetter level, BlockState state, BlockPos pos, BakedQuad quad, QuadInstance output, CallbackInfo ci) {
 		AoContrast.apply(output);
 	}

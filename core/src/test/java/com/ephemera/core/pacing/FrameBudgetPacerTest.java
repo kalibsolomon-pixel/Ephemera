@@ -6,6 +6,50 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void clearCadenceResumesFrameAndJitterEstimatesAfterTwoStageCappedFrames() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		long t = 1_000_000_000L;
+		long capped = 1_000_000_000L / 60;
+		// Two-stage capped at 60 fps: present-anchored cadence drives the estimates.
+		for (int i = 0; i < 20; i++) {
+			budget.beginFrameWork(t);
+			budget.observeCadenceTimestamp(t + capped / 2);
+			t += capped;
+		}
+		assertEquals(16.67, budget.meanFrameMs(), 0.1);
+
+		// Without clearCadence, uncapped frame heads at 2 ms never move the estimates.
+		FrameBudgetPacer frozen = new FrameBudgetPacer();
+		long ft = 1_000_000_000L;
+		frozen.beginFrameWork(ft);
+		frozen.observeCadenceTimestamp(ft);
+		frozen.observeCadenceTimestamp(ft + capped);
+		for (int i = 0; i < 10; i++) {
+			ft += 2_000_000L;
+			frozen.beginFrameWork(ft);
+		}
+		assertEquals(16.67, frozen.meanFrameMs(), 0.1, "Stale cadence reference freezes ewmaFrameNs");
+
+		// Switch to uncapped / VSync: clearing the cadence lets frame heads update immediately,
+		// including the jitter estimate on an irregular frame.
+		budget.clearCadence();
+		double before = budget.meanFrameMs();
+		budget.beginFrameWork(t);
+		t += 2_000_000L;
+		budget.clearCadence();
+		budget.beginFrameWork(t);
+		assertTrue(budget.meanFrameMs() < before, "ewmaFrameNs must resume on the first uncapped frame");
+		double jitterBefore = budget.jitterMs();
+		for (int i = 0; i < 30; i++) {
+			t += (i % 2 == 0) ? 1_000_000L : 5_000_000L;
+			budget.clearCadence();
+			budget.beginFrameWork(t);
+		}
+		assertTrue(budget.meanFrameMs() < 5.0, "ewmaFrameNs converges to uncapped cadence, got " + budget.meanFrameMs());
+		assertTrue(budget.jitterMs() > jitterBefore, "ewmaJitterNs must track uncapped frame variance");
+	}
+
+	@Test
 	void externalAuroraPacerTakesOwnershipAndDrivesTighterUploadBudget() {
 		FrameBudgetPacer budget = new FrameBudgetPacer();
 		long t = 1_000_000_000L;

@@ -22,7 +22,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Swaps the block atlas sampler for one with configurable anisotropic filtering. The sampler is
+ * Swaps the block atlas sampler for one with configurable anisotropic filtering, and raises the
+ * anisotropy of the terrain sampler {@code LevelRenderer} owns (see
+ * {@code LevelRendererAnisotropyMixin}), which is what chunk layers actually sample. The sampler is
  * created through Blaze3D, so the same code path serves OpenGL and native Vulkan; the requested
  * level is clamped to what the device reports. Samplers are cached per variant for the session.
  *
@@ -46,6 +48,8 @@ public final class AnisotropyService {
 	/** Last sampler assigned to the block atlas by vanilla (or another mod), restored when AF is off. */
 	private static GpuSampler vanillaSampler;
 	private static boolean failureLogged;
+	/** Pending terrain-sampler rebuild requested by {@link #refreshBlockAtlas()}. */
+	private static boolean terrainSamplerReset;
 
 	private AnisotropyService() {}
 
@@ -105,9 +109,46 @@ public final class AnisotropyService {
 		}
 	}
 
-	/** Re-evaluates the block atlas sampler immediately (used after a settings change). */
+	/**
+	 * Anisotropy for the terrain sampler {@code LevelRenderer} creates for chunk layers: vanilla's
+	 * level, raised to Ephemera's clamped level when Crisp Mipmaps is on. RGSS samples with explicit
+	 * LODs (where anisotropy never engages), so it is left alone, as is any device with known
+	 * anisotropy issues. Called only when vanilla (re)creates the sampler.
+	 */
+	public static int terrainAnisotropy(int vanillaAnisotropy, boolean vanillaRgss) {
+		try {
+			int requested = VisualsRuntime.anisotropy();
+			if (requested <= 1 || vanillaRgss) {
+				return vanillaAnisotropy;
+			}
+			GpuDevice device = RenderSystem.tryGetDevice();
+			if (device == null || device.getDeviceInfo().hintsAndWorkarounds().anisotropyHasKnownIssues()) {
+				return vanillaAnisotropy;
+			}
+			int level = Math.min(requested, device.getDeviceInfo().limits().maxAnisotropy());
+			return Math.max(vanillaAnisotropy, level);
+		} catch (RuntimeException e) {
+			return vanillaAnisotropy;
+		}
+	}
+
+	/**
+	 * True once after {@link #refreshBlockAtlas()}: makes {@code LevelRenderer} take its own
+	 * sampler-reset path on the next main pass, which closes the old terrain sampler (deferred on
+	 * Vulkan) and creates one with the current level. Render thread only.
+	 */
+	public static boolean consumeTerrainSamplerReset() {
+		if (!terrainSamplerReset) {
+			return false;
+		}
+		terrainSamplerReset = false;
+		return true;
+	}
+
+	/** Re-evaluates the block atlas and terrain samplers (settings change or shader pack toggle). */
 	@SuppressWarnings("deprecation") // texture location of the block atlas has no replacement constant
 	public static void refreshBlockAtlas() {
+		terrainSamplerReset = true;
 		Minecraft mc = Minecraft.getInstance();
 		AbstractTexture atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
 		if (atlas == null || atlas.getSampler() == null) {

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.pacing.SubMsTimerMath;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.SubMsDeltaTrackerBridge;
 import it.unimi.dsi.fastutil.floats.FloatUnaryOperator;
 import net.minecraft.client.DeltaTracker;
@@ -21,6 +22,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  *
  * <p>Automatically falls back to caller-supplied millisecond deltas whenever a synthetic clock
  * (replay mods, tick warp, or debugger pauses) diverges from wall time.
+ *
+ * <p>On two-stage capped frames, game time is sampled at the frame pacer's stable sample point
+ * instead of the wake time, so 20 Hz tick frames (which wake Stage 1 early but still present on
+ * the fixed cadence) do not lag {@code partialTick} and judder camera/entity motion.
  */
 @Mixin(DeltaTracker.Timer.class)
 abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
@@ -33,6 +38,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	@Shadow @Final private FloatUnaryOperator targetMsptProvider;
 
 	@Unique private long ephemera$lastGameNs;
+	@Unique private long ephemera$lastGameWallNs;
 	@Unique private boolean ephemera$gameNsInit;
 	@Unique private double ephemera$preciseResidual;
 	@Unique private long ephemera$lastUiNs;
@@ -54,10 +60,13 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			ephemera$gameNsInit = false;
 			return;
 		}
-		long nowNs = System.nanoTime();
-		double elapsedMs = SubMsTimerMath.resolveElapsedMs(
-			currentMs, this.lastMs, nowNs, ephemera$lastGameNs, ephemera$gameNsInit);
-		ephemera$lastGameNs = nowNs;
+		long wallNs = System.nanoTime();
+		long sampleNs = SubMsTimerMath.monotonicSampleNs(
+			EphemeraPacerRuntime.gameTimeSampleNs(wallNs), ephemera$lastGameNs, ephemera$gameNsInit);
+		double elapsedMs = SubMsTimerMath.resolveSampledElapsedMs(
+			currentMs, this.lastMs, wallNs, ephemera$lastGameWallNs, sampleNs, ephemera$lastGameNs, ephemera$gameNsInit);
+		ephemera$lastGameNs = sampleNs;
+		ephemera$lastGameWallNs = wallNs;
 		ephemera$gameNsInit = true;
 		this.lastMs = currentMs;
 

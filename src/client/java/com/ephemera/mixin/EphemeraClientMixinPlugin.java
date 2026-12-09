@@ -219,6 +219,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlobalSettingsUniformMixin",
 			"sodium", "vulkanmod", "canvas", "nvidium", "optifabric",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights");
+		registerYield("LevelRendererAnisotropyMixin",
+			"sodium", "vulkanmod", "canvas", "nvidium", "optifabric");
 	}
 
 	@Override
