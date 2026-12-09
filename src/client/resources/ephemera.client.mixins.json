@@ -5,8 +5,10 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.BufferBuilderResetAccess",
     "backend.ByteBufferBuilderResultMixin",
     "backend.ByteBufferBuilderValidInvoker",
+    "backend.StagedVertexBufferBuilderPoolMixin",
     "backend.StagedVertexBufferDrawMixin",
     "backend.StagedVertexBufferEndDrawMixin",
     "backend.StagedVertexBufferUploadMixin",
@@ -73,6 +75,7 @@
     "engine.TutorialIdleMixin",
     "fastwrite.BakedSheetGlyphAccess",
     "fastwrite.GlyphEffectAccess",
+    "fastwrite.PoseStackPoseFastMixin",
     "fastwrite.SubmitNodeCollectionPoolMixin",
     "gui.AtlasSlotMixin",
     "gui.BlitRenderStateFastMixin",

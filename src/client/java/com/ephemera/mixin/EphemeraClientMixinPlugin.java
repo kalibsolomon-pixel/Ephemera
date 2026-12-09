@@ -82,6 +82,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("StagedVertexBufferDrawMixin", "vulkanmod");
 		registerYield("StagedVertexBufferEndDrawMixin", "vulkanmod");
 		registerYield("StagedVertexBufferUploadMixin", "vulkanmod");
+		registerYield("StagedVertexBufferBuilderPoolMixin", "vulkanmod");
+		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
@@ -238,7 +240,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "VertexArrayIdAccess" -> cfg.backendGlDispatchCache;
 			case "ByteBufferBuilderResultMixin", "ByteBufferBuilderValidInvoker",
 				 "StagedVertexBufferPoolMixin", "StagedVertexBufferDrawMixin",
-				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin" ->
+				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin",
+				 "StagedVertexBufferBuilderPoolMixin", "BufferBuilderResetAccess" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
@@ -251,7 +254,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
-				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess",
+				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
 				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 				 "BakedSheetGlyphAccess", "GlyphEffectAccess", "BakedSheetGlyphFastWriteMixin",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->

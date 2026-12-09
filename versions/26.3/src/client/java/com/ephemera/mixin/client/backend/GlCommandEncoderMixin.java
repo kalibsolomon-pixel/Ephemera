@@ -6,6 +6,8 @@ import com.ephemera.render.backend.GlTextureMipState;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
 import org.lwjgl.opengl.GL33C;
@@ -16,6 +18,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -26,10 +29,13 @@ import static org.lwjgl.opengl.GL32C.GL_WAIT_FAILED;
 import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 
 /**
- * 26.3 OpenGL command-encoder state cache and fence-poll coalescing.
+ * 26.3 OpenGL command-encoder state cache, fence-poll coalescing, and per-encoder default
+ * {@code ScissorState} reuse.
  * Hooks 26.3's refactored {@code setupDraw(GlRenderPass)} and {@code executeDrawIndirect}
  * methods to elide redundant UBO range binds, sampler binds, texture mip-level parameters,
- * draw-indirect buffer binds, and zero-timeout fence polls.
+ * draw-indirect buffer binds, and zero-timeout fence polls, and replaces
+ * {@code createRenderPass}'s per-pass {@code new ScissorState()} with a per-encoder reusable
+ * instance.
  */
 @Mixin(targets = "com.mojang.renderpearl.backend.opengl.GlCommandEncoder")
 abstract class GlCommandEncoderMixin {
@@ -41,6 +47,9 @@ abstract class GlCommandEncoderMixin {
 	@Unique private static long ephemera$mipGeneration;
 	@Unique private static boolean ephemera$previouslyEnabled;
 	@Unique private boolean ephemera$setupDispatch;
+	@Unique private boolean ephemera$passOpen;
+	@Unique private boolean ephemera$hadOpenPass;
+	@Unique private ScissorState ephemera$lentDefaultScissor;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
@@ -63,10 +72,55 @@ abstract class GlCommandEncoderMixin {
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
+	/**
+	 * Also reset and refresh live shader ownership per pass: mods that set raw GL state or
+	 * activate an Iris shader pack between passes take effect before the first draw, and the
+	 * per-encoder pass-open tracking feeds the scissor reuse guard below.
+	 *
+	 * <p>26.3's frontend {@code FrontendCommandEncoder} throws "Close the existing render pass
+	 * before creating a new one!" while {@code isInRenderPass} is set, so passes on one frontend
+	 * encoder never overlap: by the time this backend method runs, the previous pass has run
+	 * {@code submitRenderPass} and its lent default {@code ScissorState} is dead. A second frontend
+	 * encoder sharing this backend instance sets {@code ephemera$hadOpenPass}, which forces the
+	 * scissor redirect below to fall back to fresh allocations for the whole overlapping stretch.
+	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
+		ephemera$hadOpenPass = ephemera$passOpen;
+		ephemera$passOpen = true;
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	/**
+	 * Replaces {@code createRenderPass}'s per-pass {@code new ScissorState()} — the
+	 * {@code GlRenderPass.defaultScissorState}, the remaining half of OpenGL's scissor state churn —
+	 * with a per-encoder reusable instance. Vanilla immediately overwrites every field via
+	 * {@code enable(renderArea)} right after allocation, and afterwards the state is read-only
+	 * (read back by the constructor's {@code setFrom} and by {@code disableScissor}), so reuse is
+	 * exact. The previous owner cannot observe the reuse: {@code ephemera$hadOpenPass} is only
+	 * false when its pass already ran {@code submitRenderPass}.
+	 */
+	@Redirect(method = "createRenderPass",
+		at = @At(value = "NEW", target = "Lcom/mojang/blaze3d/systems/ScissorState;"))
+	private ScissorState ephemera$reuseDefaultScissor() {
+		if (!ephemera$hadOpenPass && DispatchSettings.glDispatch() && RenderSystem.isOnRenderThread()) {
+			ScissorState state = ephemera$lentDefaultScissor;
+			if (state == null) {
+				state = new ScissorState();
+				ephemera$lentDefaultScissor = state;
+			}
+			return state;
+		}
+		// Overlapping open passes (a second frontend encoder sharing this backend): hand out
+		// a private instance and drop the stale lend so it is never lent to two live passes.
+		ephemera$lentDefaultScissor = null;
+		return new ScissorState();
+	}
+
+	@Inject(method = "submitRenderPass", at = @At("HEAD"))
+	private void ephemera$onSubmitRenderPass(CallbackInfo ci) {
+		ephemera$passOpen = false;
 	}
 
 	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)

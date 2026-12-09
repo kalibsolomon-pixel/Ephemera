@@ -82,7 +82,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
 				 "FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor",
 				 "HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker",
-				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin" -> cfg.engineFastWorldgenNoise;
+				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin",
+				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
 			case "LightChunkCacheMixin", "LightSectionCacheMixin", "LightWorkMixin",
@@ -159,6 +160,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("BeardifierFastMixin", "c2me", "lithium", "radium", "canary");
 		registerYield("NoiseChunkFastMixin", "c2me", "noisium");
 		registerYield("NoiseInterpolatorAccess", "c2me", "noisium");
+		registerYield("StateTestingPredicateFastMixin", "c2me", "noisium");
+		registerYield("MonsterRoomFeatureFastMixin", "c2me", "noisium");
 		registerYield("BiomeManagerFastMixin", "c2me", "lithium", "radium", "canary");
 		registerYield("ClimateRTreeFastMixin", "c2me", "lithium", "radium", "canary");
 		registerYield("ClimateRTreeNodeFastMixin", "c2me", "lithium", "radium", "canary");

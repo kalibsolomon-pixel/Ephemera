@@ -100,6 +100,10 @@ public final class FastShadowCache {
     // Per-column population scratch (render thread only, non-reentrant inside the scan loop).
     private static final byte[] COL_SCAN_FLAGS = new byte[COL_MAX_Y];
     private static final float[] COL_SCAN_BRI = new float[COL_MAX_Y];
+    // Footprint lookup scratch so the presence pass and the emit pass share one lookupColumn per
+    // column (render thread only); slots are nulled before tryEmitCachedColumns returns.
+    private static final int COL_FOOTPRINT_MAX = 64;
+    private static final ColGround[] COL_FOOTPRINT = new ColGround[COL_FOOTPRINT_MAX];
 
     static final class ColGround {
         final int y0;
@@ -354,6 +358,48 @@ public final class FastShadowCache {
     }
 
     /**
+     * Emits every footprint column from the column cache when all of them have a promoted payload
+     * for this (y0, y1, skyDarken, epoch); returns {@code false} without emitting otherwise.
+     * Footprints of up to {@link #COL_FOOTPRINT_MAX} columns look each column up once and replay
+     * the hits from {@link #COL_FOOTPRINT}; larger ones look up again while emitting. Lookups only
+     * touch victim bits, so either way the cache ends in the same state as two full passes.
+     */
+    static boolean tryEmitCachedColumns(EntityRenderState state, float pow,
+                                        int x0, int x1, int y0, int y1, int z0, int z1,
+                                        int skyDarken, long epoch) {
+        ColGround[] scratch = COL_FOOTPRINT;
+        boolean useScratch = (x1 - x0 + 1) * (z1 - z0 + 1) <= COL_FOOTPRINT_MAX;
+        int filled = 0;
+        int totalPieces = 0;
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                ColGround col = lookupColumn(x, z, y0, y1, skyDarken, epoch);
+                if (col == null) {
+                    Arrays.fill(scratch, 0, filled, null);
+                    return false;
+                }
+                if (useScratch) {
+                    scratch[filled++] = col;
+                }
+                totalPieces += col.pieces;
+            }
+        }
+        List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
+        if (totalPieces > 0 && out instanceof ArrayList<?> al) {
+            al.ensureCapacity(totalPieces);
+        }
+        int idx = 0;
+        for (int z = z0; z <= z1; z++) {
+            for (int x = x0; x <= x1; x++) {
+                ColGround col = useScratch ? scratch[idx++] : lookupColumn(x, z, y0, y1, skyDarken, epoch);
+                emitColumn(out, state, pow, x, z, col);
+            }
+        }
+        Arrays.fill(scratch, 0, filled, null);
+        return true;
+    }
+
+    /**
      * Camera-distance-independent whole-entity shadow geometry cache + fast static ground path.
      *
      * <p>Returns {@code true} if all candidate blocks in {@code [x0..x1] x [y0..y1] x [z0..z1]}
@@ -408,30 +454,8 @@ public final class FastShadowCache {
         // this (y0, y1, skyDarken, epoch), emit with only relative math and one capacity growth.
         boolean colCacheable = y1 - y0 < COL_MAX_Y;
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
-        if (colCacheable) {
-            int totalPieces = 0;
-            boolean allPresent = true;
-            for (int z = z0; z <= z1 && allPresent; z++) {
-                for (int x = x0; x <= x1; x++) {
-                    ColGround col = lookupColumn(x, z, y0, y1, skyDarken, epoch);
-                    if (col == null) {
-                        allPresent = false;
-                        break;
-                    }
-                    totalPieces += col.pieces;
-                }
-            }
-            if (allPresent) {
-                if (totalPieces > 0 && out instanceof ArrayList<?> al) {
-                    al.ensureCapacity(totalPieces);
-                }
-                for (int z = z0; z <= z1; z++) {
-                    for (int x = x0; x <= x1; x++) {
-                        emitColumn(out, state, pow, x, z, lookupColumn(x, z, y0, y1, skyDarken, epoch));
-                    }
-                }
-                return true;
-            }
+        if (colCacheable && tryEmitCachedColumns(state, pow, x0, x1, y0, y1, z0, z1, skyDarken, epoch)) {
+            return true;
         }
 
         // Cache miss (or 2nd-hit promotion): scan in exact vanilla z -> x -> y loop order.
