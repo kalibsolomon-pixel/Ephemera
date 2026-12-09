@@ -26,7 +26,6 @@ public final class FrameBudgetPacer {
 	private boolean externalOwnsWait;
 	private int externalTargetFps;
 	private long externalReportNs;
-	private long externalLastWaitNs;
 
 	// Frame timing & jitter estimators (nanoseconds)
 	private long lastFrameStartNs;
@@ -170,7 +169,6 @@ public final class FrameBudgetPacer {
 	public void reportExternalPacer(boolean ownsWait, int targetFps, long waitDurationNs, long nowNs) {
 		this.externalOwnsWait = ownsWait;
 		this.externalTargetFps = Math.max(0, targetFps);
-		this.externalLastWaitNs = Math.max(0L, waitDurationNs);
 		this.externalReportNs = nowNs;
 		if (ownsWait) {
 			this.owner = PacerOwner.AURORA;
@@ -586,16 +584,8 @@ public final class FrameBudgetPacer {
 		return ewmaJitterNs / 1_000_000.0;
 	}
 
-	public double meanWorkMs() {
-		return ewmaWorkNs / 1_000_000.0;
-	}
-
 	public double meanFrameMs() {
 		return ewmaFrameNs / 1_000_000.0;
-	}
-
-	public long externalLastWaitNs() {
-		return externalLastWaitNs;
 	}
 
 	public long throttledUploadCount() {

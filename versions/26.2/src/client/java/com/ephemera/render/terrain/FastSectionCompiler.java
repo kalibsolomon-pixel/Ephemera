@@ -532,11 +532,6 @@ public final class FastSectionCompiler {
 				return;
 			}
 			int[] ids = spriteCount == 0 ? EMPTY : Arrays.copyOf(spriteIds, spriteCount);
-			for (int id : ids) {
-				if (id < g.count) {
-					g.seenInTerrain[id] = true;
-				}
-			}
 			if ((Object) results instanceof CompileResultsSprites holder) {
 				holder.ephemera$setSprites(ids, g.id, untracked);
 			}

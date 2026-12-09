@@ -38,10 +38,6 @@ public final class FrameMetrics {
 		lastFrameNs = nowNs;
 	}
 
-	public int sampleCount() {
-		return count;
-	}
-
 	public Snapshot snapshot() {
 		if (count == 0) {
 			return Snapshot.EMPTY;

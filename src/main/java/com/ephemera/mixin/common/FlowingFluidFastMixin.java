@@ -45,6 +45,10 @@ abstract class FlowingFluidFastMixin {
 		Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST
 	};
 
+	/** {@code Vec3.normalize()}'s zero-length threshold, {@code (double) 1.0E-5F}, in MC 26.2 and 26.3. */
+	@Unique
+	private static final double EPHEMERA$NORMALIZE_EPSILON = 9.999999747378752E-6;
+
 	@Unique
 	private static final ThreadLocal<BlockPos.MutableBlockPos> EPHEMERA$POS =
 		ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
@@ -186,7 +190,7 @@ abstract class FlowingFluidFastMixin {
 				}
 				if (solid) {
 					double len = Math.sqrt(fx * fx + fz * fz);
-					if (len < 1.0E-4) {
+					if (len < EPHEMERA$NORMALIZE_EPSILON) {
 						fx = 0.0;
 						fz = 0.0;
 					} else {
@@ -199,13 +203,13 @@ abstract class FlowingFluidFastMixin {
 			}
 		}
 
-		double lenSq = fx * fx + fy * fy + fz * fz;
-		if (lenSq < 1.0E-8) {
+		// Exact Vec3.normalize(): same threshold and per-component division as vanilla.
+		double len = Math.sqrt(fx * fx + fy * fy + fz * fz);
+		if (len < EPHEMERA$NORMALIZE_EPSILON) {
 			cir.setReturnValue(Vec3.ZERO);
 			return;
 		}
-		double invLen = 1.0 / Math.sqrt(lenSq);
-		cir.setReturnValue(new Vec3(fx * invLen, fy * invLen, fz * invLen));
+		cir.setReturnValue(new Vec3(fx / len, fy / len, fz / len));
 	}
 
 	@Unique

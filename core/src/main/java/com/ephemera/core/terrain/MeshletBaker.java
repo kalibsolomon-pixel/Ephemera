@@ -300,7 +300,7 @@ public final class MeshletBaker {
 		boolean hasBuckets = buckets != null && buckets.quadCount() == quadCount;
 		int meshletCount = 0;
 		if (hasBuckets) {
-			float[] planes = buckets.planes();
+			float[] planes = buckets.planesRef();
 			for (int b = 0; b < DirectionalFaceMask.FACING_COUNT; b++) {
 				if (DirectionalFaceMask.isPositive(b)) {
 					mergedPlanes[b] = Math.min(mergedPlanes[b], planes[b]);
@@ -308,7 +308,7 @@ public final class MeshletBaker {
 					mergedPlanes[b] = Math.max(mergedPlanes[b], planes[b]);
 				}
 			}
-			int[] offsets = buckets.offsets();
+			int[] offsets = buckets.offsetsRef();
 			for (int s = 0; s < DirectionalFaceMask.BUCKET_COUNT; s++) {
 				int start = offsets[s];
 				int end = offsets[s + 1];

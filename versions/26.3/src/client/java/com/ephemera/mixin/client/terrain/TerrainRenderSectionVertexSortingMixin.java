@@ -88,11 +88,6 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	}
 
 	@Override
-	public long ephemera$uploadedTime() {
-		return this.uploadedTime;
-	}
-
-	@Override
 	public float ephemera$visibility(long now, long effectiveFadeMs, boolean smoothChunkFade) {
 		if (effectiveFadeMs <= 0L) {
 			return 1.0f;

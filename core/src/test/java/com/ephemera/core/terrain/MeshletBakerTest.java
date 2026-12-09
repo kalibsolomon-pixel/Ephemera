@@ -131,12 +131,33 @@ final class MeshletBakerTest {
 		VulkanFrustumMath.extractPlanes(m, true, planes);
 
 		// Box directly ahead at z = -10 is visible
-		assertTrue(VulkanFrustumMath.boxIntersects(planes, -1f, -1f, -11f, 1f, 1f, -9f));
+		assertTrue(boxIntersects(planes, -1f, -1f, -11f, 1f, 1f, -9f));
 		// Box behind camera at z = +10 is culled
-		assertFalse(VulkanFrustumMath.boxIntersects(planes, -1f, -1f, 9f, 1f, 1f, 11f));
+		assertFalse(boxIntersects(planes, -1f, -1f, 9f, 1f, 1f, 11f));
 		// Box far to the right at x = +50, z = -10 is culled
-		assertFalse(VulkanFrustumMath.boxIntersects(planes, 49f, -1f, -11f, 51f, 1f, -9f));
+		assertFalse(boxIntersects(planes, 49f, -1f, -11f, 51f, 1f, -9f));
 		// Box beyond far plane at z = -300 is culled
-		assertFalse(VulkanFrustumMath.boxIntersects(planes, -1f, -1f, -310f, 1f, 1f, -290f));
+		assertFalse(boxIntersects(planes, -1f, -1f, -310f, 1f, 1f, -290f));
+	}
+
+	/**
+	 * Conservative AABB-vs-frustum test (p-vertex test) matching {@code cull_meshlets.comp}.
+	 * Returns true if the box intersects or is inside the frustum.
+	 */
+	private static boolean boxIntersects(float[] planes, float minX, float minY, float minZ,
+										float maxX, float maxY, float maxZ) {
+		for (int i = 0; i < VulkanFrustumMath.PLANE_FLOATS; i += 4) {
+			float nx = planes[i];
+			float ny = planes[i + 1];
+			float nz = planes[i + 2];
+			float d = planes[i + 3];
+			float px = nx >= 0f ? maxX : minX;
+			float py = ny >= 0f ? maxY : minY;
+			float pz = nz >= 0f ? maxZ : minZ;
+			if (nx * px + ny * py + nz * pz + d < 0f) {
+				return false;
+			}
+		}
+		return true;
 	}
 }

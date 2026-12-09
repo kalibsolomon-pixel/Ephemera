@@ -18,10 +18,10 @@ import java.util.List;
  * moving-block feature renderers stamp the sprites of every quad they emit. An animation state then
  * skips its GPU blit while its sprite is unstamped, and redraws once it becomes visible.
  *
- * <p>The policy is deliberately conservative. A sprite is always animated when:
+ * <p>A sprite drawn by none of those paths (for example one no loaded section uses) is not
+ * animated, so its next stamp can show a frame up to one animation tick stale. A sprite is
+ * always animated when:
  * <ul>
- *   <li>it was never seen in a compiled section's block models (fluids, entity-only use,
- *   or anything the compiler could not enumerate),</li>
  *   <li>it belongs to a fluid model,</li>
  *   <li>a visible section contains a non-vanilla model whose sprites are unknown,</li>
  *   <li>the batcher has not run recently (so nothing is stamping), or</li>
@@ -41,7 +41,6 @@ public final class VisibleSpriteTracker {
 	static final class Generation {
 		final int id;
 		final int count;
-		final boolean[] seenInTerrain;
 		final boolean[] neverSkip;
 		final long[] lastVisible;
 		final long[] lastExternal;
@@ -50,7 +49,6 @@ public final class VisibleSpriteTracker {
 		Generation(int id, int count) {
 			this.id = id;
 			this.count = count;
-			this.seenInTerrain = new boolean[count];
 			this.neverSkip = new boolean[count];
 			this.lastVisible = new long[count];
 			this.lastExternal = new long[count];

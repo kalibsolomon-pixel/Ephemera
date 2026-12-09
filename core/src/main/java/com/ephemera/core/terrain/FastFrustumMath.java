@@ -26,34 +26,6 @@ public final class FastFrustumMath {
 		planeL1[i] = Math.abs(a) + Math.abs(b) + Math.abs(c);
 	}
 
-	/**
-	 * Extracts the six planes from a combined projection*view matrix given in column-major
-	 * order ({@code m[col * 4 + row]}), using the Gribb-Hartmann method for a clip space
-	 * whose depth range is [-1, 1] or [0, 1] ({@code zeroToOneDepth}).
-	 */
-	public void setFromMatrix(float[] m, boolean zeroToOneDepth) {
-		float r0x = m[0], r0y = m[4], r0z = m[8], r0w = m[12];
-		float r1x = m[1], r1y = m[5], r1z = m[9], r1w = m[13];
-		float r2x = m[2], r2y = m[6], r2z = m[10], r2w = m[14];
-		float r3x = m[3], r3y = m[7], r3z = m[11], r3w = m[15];
-		setNormalized(0, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w); // left
-		setNormalized(1, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w); // right
-		setNormalized(2, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w); // bottom
-		setNormalized(3, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w); // top
-		if (zeroToOneDepth) {
-			setNormalized(4, r2x, r2y, r2z, r2w); // near
-		} else {
-			setNormalized(4, r3x + r2x, r3y + r2y, r3z + r2z, r3w + r2w); // near
-		}
-		setNormalized(5, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w); // far
-	}
-
-	private void setNormalized(int i, float a, float b, float c, float d) {
-		float len = (float) Math.sqrt(a * a + b * b + c * c);
-		float inv = len > 0f ? 1f / len : 0f;
-		setPlane(i, a * inv, b * inv, c * inv, d * inv);
-	}
-
 	/** True when the box intersects or lies inside all six planes. */
 	public boolean intersectsAabb(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
 		float[] p = planes;
@@ -86,22 +58,6 @@ public final class FastFrustumMath {
 		return true;
 	}
 
-	/** Squared distance from the origin to the closest point of a box given relative to the origin. */
-	public static double minDistanceSquared(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
-		double dx = axisGap(minX, maxX);
-		double dy = axisGap(minY, maxY);
-		double dz = axisGap(minZ, maxZ);
-		return dx * dx + dy * dy + dz * dz;
-	}
-
-	/** Closest cylindrical fog distance (max of horizontal radius and |y|) over a camera-relative box. */
-	public static double minCylindricalDistance(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
-		double dx = axisGap(minX, maxX);
-		double dz = axisGap(minZ, maxZ);
-		double dy = axisGap(minY, maxY);
-		return Math.max(Math.sqrt(dx * dx + dz * dz), dy);
-	}
-
 	/**
 	 * True when every point of the camera-relative box is fully fogged: its spherical
 	 * distance is at least {@code environmentalEnd} or its cylindrical distance is at
@@ -130,10 +86,5 @@ public final class FastFrustumMath {
 			return dy >= rd || horizSq >= rd * rd;
 		}
 		return false;
-	}
-
-	/** Distance from 0 to the interval [min, max] along one axis (0 when inside). */
-	private static double axisGap(double min, double max) {
-		return Math.max(0.0, Math.max(min, -max));
 	}
 }

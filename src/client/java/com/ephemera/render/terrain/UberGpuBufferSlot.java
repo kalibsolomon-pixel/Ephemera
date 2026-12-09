@@ -6,10 +6,6 @@ package com.ephemera.render.terrain;
  * changes can be mirrored straight onto the owning {@link SectionMeshRenderCache}.
  */
 public interface UberGpuBufferSlot {
-	/** Slot index 0..5, or -1 when this buffer is not a terrain section buffer. */
-	int ephemera$slot();
-
-	int ephemera$epoch();
-
+	/** Tags this buffer with slot index 0..5 (-1 when it is not a terrain section buffer) and its dispatcher epoch. */
 	void ephemera$assignSlot(int slot, int epoch);
 }

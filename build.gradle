@@ -1,6 +1,5 @@
 plugins {
 	id 'net.fabricmc.fabric-loom' version "${loom_version}"
-	id 'maven-publish'
 }
 
 evaluationDependsOn(':api')
@@ -168,6 +167,11 @@ tasks.withType(ProcessResources).configureEach {
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 25
 	it.options.encoding = 'UTF-8'
+	// Shipped classes keep file/line info for stack traces but drop local-variable tables (~7% of
+	// class bytes); nothing reads Ephemera's own locals at runtime.
+	if (!it.name.contains('Test')) {
+		it.options.debugOptions.debugLevel = 'source,lines'
+	}
 }
 
 java {

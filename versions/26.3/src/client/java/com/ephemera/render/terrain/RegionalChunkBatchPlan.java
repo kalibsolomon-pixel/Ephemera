@@ -1,7 +1,6 @@
 package com.ephemera.render.terrain;
 
 import com.ephemera.core.terrain.IndirectCommandList;
-import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -48,6 +47,8 @@ public final class RegionalChunkBatchPlan {
 		@Nullable IndexType indexType;
 		final IndirectCommandList commands = new IndirectCommandList(16);
 		int firstCommand;
+		/** Lazily built single-draw indirect slice; valid until the next {@code finish} or reset. */
+		@Nullable GpuBufferSlice indirectSlice;
 
 		void reset(GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 				   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
@@ -55,6 +56,7 @@ public final class RegionalChunkBatchPlan {
 			this.vertexSlice = vertexSlice;
 			this.indexBuffer = indexBuffer;
 			this.indexType = indexType;
+			this.indirectSlice = null;
 			commands.clear();
 		}
 
@@ -128,7 +130,6 @@ public final class RegionalChunkBatchPlan {
 
 	private final Layer[] layers = new Layer[LAYERS.length];
 	private final IndirectBufferRing ring = new IndirectBufferRing();
-	private final int[] spanScratch = new int[2 * QuadBuckets.MAX_SPANS];
 	private GpuBuffer[] bufferIds = new GpuBuffer[16];
 	private GpuBufferSlice[] bufferSlices = new GpuBufferSlice[16];
 	private int bufferIdCount;
@@ -180,10 +181,6 @@ public final class RegionalChunkBatchPlan {
 		java.util.Arrays.fill(bufferSlices, 0, bufferIdCount, null);
 		bufferIdCount = 0;
 		lastBuffer = null;
-	}
-
-	int[] spanScratch() {
-		return spanScratch;
 	}
 
 	/** Sequentially indexed spans ({@code [startQuad, endQuad)} pairs), each carrying {@code firstInstance}. */
@@ -346,6 +343,7 @@ public final class RegionalChunkBatchPlan {
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				Batch b = layer.batches.get(i);
 				b.firstCommand = total;
+				b.indirectSlice = null;
 				total += b.commands.size();
 			}
 			batchCount += layer.batches.size();
@@ -519,6 +517,15 @@ public final class RegionalChunkBatchPlan {
 				}
 				if (count == 1) {
 					pass.drawIndexed(c.indexCount(0), 1, c.firstIndex(0), c.baseVertex(0), c.firstInstance(0));
+				} else if (commands != null && count <= maxDrawCount) {
+					// Cached per batch: reused frames keep the same buffer, offsets and counts.
+					GpuBufferSlice slice = b.indirectSlice;
+					if (slice == null || slice.buffer() != commands) {
+						slice = commands.slice((long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND,
+							(long) count * IndirectCommandList.BYTES_PER_COMMAND);
+						b.indirectSlice = slice;
+					}
+					pass.drawIndexedIndirect(slice, count);
 				} else if (commands != null) {
 					long offset = (long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND;
 					int remaining = count;

@@ -1,8 +1,6 @@
 package com.ephemera.render.terrain;
 
-import com.ephemera.core.terrain.IndirectCommandList;
 import com.mojang.blaze3d.buffers.GpuBuffer;
-import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
 import org.jspecify.annotations.Nullable;
@@ -36,16 +34,6 @@ final class IndirectBufferRing {
 	private int frame;
 	private ByteBuffer staging = ByteBuffer.allocateDirect(MIN_BYTES).order(ByteOrder.nativeOrder());
 
-	/** Uploads {@code commands} into the next ring slot; returns null when there are none. */
-	@Nullable GpuBuffer upload(IndirectCommandList commands) {
-		int bytes = commands.size() * IndirectCommandList.BYTES_PER_COMMAND;
-		if (bytes == 0) {
-			return null;
-		}
-		commands.writeTo(staging(bytes), 0);
-		return commit(bytes);
-	}
-
 	/**
 	 * Native-order staging buffer with at least {@code bytes} capacity. Fill it with absolute
 	 * writes, then {@link #commit} the same byte count; the contents are only valid until then.
@@ -58,20 +46,17 @@ final class IndirectBufferRing {
 		return staging;
 	}
 
-	/** Uploads the first {@code bytes} of the staging buffer into the next ring slot; null when empty. */
+	/**
+	 * Uploads the first {@code bytes} of the staging buffer into the next ring slot; null when
+	 * empty. Only used when {@link #mapsDirectly} is false (mapped rings are written in place).
+	 */
 	@Nullable GpuBuffer commit(int bytes) {
 		if (bytes == 0) {
 			return null;
 		}
 		GpuBuffer buffer = next(bytes);
 		staging.clear().limit(bytes);
-		if (mapped) {
-			try (GpuBufferSlice.MappedView view = buffer.map(0L, bytes, false, true)) {
-				view.data().put(0, staging, 0, bytes);
-			}
-		} else {
-			RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice(0, bytes), staging);
-		}
+		RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice(0, bytes), staging);
 		return buffer;
 	}
 

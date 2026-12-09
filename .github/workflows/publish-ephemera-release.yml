@@ -91,6 +91,7 @@ jobs:
         with:
           java-version: '25'
           distribution: 'microsoft'
+          cache: gradle
       - name: Build, verify tests, and collect supported JARs
         id: inspect
         shell: bash

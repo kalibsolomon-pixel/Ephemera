@@ -48,6 +48,11 @@ abstract class SkyLightMapCopyMixin {
 		Long2ObjectOpenHashMap<DataLayer> map,
 		Operation<Long2ObjectOpenHashMap<DataLayer>> original
 	) {
+		// Without LightSectionCacheMixin (disabled or failed to apply) there is no sharded snapshot
+		// to attach on RETURN, so the monolithic clone must be kept.
+		if (!((Object) this instanceof LightMapStorageAccess)) {
+			return original.call(map);
+		}
 		return LightMapStorageAccess.EMPTY_LIGHT_MAP;
 	}
 

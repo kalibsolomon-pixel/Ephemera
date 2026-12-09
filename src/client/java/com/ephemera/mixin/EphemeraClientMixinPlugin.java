@@ -43,7 +43,6 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"SectionOcclusionGraphDigestMixin",
 			"CompileTaskSpinParkMixin",
 			"ResortTaskSpinParkMixin",
-			"SectionOcclusionGraphDigestMixin",
 			"SingleVariantAccessor",
 			"TerrainCompilePacingMixin",
 			"TerrainBlockModelFeatureSpriteUseMixin",
@@ -263,7 +262,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "MobClientTickFastMixin" -> cfg.engineIdleShortCircuits;
 			case "QuadCollectionDedupMixin" -> cfg.memoryDeduplicateModels;
 			case "ByteBufferBuilderShrinkMixin" -> cfg.memoryTrimNativeBuffers;
-			case "MinecraftMemoryGuardMixin", "ModelManagerReloadMixin" -> cfg.memoryLeakGuard;
+			// Always on: releases previous-world references even when the full sweep is disabled.
+			case "MinecraftMemoryGuardMixin" -> true;
+			// Also needed by model dedup, whose interning tables must be cleared after every reload.
+			case "ModelManagerReloadMixin" -> cfg.memoryLeakGuard || cfg.memoryDeduplicateModels;
 			case "LightmapMixin", "LightmapShaderReloadMixin" -> cfg.engineLightmapCaching;
 			case "DebugEntryMixin" -> cfg.engineDebugHudCache;
 			case "SoundListenerMixin" -> cfg.engineSoundListenerThrottle;

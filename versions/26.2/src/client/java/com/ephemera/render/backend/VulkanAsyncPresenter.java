@@ -61,8 +61,6 @@ public final class VulkanAsyncPresenter {
 	private static final boolean LOW_CORE_CPU = Runtime.getRuntime().availableProcessors() <= 4;
 	/** Render-thread-only EMA of observed COND_PRESENT_DONE wait duration (nanoseconds). */
 	private static long emaPresentWaitNs = SPIN_NS;
-	/** Render-thread-only duration of the most recent post-input harvest() stall (nanoseconds). */
-	private static long lastHarvestWaitNs;
 
 	/** Consumer index: advanced only after the job at {@code head & RING_MASK} has completed. */
 	private static volatile long head = 0L;
@@ -141,11 +139,6 @@ public final class VulkanAsyncPresenter {
 		surfaceReady = ready;
 	}
 
-	/** Render thread: the surface was configured with an uncapped (IMMEDIATE/MAILBOX) present mode. */
-	public static void setUncappedPresent(boolean uncapped) {
-		uncappedPresent = uncapped;
-	}
-
 	private static Thread ensureWorker() {
 		Thread t = worker;
 		if (t != null && t.isAlive()) {
@@ -220,10 +213,6 @@ public final class VulkanAsyncPresenter {
 		if (workerParked) {
 			LockSupport.unpark(w);
 		}
-	}
-
-	public static long lastSubmittedIndex() {
-		return lastSubmittedIndex;
 	}
 
 	/** Records a direct render-thread {@code vkQueueSubmit2KHR} completion timestamp for Reflex anchoring. */
@@ -312,26 +301,14 @@ public final class VulkanAsyncPresenter {
 	 */
 	public static void harvest() {
 		if (!presentAcquireDone && head != tail) {
-			long t0 = System.nanoTime();
 			awaitCondition(COND_PRESENT_DONE, 0L);
-			lastHarvestWaitNs = System.nanoTime() - t0;
-		} else {
-			lastHarvestWaitNs = 0L;
-			if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
-				// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
-				emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
-			}
+		} else if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+			// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
+			emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
 		}
 		presentAcquirePending = false;
 		presentAcquireDone = false;
 		checkAsyncError();
-	}
-
-	/** Consumes the most recent post-input {@link #harvest()} wait duration (nanoseconds). */
-	public static long consumeLastHarvestWaitNs() {
-		long waited = lastHarvestWaitNs;
-		lastHarvestWaitNs = 0L;
-		return waited;
 	}
 
 	public static int presentResult() { return outPresentResult; }

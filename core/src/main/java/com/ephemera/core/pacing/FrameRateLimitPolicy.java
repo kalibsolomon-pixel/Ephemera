@@ -52,10 +52,6 @@ public final class FrameRateLimitPolicy {
 		return STOPS[clamped];
 	}
 
-	public static boolean isExtendedStop(int fps) {
-		return fps >= VANILLA_UNLIMITED_CUTOFF && fps <= MAX_FINITE_FPS && isValidStop(fps);
-	}
-
 	public static boolean isValidStop(int fps) {
 		if (fps == UNLIMITED) {
 			return true;

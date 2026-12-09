@@ -31,6 +31,7 @@ jobs:
         with:
           java-version: '25'
           distribution: 'microsoft'
+          cache: gradle
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
       - name: Check layering, run tests, and build JAR

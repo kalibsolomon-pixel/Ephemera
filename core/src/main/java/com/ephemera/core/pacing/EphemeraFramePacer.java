@@ -81,9 +81,6 @@ public final class EphemeraFramePacer {
 
 	// Fast-attack / slow-decay park overshoot estimate (nanoseconds).
 	private double overshootEstimateNs = 350_000.0;
-	private long lastWaitDurationNs;
-	private long totalWaits;
-	private long totalOversleeps;
 
 	public EphemeraFramePacer() {
 		this(SYSTEM_OPS);
@@ -318,10 +315,6 @@ public final class EphemeraFramePacer {
 		return true;
 	}
 
-	public double predictedNonTickWorkMs() {
-		return nonTickWorkHighNs / 1_000_000.0;
-	}
-
 	public double predictedTickWorkMs() {
 		return tickWorkHighNs / 1_000_000.0;
 	}
@@ -446,7 +439,6 @@ public final class EphemeraFramePacer {
 		long startNs = ops.nanoTime();
 		long remaining = deadlineNs - startNs;
 		if (remaining <= 0L) {
-			lastWaitDurationNs = 0L;
 			return 0L;
 		}
 
@@ -480,12 +472,7 @@ public final class EphemeraFramePacer {
 			now = ops.nanoTime();
 		}
 
-		totalWaits++;
-		if (now - deadlineNs > 250_000L) {
-			totalOversleeps++;
-		}
-		lastWaitDurationNs = Math.max(0L, now - startNs);
-		return lastWaitDurationNs;
+		return Math.max(0L, now - startNs);
 	}
 
 	/**
@@ -551,23 +538,7 @@ public final class EphemeraFramePacer {
 		return (int) Math.round(overshootEstimateNs / 1_000.0);
 	}
 
-	public long lastWaitDurationNs() {
-		return lastWaitDurationNs;
-	}
-
-	public long totalWaits() {
-		return totalWaits;
-	}
-
-	public long totalOversleeps() {
-		return totalOversleeps;
-	}
-
 	public HookPoint activeOwner() {
 		return activeOwner;
-	}
-
-	public int activeFps() {
-		return activeFps;
 	}
 }

@@ -14,6 +14,7 @@ import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -395,14 +396,20 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$finishSuspendedPass();
 	}
 
-	/** NVIDIA Reflex: the frame's first recorded command buffer ends simulation and starts render submission. */
-	@Inject(method = "commandBuffer", at = @At("HEAD"))
-	private void ephemera$markReflexRenderStart(CallbackInfoReturnable<VkCommandBuffer> cir) {
+	/**
+	 * One allocation-free hook on every {@code commandBuffer()} return: NVIDIA Reflex marks the
+	 * frame's first recorded command buffer (simulation end / render submit start), then the
+	 * emulated Reflex writes its frame-start GPU timestamp.
+	 */
+	@ModifyReturnValue(method = "commandBuffer", at = @At("RETURN"))
+	private VkCommandBuffer ephemera$onCommandBuffer(VkCommandBuffer cmd) {
 		VulkanNativeLowLatency.onRenderStart();
+		ephemera$writeFrameStartTimestamp(cmd);
+		return cmd;
 	}
 
-	@Inject(method = "commandBuffer", at = @At("RETURN"))
-	private void ephemera$writeFrameStartTimestamp(CallbackInfoReturnable<VkCommandBuffer> cir) {
+	@Unique
+	private void ephemera$writeFrameStartTimestamp(VkCommandBuffer cmd) {
 		if (ephemera$tsStartWritten || ephemera$tsUnsupported) {
 			return;
 		}
@@ -411,7 +418,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			// Only the emulated Reflex reads these timestamps; the native driver path times frames itself.
 			return;
 		}
-		VkCommandBuffer cmd = cir.getReturnValue();
 		if (cmd == null) {
 			return;
 		}
@@ -496,7 +502,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private void ephemera$diagSubmitStart(CallbackInfo ci) {
 		ephemera$finishSuspendedPass();
 		VulkanLowLatencyRuntime.registerEncoder(this);
-		VulkanAsyncPresenter.consumeLastHarvestWaitNs();
 		// Fallback end timestamp if a frame submitted without blitFromTexture (e.g. minimized/headless).
 		if (ephemera$tsStartWritten) {
 			if (ephemera$tsPool != 0L && currentCommandBuffer != null) {

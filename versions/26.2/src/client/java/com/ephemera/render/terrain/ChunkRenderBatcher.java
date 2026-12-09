@@ -145,12 +145,10 @@ public final class ChunkRenderBatcher {
 	private BiConsumer<GpuBufferSlice[], RenderPass.UniformUploader>[] uploaders = new BiConsumer[1024];
 
 	private int lastSectionCount;
-	private int lastFogCulled;
 	private boolean lastRegional;
 	private long reusedFrames;
 	private long rebuiltFrames;
 	private long lastDiagMs;
-	private int lastUnbakedCount;
 
 	// What the current regional plan was built from (frame-plan reuse).
 	private boolean planValid;
@@ -273,19 +271,9 @@ public final class ChunkRenderBatcher {
 		return lastSectionCount;
 	}
 
-	/** Sections skipped by fog occlusion last frame. */
-	public int lastFogCulled() {
-		return lastFogCulled;
-	}
-
 	/** Frames that reused an unchanged regional plan instead of rebuilding it (cumulative). */
 	public long reusedFrames() {
 		return reusedFrames;
-	}
-
-	/** True when last frame used regional multi-draw. */
-	public boolean lastFrameRegional() {
-		return lastRegional;
 	}
 
 	/** Indirect commands and batches of the last regional frame. */
@@ -721,41 +709,6 @@ public final class ChunkRenderBatcher {
 		meshVisUpdateSlots[count] = slot;
 		meshVisUpdateValues[count] = vis;
 		return count + 1;
-	}
-
-	private void addMeshSolidTask(int taskWord) {
-		if (meshSolidTaskCount == meshSolidTasks.length) {
-			meshSolidTasks = java.util.Arrays.copyOf(meshSolidTasks, meshSolidTasks.length * 2);
-		}
-		meshSolidTasks[meshSolidTaskCount++] = taskWord;
-	}
-
-	private void addMeshCutoutTask(int taskWord) {
-		if (meshCutoutTaskCount == meshCutoutTasks.length) {
-			meshCutoutTasks = java.util.Arrays.copyOf(meshCutoutTasks, meshCutoutTasks.length * 2);
-		}
-		meshCutoutTasks[meshCutoutTaskCount++] = taskWord;
-	}
-
-	private void enqueueMeshSectionTasks(VulkanMeshSectionHandle h, int handledLayers, boolean taskMode) {
-		meshSectionCount++;
-		if (!taskMode) {
-			addMeshSolidTask(h.slot);
-			return;
-		}
-		int slotPrefix = h.slot << 8;
-		if ((handledLayers & 1) != 0 && h.solidMeshletCount > 0) {
-			int chunks = (h.solidMeshletCount + 127) >>> 7;
-			for (int c = 0; c < chunks; c++) {
-				addMeshSolidTask(slotPrefix | c);
-			}
-		}
-		if ((handledLayers & 2) != 0 && h.cutoutMeshletCount > 0) {
-			int chunks = (h.cutoutMeshletCount + 127) >>> 7;
-			for (int c = 0; c < chunks; c++) {
-				addMeshCutoutTask(slotPrefix | c);
-			}
-		}
 	}
 
 	private void clearFading() {
@@ -1294,8 +1247,6 @@ public final class ChunkRenderBatcher {
 			singleMdi.finishBuild();
 		}
 		lastSectionCount = uboCount;
-		lastFogCulled = fogCulled;
-		lastUnbakedCount = unbakedCount;
 		lastBatchEntries = singleMdi != null ? singleMdi.entryCount() : 0;
 		rebuiltFrames++;
 		if (DIAG && now - lastDiagMs >= 2000L) {
@@ -1556,7 +1507,6 @@ public final class ChunkRenderBatcher {
 												  ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections,
 												  GpuTextureView blockAtlas, long now) {
 		boolean trackSprites = VisibleSpriteTracker.trackingFrame();
-		int fogCulled = 0;
 		int largestIndexCount = 0;
 		boolean useSwapHook = SWAP_HOOK;
 		dispatcher.lock();
@@ -1573,7 +1523,6 @@ public final class ChunkRenderBatcher {
 				}
 				BlockPos origin = section.getRenderOrigin();
 				if (fogged(origin.getX(), origin.getY(), origin.getZ())) {
-					fogCulled++;
 					continue;
 				}
 				SectionLayout layout = cache.ephemera$layout();
@@ -1645,7 +1594,6 @@ public final class ChunkRenderBatcher {
 		}
 
 		lastSectionCount = uboCount;
-		lastFogCulled = fogCulled;
 		GpuBufferSlice[] chunkSectionInfos = uploadSectionInfos(infos, uboCount);
 		return new ChunkSectionsToRender(blockAtlas, drawGroups, largestIndexCount, chunkSectionInfos);
 	}

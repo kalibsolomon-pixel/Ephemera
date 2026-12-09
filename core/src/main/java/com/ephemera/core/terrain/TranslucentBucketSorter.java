@@ -36,15 +36,6 @@ public final class TranslucentBucketSorter {
 	 * descending {@code keys[i]} (far to near); equal keys keep ascending index order.
 	 */
 	public void sortDescending(float[] keys, int count, int[] out) {
-		sort(keys, count, out, true);
-	}
-
-	/** Like {@link #sortDescending} but ascending (near to far). */
-	public void sortAscending(float[] keys, int count, int[] out) {
-		sort(keys, count, out, false);
-	}
-
-	private void sort(float[] keys, int count, int[] out, boolean descending) {
 		if (count < 0 || keys.length < count || out.length < count) {
 			throw new IllegalArgumentException("buffer too small");
 		}
@@ -56,7 +47,7 @@ public final class TranslucentBucketSorter {
 		int[] srcIdx = indexA;
 		int[] dstKeys = keysB;
 		int[] dstIdx = indexB;
-		int flip = descending ? -1 : 0;
+		int flip = -1; // invert every bit so the ascending radix passes yield descending keys
 		int[] c = counts;
 		java.util.Arrays.fill(c, 0);
 		for (int i = 0; i < count; i++) {

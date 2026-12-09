@@ -29,32 +29,6 @@ class FastFrustumMathTest {
 	}
 
 	@Test
-	void identityMatrixYieldsClipCube() {
-		float[] identity = {
-			1, 0, 0, 0,
-			0, 1, 0, 0,
-			0, 0, 1, 0,
-			0, 0, 0, 1
-		};
-		FastFrustumMath f = new FastFrustumMath();
-		f.setFromMatrix(identity, false);
-		assertTrue(f.intersectsAabb(-0.9f, -0.9f, -0.9f, 0.9f, 0.9f, 0.9f));
-		assertFalse(f.intersectsAabb(1.1f, 0, 0, 2, 1, 1));
-		assertFalse(f.intersectsAabb(0, 0, -3f, 0.5f, 0.5f, -1.1f));
-		f.setFromMatrix(identity, true);
-		assertFalse(f.intersectsAabb(0, 0, -0.9f, 0.5f, 0.5f, -0.1f));
-		assertTrue(f.intersectsAabb(0, 0, 0.1f, 0.5f, 0.5f, 0.9f));
-	}
-
-	@Test
-	void distancesToBoxes() {
-		assertEquals(0.0, FastFrustumMath.minDistanceSquared(-1, -1, -1, 1, 1, 1));
-		assertEquals(25.0, FastFrustumMath.minDistanceSquared(3, 4, -1, 10, 10, 1), 1e-9);
-		assertEquals(5.0, FastFrustumMath.minCylindricalDistance(3, -1, 4, 9, 1, 9), 1e-9);
-		assertEquals(7.0, FastFrustumMath.minCylindricalDistance(-1, -9, -1, 1, -7, 1), 1e-9);
-	}
-
-	@Test
 	void fogCullingMatchesShaderSemantics() {
 		// Render-distance fog is cylindrical: a box 200 blocks away horizontally is fogged at rdEnd 160.
 		assertTrue(FastFrustumMath.isFullyFogged(200, -10, 0, 216, 10, 16, Float.MAX_VALUE, 160));

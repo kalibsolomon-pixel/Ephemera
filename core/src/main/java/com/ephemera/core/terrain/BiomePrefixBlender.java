@@ -118,23 +118,6 @@ public final class BiomePrefixBlender {
 		}
 	}
 
-	/** Reference O(r^2)-per-cell implementation, used for verification. */
-	public static int blendNaive(int[] colors, int width, int innerX, int innerZ, int radius) {
-		int r = 0;
-		int g = 0;
-		int b = 0;
-		for (int dz = 0; dz <= 2 * radius; dz++) {
-			for (int dx = 0; dx <= 2 * radius; dx++) {
-				int c = colors[(innerZ + dz) * width + innerX + dx];
-				r += (c >>> 16) & 0xFF;
-				g += (c >>> 8) & 0xFF;
-				b += c & 0xFF;
-			}
-		}
-		int count = (2 * radius + 1) * (2 * radius + 1);
-		return pack(r / count, g / count, b / count);
-	}
-
 	private static int pack(int r, int g, int b) {
 		return (r & 0xFF) << 16 | (g & 0xFF) << 8 | (b & 0xFF);
 	}

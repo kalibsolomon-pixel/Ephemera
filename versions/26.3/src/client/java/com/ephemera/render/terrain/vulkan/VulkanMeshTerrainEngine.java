@@ -244,10 +244,6 @@ public final class VulkanMeshTerrainEngine {
 		return arena != null ? arena.epoch() : -1;
 	}
 
-	public boolean isValidHandle(@Nullable VulkanMeshSectionHandle handle) {
-		return handle != null && !handle.released && arena != null && handle.arenaEpoch == arena.epoch();
-	}
-
 	public @Nullable VulkanMeshSectionHandle uploadSection(BakedSectionMeshlets baked, float visibility) {
 		if (failed || arena == null) {
 			return null;

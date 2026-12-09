@@ -15,6 +15,7 @@ import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.ephemera.visuals.AnisotropyService;
 import com.ephemera.visuals.ShaderPatchService;
 import com.mojang.blaze3d.platform.Monitor;
+import com.mojang.blaze3d.platform.VideoMode;
 import com.mojang.blaze3d.platform.Window;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -141,14 +142,27 @@ public final class RenderPlatform {
 		return backend;
 	}
 
-	/** Refresh rate of the monitor the window lives on, rounded; 0 when unknown. */
+	/**
+	 * Refresh rate of the monitor the window lives on, rounded; falls back to the window's active
+	 * SDL display mode (as 26.2 falls back to {@code Window.getRefreshRate()}). 0 when unknown.
+	 */
 	public static int refreshRate(Minecraft mc) {
 		Window win = mc.getWindow();
 		if (win == null) {
 			return 0;
 		}
 		Monitor monitor = win.findBestMonitor();
-		return monitor != null ? Math.round(monitor.currentMode().getRefreshRate()) : 0;
+		if (monitor != null) {
+			int monitorHz = Math.round(monitor.currentMode().getRefreshRate());
+			if (monitorHz > 0) {
+				return monitorHz;
+			}
+		}
+		if (!RenderSystem.isOnRenderThread()) {
+			return 0;
+		}
+		VideoMode active = win.getActiveVideoMode();
+		return active != null ? Math.round(active.getRefreshRate()) : 0;
 	}
 
 	/** Aurora {@code ephemera:fast_write} ObjectShare handles; empty when unavailable on this version. */

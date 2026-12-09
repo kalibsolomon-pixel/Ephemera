@@ -1,7 +1,6 @@
 package com.ephemera.render.terrain;
 
 import com.ephemera.core.terrain.IndirectCommandList;
-import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.render.terrain.gl.GlSingleMdiTerrain;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.mojang.blaze3d.IndexType;
@@ -87,6 +86,8 @@ public final class RegionalChunkBatchPlan {
 		@Nullable IndexType indexType;
 		final IndirectCommandList commands = new IndirectCommandList(8);
 		int firstCommand;
+		/** Lazily built indirect slice for this batch; valid until the next {@code finish} or reset. */
+		@Nullable GpuBufferSlice indirectSlice;
 
 		void reset(int ubo, GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 				   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
@@ -95,6 +96,7 @@ public final class RegionalChunkBatchPlan {
 			this.vertexSlice = vertexSlice;
 			this.indexBuffer = indexBuffer;
 			this.indexType = indexType;
+			this.indirectSlice = null;
 			commands.clear();
 		}
 
@@ -178,7 +180,6 @@ public final class RegionalChunkBatchPlan {
 
 	private final Layer[] layers = new Layer[LAYERS.length];
 	private final IndirectBufferRing ring = new IndirectBufferRing();
-	private final int[] spanScratch = new int[2 * QuadBuckets.MAX_SPANS];
 	/** Per-frame identity ids for heap buffers, used in batch keys. */
 	private GpuBuffer[] bufferIds = new GpuBuffer[16];
 	private GpuBufferSlice[] bufferSlices = new GpuBufferSlice[16];
@@ -239,21 +240,7 @@ public final class RegionalChunkBatchPlan {
 		lastBuffer = null;
 	}
 
-	int[] spanScratch() {
-		return spanScratch;
-	}
-
-	/** Sequentially indexed spans ({@code [startQuad, endQuad)} pairs) of one section layer. */
-	void addQuadSpans(int layer, int ubo, GpuBuffer vertexBuffer, int baseVertex, int[] spans, int spanCount) {
-		addQuadSpans(layer, ubo, vertexBuffer, baseVertex, spans, 0, spanCount);
-	}
-
-	/** Sequentially indexed spans starting at {@code spanOffset} in {@code spans}. */
-	void addQuadSpans(int layer, int ubo, GpuBuffer vertexBuffer, int baseVertex, int[] spans, int spanOffset, int spanCount) {
-		addQuadSpans(layer, ubo, vertexBuffer, baseVertex, spans, spanOffset, spanCount, 0);
-	}
-
-	/** Sequentially indexed spans, each command carrying {@code firstInstance}. */
+	/** Sequentially indexed spans ({@code [startQuad, endQuad)} pairs from {@code spanOffset}), each command carrying {@code firstInstance}. */
 	void addQuadSpans(int layer, int ubo, GpuBuffer vertexBuffer, int baseVertex, int[] spans, int spanOffset, int spanCount,
 					  int firstInstance) {
 		if (spanCount == 0) {
@@ -266,11 +253,6 @@ public final class RegionalChunkBatchPlan {
 		}
 	}
 
-	/** A whole sequentially indexed section layer. */
-	void addSequential(int layer, int ubo, GpuBuffer vertexBuffer, int baseVertex, int indexCount) {
-		addSequential(layer, ubo, vertexBuffer, baseVertex, indexCount, 0);
-	}
-
 	/** A whole sequentially indexed section layer carrying {@code firstInstance}. */
 	void addSequential(int layer, int ubo, GpuBuffer vertexBuffer, int baseVertex, int indexCount, int firstInstance) {
 		Batch b = sequentialBatch(layers[layer], ubo, vertexBuffer);
@@ -278,12 +260,6 @@ public final class RegionalChunkBatchPlan {
 		if (indexCount > maxIndicesRequired) {
 			maxIndicesRequired = indexCount;
 		}
-	}
-
-	/** A section layer with its own (sorted) index buffer. */
-	void addIndexed(int layer, int ubo, GpuBuffer vertexBuffer, GpuBuffer indexBuffer, IndexType indexType,
-					int firstIndex, int indexCount, int baseVertex) {
-		addIndexed(layer, ubo, vertexBuffer, indexBuffer, indexType, firstIndex, indexCount, baseVertex, 0);
 	}
 
 	/** A section layer with its own (sorted) index buffer, carrying {@code firstInstance}. */
@@ -388,13 +364,9 @@ public final class RegionalChunkBatchPlan {
 	/**
 	 * Forms translucent runs and lays every batch's commands out contiguously, either into
 	 * the direct multi-draw arrays or into the indirect staging buffer (then uploaded).
-	 * Must run before any render pass of the frame opens.
+	 * Must run before any render pass of the frame opens. {@code glSingleMdi} binds the batch
+	 * block in every terrain pass.
 	 */
-	void finish(GpuTextureView textureView, GpuBufferSlice[] ubos, boolean direct) {
-		finish(textureView, ubos, direct, false);
-	}
-
-	/** As {@link #finish(GpuTextureView, GpuBufferSlice[], boolean)}; {@code glSingleMdi} binds the batch block in every terrain pass. */
 	void finish(GpuTextureView textureView, GpuBufferSlice[] ubos, boolean direct, boolean glSingleMdi) {
 		Layer translucent = layers[TRANSLUCENT];
 		IndirectCommandList staged = translucent.staged;
@@ -416,6 +388,7 @@ public final class RegionalChunkBatchPlan {
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				Batch b = layer.batches.get(i);
 				b.firstCommand = total;
+				b.indirectSlice = null;
 				total += b.commands.size();
 			}
 			batchCount += layer.batches.size();
@@ -665,9 +638,15 @@ public final class RegionalChunkBatchPlan {
 						bases.position(first);
 						pass.multiDrawIndexed(offsets, counts, bases, count);
 					} else if (commands != null) {
-						pass.drawIndexedIndirect(commands.slice(
-							(long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND,
-							(long) count * IndirectCommandList.BYTES_PER_COMMAND), count);
+						// Cached per batch: reused frames keep the same buffer, offsets and counts.
+						GpuBufferSlice slice = b.indirectSlice;
+						if (slice == null || slice.buffer() != commands) {
+							slice = commands.slice(
+								(long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND,
+								(long) count * IndirectCommandList.BYTES_PER_COMMAND);
+							b.indirectSlice = slice;
+						}
+						pass.drawIndexedIndirect(slice, count);
 					} else {
 						for (int k = 0; k < count; k++) {
 							pass.drawIndexed(c.indexCount(k), 1, c.firstIndex(k), c.baseVertex(k), c.firstInstance(k));

@@ -155,11 +155,6 @@ the option's description and default show in a box under the row, as wide as the
 - If Sodium (or another mod) replaces the video screen before it reaches `Gui.setScreen`, its screen wins; Ephemera stays
   reachable through the settings bridge (`openConfigScreen`).
 
-## Not covered here
-
-`visualSmoothBiomeBlending`, `visualBetterLeavesShading`, `visualBetterGrass`, `visualCleanGlassBorders` are exposed in the
-Visuals tab but implemented by the terrain engine module.
-
 ## Tests
 
 `core/src/test/java/com/ephemera/core/visuals`: `ShaderSourcePatcherTest` (synthetic and real MC 26.2 `fog.glsl`, `sky.fsh`,

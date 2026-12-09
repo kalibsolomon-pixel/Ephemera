@@ -110,7 +110,9 @@ final class VulkanMeshArena {
 	private long stagingOffset;
 	private final long[] stagingLastUsage = new long[RING_FRAMES];
 	private final long[] stagingIdleSinceNs = new long[RING_FRAMES];
-	private boolean pendingStagingShrinkOnReset;
+	// Frames left in which a reset lets an idle staging slot shrink without waiting for the idle timer.
+	// One pass around the ring, so each slot gets exactly one early-shrink chance per reset.
+	private int resetShrinkFrames;
 
 	private MeshletSlabAllocator quadAlloc = new MeshletSlabAllocator(INITIAL_QUADS);
 	private MeshletSlabAllocator meshletAlloc = new MeshletSlabAllocator(INITIAL_MESHLETS);
@@ -121,9 +123,12 @@ final class VulkanMeshArena {
 	private final DeferredFreeQueue[] deferRings = new DeferredFreeQueue[DEFER_FRAMES];
 	private final ConcurrentLinkedQueue<VulkanMeshSectionHandle> pendingOffThreadFrees = new ConcurrentLinkedQueue<>();
 	private int frameCounter;
-	private int arenaEpoch = 1;
+	// Process-wide so handles from a replaced arena (device change) never match a new arena's epoch.
+	// Arenas are created and reset on the render thread only.
+	private static int nextArenaEpoch = 1;
+	private int arenaEpoch = nextArenaEpoch++;
 	private boolean closed;
-	// One reusable native VkBufferCopy for single-region copies (render thread only; freed in destroy)
+	// One reusable native VkBufferCopy for single-region copies (render thread only; freed in freeHostScratch)
 	private long copyRegionAddr = MemoryUtil.nmemCalloc(1L, VkBufferCopy.SIZEOF);
 
 	VulkanMeshArena(VulkanDevice device, boolean taskShaderMode) {
@@ -194,17 +199,23 @@ final class VulkanMeshArena {
 		frameCounter++;
 		ringSlot = (ringSlot + 1) % RING_FRAMES;
 		stagingOffset = 0L;
+		boolean resetShrink = resetShrinkFrames > 0;
+		if (resetShrink) {
+			resetShrinkFrames--;
+		}
 
 		if (EphemeraCommon.config().memoryTrimNativeBuffers) {
 			GpuBuf cur = stagingRing[ringSlot];
 			if (cur != null && cur.byteSize > INITIAL_STAGING_BYTES) {
-				if (pendingStagingShrinkOnReset || stagingLastUsage[ringSlot] <= INITIAL_STAGING_BYTES / 2L) {
+				// A reset skips only the idle timer: a slot whose last frame still needed the large
+				// buffer (e.g. the re-upload burst after a reset) is kept, so it cannot churn.
+				if (stagingLastUsage[ringSlot] <= INITIAL_STAGING_BYTES / 2L) {
 					long nowNs = System.nanoTime();
 					long sinceNs = stagingIdleSinceNs[ringSlot];
 					if (sinceNs == 0L) {
 						stagingIdleSinceNs[ringSlot] = nowNs;
 					}
-					if (pendingStagingShrinkOnReset || (sinceNs != 0L && nowNs - sinceNs >= STAGING_SHRINK_IDLE_NS)) {
+					if (resetShrink || (sinceNs != 0L && nowNs - sinceNs >= STAGING_SHRINK_IDLE_NS)) {
 						long oldBytes = cur.byteSize;
 						long oldBuf = cur.buffer;
 						long oldAlloc = cur.allocation;
@@ -215,18 +226,6 @@ final class VulkanMeshArena {
 					}
 				} else {
 					stagingIdleSinceNs[ringSlot] = 0L;
-				}
-			}
-			if (pendingStagingShrinkOnReset) {
-				boolean anyLeft = false;
-				for (int i = 0; i < RING_FRAMES; i++) {
-					if (stagingRing[i] != null && stagingRing[i].byteSize > INITIAL_STAGING_BYTES) {
-						anyLeft = true;
-						break;
-					}
-				}
-				if (!anyLeft) {
-					pendingStagingShrinkOnReset = false;
 				}
 			}
 		}
@@ -544,7 +543,7 @@ final class VulkanMeshArena {
 	}
 
 	void resetAllSections(VulkanCommandEncoder encoder) {
-		arenaEpoch++;
+		arenaEpoch = nextArenaEpoch++;
 		if (!closed && encoder != null) {
 			// Replace persistent VRAM pools with fresh initial-size buffers and queue the old ones
 			// for deferred destruction so in-flight GPU submissions can never observe overwritten
@@ -587,7 +586,8 @@ final class VulkanMeshArena {
 		pendingOffThreadFrees.clear();
 		Arrays.fill(ringTasksVersion, 0L);
 		Arrays.fill(stagingIdleSinceNs, 0L);
-		pendingStagingShrinkOnReset = false;
+		// Trim idle oversized staging slots as each comes back around the ring (old buffers are destroyed deferred).
+		resetShrinkFrames = RING_FRAMES;
 	}
 
 	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, long newBytes, int usage) {
@@ -605,40 +605,6 @@ final class VulkanMeshArena {
 	/** Frees CPU-side off-heap scratch when an old {@code VulkanDevice} is replaced. */
 	void freeHostScratch() {
 		closed = true;
-		if (copyRegionAddr != 0L) {
-			MemoryUtil.nmemFree(copyRegionAddr);
-			copyRegionAddr = 0L;
-		}
-	}
-
-	void destroy(VulkanCommandEncoder encoder) {
-		if (closed) {
-			return;
-		}
-		closed = true;
-		pendingOffThreadFrees.clear();
-		destroyBufDeferred(encoder, quadBuf);
-		destroyBufDeferred(encoder, meshletBuf);
-		destroyBufDeferred(encoder, sectionMetaBuf);
-		for (int i = 0; i < RING_FRAMES; i++) {
-			destroyBufDeferred(encoder, visibleTasksRing[i]);
-			destroyBufDeferred(encoder, cullParamsRing[i]);
-			destroyBufDeferred(encoder, meshFrameRing[i]);
-			destroyBufDeferred(encoder, stagingRing[i]);
-			visibleTasksRing[i] = null;
-			cullParamsRing[i] = null;
-			meshFrameRing[i] = null;
-			stagingRing[i] = null;
-			if (taskShaderMode) {
-				destroyBufDeferred(encoder, sectionVisRing[i]);
-				sectionVisRing[i] = null;
-			} else {
-				destroyBufDeferred(encoder, visibleMeshletsRing[i]);
-				destroyBufDeferred(encoder, indirectCmdRing[i]);
-				visibleMeshletsRing[i] = null;
-				indirectCmdRing[i] = null;
-			}
-		}
 		if (copyRegionAddr != 0L) {
 			MemoryUtil.nmemFree(copyRegionAddr);
 			copyRegionAddr = 0L;
@@ -841,17 +807,6 @@ final class VulkanMeshArena {
 		IntBuffer pFlags = stack.callocInt(1);
 		Vma.vmaGetMemoryTypeProperties(vma, memoryType, pFlags);
 		return (pFlags.get(0) & VK12.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-	}
-
-	private void destroyBufDeferred(VulkanCommandEncoder encoder, GpuBuf b) {
-		if (b != null && b.buffer != 0L) {
-			long buf = b.buffer;
-			long alloc = b.allocation;
-			b.buffer = 0L;
-			b.allocation = 0L;
-			b.mappedPtr = 0L;
-			encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, buf, alloc));
-		}
 	}
 
 	private void copyRegion(VkCommandBuffer cmd, long src, long srcOff, long dst, long dstOff, long size) {

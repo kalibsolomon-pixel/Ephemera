@@ -8,8 +8,6 @@ import org.jspecify.annotations.Nullable;
  * reuse, direct compiled-mesh lookup, and fast block-entity extraction depend on it.
  */
 public interface SectionMeshSwapHook {
-	long ephemera$uploadedTime();
-
 	/**
 	 * Vanilla {@code getVisibility(now, effectiveFadeMs)} (1 once {@code now - uploadedTime >=
 	 * effectiveFadeMs}, else the linear ramp), eased with {@code ChunkFadeMath.easeOutCubic}

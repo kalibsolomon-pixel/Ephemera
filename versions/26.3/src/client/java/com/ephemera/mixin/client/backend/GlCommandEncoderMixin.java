@@ -106,10 +106,16 @@ abstract class GlCommandEncoderMixin {
 		}
 	}
 
+	/**
+	 * Invalidates cached GL state only when dispatch caching toggles. Disabled-mode sampler binds
+	 * bypass {@link GlStateCache}, so the cache must also be reset when caching resumes.
+	 */
 	@Unique
 	private void ephemera$observeDispatch(boolean enabled) {
-		if (!enabled && ephemera$previouslyEnabled) {
-			ephemera$mipGeneration++;
+		if (enabled != ephemera$previouslyEnabled) {
+			if (!enabled) {
+				ephemera$mipGeneration++;
+			}
 			GlStateCache.invalidateAll();
 		}
 		ephemera$previouslyEnabled = enabled;
