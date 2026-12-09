@@ -118,7 +118,7 @@ enum SettingsTab {
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
 		r.add(new SettingRow.Header("ephemera.section.terrainEngine"));
 		toggles(r, c, "terrainEngineEnabled", "terrainMultiDraw", "terrainDirectionalFaceCulling", "terrainBitmaskMeshing",
-			"terrainCompactVertexFormat", "terrainFogOcclusion", "terrainAsyncGraphUpdates", "terrainAnimateOnlyVisibleTextures",
+			"terrainFogOcclusion", "terrainAsyncGraphUpdates", "terrainAnimateOnlyVisibleTextures",
 			"terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend", "terrainVulkanMeshShaders", "terrainVulkanGpuCulling");
 		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
 		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> v.intValue() == 0 ? "Auto" : v.intValue() + " threads"));
@@ -148,7 +148,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.faces"));
 		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
 		r.add(new SettingRow.Header("ephemera.section.particles"));
-		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache", "particleAsyncTick");
+		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache");
 		r.add(choice(c, "maxParticlesPerSheet", PARTICLE_CAPS, v -> String.format(Locale.ROOT, "%,d", v)));
 	}
 
@@ -191,8 +191,6 @@ enum SettingsTab {
 			.enabledWhen(() -> c.visualSmoothChunkFade));
 		toggles(r, c, "visualCrispMipmaps");
 		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? "Off" : v + "x"));
-		r.add(new SettingRow.Header("ephemera.section.blockLook"));
-		toggles(r, c, "visualSmoothBiomeBlending", "visualBetterLeavesShading", "visualBetterGrass", "visualCleanGlassBorders");
 	}
 
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {

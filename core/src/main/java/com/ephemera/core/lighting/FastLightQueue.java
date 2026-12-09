@@ -50,9 +50,4 @@ public final class FastLightQueue {
     public boolean isEmpty() {
         return size == 0;
     }
-
-    /** The 4096 local positions consume twelve bits, the light level four. */
-    public static int packLocal(int x, int y, int z, int level) {
-        return ((level & 15) << 12) | ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
-    }
 }

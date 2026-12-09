@@ -14,7 +14,6 @@ public final class EphemeraConfig {
 	public boolean terrainMultiDraw = true;
 	public boolean terrainDirectionalFaceCulling = true;
 	public boolean terrainBitmaskMeshing = true;
-	public boolean terrainCompactVertexFormat = true;
 	public boolean terrainFogOcclusion = true;
 	public boolean terrainAsyncGraphUpdates = true;
 	public boolean terrainAnimateOnlyVisibleTextures = true;
@@ -66,7 +65,6 @@ public final class EphemeraConfig {
 	public boolean particleCulling = true;
 	public boolean particleOcclusionCulling = true;
 	public boolean particleLightmapCache = true;
-	public boolean particleAsyncTick = false;
 	public int maxParticlesPerSheet = 16384;
 
 	// --- Memory, Loading & Engine (FerriteCore / Lithium / ScalableLux / Krypton / BadOpt / RRLS) ---
@@ -121,7 +119,6 @@ public final class EphemeraConfig {
 	public float visualDitherStrength = 1.0f;
 	public boolean visualEnhancedAmbientOcclusion = true;
 	public float visualAoStrength = 1.08f;
-	public boolean visualSmoothBiomeBlending = true;
 	public boolean visualSmoothChunkFade = true;
 	public float visualChunkFadeDurationSeconds = 0.65f;
 	public boolean visualDynamicLights = true;
@@ -129,13 +126,10 @@ public final class EphemeraConfig {
 	public boolean visualHeldWorldLight = false;
 	public float visualHeldWorldLightRadius = 8.5f;
 	public float visualHeldWorldLightStrength = 0.85f;
-	public boolean visualBetterLeavesShading = true;
-	public boolean visualBetterGrass = false;
 	public boolean visualCrispMipmaps = true;
 	public int visualAnisotropicLevel = 4; // 0, 2, 4, 8, 16
 	public boolean visualAtmosphericHorizon = true;
 	public boolean visualUnderwaterClarity = false;
-	public boolean visualCleanGlassBorders = false;
 
 	// --- Diagnostics ---
 	public boolean diagnosticsHudOverlay = false;

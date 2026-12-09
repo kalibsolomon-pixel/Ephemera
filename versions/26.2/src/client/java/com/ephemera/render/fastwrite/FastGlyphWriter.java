@@ -159,15 +159,6 @@ public final class FastGlyphWriter {
 		return a3 + stride;
 	}
 
-	/** Fast path for pre-sheared SDF text quads (e.g. Aurora Client's {@code SdfInstance}). */
-	public static boolean writeSdfQuad(VertexConsumer consumer, Matrix4fc matrix, int light, int argb,
-			float x0, float y0, float x1, float y1, float topShift, float bottomShift,
-			float u0, float u1, float v0, float v1) {
-		return write(consumer, matrix, 0.0f,
-			x0 + topShift, y0, x0 + bottomShift, y1, x1 + bottomShift, y1, x1 + topShift, y0,
-			u0, u1, v0, v1, argb, light);
-	}
-
 	private static boolean write(VertexConsumer consumer, Matrix4fc matrix, float z,
 			float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy,
 			float u0, float u1, float v0, float v1, int color, int light) {

@@ -13,15 +13,6 @@ public final class RotatingGridMath {
 	private RotatingGridMath() {}
 
 	/**
-	 * Returns {@code Math.floorMod(coord, gridSize)} using zero divisions when
-	 * {@code 0 <= coord - minCoord < gridSize} and {@code baseMod == Math.floorMod(minCoord, gridSize)}.
-	 */
-	public static int fastModInWindow(int coord, int minCoord, int baseMod, int gridSize) {
-		int slot = baseMod + (coord - minCoord);
-		return slot >= gridSize ? slot - gridSize : slot;
-	}
-
-	/**
 	 * Returns the world section coordinate currently mapped to modular slot {@code slot}
 	 * in window {@code [minCoord, minCoord + gridSize - 1]} where
 	 * {@code baseMod == Math.floorMod(minCoord, gridSize)}.

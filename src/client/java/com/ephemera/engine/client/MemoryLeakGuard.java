@@ -23,12 +23,16 @@ import com.ephemera.visuals.HeldWorldLightTracker;
  * static caches (occlusion level/frustum refs, GUI item state tables holding {@code LocalPlayer} and
  * {@code ClientLevel}, dynamic light level refs, transient model/state interning tables, oversized
  * Vulkan staging rings, and cached GPU samplers) can pin hundreds of megabytes of dead world data.
+ *
+ * <p>References to the previous level and model interning tables are released even when
+ * {@code memoryLeakGuard} is off; that option only controls the full cache sweep.
  */
 public final class MemoryLeakGuard {
 	private MemoryLeakGuard() {}
 
 	/** Called when leaving a world, switching dimensions/servers, or resetting level render data. */
 	public static void onWorldUnload() {
+		releaseLevelReferences();
 		if (!EphemeraCommon.config().memoryLeakGuard) {
 			return;
 		}
@@ -39,8 +43,6 @@ public final class MemoryLeakGuard {
 		WorldPreparedTextCache.invalidate();
 		RenderTypesEntityCache.clear();
 		UberGpuBufferHysteresis.clear();
-		GuiItemStateCache.clear();
-		DynamicLightTracker.clear();
 		HeldWorldLightTracker.clear();
 		RenderPlatform.onWorldUnload();
 		StateInterning.trim();
@@ -49,10 +51,11 @@ public final class MemoryLeakGuard {
 
 	/** Called right after resource-pack model baking completes. */
 	public static void onResourceReloadComplete() {
+		// Model dedup tables are filled during every bake; clear them whether or not the guard is on.
+		ModelInterning.onReloadComplete();
 		if (!EphemeraCommon.config().memoryLeakGuard) {
 			return;
 		}
-		ModelInterning.onReloadComplete();
 		StateInterning.trim();
 		FastShadowCache.invalidate();
 		DormantBlockEntityFilter.invalidate();
@@ -61,5 +64,13 @@ public final class MemoryLeakGuard {
 		GuiItemStateCache.clear();
 		RenderPlatform.onResourceReloadComplete();
 		MemoryPressurePolicy.recordResourceReloadSweep();
+	}
+
+	/** Drops static references that would otherwise keep the previous {@code ClientLevel} and player reachable. */
+	private static void releaseLevelReferences() {
+		GuiItemStateCache.clear();
+		DynamicLightTracker.clear();
+		FastShadowCache.releaseLevel();
+		ParticleCullingManager.releaseLevel();
 	}
 }

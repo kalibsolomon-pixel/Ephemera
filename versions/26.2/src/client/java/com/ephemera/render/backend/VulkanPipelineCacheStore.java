@@ -43,6 +43,8 @@ public final class VulkanPipelineCacheStore {
 	private static int activeDeviceId;
 	private static int activeDriverVersion;
 	private static byte[] activeUuid;
+	/** Device whose cache creation failed; skips re-querying and re-reading the file on every compile. */
+	private static long failedDeviceAddr;
 
 	private VulkanPipelineCacheStore() {}
 
@@ -58,6 +60,9 @@ public final class VulkanPipelineCacheStore {
 		synchronized (LOCK) {
 			if (activeDeviceAddr == devAddr && activeCacheHandle != 0L) {
 				return activeCacheHandle;
+			}
+			if (failedDeviceAddr == devAddr) {
+				return 0L;
 			}
 			int vendorId;
 			int deviceId;
@@ -75,6 +80,7 @@ public final class VulkanPipelineCacheStore {
 				}
 			} catch (Throwable t) {
 				LOGGER.debug("Failed to query Vulkan physical device properties for pipeline cache: {}", t.toString());
+				failedDeviceAddr = devAddr;
 				return 0L;
 			}
 
@@ -94,6 +100,8 @@ public final class VulkanPipelineCacheStore {
 				if (initialBlob != null) {
 					LOGGER.info("Loaded Vulkan pipeline cache ({} KB)", initialBlob.length / 1024);
 				}
+			} else {
+				failedDeviceAddr = devAddr;
 			}
 			return handle;
 		}
@@ -107,6 +115,12 @@ public final class VulkanPipelineCacheStore {
 		long devAddr = vkDevice.address();
 		long handle;
 		int vendorId;
+		synchronized (LOCK) {
+			if (failedDeviceAddr == devAddr) {
+				// The device is closing; a later device may reuse this native address.
+				failedDeviceAddr = 0L;
+			}
+		}
 		int deviceId;
 		int driverVersion;
 		byte[] uuid;

@@ -126,6 +126,16 @@ public final class QuadBuckets {
 		return planes.clone();
 	}
 
+	/** The live offsets array, for read-only use by same-package bakers (no per-layer copy). */
+	int[] offsetsRef() {
+		return offsets;
+	}
+
+	/** The live planes array, for read-only use by same-package bakers (no per-layer copy). */
+	float[] planesRef() {
+		return planes;
+	}
+
 	/**
 	 * Buckets that may hold front-facing quads for a camera at the given position relative to
 	 * the section origin. {@code margin} absorbs eye offsets the renderer applies after the

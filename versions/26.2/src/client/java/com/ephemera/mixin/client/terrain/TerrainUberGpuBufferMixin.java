@@ -34,16 +34,6 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	@Unique private Object2ObjectOpenHashMap<Object, Object> ephemera$deferred;
 
 	@Override
-	public int ephemera$slot() {
-		return ephemera$slot;
-	}
-
-	@Override
-	public int ephemera$epoch() {
-		return ephemera$epoch;
-	}
-
-	@Override
 	public void ephemera$assignSlot(int slot, int epoch) {
 		ephemera$slot = slot;
 		ephemera$epoch = epoch;

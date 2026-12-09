@@ -174,17 +174,6 @@ public final class GlStateCache {
 		return vaoCacheGeneration;
 	}
 
-	public static void onVertexArrayDeleted(int vaoId) {
-		if (boundVertexArray == vaoId) {
-			boundVertexArray = UNKNOWN;
-		}
-		if (elementArrayVao == vaoId) {
-			elementArrayVao = UNKNOWN;
-			elementArrayBuffer = UNKNOWN;
-		}
-		vaoCacheGeneration++;
-	}
-
 	public static void invalidateAll() {
 		Arrays.fill(boundSamplers, UNKNOWN);
 		Arrays.fill(uniformHandles, UNKNOWN);

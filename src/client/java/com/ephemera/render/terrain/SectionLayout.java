@@ -62,8 +62,4 @@ public final class SectionLayout {
 		QuadBuckets[] b = buckets;
 		return b != null ? b[layerOrdinal] : null;
 	}
-
-	public long regionKey() {
-		return regionKey;
-	}
 }

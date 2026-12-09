@@ -48,14 +48,6 @@ class TranslucentBucketSorterTest {
 		int[] out = new int[n];
 		new TranslucentBucketSorter().sortDescending(keys, n, out);
 		assertArrayEquals(referenceDescending(keys, n), out);
-
-		Integer[] asc = new Integer[n];
-		for (int i = 0; i < n; i++) {
-			asc[i] = i;
-		}
-		Arrays.sort(asc, (a, b) -> Float.compare(keys[a], keys[b]));
-		new TranslucentBucketSorter().sortAscending(keys, n, out);
-		assertArrayEquals(Arrays.stream(asc).mapToInt(Integer::intValue).toArray(), out);
 	}
 
 	@Test

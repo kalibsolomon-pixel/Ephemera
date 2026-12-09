@@ -395,6 +395,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		ephemera$boundPipeline = null;
 		pipeline = null;
 		anyDescriptorDirty = true;
+		// External draws may bind their own vertex/index buffers; force the next vanilla bind.
+		ephemera$knownVertexSlots = 0;
+		ephemera$indexType = null;
 	}
 
 	@Override

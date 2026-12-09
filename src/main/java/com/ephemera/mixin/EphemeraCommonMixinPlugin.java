@@ -84,7 +84,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
-			case "LightChunkCacheMixin", "LightSectionCacheMixin", "LightWorkMixin", "DataLayerMixin",
+			case "LightChunkCacheMixin", "LightSectionCacheMixin", "LightWorkMixin",
 				 "BlockLightMapCopyMixin", "SkyLightMapCopyMixin" -> cfg.engineFastLighting;
 			case "ConnectionFlushMixin" -> cfg.networkFlushConsolidation;
 			case "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
@@ -164,7 +164,6 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("BlockLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("SkyLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("LightWorkMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
-		registerYield("DataLayerMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("ConnectionFlushMixin", "krypton");
 		registerYield("VarIntFastMixin", "krypton");
 		registerYield("VarLongFastMixin", "krypton");

@@ -135,12 +135,9 @@ public final class ChunkRenderBatcher {
 	private int pendingPromotedCount;
 
 	private int lastSectionCount;
-	private int lastFogCulled;
-	private boolean lastRegional;
 	private long reusedFrames;
 	private long rebuiltFrames;
 	private long lastDiagMs;
-	private int lastUnbakedCount;
 
 	// What the current regional plan was built from (frame-plan reuse).
 	private boolean planValid;
@@ -205,19 +202,9 @@ public final class ChunkRenderBatcher {
 		return lastSectionCount;
 	}
 
-	/** Sections skipped by fog occlusion last frame. */
-	public int lastFogCulled() {
-		return lastFogCulled;
-	}
-
 	/** Frames that reused an unchanged regional plan instead of rebuilding it (cumulative). */
 	public long reusedFrames() {
 		return reusedFrames;
-	}
-
-	/** True when last frame used regional multi-draw. */
-	public boolean lastFrameRegional() {
-		return lastRegional;
 	}
 
 	/** Indirect commands and batches of the last regional frame. */
@@ -349,15 +336,12 @@ public final class ChunkRenderBatcher {
 		if (canReusePlan(dispatcher, epoch, visibleSections, trackSprites, cullMask, meshActive, sortTranslucent)) {
 			ChunkSectionsToRender reused = reuseRegional(trackSprites, now, meshActive, cull);
 			if (reused != null) {
-				lastRegional = true;
 				return reused;
 			}
 			meshActive = !wireframe && VulkanMeshTerrainEngine.get().isAvailable();
 		}
-		ChunkSectionsToRender regional = prepareRegional(dispatcher, epoch, visibleSections, now,
+		return prepareRegional(dispatcher, epoch, visibleSections, now,
 			trackSprites, cullMask, meshActive, cull, sortTranslucent);
-		lastRegional = true;
-		return regional;
 	}
 
 	private void setupFade(@Nullable OptionsRenderState options) {
@@ -967,8 +951,6 @@ public final class ChunkRenderBatcher {
 		}
 
 		lastSectionCount = instCount;
-		lastFogCulled = fogCulled;
-		lastUnbakedCount = unbakedCount;
 		rebuiltFrames++;
 
 		GpuBufferSlice terrainTransformUbo = RenderSystem.getDynamicUniforms()

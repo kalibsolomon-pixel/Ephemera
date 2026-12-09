@@ -8,7 +8,6 @@ import java.nio.IntBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.LockSupport;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.JNI;
@@ -67,17 +66,12 @@ public final class Win32BufferedRawMouse {
 	private static volatile long msgHwnd;
 	private static volatile long targetGen;
 	private static volatile long appliedGen;
-	private static volatile Thread syncWaiter;
 	private static volatile boolean loggedActivation;
 
 	private Win32BufferedRawMouse() {}
 
 	public static boolean isSupported() {
 		return SUPPORTED && !unavailable && !sawAbsolutePointer;
-	}
-
-	public static boolean isUnavailable() {
-		return !SUPPORTED || unavailable || sawAbsolutePointer;
 	}
 
 	public static boolean isActive() {
@@ -127,7 +121,7 @@ public final class Win32BufferedRawMouse {
 			return;
 		}
 		PENDING_XY.set(0L);
-		requestSync(true, false);
+		requestSync(true);
 	}
 
 	/** Re-registers our message-only window asynchronously if GLFW reclaimed WM_INPUT after focus gain. */
@@ -149,7 +143,7 @@ public final class Win32BufferedRawMouse {
 			desiredRegistered = false;
 			return;
 		}
-		requestSync(false, false);
+		requestSync(false);
 		PENDING_XY.set(0L);
 	}
 
@@ -213,25 +207,15 @@ public final class Win32BufferedRawMouse {
 		return true;
 	}
 
-	private static void requestSync(boolean enable, boolean awaitAck) {
+	/** Posts the desired registration state to the input thread without waiting for it to apply. */
+	private static void requestSync(boolean enable) {
 		long hwnd = msgHwnd;
+		desiredRegistered = enable;
 		if (hwnd == 0L) {
-			desiredRegistered = enable;
 			return;
 		}
-		desiredRegistered = enable;
-		long gen = ++targetGen;
-		if (awaitAck) {
-			syncWaiter = Thread.currentThread();
-		}
+		targetGen++;
 		User32.PostMessage(null, hwnd, WM_APP_SYNC, 0L, 0L);
-		if (awaitAck) {
-			long deadline = System.nanoTime() + 5_000_000L; // 5 ms safety cap
-			while (appliedGen < gen && !shutdownRequested && System.nanoTime() < deadline) {
-				LockSupport.parkNanos(200_000L);
-			}
-			syncWaiter = null;
-		}
 	}
 
 	private static void shutdown() {
@@ -344,10 +328,6 @@ public final class Win32BufferedRawMouse {
 			if (ridBuf != null) MemoryUtil.memFree(ridBuf);
 			if (cbSizeBuf != null) MemoryUtil.memFree(cbSizeBuf);
 			if (rawBuf != null) MemoryUtil.memFree(rawBuf);
-			Thread waiter = syncWaiter;
-			if (waiter != null) {
-				LockSupport.unpark(waiter);
-			}
 		}
 	}
 
@@ -372,10 +352,6 @@ public final class Win32BufferedRawMouse {
 			}
 		}
 		appliedGen = seenGen;
-		Thread waiter = syncWaiter;
-		if (waiter != null) {
-			LockSupport.unpark(waiter);
-		}
 	}
 
 	private static void drainRawInputBuffer(long hwnd, ByteBuffer rawBuf, long rawBufAddr,

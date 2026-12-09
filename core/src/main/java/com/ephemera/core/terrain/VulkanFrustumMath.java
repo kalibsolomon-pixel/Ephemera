@@ -45,27 +45,6 @@ public final class VulkanFrustumMath {
 		writeNormalized(out, 20, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);
 	}
 
-	/**
-	 * Conservative AABB-vs-frustum test (p-vertex test) matching {@code cull_meshlets.comp}.
-	 * Returns true if the box intersects or is inside the frustum.
-	 */
-	public static boolean boxIntersects(float[] planes, float minX, float minY, float minZ,
-										float maxX, float maxY, float maxZ) {
-		for (int i = 0; i < PLANE_FLOATS; i += 4) {
-			float nx = planes[i];
-			float ny = planes[i + 1];
-			float nz = planes[i + 2];
-			float d = planes[i + 3];
-			float px = nx >= 0f ? maxX : minX;
-			float py = ny >= 0f ? maxY : minY;
-			float pz = nz >= 0f ? maxZ : minZ;
-			if (nx * px + ny * py + nz * pz + d < 0f) {
-				return false;
-			}
-		}
-		return true;
-	}
-
 	private static void writeNormalized(float[] out, int off, float nx, float ny, float nz, float d) {
 		float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
 		if (len > 1.0e-7f) {

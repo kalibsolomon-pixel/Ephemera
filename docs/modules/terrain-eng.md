@@ -258,7 +258,6 @@ A reuse frame does the following:
 | `BitmaskFaceCuller` | |
 | `BiomePrefixBlender` | |
 | `RegionKey` | now 16×8×16 sections, with block-origin helpers |
-| `RegionSlabAllocator` | |
 | `DirectionalFaceMask` | bucket ids are now `Direction` ordinals; adds section and plane masks |
 | `QuadBuckets` | new; Wave 3: symmetric slot order, bitmask span coalescing |
 | `SectionVertexBaker` | new; Wave 3: writes the symmetric slot order |
@@ -271,7 +270,7 @@ None of them import MC, Fabric, LWJGL or Mixin classes.
 ## Not done / follow-ups (honest scope)
 
 - **`BiomePrefixBlender`** is implemented and tested (bit-identical to the naive integer average) but not wired. Vanilla blends per position through `ClientLevel.calculateBlockTint` with a per-column `BlockTintCache`. Wiring it needs a per-section batch hook in `RenderSectionRegion`/`BlockTintCache`, and Fabric's block-view API also mixes into `RenderSectionRegion`.
-- **`RegionSlabAllocator`** is implemented and tested but not wired. It isn't needed for multi-draw: vanilla `UberGpuBuffer` heaps already put every section into one or two 64 MB buffers, and the regional batches draw from those directly.
+- **`RegionSlabAllocator`** was removed: it was never wired and isn't needed for multi-draw, because vanilla `UberGpuBuffer` heaps already put every section into one or two 64 MB buffers and the regional batches draw from those directly.
 - **Flat `BufferBuilder[3]`** is intentionally not done. Vanilla's per-quad lookup is `EnumMap.get`, which is already an ordinal array index. A `ThreadLocal` or wrapper would cost more than it saves, and the compile body is shared with Fabric's redirect.
 - **Per-draw section data via `gl_DrawID`/base instance** is not done. Region baking already removes the per-section UBO without shader changes, leaving one bind per region. Fading sections still need one UBO each, usually 0–10 per frame.
 - **Bucket order**: done in Wave 3 (symmetric slot order, at most 3 spans; see Wave 3).

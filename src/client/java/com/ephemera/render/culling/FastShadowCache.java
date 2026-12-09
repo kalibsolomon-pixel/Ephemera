@@ -141,6 +141,11 @@ public final class FastShadowCache {
         lastLevel = null;
     }
 
+    /** Drops the previous-level reference; the next level seen bumps every epoch as before. */
+    public static void releaseLevel() {
+        lastLevel = null;
+    }
+
     public static AABB bounds(VoxelShape shape) {
         return EphemeraCommon.config().entityRendererDirectCache && shape == Shapes.block() ? UNIT_BOUNDS : shape.bounds();
     }

@@ -21,7 +21,6 @@ Names are relative to `com.ephemera.mixin.common`. Use the same combined config 
 | `LightChunkCacheMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Expands both arrays and the lookup window in `LightEngine.getChunk` to eight slots. |
 | `LightSectionCacheMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Expands both arrays, lookup and invalidation in `DataLayerStorageMap`, the map owned by `LayerLightSectionStorage`. |
 | `LightWorkMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Stores increase/decrease work in separate flat rings and raises the node set's post-pass trim target from 512 to 2048. |
-| `DataLayerMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Reads uniform layers directly and extracts packed nibbles from materialized layers. |
 | `ConnectionFlushMixin` | `networkFlushConsolidation` | `krypton` | Installs one Netty flush consolidator per pipeline. Flushes can coalesce during reads and within an event-loop turn, with a 256-request flush threshold. |
 
 ## Client registration

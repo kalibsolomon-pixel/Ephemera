@@ -37,10 +37,4 @@ class FastLightQueueTest {
             assertThrows(NoSuchElementException.class, queue::remove);
         }
     }
-
-    @Test void localPositionAndLevelRoundTrip() {
-        for (int word = 0; word < 65536; word++) {
-            assertEquals(word, FastLightQueue.packLocal(word, word >> 8, word >> 4, word >> 12));
-        }
-    }
 }

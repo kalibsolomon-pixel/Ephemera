@@ -34,8 +34,6 @@ import org.lwjgl.vulkan.VkShaderModuleCreateInfo;
  * </ul>
  */
 final class VulkanMeshShaders {
-	static final int MESHLETS_PER_TASK = 128;
-
 	private VulkanMeshShaders() {}
 
 	/**

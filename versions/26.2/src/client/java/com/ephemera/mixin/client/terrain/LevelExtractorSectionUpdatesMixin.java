@@ -92,6 +92,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		new ObjectArrayList<>();
 	@Unique private boolean ephemera$useDirtyScratch;
 
+	// Vanilla drops its tracker here; drop ours too so a disconnected world's per-section dirty
+	// state is not pinned until the next world's first extract. Only compared by identity, so
+	// clearing it just forces one full walk, which a new tracker forces anyway.
+	@Inject(method = {"setLevel", "allChanged"}, at = @At("HEAD"))
+	private void ephemera$forgetCleanTrackerOnReset(CallbackInfo ci) {
+		this.ephemera$lastCleanTracker = null;
+	}
+
 	@Unique private static volatile boolean ephemera$digestConfirmed;
 
 	@Unique

@@ -57,26 +57,6 @@ public final class RegionKey {
 		return (int) ((key << (64 - Y_BITS)) >> (64 - Y_BITS));
 	}
 
-	/** Dense 0..2047 slot of a section inside its region (x fastest, then z, then y). */
-	public static int localIndex(int sectionX, int sectionY, int sectionZ) {
-		return (sectionX & (WIDTH - 1))
-			| (sectionZ & (WIDTH - 1)) << WIDTH_SHIFT
-			| (sectionY & (HEIGHT - 1)) << (2 * WIDTH_SHIFT);
-	}
-
-	/** Minimum section X covered by the region. */
-	public static int originSectionX(long key) {
-		return regionX(key) << WIDTH_SHIFT;
-	}
-
-	public static int originSectionY(long key) {
-		return regionY(key) << HEIGHT_SHIFT;
-	}
-
-	public static int originSectionZ(long key) {
-		return regionZ(key) << WIDTH_SHIFT;
-	}
-
 	/** Minimum block X of the region containing block X {@code blockX}. */
 	public static int originBlockX(int blockX) {
 		return blockX & -BLOCK_WIDTH;

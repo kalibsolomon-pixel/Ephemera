@@ -136,10 +136,15 @@ abstract class GlCommandEncoderMixin {
 		}
 	}
 
+	/**
+	 * Invalidates cached GL state only when dispatch caching toggles. While disabled, nothing reads
+	 * {@link GlStateCache} (every reader is gated on dispatch), so per-draw invalidation is wasted;
+	 * invalidating on both transitions guarantees a clean cache whenever caching resumes.
+	 */
 	@Unique
 	private void ephemera$observeDispatch(boolean enabled) {
-		if (!enabled) {
-			if (ephemera$previouslyEnabled) {
+		if (enabled != ephemera$previouslyEnabled) {
+			if (!enabled) {
 				ephemera$mipGeneration++;
 			}
 			ephemera$drawBuffersPass = null;

@@ -56,13 +56,14 @@ public abstract class RenderSectionRegionFastMixin {
 
 	/**
 	 * @author Ephemera
-	 * @reason Single coordinate unpack + fast empty-map bypass on SectionCopy.
+	 * @reason Single coordinate unpack; {@code SectionCopyFastMixin} (enabled with this mixin)
+	 * overwrites {@code SectionCopy.getBlockEntity} with a fast empty-map bypass.
 	 */
 	@Overwrite
 	public @Nullable BlockEntity getBlockEntity(BlockPos pos) {
 		int idx = ((pos.getX() >> 4) - this.minSectionX)
 			+ ((pos.getY() >> 4) - this.minSectionY) * 3
 			+ ((pos.getZ() >> 4) - this.minSectionZ) * 9;
-		return ((SectionCopyFastAccess) (Object) this.sections[idx]).ephemera$getBlockEntityFast(pos);
+		return this.sections[idx].getBlockEntity(pos);
 	}
 }

@@ -603,17 +603,6 @@ public final class EphemeraPacerRuntime {
 		return cachedRefreshRate;
 	}
 
-	/** Dynamic per-frame terrain upload budget in nanoseconds for {@code ChunkRenderBatcher}. */
-	public static long currentUploadBudgetNs() {
-		EphemeraConfig cfg = EphemeraCommon.config();
-		long normal = BUDGET.computeUploadBudgetNs(
-			cfg.maxSectionUploadsPerFrameMs,
-			cfg.framePacerAdaptiveUploadBudget,
-			System.nanoTime()
-		);
-		return CapturePacingPolicy.effectiveUploadBudgetNs(normal, CaptureOptimizationService.isCaptureActive());
-	}
-
 	/**
 	 * Latches ONE shared per-frame chunk-streaming budget used by BOTH section snapshots
 	 * ({@code LevelExtractorSectionUpdatesMixin}) and Vulkan mesh uploads ({@code ChunkRenderBatcher}).

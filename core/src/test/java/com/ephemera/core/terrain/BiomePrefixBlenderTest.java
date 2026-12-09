@@ -22,7 +22,7 @@ class BiomePrefixBlenderTest {
 			blender.blend(colors, width, height, radius, out);
 			for (int z = 0; z < 16; z++) {
 				for (int x = 0; x < 16; x++) {
-					assertEquals(BiomePrefixBlender.blendNaive(colors, width, x, z, radius), out[z * 16 + x],
+					assertEquals(blendNaive(colors, width, x, z, radius), out[z * 16 + x],
 						"radius " + radius + " at " + x + "," + z);
 				}
 			}
@@ -57,7 +57,7 @@ class BiomePrefixBlenderTest {
 			blender.blend(colors, w, h, r, out);
 			for (int z = 0; z < ih; z++) {
 				for (int x = 0; x < iw; x++) {
-					assertEquals(BiomePrefixBlender.blendNaive(colors, w, x, z, r), out[z * iw + x]);
+					assertEquals(blendNaive(colors, w, x, z, r), out[z * iw + x]);
 				}
 			}
 		}
@@ -84,10 +84,27 @@ class BiomePrefixBlenderTest {
 			blender.blendOpaqueArgb(colors, side, side, radius, out);
 			for (int z = 0; z < 16; z++) {
 				for (int x = 0; x < 16; x++) {
-					int expected = 0xFF000000 | BiomePrefixBlender.blendNaive(colors, side, x, z, radius);
+					int expected = 0xFF000000 | blendNaive(colors, side, x, z, radius);
 					assertEquals(expected, out[z * 16 + x], "radius " + radius + " at " + x + "," + z);
 				}
 			}
 		}
+	}
+
+	/** Reference O(r^2)-per-cell implementation, used for verification. */
+	private static int blendNaive(int[] colors, int width, int innerX, int innerZ, int radius) {
+		int r = 0;
+		int g = 0;
+		int b = 0;
+		for (int dz = 0; dz <= 2 * radius; dz++) {
+			for (int dx = 0; dx <= 2 * radius; dx++) {
+				int c = colors[(innerZ + dz) * width + innerX + dx];
+				r += (c >>> 16) & 0xFF;
+				g += (c >>> 8) & 0xFF;
+				b += c & 0xFF;
+			}
+		}
+		int count = (2 * radius + 1) * (2 * radius + 1);
+		return ((r / count) & 0xFF) << 16 | ((g / count) & 0xFF) << 8 | ((b / count) & 0xFF);
 	}
 }

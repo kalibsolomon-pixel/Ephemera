@@ -152,15 +152,6 @@ public final class StateInterning {
 		PROPERTY_VALUES.clear();
 	}
 
-	public static long totalDeduplicated() {
-		return SUPPORTS.deduplicatedCount()
-			+ FACES.deduplicatedCount()
-			+ CACHES.deduplicatedCount()
-			+ SHAPES.deduplicatedCount()
-			+ DOUBLE_LISTS.deduplicatedCount()
-			+ PROPERTY_VALUES.deduplicatedCount();
-	}
-
 	private static int hashShapeArray(VoxelShape[] values) {
 		int h = 1;
 		for (VoxelShape face : values) {

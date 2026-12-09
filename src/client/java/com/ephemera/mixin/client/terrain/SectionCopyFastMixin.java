@@ -133,11 +133,6 @@ public abstract class SectionCopyFastMixin implements SectionCopyFastAccess {
 		return this.ephemera$hasBlockEntities ? this.blockEntities.get(pos) : null;
 	}
 
-	@Override
-	public @Nullable BlockEntity ephemera$getBlockEntityFast(BlockPos pos) {
-		return this.ephemera$hasBlockEntities ? this.blockEntities.get(pos) : null;
-	}
-
 	@Unique
 	private static BlockState ephemera$debugState(int x, int y, int z) {
 		BlockState state = null;

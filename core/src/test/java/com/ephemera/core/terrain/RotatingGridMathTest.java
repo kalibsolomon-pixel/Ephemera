@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class RotatingGridMathTest {
 	@Test
-	void fastModAndWorldCoordMatchFloorModAcrossNegativeAndPositiveCoords() {
+	void worldCoordMatchesFloorModAcrossNegativeAndPositiveCoords() {
 		int[] radii = {2, 8, 16, 20, 32};
 		int[] centers = {-10000, -100, -1, 0, 1, 7, 41, 10000};
 		for (int radius : radii) {
@@ -17,8 +17,7 @@ class RotatingGridMathTest {
 				int minX = cx - radius;
 				int baseMod = Math.floorMod(minX, gridXZ);
 				for (int x = minX; x < minX + gridXZ; x++) {
-					int slot = RotatingGridMath.fastModInWindow(x, minX, baseMod, gridXZ);
-					assertEquals(Math.floorMod(x, gridXZ), slot);
+					int slot = Math.floorMod(x, gridXZ);
 					assertEquals(x, RotatingGridMath.worldCoordForSlot(slot, minX, baseMod, gridXZ));
 				}
 			}

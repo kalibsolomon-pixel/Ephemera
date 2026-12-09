@@ -16,11 +16,9 @@ final class UiTheme {
 	/** Opaque so the rows the description box covers do not read through it. */
 	static final int TOOLTIP_BACK = 0xFF0C0C0C;
 	static final int TOOLTIP_BORDER = 0xFF7A7A7A;
-	static final int SURFACE = 0xE8161616;
 	static final int SURFACE_HOVER = 0xF0242424;
 	static final int SURFACE_SUNKEN = 0xFF0C0C0C;
 	static final int BORDER = 0xFF2E2E2E;
-	static final int DIVIDER = 0x26FFFFFF;
 	static final int TRACK = 0xFF303030;
 	static final int TICK = 0xFF4C4C4C;
 	/** Dark gray fill for active controls (switch on, selected segment, primary button). */
@@ -29,7 +27,6 @@ final class UiTheme {
 	/** Text and knobs drawn on an {@link #ACCENT} fill. */
 	static final int ON_ACCENT = 0xFFF2F2F2;
 	static final int SLIDER_FILL = 0xFF808080;
-	static final int CHIP = 0x30FFFFFF;
 	static final int KNOB = 0xFFF2F2F2;
 	static final int TEXT = 0xFFF2F2F2;
 	static final int TEXT_DIM = 0xFF9C9C9C;
