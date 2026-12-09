@@ -5,6 +5,7 @@ import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraShaderHooks;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.platform.RenderPlatform;
 import net.fabricmc.loader.api.FabricLoader;
 
 /**
@@ -29,6 +30,7 @@ public final class VisualsRuntime {
 	public static final float UNDERWATER_CLARITY_SCALE = 1.45f;
 
 	private record Gates(
+		boolean external,
 		boolean smoothFog,
 		boolean gradientDithering,
 		boolean atmosphericHorizon,
@@ -43,6 +45,8 @@ public final class VisualsRuntime {
 	private static volatile Gates gates;
 	private static volatile long gatesAtNs;
 	private static volatile int gateVersion;
+	/** Block-atlas anisotropy last applied from {@link #tickFrame}; render thread only. */
+	private static int frameAnisotropy = Integer.MIN_VALUE;
 
 	private VisualsRuntime() {}
 
@@ -63,12 +67,45 @@ public final class VisualsRuntime {
 		gateVersion++;
 	}
 
-	/** Refreshes cached gates at most every 100 ms; called once per frame on the render thread. */
+	/**
+	 * Refreshes cached gates at most every 100 ms; called once per frame on the render thread.
+	 * Re-applies the block atlas sampler when effective anisotropy changes (e.g. an Iris shader
+	 * pack was toggled), so the atlas never keeps Ephemera's AF under a pack or loses it after one.
+	 */
 	public static void tickFrame(long nowNs) {
-		if (gates == null || nowNs - gatesAtNs > GATE_TTL_NS) {
-			gates = compute();
+		Gates current = gates;
+		if (current == null || nowNs - gatesAtNs > GATE_TTL_NS) {
+			current = compute();
+			gates = current;
 			gatesAtNs = nowNs;
 			gateVersion++;
+		}
+		int anisotropy = current.anisotropy();
+		if (anisotropy != frameAnisotropy) {
+			boolean firstFrame = frameAnisotropy == Integer.MIN_VALUE;
+			frameAnisotropy = anisotropy;
+			if (!firstFrame) {
+				try {
+					RenderPlatform.refreshBlockAtlasAnisotropy();
+				} catch (RuntimeException ignored) {
+				}
+			}
+		}
+	}
+
+	/**
+	 * Called at shader-compilation time: reads external shader-pack state live (bypassing the
+	 * hook's poll cache and this class's gate TTL) and drops stale gates when it flipped, so an
+	 * Iris pack activated moments ago never sees Ephemera-patched core shaders.
+	 */
+	public static void syncExternalShadersForCompile() {
+		EphemeraShaderHooks hooks = hooks();
+		boolean live = hooks instanceof IrisCompatService iris
+			? iris.isExternalShaderPackActiveLive()
+			: hooks.isExternalShaderPackActive();
+		Gates current = gates;
+		if (current == null || current.external() != live) {
+			invalidate();
 		}
 	}
 
@@ -174,6 +211,7 @@ public final class VisualsRuntime {
 			&& TERRAIN_SHADER_CONFLICT_ID == null
 			&& hooks.ownsHeldWorldLight();
 		return new Gates(
+			external,
 			hooks.ownsSmoothFog(),
 			hooks.ownsGradientDithering(),
 			c.visualAtmosphericHorizon && !external,

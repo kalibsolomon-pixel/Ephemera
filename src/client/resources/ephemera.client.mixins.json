@@ -79,6 +79,7 @@
     "gui.DebugEntryFpsMixin",
     "gui.DynamicAtlasAllocatorMixin",
     "gui.FontPreparedTextBuilderMixin",
+    "gui.FontSetReloadInvalidationMixin",
     "gui.FontTextureMixin",
     "gui.FormattedBidiReorderMixin",
     "gui.FramerateLimitTrackerMixin",

@@ -1,6 +1,8 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanPipelineCacheStore;
+import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import org.lwjgl.vulkan.VkDevice;
 import org.spongepowered.asm.mixin.Mixin;
@@ -10,8 +12,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Persists and cleanly destroys Ephemera's shared {@code VkPipelineCache} right before the
- * {@link VulkanDevice} shuts down.
+ * Releases Ephemera's Vulkan resources while the device and allocator are still alive.
  */
 @Mixin(VulkanDevice.class)
 abstract class VulkanDevicePipelineCacheSaveMixin {
@@ -20,6 +21,16 @@ abstract class VulkanDevicePipelineCacheSaveMixin {
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$saveAndDestroyPipelineCache(CallbackInfo ci) {
-		VulkanPipelineCacheStore.saveAndDestroy(this.vkDevice());
+		try {
+			VulkanMeshTerrainEngine.get().closeDevice((VulkanDevice) (Object) this);
+		} finally {
+			VulkanPipelineCacheStore.saveAndDestroy(this.vkDevice());
+		}
+	}
+
+	@Inject(method = "close", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;destroy()V", shift = At.Shift.AFTER))
+	private void ephemera$destroyReflexSemaphore(CallbackInfo ci) {
+		VulkanNativeLowLatency.onDeviceClosed(this.vkDevice());
 	}
 }

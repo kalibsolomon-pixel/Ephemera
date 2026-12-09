@@ -13,6 +13,7 @@ import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -127,9 +128,9 @@ final class VulkanMeshArena {
 	// Arenas are created and reset on the render thread only.
 	private static int nextArenaEpoch = 1;
 	private int arenaEpoch = nextArenaEpoch++;
-	private boolean closed;
-	// One reusable native VkBufferCopy for single-region copies (render thread only; freed in freeHostScratch)
-	private long copyRegionAddr = MemoryUtil.nmemCalloc(1L, VkBufferCopy.SIZEOF);
+	private volatile boolean closed;
+	// One reusable native VkBufferCopy for single-region copies (render thread only; freed on close)
+	private long copyRegionAddr;
 
 	VulkanMeshArena(VulkanDevice device, boolean taskShaderMode) {
 		this.vma = device.vma();
@@ -141,12 +142,6 @@ final class VulkanMeshArena {
 		for (int i = 0; i < DEFER_FRAMES; i++) {
 			deferRings[i] = new DeferredFreeQueue();
 		}
-
-		int ssboFlags = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-			| VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-		quadBuf = createDeviceBuffer((long) INITIAL_QUADS * MeshletBaker.BYTES_PER_QUAD, ssboFlags);
-		meshletBuf = createDeviceBuffer((long) INITIAL_MESHLETS * MeshletBaker.BYTES_PER_MESHLET, ssboFlags);
-		sectionMetaBuf = createDeviceBuffer((long) INITIAL_SECTIONS * SECTION_META_BYTES, ssboFlags);
 
 		visibleMeshletsRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
 		indirectCmdRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
@@ -166,23 +161,35 @@ final class VulkanMeshArena {
 			visFullSync = null;
 		}
 
-		for (int i = 0; i < RING_FRAMES; i++) {
-			visibleTasksRing[i] = createHostWriteBuffer((long) INITIAL_VISIBLE_TASKS * 4L,
-				VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-			cullParamsRing[i] = createHostWriteBuffer(CULL_PARAMS_BYTES,
-				VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-			meshFrameRing[i] = createHostWriteBuffer(MESH_FRAME_BYTES,
-				VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-			stagingRing[i] = createStagingBuffer(INITIAL_STAGING_BYTES);
-			if (taskShaderMode) {
-				sectionVisRing[i] = createHostWriteBuffer((long) INITIAL_SECTIONS * 4L,
+		try {
+			int ssboFlags = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+				| VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+			quadBuf = createDeviceBuffer((long) INITIAL_QUADS * MeshletBaker.BYTES_PER_QUAD, ssboFlags);
+			meshletBuf = createDeviceBuffer((long) INITIAL_MESHLETS * MeshletBaker.BYTES_PER_MESHLET, ssboFlags);
+			sectionMetaBuf = createDeviceBuffer((long) INITIAL_SECTIONS * SECTION_META_BYTES, ssboFlags);
+
+			for (int i = 0; i < RING_FRAMES; i++) {
+				visibleTasksRing[i] = createHostWriteBuffer((long) INITIAL_VISIBLE_TASKS * 4L,
 					VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-			} else {
-				visibleMeshletsRing[i] = createDeviceBuffer((long) MAX_VISIBLE_MESHLETS_PER_LAYER * 2L * 4L,
-					VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-				indirectCmdRing[i] = createDeviceBuffer(INDIRECT_CMD_BYTES,
-					VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+				cullParamsRing[i] = createHostWriteBuffer(CULL_PARAMS_BYTES,
+					VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+				meshFrameRing[i] = createHostWriteBuffer(MESH_FRAME_BYTES,
+					VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+				stagingRing[i] = createStagingBuffer(INITIAL_STAGING_BYTES);
+				if (taskShaderMode) {
+					sectionVisRing[i] = createHostWriteBuffer((long) INITIAL_SECTIONS * 4L,
+						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+				} else {
+					visibleMeshletsRing[i] = createDeviceBuffer((long) MAX_VISIBLE_MESHLETS_PER_LAYER * 2L * 4L,
+						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+					indirectCmdRing[i] = createDeviceBuffer(INDIRECT_CMD_BYTES,
+						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+				}
 			}
+			copyRegionAddr = MemoryUtil.nmemCalloc(1L, VkBufferCopy.SIZEOF);
+		} catch (Throwable failure) {
+			close(null);
+			throw failure;
 		}
 	}
 
@@ -392,10 +399,11 @@ final class VulkanMeshArena {
 		}
 		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkBufferCopy.Buffer copies = VkBufferCopy.calloc(Math.min(64, count), stack);
 			int off = 0;
 			while (off < count) {
-				int batch = Math.min(64, count - off);
-				VkBufferCopy.Buffer copies = VkBufferCopy.calloc(batch, stack);
+				int batch = Math.min(copies.capacity(), count - off);
+				copies.limit(batch);
 				for (int i = 0; i < batch; i++) {
 					int idx = off + i;
 					copies.get(i)
@@ -524,7 +532,7 @@ final class VulkanMeshArena {
 	}
 
 	void deferFreeSection(VulkanMeshSectionHandle handle) {
-		if (handle == null) {
+		if (closed) {
 			return;
 		}
 		if (!RenderSystem.isOnRenderThread()) {
@@ -602,12 +610,48 @@ final class VulkanMeshArena {
 		}
 	}
 
-	/** Frees CPU-side off-heap scratch when an old {@code VulkanDevice} is replaced. */
-	void freeHostScratch() {
+	/** A null encoder is only used to roll back allocations that were never recorded in commands. */
+	void close(@Nullable VulkanCommandEncoder encoder) {
+		if (closed) {
+			return;
+		}
 		closed = true;
+		pendingOffThreadFrees.clear();
 		if (copyRegionAddr != 0L) {
 			MemoryUtil.nmemFree(copyRegionAddr);
 			copyRegionAddr = 0L;
+		}
+		if (encoder != null) {
+			encoder.queueForDestroy(this::destroyBuffers);
+		} else {
+			destroyBuffers();
+		}
+	}
+
+	private void destroyBuffers() {
+		destroyBuffer(quadBuf);
+		destroyBuffer(meshletBuf);
+		destroyBuffer(sectionMetaBuf);
+		destroyRing(stagingRing);
+		destroyRing(visibleTasksRing);
+		destroyRing(cullParamsRing);
+		destroyRing(meshFrameRing);
+		destroyRing(sectionVisRing);
+		destroyRing(visibleMeshletsRing);
+		destroyRing(indirectCmdRing);
+	}
+
+	private void destroyRing(GpuBuf @Nullable [] ring) {
+		if (ring != null) {
+			for (GpuBuf buffer : ring) {
+				destroyBuffer(buffer);
+			}
+		}
+	}
+
+	private void destroyBuffer(@Nullable GpuBuf buffer) {
+		if (buffer != null) {
+			Vma.vmaDestroyBuffer(vma, buffer.buffer, buffer.allocation);
 		}
 	}
 
@@ -673,18 +717,19 @@ final class VulkanMeshArena {
 		int ssboFlags = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 			| VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 		GpuBuf grown = createDeviceBuffer(newBytes, ssboFlags);
-		bridge.ephemera$flushBarriers();
-		copyRegion(bridge.ephemera$commandBuffer(), target.buffer, 0L, grown.buffer, 0L, target.byteSize);
-		// Flush immediately so subsequent section uploads into coalesced free holes (< target.byteSize)
-		// cannot race with the old->grown copy on the same command buffer (WAW transfer hazard).
-		bridge.ephemera$markTransferWrite();
-		bridge.ephemera$flushBarriers();
 		long oldBuf = target.buffer;
 		long oldAlloc = target.allocation;
+		long oldSize = target.byteSize;
 		target.buffer = grown.buffer;
 		target.allocation = grown.allocation;
 		target.byteSize = grown.byteSize;
 		encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
+		bridge.ephemera$flushBarriers();
+		copyRegion(bridge.ephemera$commandBuffer(), oldBuf, 0L, grown.buffer, 0L, oldSize);
+		// Flush immediately so subsequent section uploads into coalesced free holes (< oldSize)
+		// cannot race with the old->grown copy on the same command buffer (WAW transfer hazard).
+		bridge.ephemera$markTransferWrite();
+		bridge.ephemera$flushBarriers();
 	}
 
 	private long reserveStaging(VulkanCommandEncoder encoder, long bytes) {

@@ -26,7 +26,7 @@ public final class SectionLayout {
 	public final long regionKey;
 	private final QuadBuckets @Nullable [] buckets;
 	/** Optional compact meshlet payload baked for Vulkan {@code VK_EXT_mesh_shader} terrain rendering. */
-	public volatile @Nullable BakedSectionMeshlets meshlets;
+	private volatile @Nullable BakedSectionMeshlets meshlets;
 
 	SectionLayout(int sectionX, int sectionY, int sectionZ, boolean regionRelative,
 				  QuadBuckets @Nullable [] buckets, @Nullable BakedSectionMeshlets meshlets) {
@@ -42,16 +42,29 @@ public final class SectionLayout {
 		this.meshlets = meshlets;
 	}
 
+	public boolean hasCpuMeshlets() {
+		return meshlets != null;
+	}
+
+	/** Transfers ownership of the baked arrays to the caller. */
+	public synchronized @Nullable BakedSectionMeshlets claimCpuMeshlets() {
+		BakedSectionMeshlets claimed = this.meshlets;
+		this.meshlets = null;
+		return claimed;
+	}
+
 	/**
 	 * Releases the CPU-side baked meshlet arrays once uploaded to Vulkan VRAM, returning the
 	 * approximate heap bytes reclaimed so duplicate geometry never sits in both RAM and VRAM.
 	 */
 	public long releaseCpuMeshlets() {
-		BakedSectionMeshlets m = this.meshlets;
+		return recycleCpuMeshlets(claimCpuMeshlets());
+	}
+
+	public static long recycleCpuMeshlets(@Nullable BakedSectionMeshlets m) {
 		if (m == null) {
 			return 0L;
 		}
-		this.meshlets = null;
 		long bytes = (long) m.quadWords.length * 4L + (long) m.meshletWords.length * 4L + 96L;
 		MeshletBaker.recycle(m);
 		return bytes;

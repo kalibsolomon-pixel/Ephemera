@@ -284,7 +284,9 @@ class ShaderSourcePatcherTest {
 		assertTrue(patched.contains("fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))))"));
 		assertTrue(patched.contains("gl_FragCoord.xy"));
 		assertTrue(patched.contains(String.format(java.util.Locale.ROOT, "%.6f", 2.0f / 255.0f)));
-		assertTrue(patched.contains("if (fogValue > 0.0)"));
+		assertTrue(patched.contains("if (fogValue > 0.0 && fogValue < 1.0)"), "solid fog must not be dithered");
+		assertTrue(patched.contains("rgb = max(rgb + (ephemera_ign(gl_FragCoord.xy) - 0.5) * "), "dither must clamp at black");
+		assertTrue(patched.contains(", vec3(0.0));"));
 		assertFalse(patched.contains("0.040, 0.016"), "horizon tint must stay off");
 		assertFalse(patched.contains("ephemeraFogT"), "smooth fog must stay off");
 	}
@@ -292,8 +294,24 @@ class ShaderSourcePatcherTest {
 	@Test
 	void horizonTintOnlyWeightsRenderDistanceFog() {
 		String patched = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(false, false, 1.0f, true));
-		assertTrue(patched.contains("(rdFog * (1.0 - envFog))"));
+		assertTrue(patched.contains("4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog)"));
+		assertTrue(patched.contains("dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722))"), "tint must scale with fog luminance");
+		assertFalse(patched.contains("(rdFog * (1.0 - envFog))"), "linear ramp leaves a seam at rdFog == 1");
 		assertFalse(patched.contains("ephemera_ign"), "dither must stay off");
+	}
+
+	@Test
+	void horizonBellVanishesAtBothFogEnds() {
+		// Mirrors the emitted GLSL: fully fogged chunks must meet the exact fog/sky color.
+		assertEquals(0.0, horizonHaze(0.0, 0.0, 1.0), 1e-9);
+		assertEquals(0.0, horizonHaze(1.0, 0.0, 1.0), 1e-9);
+		assertEquals(1.0, horizonHaze(0.5, 0.0, 1.0), 1e-9);
+		assertEquals(0.0, horizonHaze(0.5, 1.0, 1.0), 1e-9, "environmental fog suppresses the tint");
+		assertEquals(0.0, horizonHaze(0.5, 0.0, 0.0), 1e-9, "black night/End fog stays untinted");
+	}
+
+	private static double horizonHaze(double rdFog, double envFog, double fogLuminance) {
+		return 4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog) * fogLuminance;
 	}
 
 	@Test

@@ -227,7 +227,9 @@ abstract class FlowingFluidFastMixin {
 		int z,
 		BlockPos.MutableBlockPos mpos
 	) {
-		if (baseChunk != null && (x >> 4) == baseCx && (z >> 4) == baseCz && y >= minY && y < maxY) {
+		// maxY is inclusive (LevelHeightAccessor#getMaxY = min + height - 1): the old `y < maxY`
+		// bound fell every top-of-world cell back to level.getBlockState.
+		if (baseChunk != null && (x >> 4) == baseCx && (z >> 4) == baseCz && y >= minY && y <= maxY) {
 			int secIdx = (y >> 4) - minSecY;
 			if (secIdx >= 0 && secIdx < baseSections.length) {
 				LevelChunkSection sec = baseSections[secIdx];

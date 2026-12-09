@@ -57,7 +57,7 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 	@Unique
 	private @Nullable SectionLayout ephemera$layout;
 	@Unique
-	private @Nullable VulkanMeshSectionHandle ephemera$meshHandle;
+	private volatile @Nullable VulkanMeshSectionHandle ephemera$meshHandle;
 	@Unique
 	private int ephemera$readyMask;
 	@Unique
@@ -117,13 +117,13 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 
 	@Override
 	public void ephemera$setMeshHandle(@Nullable VulkanMeshSectionHandle handle) {
-		if (ephemera$closed) {
-			if (handle != null) {
-				VulkanMeshTerrainEngine.get().releaseSection(handle);
+		synchronized (this) {
+			if (!ephemera$closed) {
+				this.ephemera$meshHandle = handle;
+				return;
 			}
-			return;
 		}
-		this.ephemera$meshHandle = handle;
+		VulkanMeshTerrainEngine.get().releaseSection(handle);
 	}
 
 	@Override
@@ -143,13 +143,14 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$dropDraws(CallbackInfo ci) {
-		ephemera$closed = true;
-		boolean drawable = ephemera$draws != null;
-		VulkanMeshSectionHandle meshHandle = ephemera$meshHandle;
-		if (meshHandle != null) {
+		VulkanMeshSectionHandle meshHandle;
+		synchronized (this) {
+			ephemera$closed = true;
+			meshHandle = ephemera$meshHandle;
 			ephemera$meshHandle = null;
-			VulkanMeshTerrainEngine.get().releaseSection(meshHandle);
 		}
+		VulkanMeshTerrainEngine.get().releaseSection(meshHandle);
+		boolean drawable = ephemera$draws != null;
 		SectionLayout layout = ephemera$layout;
 		if (layout != null) {
 			long freed = layout.releaseCpuMeshlets();

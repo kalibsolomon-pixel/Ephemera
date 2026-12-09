@@ -166,7 +166,7 @@ public final class VisibleSpriteTracker {
 			return true;
 		}
 		Generation g = current;
-		if (id >= g.count || g.neverSkip[id]) {
+		if (!g.fluidsScanned || id >= g.count || g.neverSkip[id]) {
 			return true;
 		}
 		long now = tickNowMillis;

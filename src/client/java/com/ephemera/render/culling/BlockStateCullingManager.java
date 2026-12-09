@@ -67,8 +67,9 @@ public final class BlockStateCullingManager {
         BlockPos.MutableBlockPos scratch = LEAF_POS.get();
         int nx = neighborPos.getX(), ny = neighborPos.getY(), nz = neighborPos.getZ();
         int sx = direction.getStepX(), sy = direction.getStepY(), sz = direction.getStepZ();
+        int limit = Math.min(depth, lookaheadLimit(nx - sx, ny - sy, nz - sz, direction));
         int cover = 0;
-        for (int i = 0; i < depth; i++) {
+        for (int i = 0; i < limit; i++) {
             scratch.set(nx + sx * i, ny + sy * i, nz + sz * i);
             BlockState ahead = world.getBlockState(scratch);
             if (isFullOpaqueBlock(ahead)) {
@@ -85,13 +86,34 @@ public final class BlockStateCullingManager {
     private static boolean leafDirectionCovered(BlockAndTintGetter world, int x, int y, int z,
                                                 Direction direction, int depth, BlockPos.MutableBlockPos scratch) {
         int sx = direction.getStepX(), sy = direction.getStepY(), sz = direction.getStepZ();
-        for (int d = 1; d <= depth; d++) {
+        int limit = Math.min(depth, lookaheadLimit(x, y, z, direction));
+        for (int d = 1; d <= limit; d++) {
             scratch.set(x + sx * d, y + sy * d, z + sz * d);
             BlockState ahead = world.getBlockState(scratch);
             if (isFullOpaqueBlock(ahead)) return true;
             if (!(ahead.getBlock() instanceof LeavesBlock) || ahead.hasOffsetFunction()) return false;
         }
-        return true;
+        // Cover cut short by the section clamp is unproven: keep the face.
+        return limit >= depth;
+    }
+
+    /**
+     * Farthest block (along {@code direction}) the leaf at {@code (x, y, z)} may inspect. Vanilla only
+     * re-meshes the ±1 neighbor sections of a changed block, so looking more than one block past this
+     * leaf's section boundary would keep a culled face stale when that far leaf is broken.
+     */
+    static int lookaheadLimit(int x, int y, int z, Direction direction) {
+        return switch (direction.getAxis()) {
+            case X -> sectionLookahead(x, direction.getStepX());
+            case Y -> sectionLookahead(y, direction.getStepY());
+            case Z -> sectionLookahead(z, direction.getStepZ());
+        };
+    }
+
+    /** Blocks left in {@code coord}'s 16-block section toward {@code step}, plus one past the boundary. */
+    static int sectionLookahead(int coord, int step) {
+        int local = coord & 15;
+        return step > 0 ? 16 - local : local + 1;
     }
 
     private static boolean isFullOpaqueBlock(BlockState state) {

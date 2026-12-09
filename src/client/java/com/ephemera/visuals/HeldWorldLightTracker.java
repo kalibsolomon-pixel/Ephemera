@@ -82,13 +82,12 @@ public final class HeldWorldLightTracker {
 		double fwdX = -Mth.sin(yawRad);
 		double fwdZ = Mth.cos(yawRad);
 		boolean rightSide = (player.getMainArm() == HumanoidArm.RIGHT) == fromMainHand;
-		double sideSign = rightSide ? -1.0 : 1.0;
-		double rightX = -fwdZ * sideSign;
-		double rightZ = fwdX * sideSign;
+		double sideX = handSideX(fwdX, fwdZ, rightSide);
+		double sideZ = handSideZ(fwdX, fwdZ, rightSide);
 
-		double lx = px + fwdX * 0.28 + rightX * 0.22;
+		double lx = px + fwdX * 0.28 + sideX * 0.22;
 		double ly = py - 0.24;
-		double lz = pz + fwdZ * 0.28 + rightZ * 0.22;
+		double lz = pz + fwdZ * 0.28 + sideZ * 0.22;
 		if (isSolidWallBlock(level, lx, ly, lz)) {
 			lx = px;
 			ly = py - 0.15;
@@ -116,6 +115,19 @@ public final class HeldWorldLightTracker {
 	public static float invRadius() { return invRadius; }
 	public static float blockLight240() { return blockLight240; }
 	public static boolean isEmitting() { return blockLight240 > 0.001f; }
+
+	/**
+	 * X component of the unit vector pointing toward the lit hand. Minecraft's player-right is
+	 * {@code (-fwdZ, fwdX)}: facing South (yaw 0, fwd {@code (0, +1)}) the right hand is West {@code (-1, 0)}.
+	 */
+	static double handSideX(double fwdX, double fwdZ, boolean rightSide) {
+		return -fwdZ * (rightSide ? 1.0 : -1.0);
+	}
+
+	/** Z component of {@link #handSideX}'s hand vector. */
+	static double handSideZ(double fwdX, double fwdZ, boolean rightSide) {
+		return fwdX * (rightSide ? 1.0 : -1.0);
+	}
 
 	public static void clear() {
 		zeroOutput();

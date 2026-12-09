@@ -2,6 +2,7 @@ package com.ephemera.render.terrain.vulkan;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.core.terrain.BakedSectionMeshlets;
 import com.ephemera.core.terrain.VulkanFrustumMath;
 import com.ephemera.core.terrain.VulkanMeshPipelinePolicy;
@@ -12,6 +13,7 @@ import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanPipelineCacheStore;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
+import com.ephemera.render.terrain.SectionLayout;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
 import com.mojang.blaze3d.buffers.GpuBuffer;
@@ -19,7 +21,7 @@ import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.DepthStencilState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.systems.CommandEncoder;
+import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.GpuSampler;
@@ -55,7 +57,6 @@ import org.lwjgl.vulkan.VkDescriptorSetLayoutCreateInfo;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkGraphicsPipelineCreateInfo;
 import org.lwjgl.vulkan.VkPipelineColorBlendAttachmentState;
-import org.lwjgl.vulkan.VkPipelineCacheCreateInfo;
 import org.lwjgl.vulkan.VkPipelineColorBlendStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineDepthStencilStateCreateInfo;
 import org.lwjgl.vulkan.VkPipelineDynamicStateCreateInfo;
@@ -88,7 +89,12 @@ public final class VulkanMeshTerrainEngine {
 	private static final int[] INITIAL_INDIRECT_WORDS = {0, 1, 1, 0, 1, 1};
 
 	private @Nullable VulkanDevice device;
-	private @Nullable VulkanMeshArena arena;
+	private volatile @Nullable VulkanMeshArena arena;
+	private @Nullable GpuDevice frameDevice;
+	private @Nullable VulkanEncoderBridge frameBridge;
+	private int taskGroupLimit;
+	private int computeGroupLimit;
+	private int computeMeshletLimit;
 	private boolean taskShaderMode;
 	private boolean taskBallotMode;
 
@@ -116,7 +122,7 @@ public final class VulkanMeshTerrainEngine {
 	private float compiledDitherStrength;
 	private long pipelineCache;
 
-	// Off-heap push-descriptor + push-constant template (allocated once, lives with the singleton):
+	// Off-heap push-descriptor + push-constant template (allocated once per device):
 	// 12 VkWriteDescriptorSet | 10 VkDescriptorBufferInfo | 2 VkDescriptorImageInfo | 8-byte push constants
 	private static final int MESH_WRITES = 12;
 	private static final int MESH_BUF_INFOS = 10;
@@ -135,7 +141,7 @@ public final class VulkanMeshTerrainEngine {
 	private int frameSolidTasks;
 	private int frameCutoutTasks;
 	private int frameActiveLayerMask;
-	private boolean failed;
+	private volatile boolean failed;
 
 	private VulkanMeshTerrainEngine() {}
 
@@ -145,11 +151,9 @@ public final class VulkanMeshTerrainEngine {
 
 	/** True when {@code VK_EXT_mesh_shader} is enabled, ready, and no external shaders are active. */
 	public boolean isAvailable() {
-		if (failed || !VulkanModernCapabilities.meshShaderSupportedAndEnabled() || VisualsRuntime.externalShadersActive()) {
-			return false;
-		}
-		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-		return ((CommandEncoderBackendAccessor) encoder).ephemera$backend() instanceof VulkanEncoderBridge;
+		GpuDevice gpu = RenderSystem.tryGetDevice();
+		return !failed && gpu != null && "Vulkan".equals(gpu.getDeviceInfo().backendName())
+			&& VulkanModernCapabilities.meshShaderSupportedAndEnabled() && !VisualsRuntime.externalShadersActive();
 	}
 
 	/**
@@ -174,13 +178,13 @@ public final class VulkanMeshTerrainEngine {
 			return;
 		}
 		try {
-			VulkanEncoderBridge bridge = currentBridge();
+			VulkanEncoderBridge bridge = bridgeFor(RenderSystem.getDevice());
 			if (bridge == null) {
 				return;
 			}
 			VulkanDevice vkDev = bridge.ephemera$device();
 			VulkanCommandEncoder encoder = (VulkanCommandEncoder) bridge;
-			ensureInitialized(vkDev, encoder);
+			ensureInitialized(vkDev);
 			RenderTarget target = mainRenderTarget();
 			if (target != null && target.getColorTexture() != null && target.getDepthTexture() != null) {
 				int colorFmt = VulkanConst.toVk(target.getColorTexture().getFormat());
@@ -199,20 +203,19 @@ public final class VulkanMeshTerrainEngine {
 	 * terrain sections.
 	 */
 	public boolean beginFrame() {
+		clearFrame();
 		if (!isAvailable()) {
-			frameSolidTasks = 0;
-			frameCutoutTasks = 0;
-			frameActiveLayerMask = 0;
 			return false;
 		}
 		try {
-			VulkanEncoderBridge bridge = currentBridge();
+			GpuDevice gpu = RenderSystem.getDevice();
+			VulkanEncoderBridge bridge = bridgeFor(gpu);
 			if (bridge == null) {
 				return false;
 			}
 			VulkanDevice vkDev = bridge.ephemera$device();
 			VulkanCommandEncoder encoder = (VulkanCommandEncoder) bridge;
-			ensureInitialized(vkDev, encoder);
+			ensureInitialized(vkDev);
 			RenderTarget target = mainRenderTarget();
 			if (target == null || target.getColorTexture() == null || target.getDepthTexture() == null) {
 				return false;
@@ -220,15 +223,11 @@ public final class VulkanMeshTerrainEngine {
 			int colorFmt = VulkanConst.toVk(target.getColorTexture().getFormat());
 			int depthFmt = VulkanConst.toVk(target.getDepthTexture().getFormat());
 			if (!ensureGraphicsPipelines(vkDev, encoder, colorFmt, depthFmt)) {
-				frameSolidTasks = 0;
-				frameCutoutTasks = 0;
-				frameActiveLayerMask = 0;
 				return false;
 			}
 			arena.beginFrame(encoder);
-			frameSolidTasks = 0;
-			frameCutoutTasks = 0;
-			frameActiveLayerMask = 0;
+			frameDevice = gpu;
+			frameBridge = bridge;
 			return true;
 		} catch (Throwable t) {
 			disable(t);
@@ -245,39 +244,62 @@ public final class VulkanMeshTerrainEngine {
 		return arena != null ? arena.epoch() : -1;
 	}
 
-	public @Nullable VulkanMeshSectionHandle uploadSection(BakedSectionMeshlets baked, float visibility) {
-		if (failed || arena == null) {
+	public boolean isFrameReady() {
+		return frameBridge != null && frameDevice == RenderSystem.tryGetDevice();
+	}
+
+	public int computeGroupLimit() {
+		return computeGroupLimit;
+	}
+
+	public int computeMeshletLimit() {
+		return computeMeshletLimit;
+	}
+
+	public @Nullable VulkanMeshSectionHandle uploadSection(SectionLayout layout, float visibility) {
+		VulkanMeshArena currentArena = arena;
+		VulkanEncoderBridge bridge = frameBridge;
+		if (currentArena == null || bridge == null || !isFrameReady()) {
+			return null;
+		}
+		BakedSectionMeshlets baked = layout.claimCpuMeshlets();
+		if (baked == null) {
 			return null;
 		}
 		try {
-			VulkanEncoderBridge bridge = currentBridge();
-			if (bridge == null) {
-				return null;
-			}
-			return arena.uploadSection((VulkanCommandEncoder) bridge, bridge, baked, visibility);
+			return currentArena.uploadSection((VulkanCommandEncoder) bridge, bridge, baked, visibility);
 		} catch (Throwable t) {
 			disable(t);
 			return null;
+		} finally {
+			MemoryPressurePolicy.recordHeapReclaimed(SectionLayout.recycleCpuMeshlets(baked));
 		}
 	}
 
 	public void releaseSection(@Nullable VulkanMeshSectionHandle handle) {
-		if (handle != null && arena != null && !failed) {
-			arena.deferFreeSection(handle);
+		VulkanMeshArena currentArena = arena;
+		if (handle != null && currentArena != null) {
+			currentArena.deferFreeSection(handle);
 		}
 	}
 
 	public void resetSections() {
+		clearFrame();
+		if (arena != null && device != null) {
+			try {
+				arena.resetAllSections(device.createCommandEncoder());
+			} catch (Throwable t) {
+				disable(t);
+			}
+		}
+	}
+
+	private void clearFrame() {
+		frameBridge = null;
+		frameDevice = null;
 		frameSolidTasks = 0;
 		frameCutoutTasks = 0;
 		frameActiveLayerMask = 0;
-		if (arena != null) {
-			VulkanEncoderBridge bridge = null;
-			try {
-				bridge = currentBridge();
-			} catch (Throwable ignored) {}
-			arena.resetAllSections(bridge instanceof VulkanCommandEncoder enc ? enc : null);
-		}
 	}
 
 	/**
@@ -298,15 +320,13 @@ public final class VulkanMeshTerrainEngine {
 		frameCutoutTasks = 0;
 		frameActiveLayerMask = 0;
 		int totalTasks = solidTaskCount + cutoutTaskCount;
-		if (failed || arena == null || totalTasks <= 0 || activeLayerMask == 0
+		if (arena == null || !isFrameReady() || totalTasks <= 0 || activeLayerMask == 0
+			|| (!taskShaderMode && solidTaskCount > computeGroupLimit)
 			|| pipelinePolicy.solidPipeline() == 0L || pipelinePolicy.cutoutPipeline() == 0L) {
 			return false;
 		}
 		try {
-			VulkanEncoderBridge bridge = currentBridge();
-			if (bridge == null) {
-				return false;
-			}
+			VulkanEncoderBridge bridge = frameBridge;
 			VulkanCommandEncoder encoder = (VulkanCommandEncoder) bridge;
 
 			if (visUpdateCount > 0) {
@@ -415,7 +435,7 @@ public final class VulkanMeshTerrainEngine {
 	}
 
 	public boolean hasLayerDraw(ChunkSectionLayer layer) {
-		if (failed || arena == null) {
+		if (arena == null || !isFrameReady()) {
 			return false;
 		}
 		int ord = layer.ordinal();
@@ -429,9 +449,7 @@ public final class VulkanMeshTerrainEngine {
 	}
 
 	/**
-	 * Executes ONE single GPU-driven {@code vkCmdDrawMeshTasksEXT} (Task+Mesh) or
-	 * {@code vkCmdDrawMeshTasksIndirectEXT} (compute fallback) call for the given opaque terrain
-	 * layer directly inside Blaze3D's open {@link RenderPass}.
+	 * Executes GPU-driven mesh draws for the opaque terrain layer inside the open {@link RenderPass}.
 	 *
 	 * @param descriptorsAlreadyPushed true when an earlier mesh layer in the same render pass
 	 *                                 already pushed the shared descriptor set
@@ -444,18 +462,34 @@ public final class VulkanMeshTerrainEngine {
 			return false;
 		}
 		try {
-			if (!(((RenderPassBackendAccessor) pass).ephemera$backend() instanceof VulkanRenderPassBridge rp)) {
+			if (!(pass instanceof RenderPassBackendAccessor access)
+				|| !(access.ephemera$backend() instanceof VulkanRenderPassBridge rp)
+				|| !rp.ephemera$hasDepth() || rp.ephemera$device() != device || rp.ephemera$encoder() != frameBridge) {
 				return false;
 			}
-			if (!rp.ephemera$hasDepth() || rp.ephemera$device() != device) {
+			if (target.getColorTexture() == null || target.getDepthTexture() == null) {
 				return false;
 			}
 			int colorFmt = VulkanConst.toVk(target.getColorTexture().getFormat());
 			int depthFmt = VulkanConst.toVk(target.getDepthTexture().getFormat());
-			if (!ensureGraphicsPipelines(rp.ephemera$device(), rp.ephemera$encoder(), colorFmt, depthFmt)) {
+			GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
+			GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
+			GpuBuffer globalsBuf = RenderSystem.getGlobalSettingsUniform();
+			if (!validUniform(projSlice) || !validUniform(fogSlice)
+				|| !(globalsBuf instanceof VulkanGpuBuffer) || globalsBuf.isClosed()
+				|| !(atlas instanceof VulkanGpuTextureView vkAtlas) || vkAtlas.isClosed()
+				|| !(atlasSampler instanceof VulkanGpuSampler vkAtlasSampler)
+				|| !(lightmap instanceof VulkanGpuTextureView vkLightmap) || vkLightmap.isClosed()
+				|| !(lightmapSampler instanceof VulkanGpuSampler vkLightmapSampler)) {
 				return false;
 			}
 
+			if (colorFmt != compiledColorFormat || depthFmt != compiledDepthFormat) {
+				if (!ensureGraphicsPipelines(rp.ephemera$device(), rp.ephemera$encoder(), colorFmt, depthFmt)) {
+					return false;
+				}
+				descriptorsAlreadyPushed = false;
+			}
 			long vkPipeline = layer == ChunkSectionLayer.SOLID ? pipelinePolicy.solidPipeline() : pipelinePolicy.cutoutPipeline();
 			if (vkPipeline == 0L) {
 				return false;
@@ -463,33 +497,29 @@ public final class VulkanMeshTerrainEngine {
 
 			VkCommandBuffer cmd = rp.ephemera$commandBuffer();
 			VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS, vkPipeline);
+			rp.ephemera$invalidateAfterExternalDraw();
 
 			if (!descriptorsAlreadyPushed) {
-				GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
-				GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
-				GpuBuffer globalsBuf = RenderSystem.getGlobalSettingsUniform();
-				if (projSlice == null || fogSlice == null || globalsBuf == null) {
-					return false;
-				}
 				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
-					arena.meshFrameBuf(), arena.cullParamsBuf(),
-					(VulkanGpuTextureView) atlas, (VulkanGpuSampler) atlasSampler,
-					(VulkanGpuTextureView) lightmap, (VulkanGpuSampler) lightmapSampler);
+					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
 			}
 
 			int layerIdx = layer == ChunkSectionLayer.SOLID ? 0 : 1;
 			if (taskShaderMode) {
 				int taskOffset = layerIdx == 0 ? 0 : frameSolidTasks;
 				int taskCount = layerIdx == 0 ? frameSolidTasks : frameCutoutTasks;
-				pushConstants(cmd, EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT, taskOffset, layerIdx);
-				EXTMeshShader.vkCmdDrawMeshTasksEXT(cmd, taskCount, 1, 1);
+				while (taskCount > 0) {
+					int groups = Math.min(taskCount, taskGroupLimit);
+					pushConstants(cmd, EXTMeshShader.VK_SHADER_STAGE_TASK_BIT_EXT, taskOffset, layerIdx);
+					EXTMeshShader.vkCmdDrawMeshTasksEXT(cmd, groups, 1, 1);
+					taskOffset += groups;
+					taskCount -= groups;
+				}
 			} else {
 				int visOffset = layerIdx * VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER;
 				pushConstants(cmd, EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT, visOffset, VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER);
 				EXTMeshShader.vkCmdDrawMeshTasksIndirectEXT(cmd, arena.indirectCmdBuf().buffer, layerIdx * 12L, 1, 12);
 			}
-
-			rp.ephemera$invalidateAfterExternalDraw();
 			return true;
 		} catch (Throwable t) {
 			disable(t);
@@ -497,37 +527,25 @@ public final class VulkanMeshTerrainEngine {
 		}
 	}
 
-	private void ensureInitialized(VulkanDevice vkDev, VulkanCommandEncoder encoder) {
-		if (device == vkDev && arena != null && meshShaderModule != 0L) {
+	private static boolean validUniform(@Nullable GpuBufferSlice slice) {
+		return slice != null && slice.buffer() instanceof VulkanGpuBuffer buffer && !buffer.isClosed();
+	}
+
+	private void ensureInitialized(VulkanDevice vkDev) {
+		if (device == vkDev && arena != null) {
 			return;
 		}
-		if (device != null && device != vkDev) {
-			VulkanMeshArena oldArena = arena;
-			arena = null;
-			if (oldArena != null) {
-				oldArena.freeHostScratch();
-			}
-			pipelineCache = 0L;
-			computeSetLayout = 0L;
-			computePipelineLayout = 0L;
-			computePipeline = 0L;
-			meshSetLayout = 0L;
-			meshPipelineLayout = 0L;
-			taskShaderModule = 0L;
-			meshShaderModule = 0L;
-			heldLightMeshShaderModule = 0L;
-			pipelinePolicy.resetDeviceState();
-			compiledColorFormat = 0;
-			compiledDepthFormat = 0;
-			compiledVisualValid = false;
-			compiledVisualGateVersion = Integer.MIN_VALUE;
+		if (device != null) {
+			closeDevice(device);
 		}
 		device = vkDev;
-		taskShaderMode = VulkanModernCapabilities.get().taskShaderEnabled();
+		VulkanModernCapabilities.Snapshot limits = VulkanModernCapabilities.get();
+		taskShaderMode = limits.taskShaderEnabled();
+		taskGroupLimit = limits.maxTaskWorkGroupCountX();
+		computeGroupLimit = limits.maxComputeWorkGroupCountX();
+		computeMeshletLimit = Math.min(limits.maxMeshWorkGroupCountX(), VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER);
 		taskBallotMode = false;
-		if (pipelineCache == 0L) {
-			pipelineCache = createPipelineCache(vkDev.vkDevice());
-		}
+		pipelineCache = VulkanPipelineCacheStore.getOrCreate(vkDev.vkDevice());
 		ensureDescriptorTemplate();
 		arena = new VulkanMeshArena(vkDev, taskShaderMode);
 		if (!taskShaderMode) {
@@ -574,8 +592,10 @@ public final class VulkanMeshTerrainEngine {
 				.sType$Default()
 				.stage(stage)
 				.layout(computePipelineLayout);
-			checkVk(VK12.vkCreateComputePipelines(dev, pipelineCache, cpInfo, null, out), "vkCreateComputePipelines");
+			out.put(0, 0L);
+			int result = VK12.vkCreateComputePipelines(dev, pipelineCache, cpInfo, null, out);
 			computePipeline = out.get(0);
+			checkVk(result, "vkCreateComputePipelines");
 		} finally {
 			VK12.vkDestroyShaderModule(dev, compModule, null);
 		}
@@ -726,23 +746,6 @@ public final class VulkanMeshTerrainEngine {
 		return heldLightMeshShaderModule;
 	}
 
-	/** Shared disk-persisted pipeline cache across vanilla + mesh/compute pipelines; 0 on failure. */
-	private static long createPipelineCache(VkDevice dev) {
-		long shared = VulkanPipelineCacheStore.getOrCreate(dev);
-		if (shared != 0L) {
-			return shared;
-		}
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkPipelineCacheCreateInfo info = VkPipelineCacheCreateInfo.calloc(stack).sType$Default();
-			LongBuffer out = stack.callocLong(1);
-			if (VK12.vkCreatePipelineCache(dev, info, null, out) != VK12.VK_SUCCESS) {
-				LOGGER.warn("vkCreatePipelineCache failed; mesh pipelines build without a cache");
-				return 0L;
-			}
-			return out.get(0);
-		}
-	}
-
 	private long buildMeshGraphicsPipeline(VkDevice dev, long activeMeshModule, RenderPipeline template, float alphaCutout,
 										   ShaderSourcePatcher.Options visualOpts, int colorFormat, int depthFormat) {
 		String fragGlsl = VulkanMeshShaders.buildFragmentGlsl(alphaCutout, visualOpts);
@@ -814,8 +817,15 @@ public final class VulkanMeshTerrainEngine {
 				.pNext(rendering);
 
 			LongBuffer out = stack.callocLong(1);
-			checkVk(VK12.vkCreateGraphicsPipelines(dev, pipelineCache, gpInfo, null, out), "vkCreateGraphicsPipelines(mesh)");
-			return out.get(0);
+			int result = VK12.vkCreateGraphicsPipelines(dev, pipelineCache, gpInfo, null, out);
+			long pipeline = out.get(0);
+			if (result != VK12.VK_SUCCESS) {
+				if (pipeline != 0L) {
+					VK12.vkDestroyPipeline(dev, pipeline, null);
+				}
+				checkVk(result, "vkCreateGraphicsPipelines(mesh)");
+			}
+			return pipeline;
 		} finally {
 			VK12.vkDestroyShaderModule(dev, fragModule, null);
 		}
@@ -951,8 +961,7 @@ public final class VulkanMeshTerrainEngine {
 
 	/**
 	 * Allocates the push-descriptor / push-constant template once. Its layout is identical in
-	 * Task+Mesh and compute-fallback mode (fallback just pushes the first 10 writes), so it survives
-	 * device changes. The engine is a process-lifetime singleton, so the block is never freed.
+	 * Task+Mesh and compute-fallback mode (fallback just pushes the first 10 writes).
 	 */
 	private void ensureDescriptorTemplate() {
 		if (meshWritesAddr != 0L) {
@@ -1004,9 +1013,10 @@ public final class VulkanMeshTerrainEngine {
 		meshWritesAddr = block;
 	}
 
-	private static @Nullable VulkanEncoderBridge currentBridge() {
-		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-		return ((CommandEncoderBackendAccessor) encoder).ephemera$backend() instanceof VulkanEncoderBridge b ? b : null;
+	private static @Nullable VulkanEncoderBridge bridgeFor(GpuDevice gpu) {
+		// Both versions use a device-owned Vulkan backend encoder. Its command buffer rotates on submit.
+		return gpu.createCommandEncoder() instanceof CommandEncoderBackendAccessor access
+			&& access.ephemera$backend() instanceof VulkanEncoderBridge bridge ? bridge : null;
 	}
 
 	private static float parseAlphaCutout(RenderPipeline pipeline, float fallback) {
@@ -1025,14 +1035,72 @@ public final class VulkanMeshTerrainEngine {
 		}
 	}
 
+	/** Retires engine resources on the owning device's queue before its encoder is destroyed. */
+	public void closeDevice(VulkanDevice closing) {
+		if (device != closing) {
+			return;
+		}
+		clearFrame();
+		VulkanModernCapabilities.setMeshEngineActive(false);
+		VulkanCommandEncoder encoder = closing.createCommandEncoder();
+		VkDevice vk = closing.vkDevice();
+		VulkanMeshArena retiredArena = arena;
+		device = null;
+		arena = null;
+		if (retiredArena != null) {
+			retiredArena.close(encoder);
+		}
+
+		long solid = pipelinePolicy.solidPipeline();
+		long cutout = pipelinePolicy.cutoutPipeline();
+		long compute = computePipeline;
+		long meshLayout = meshPipelineLayout;
+		long computeLayout = computePipelineLayout;
+		long meshSet = meshSetLayout;
+		long computeSet = computeSetLayout;
+		encoder.queueForDestroy(() -> {
+			VK12.vkDestroyPipeline(vk, solid, null);
+			VK12.vkDestroyPipeline(vk, cutout, null);
+			VK12.vkDestroyPipeline(vk, compute, null);
+			VK12.vkDestroyPipelineLayout(vk, meshLayout, null);
+			VK12.vkDestroyPipelineLayout(vk, computeLayout, null);
+			VK12.vkDestroyDescriptorSetLayout(vk, meshSet, null);
+			VK12.vkDestroyDescriptorSetLayout(vk, computeSet, null);
+		});
+		VK12.vkDestroyShaderModule(vk, taskShaderModule, null);
+		VK12.vkDestroyShaderModule(vk, meshShaderModule, null);
+		VK12.vkDestroyShaderModule(vk, heldLightMeshShaderModule, null);
+		MemoryUtil.nmemFree(meshWritesAddr);
+
+		pipelinePolicy.resetDeviceState();
+		pipelineCache = 0L;
+		computeSetLayout = 0L;
+		computePipelineLayout = 0L;
+		computePipeline = 0L;
+		meshSetLayout = 0L;
+		meshPipelineLayout = 0L;
+		taskShaderModule = 0L;
+		meshShaderModule = 0L;
+		heldLightMeshShaderModule = 0L;
+		meshWritesAddr = 0L;
+		meshBufInfosAddr = 0L;
+		meshImgInfosAddr = 0L;
+		pushConstAddr = 0L;
+		compiledColorFormat = 0;
+		compiledDepthFormat = 0;
+		compiledVisualValid = false;
+		compiledVisualGateVersion = Integer.MIN_VALUE;
+	}
+
 	private void disable(Throwable t) {
 		if (!failed) {
 			failed = true;
-			frameSolidTasks = 0;
-			frameCutoutTasks = 0;
-			frameActiveLayerMask = 0;
-			VulkanModernCapabilities.setMeshEngineActive(false);
+			clearFrame();
 			LOGGER.error("Ephemera VK_EXT_mesh_shader terrain engine failed; falling back to regional multi-draw indirect", t);
+			VulkanDevice current = device;
+			if (current != null) {
+				closeDevice(current);
+			}
 		}
 	}
 }

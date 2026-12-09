@@ -415,6 +415,11 @@ public final class EntityOcclusionManager {
     private static boolean cached(DirectMappedSweepCache cache, long id,
                                   double x0, double y0, double z0, double x1, double y1, double z1) {
         if (!finite(x0, y0, z0, x1, y1, z1)) return false;
+        // Same bound as particles: every blocker the sweep can read stays strictly inside the 320-block
+        // chunk invalidation radius, so an edit to any of them always bumps terrainStamp. Fail open beyond.
+        double fx = Math.max(Math.abs(x0 - cameraX), Math.abs(x1 - cameraX));
+        double fz = Math.max(Math.abs(z0 - cameraZ), Math.abs(z1 - cameraZ));
+        if (fx * fx + fz * fz > ENTITY_OCCLUSION_MAX_HORIZ_SQ) return false;
         int cx = camCellX, cy = camCellY, cz = camCellZ;
         int ax = lower(x0), ay = lower(y0), az = lower(z0), bx = upper(x1), by = upper(y1), bz = upper(z1);
         long time = frameActive ? now : System.nanoTime();
@@ -465,6 +470,7 @@ public final class EntityOcclusionManager {
         return SECTIONS.isOpaque(level, x, y, z, sectionResetStamp, frame);
     }
     static final double PARTICLE_OCCLUSION_MAX_HORIZ_SQ = 288.0 * 288.0;
+    static final double ENTITY_OCCLUSION_MAX_HORIZ_SQ = PARTICLE_OCCLUSION_MAX_HORIZ_SQ;
     public static boolean particleOccluded(double x, double y, double z, double radius) {
         if (!ready()) return false;
         double dx = x - cameraX, dz = z - cameraZ;

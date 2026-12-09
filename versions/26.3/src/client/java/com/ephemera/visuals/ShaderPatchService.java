@@ -48,6 +48,8 @@ public final class ShaderPatchService {
 		}
 		try {
 			VisualsRuntime.init();
+			// Read shader-pack state live so a pack enabled moments ago never gets patched core shaders.
+			VisualsRuntime.syncExternalShadersForCompile();
 			if (!VisualsRuntime.heldWorldLightTerrainShader()) {
 				return source;
 			}
@@ -74,6 +76,7 @@ public final class ShaderPatchService {
 			return delegate;
 		}
 		VisualsRuntime.init();
+		VisualsRuntime.syncExternalShadersForCompile();
 		// Terrain fragment stages must resolve the same held-light Globals members the patched
 		// vertex stage includes; OpenGL rejects programs whose Globals declarations differ across
 		// stages. Harmless when the fragment never includes globals.glsl (the include is then

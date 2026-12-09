@@ -81,10 +81,13 @@ public final class VulkanModernCapabilities {
 		int preferredMeshWorkGroupSize,
 		int maxMeshOutputVertices,
 		int maxMeshOutputPrimitives,
-		int maxMeshWorkGroupCountX
+		int maxMeshWorkGroupCountX,
+		int maxTaskWorkGroupCountX,
+		int maxComputeWorkGroupCountX,
+		int maxDrawIndirectCount
 	) {
 		static final Snapshot INACTIVE = new Snapshot(
-			false, 0, "", 0, false, false, false, false, false, false, false, false, false, false, 0, 0, 0, 0
+			false, 0, "", 0, false, false, false, false, false, false, false, false, false, false, 0, 0, 0, 0, 0, 0, 1
 		);
 
 		public String vendorLabel() {
@@ -98,6 +101,10 @@ public final class VulkanModernCapabilities {
 	}
 
 	private VulkanModernCapabilities() {}
+
+	private static int workGroupLimit(int countX, int totalCount) {
+		return (int) Math.min(Integer.MAX_VALUE, Math.min(Integer.toUnsignedLong(countX), Integer.toUnsignedLong(totalCount)));
+	}
 
 	public static Snapshot get() {
 		return current;
@@ -169,6 +176,9 @@ public final class VulkanModernCapabilities {
 		int maxMeshVerts = 0;
 		int maxMeshPrims = 0;
 		int maxMeshWgX = 0;
+		int maxTaskWgX = 0;
+		int maxComputeWgX = workGroupLimit(props.limits().maxComputeWorkGroupCount(0), Integer.MAX_VALUE);
+		int maxDrawIndirectCount = workGroupLimit(props.limits().maxDrawIndirectCount(), Integer.MAX_VALUE);
 
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			// Query Vulkan 1.1 subgroup properties and optional VK_EXT_mesh_shader properties
@@ -280,17 +290,19 @@ public final class VulkanModernCapabilities {
 			if (hasMeshExt && meshFeats != null && meshProps != null && meshFeats.meshShader()) {
 				maxMeshVerts = meshProps.maxMeshOutputVertices();
 				maxMeshPrims = meshProps.maxMeshOutputPrimitives();
-				maxMeshWgX = meshProps.maxMeshWorkGroupCount(0);
+				maxMeshWgX = workGroupLimit(meshProps.maxMeshWorkGroupCount(0), meshProps.maxMeshWorkGroupTotalCount());
+				maxTaskWgX = workGroupLimit(meshProps.maxTaskWorkGroupCount(0), meshProps.maxTaskWorkGroupTotalCount());
 				int maxInvoc = meshProps.maxMeshWorkGroupInvocations();
 				int pref = meshProps.maxPreferredMeshWorkGroupInvocations();
 				preferredMeshWg = pref > 0 ? Math.min(pref, maxInvoc) : Math.min(32, maxInvoc);
 
 				// Our 32-quad terrain meshlets need 128 vertices, 64 triangles, and 32 invocations
-				if (maxMeshVerts >= 128 && maxMeshPrims >= 64 && maxInvoc >= 32 && maxMeshWgX >= 65535) {
+				if (maxMeshVerts >= 128 && maxMeshPrims >= 64 && maxInvoc >= 32 && maxMeshWgX > 0) {
 					extensions.add(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 					features.add(MESH_SHADER_FEATURE);
 					meshEnabled = true;
-					if (meshFeats.taskShader()) {
+					// Each task group can emit up to 128 mesh workgroups.
+					if (meshFeats.taskShader() && maxTaskWgX > 0 && maxMeshWgX >= 128) {
 						features.add(TASK_SHADER_FEATURE);
 						taskEnabled = true;
 					}
@@ -326,7 +338,7 @@ public final class VulkanModernCapabilities {
 			cfg.backendVulkanModernGpu, checkpointsBypassed,
 			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency,
 			subgroupBallot, taskSubgroupBallot,
-			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX
+			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX, maxTaskWgX, maxComputeWgX, maxDrawIndirectCount
 		);
 		current = snap;
 		meshEngineActive = false;
@@ -358,7 +370,8 @@ public final class VulkanModernCapabilities {
 		current = new Snapshot(
 			old.initialized(), old.vendorId(), old.deviceName(), old.apiVersion(),
 			old.modernSyncEnabled(), old.checkpointsBypassed(),
-			false, false, false, false, false, false, old.computeSubgroupBallot(), false, 0, 0, 0, 0
+			false, false, false, false, false, false, old.computeSubgroupBallot(), false,
+			0, 0, 0, 0, 0, old.maxComputeWorkGroupCountX(), old.maxDrawIndirectCount()
 		);
 		meshEngineActive = false;
 		fifoLatestReadyActive = false;

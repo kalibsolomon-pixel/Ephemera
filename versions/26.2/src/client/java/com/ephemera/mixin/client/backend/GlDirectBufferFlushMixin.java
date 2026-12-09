@@ -84,7 +84,6 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 		if (offset < 0L || length < 0L) {
 			throw new IllegalArgumentException("Offset or length must be positive integer values");
 		}
-		this.mappingRefCount++;
 		if (this.mappedBuffer == null) {
 			GlStateManager.clearGlErrors();
 			this.mappedBuffer = this.dsa.mapBufferRange(this.handle(), 0L, this.size(), this.mappingFlags, this.usage());
@@ -92,6 +91,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 				throw new IllegalStateException("Failed to map buffer");
 			}
 		}
+		this.mappingRefCount++;
 		boolean optimizeFlush = EphemeraCommon.config().backendGlDispatchCache;
 		long fullSize = this.size();
 		// AMD OpenGL drivers can stall on partial-range flushes during glClientWaitSync/submit;

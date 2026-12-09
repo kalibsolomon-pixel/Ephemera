@@ -49,6 +49,38 @@ public final class RegionalChunkBatchPlan {
 		int firstCommand;
 		/** Lazily built single-draw indirect slice; valid until the next {@code finish} or reset. */
 		@Nullable GpuBufferSlice indirectSlice;
+		GpuBufferSlice @Nullable [] indirectChunks;
+		int indirectChunkLimit;
+
+		void drawIndirect(RenderPass pass, GpuBuffer buffer, int count, int limit) {
+			int stride = IndirectCommandList.BYTES_PER_COMMAND;
+			if (count <= limit) {
+				GpuBufferSlice slice = indirectSlice;
+				if (slice == null || slice.buffer() != buffer) {
+					slice = buffer.slice((long) firstCommand * stride, (long) count * stride);
+					indirectSlice = slice;
+				}
+				pass.drawIndexedIndirect(slice, count);
+				return;
+			}
+			GpuBufferSlice[] chunks = indirectChunks;
+			if (chunks == null || chunks[0].buffer() != buffer || indirectChunkLimit != limit) {
+				chunks = new GpuBufferSlice[1 + (count - 1) / limit];
+				for (int i = 0; i < chunks.length; i++) {
+					int first = i * limit;
+					int size = Math.min(count - first, limit);
+					chunks[i] = buffer.slice(((long) firstCommand + first) * stride, (long) size * stride);
+				}
+				indirectChunks = chunks;
+				indirectChunkLimit = limit;
+			}
+			int remaining = count;
+			for (GpuBufferSlice chunk : chunks) {
+				int size = Math.min(remaining, limit);
+				pass.drawIndexedIndirect(chunk, size);
+				remaining -= size;
+			}
+		}
 
 		void reset(GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 				   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
@@ -57,6 +89,7 @@ public final class RegionalChunkBatchPlan {
 			this.indexBuffer = indexBuffer;
 			this.indexType = indexType;
 			this.indirectSlice = null;
+			this.indirectChunks = null;
 			commands.clear();
 		}
 
@@ -344,6 +377,7 @@ public final class RegionalChunkBatchPlan {
 				Batch b = layer.batches.get(i);
 				b.firstCommand = total;
 				b.indirectSlice = null;
+				b.indirectChunks = null;
 				total += b.commands.size();
 			}
 			batchCount += layer.batches.size();
@@ -453,6 +487,7 @@ public final class RegionalChunkBatchPlan {
 			TerrainFeatures.disableMultiDraw(t);
 			owner = null;
 			built = false;
+			return false;
 		}
 		return true;
 	}
@@ -517,25 +552,8 @@ public final class RegionalChunkBatchPlan {
 				}
 				if (count == 1) {
 					pass.drawIndexed(c.indexCount(0), 1, c.firstIndex(0), c.baseVertex(0), c.firstInstance(0));
-				} else if (commands != null && count <= maxDrawCount) {
-					// Cached per batch: reused frames keep the same buffer, offsets and counts.
-					GpuBufferSlice slice = b.indirectSlice;
-					if (slice == null || slice.buffer() != commands) {
-						slice = commands.slice((long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND,
-							(long) count * IndirectCommandList.BYTES_PER_COMMAND);
-						b.indirectSlice = slice;
-					}
-					pass.drawIndexedIndirect(slice, count);
-				} else if (commands != null) {
-					long offset = (long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND;
-					int remaining = count;
-					while (remaining > 0) {
-						int chunk = Math.min(remaining, maxDrawCount);
-						long chunkBytes = (long) chunk * IndirectCommandList.BYTES_PER_COMMAND;
-						pass.drawIndexedIndirect(commands.slice(offset, chunkBytes), chunk);
-						offset += chunkBytes;
-						remaining -= chunk;
-					}
+				} else if (commands != null && maxDrawCount > 0) {
+					b.drawIndirect(pass, commands, count, maxDrawCount);
 				} else {
 					for (int k = 0; k < count; k++) {
 						pass.drawIndexed(c.indexCount(k), 1, c.firstIndex(k), c.baseVertex(k), c.firstInstance(k));

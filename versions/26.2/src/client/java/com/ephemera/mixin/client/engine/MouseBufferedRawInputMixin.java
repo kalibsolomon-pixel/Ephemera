@@ -40,7 +40,7 @@ abstract class MouseBufferedRawInputMixin {
 
 	@Inject(method = "releaseMouse", at = @At("HEAD"))
 	private void ephemera$onReleaseMouse(CallbackInfo ci) {
-		if (Win32BufferedRawMouse.isActive()) {
+		if (Win32BufferedRawMouse.isRequested()) {
 			this.ignoreFirstMove = true;
 		}
 		Win32BufferedRawMouse.deactivate();
@@ -73,6 +73,7 @@ abstract class MouseBufferedRawInputMixin {
 
 	@Inject(method = "handleAccumulatedMovement", at = @At("HEAD"))
 	private void ephemera$drainBufferedRawMouse(CallbackInfo ci) {
+		Win32BufferedRawMouse.onFrame();
 		if (!Win32BufferedRawMouse.isSupported()) {
 			if (Win32BufferedRawMouse.consumeNeedsGlfwRestore()) {
 				this.ignoreFirstMove = true;
@@ -85,9 +86,11 @@ abstract class MouseBufferedRawInputMixin {
 			&& this.minecraft.isWindowActive()
 			&& rawOpt
 			&& EphemeraCommon.config().windowsBufferedRawMouseInput;
-		if (shouldBeActive && !Win32BufferedRawMouse.isActive()) {
+		// isRequested() covers a registration still pending on the input thread, so neither branch
+		// re-posts every frame while it is in flight.
+		if (shouldBeActive && !Win32BufferedRawMouse.isRequested()) {
 			Win32BufferedRawMouse.activate();
-		} else if (!shouldBeActive && Win32BufferedRawMouse.isActive()) {
+		} else if (!shouldBeActive && Win32BufferedRawMouse.isRequested()) {
 			this.ignoreFirstMove = true;
 			Win32BufferedRawMouse.deactivate();
 			this.minecraft.getWindow().updateRawMouseInput(rawOpt);
@@ -100,15 +103,14 @@ abstract class MouseBufferedRawInputMixin {
 		if (packed != 0L) {
 			int dx = Win32BufferedRawMouse.unpackDx(packed);
 			int dy = Win32BufferedRawMouse.unpackDy(packed);
-			if (this.ignoreFirstMove) {
-				this.ignoreFirstMove = false;
-			} else {
-				this.accumulatedDX += (double) dx;
-				this.accumulatedDY += (double) dy;
-				this.xpos += (double) dx;
-				this.ypos += (double) dy;
-				this.minecraft.getFramerateLimitTracker().onInputReceived();
-			}
+			// Raw deltas are relative device counts captured after activation, never a cursor-warp
+			// jump, so the first batch is real aim input: keep it and only clear the GLFW flag.
+			this.ignoreFirstMove = false;
+			this.accumulatedDX += (double) dx;
+			this.accumulatedDY += (double) dy;
+			this.xpos += (double) dx;
+			this.ypos += (double) dy;
+			this.minecraft.getFramerateLimitTracker().onInputReceived();
 		}
 	}
 }

@@ -7,6 +7,7 @@ import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
@@ -51,6 +52,10 @@ public final class Win32BufferedRawMouse {
 
 	/** Atomic packed relative motion: high 32 bits = signed int dx, low 32 bits = signed int dy. */
 	private static final AtomicLong PENDING_XY = new AtomicLong();
+	/** Set while a reassert {@code WM_APP_SYNC} is queued; the input thread clears it on receipt. */
+	private static final AtomicBoolean REASSERT_PENDING = new AtomicBoolean();
+	/** Re-armed once per frame so GLFW cursor callbacks (up to the mouse polling rate) post at most one reassert. */
+	private static boolean reassertArmed = true;
 
 	private static WindowsLibrary user32Lib;
 	private static long pRegisterRawInputDevices;
@@ -76,6 +81,16 @@ public final class Win32BufferedRawMouse {
 
 	public static boolean isActive() {
 		return registered && desiredRegistered && !unavailable && !sawAbsolutePointer;
+	}
+
+	/** True once capture was requested, including while the input thread has not yet applied it. */
+	public static boolean isRequested() {
+		return desiredRegistered && isSupported();
+	}
+
+	/** Render thread, once per frame: allows the next {@link #reassertRegistrationAsync}. */
+	public static void onFrame() {
+		reassertArmed = true;
 	}
 
 	public static boolean consumeNeedsGlfwRestore() {
@@ -120,19 +135,30 @@ public final class Win32BufferedRawMouse {
 		if (!ensureStarted()) {
 			return;
 		}
+		if (desiredRegistered) {
+			// Already requested; the input thread applies it asynchronously.
+			return;
+		}
 		PENDING_XY.set(0L);
 		requestSync(true);
 	}
 
 	/** Re-registers our message-only window asynchronously if GLFW reclaimed WM_INPUT after focus gain. */
 	public static void reassertRegistrationAsync() {
-		if (!isSupported() || !started || !desiredRegistered) {
+		if (!isSupported() || !started || !desiredRegistered || !reassertArmed) {
 			return;
 		}
 		long hwnd = msgHwnd;
-		if (hwnd != 0L) {
-			targetGen++;
-			User32.PostMessage(null, hwnd, WM_APP_SYNC, 1L, 0L);
+		if (hwnd == 0L) {
+			return;
+		}
+		reassertArmed = false;
+		if (!REASSERT_PENDING.compareAndSet(false, true)) {
+			return;
+		}
+		targetGen++;
+		if (!User32.PostMessage(null, hwnd, WM_APP_SYNC, 1L, 0L)) {
+			REASSERT_PENDING.set(false);
 		}
 	}
 
@@ -193,10 +219,14 @@ public final class Win32BufferedRawMouse {
 		try {
 			if (!ready.await(1500L, TimeUnit.MILLISECONDS) || msgHwnd == 0L) {
 				unavailable = true;
+				// The thread may still be starting: make it exit and destroy its window once it gets there.
+				shutdown();
 				return false;
 			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
+			unavailable = true;
+			shutdown();
 			return false;
 		}
 		started = true;
@@ -276,6 +306,7 @@ public final class Win32BufferedRawMouse {
 					if (m == WM_APP_SYNC) {
 						if (msg.wParam() != 0L) {
 							forceReassert = true;
+							REASSERT_PENDING.set(false);
 						}
 					} else if (msg.hwnd() != 0L) {
 						User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());

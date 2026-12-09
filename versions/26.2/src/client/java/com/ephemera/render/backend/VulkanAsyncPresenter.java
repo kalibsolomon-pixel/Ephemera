@@ -3,6 +3,9 @@ package com.ephemera.render.backend;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 import java.util.concurrent.locks.LockSupport;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRPresentId;
@@ -71,9 +74,12 @@ public final class VulkanAsyncPresenter {
 	private static volatile boolean workerParked;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
-	// 4-slot submit arrival timestamps (published before lastSubmittedIndex release store).
-	private static final long[] submitArriveId = new long[]{-1L, -1L, -1L, -1L};
-	private static final long[] submitArriveNs = new long[4];
+	// Separate writers: direct arrivals are render-thread-only, worker arrivals are shared.
+	private static final VarHandle ARRIVAL_WORD = MethodHandles.arrayElementVarHandle(long[].class);
+	private static final long[] directArriveId = {-1L, -1L, -1L, -1L};
+	private static final long[] directArriveNs = new long[4];
+	private static final long[] workerArriveId = {-1L, -1L, -1L, -1L};
+	private static final long[] workerArriveNs = new long[4];
 	private static volatile Throwable asyncError;
 	private static volatile boolean uncappedPresent;
 	private static volatile boolean surfaceReady;
@@ -218,8 +224,8 @@ public final class VulkanAsyncPresenter {
 	/** Records a direct render-thread {@code vkQueueSubmit2KHR} completion timestamp for Reflex anchoring. */
 	public static void recordDirectSubmitArrival(long submitIndex, long nowNs) {
 		int s = (int) (submitIndex & 3L);
-		submitArriveId[s] = submitIndex;
-		submitArriveNs[s] = nowNs;
+		directArriveId[s] = submitIndex;
+		directArriveNs[s] = nowNs;
 	}
 
 	/** Returns the monotonic timestamp when {@code submitIndex}'s {@code vkQueueSubmit2KHR} finished, or 0 if not yet arrived. */
@@ -227,11 +233,16 @@ public final class VulkanAsyncPresenter {
 		if (submitIndex < 0L) {
 			return 0L;
 		}
-		// Volatile read of lastSubmittedIndex acquires worker's submitArriveNs/Id writes.
-		long latest = lastSubmittedIndex;
 		int s = (int) (submitIndex & 3L);
-		if (submitArriveId[s] == submitIndex && (latest >= submitIndex || head == tail)) {
-			return submitArriveNs[s];
+		if (directArriveId[s] == submitIndex) {
+			return directArriveNs[s];
+		}
+		if ((long) ARRIVAL_WORD.getVolatile(workerArriveId, s) == submitIndex) {
+			long arrival = (long) ARRIVAL_WORD.getVolatile(workerArriveNs, s);
+			// The worker may have recycled the slot while this read was in progress.
+			if ((long) ARRIVAL_WORD.getVolatile(workerArriveId, s) == submitIndex) {
+				return arrival;
+			}
 		}
 		return 0L;
 	}
@@ -239,10 +250,8 @@ public final class VulkanAsyncPresenter {
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
 		lastSubmittedIndex = Long.MIN_VALUE;
-		for (int i = 0; i < 4; i++) {
-			submitArriveId[i] = -1L;
-			submitArriveNs[i] = 0L;
-		}
+		Arrays.fill(directArriveId, -1L);
+		Arrays.fill(workerArriveId, -1L);
 	}
 
 	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing is queued). */
@@ -459,8 +468,9 @@ public final class VulkanAsyncPresenter {
 			VulkanDiagTracker.recordWorkerSubmit(System.nanoTime() - t0);
 		}
 		int s = (int) (submitIndex & 3L);
-		submitArriveId[s] = submitIndex;
-		submitArriveNs[s] = System.nanoTime();
+		ARRIVAL_WORD.setVolatile(workerArriveId, s, -1L);
+		ARRIVAL_WORD.setVolatile(workerArriveNs, s, System.nanoTime());
+		ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
 		lastSubmittedIndex = submitIndex;
 	}
 

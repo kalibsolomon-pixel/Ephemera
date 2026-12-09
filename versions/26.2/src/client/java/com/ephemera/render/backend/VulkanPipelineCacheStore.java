@@ -7,6 +7,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import net.fabricmc.loader.api.FabricLoader;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -37,14 +39,10 @@ public final class VulkanPipelineCacheStore {
 	private static final String CACHE_FILE_NAME = "ephemera_vk_pipeline_cache.bin";
 
 	private static final Object LOCK = new Object();
-	private static long activeDeviceAddr;
-	private static long activeCacheHandle;
-	private static int activeVendorId;
-	private static int activeDeviceId;
-	private static int activeDriverVersion;
-	private static byte[] activeUuid;
-	/** Device whose cache creation failed; skips re-querying and re-reading the file on every compile. */
-	private static long failedDeviceAddr;
+	private static final Map<VkDevice, Cache> CACHES = new IdentityHashMap<>();
+	private static final Cache FAILED = new Cache(0L, 0, 0, 0, null);
+
+	private record Cache(long handle, int vendorId, int deviceId, int driverVersion, byte[] uuid) {}
 
 	private VulkanPipelineCacheStore() {}
 
@@ -56,13 +54,10 @@ public final class VulkanPipelineCacheStore {
 		if (vkDevice == null) {
 			return 0L;
 		}
-		long devAddr = vkDevice.address();
 		synchronized (LOCK) {
-			if (activeDeviceAddr == devAddr && activeCacheHandle != 0L) {
-				return activeCacheHandle;
-			}
-			if (failedDeviceAddr == devAddr) {
-				return 0L;
+			Cache cache = CACHES.get(vkDevice);
+			if (cache != null) {
+				return cache.handle();
 			}
 			int vendorId;
 			int deviceId;
@@ -80,7 +75,7 @@ public final class VulkanPipelineCacheStore {
 				}
 			} catch (Throwable t) {
 				LOGGER.debug("Failed to query Vulkan physical device properties for pipeline cache: {}", t.toString());
-				failedDeviceAddr = devAddr;
+				CACHES.put(vkDevice, FAILED);
 				return 0L;
 			}
 
@@ -91,17 +86,12 @@ public final class VulkanPipelineCacheStore {
 				handle = createVkCache(vkDevice, null);
 			}
 			if (handle != 0L) {
-				activeDeviceAddr = devAddr;
-				activeCacheHandle = handle;
-				activeVendorId = vendorId;
-				activeDeviceId = deviceId;
-				activeDriverVersion = driverVersion;
-				activeUuid = uuid;
+				CACHES.put(vkDevice, new Cache(handle, vendorId, deviceId, driverVersion, uuid));
 				if (initialBlob != null) {
 					LOGGER.info("Loaded Vulkan pipeline cache ({} KB)", initialBlob.length / 1024);
 				}
 			} else {
-				failedDeviceAddr = devAddr;
+				CACHES.put(vkDevice, FAILED);
 			}
 			return handle;
 		}
@@ -112,42 +102,21 @@ public final class VulkanPipelineCacheStore {
 		if (vkDevice == null) {
 			return;
 		}
-		long devAddr = vkDevice.address();
-		long handle;
-		int vendorId;
 		synchronized (LOCK) {
-			if (failedDeviceAddr == devAddr) {
-				// The device is closing; a later device may reuse this native address.
-				failedDeviceAddr = 0L;
-			}
-		}
-		int deviceId;
-		int driverVersion;
-		byte[] uuid;
-		synchronized (LOCK) {
-			if (activeDeviceAddr != devAddr || activeCacheHandle == 0L) {
+			Cache cache = CACHES.remove(vkDevice);
+			if (cache == null || cache.handle() == 0L) {
 				return;
 			}
-			handle = activeCacheHandle;
-			vendorId = activeVendorId;
-			deviceId = activeDeviceId;
-			driverVersion = activeDriverVersion;
-			uuid = activeUuid;
-			activeDeviceAddr = 0L;
-			activeCacheHandle = 0L;
-			activeUuid = null;
-		}
-		try {
-			byte[] data = extractCacheBlob(vkDevice, handle);
-			if (data != null && data.length > 0 && uuid != null) {
-				writeValidatedBlob(vendorId, deviceId, driverVersion, uuid, data);
-			}
-		} catch (Throwable t) {
-			LOGGER.debug("Failed to persist Vulkan pipeline cache: {}", t.toString());
-		} finally {
 			try {
-				VK12.vkDestroyPipelineCache(vkDevice, handle, null);
-			} catch (Throwable ignored) {}
+				byte[] data = extractCacheBlob(vkDevice, cache.handle());
+				if (data != null && data.length > 0) {
+					writeValidatedBlob(cache.vendorId(), cache.deviceId(), cache.driverVersion(), cache.uuid(), data);
+				}
+			} catch (Throwable t) {
+				LOGGER.debug("Failed to persist Vulkan pipeline cache: {}", t.toString());
+			} finally {
+				VK12.vkDestroyPipelineCache(vkDevice, cache.handle(), null);
+			}
 		}
 	}
 

@@ -1,6 +1,7 @@
 package com.ephemera.render.terrain;
 
 import com.ephemera.core.terrain.IndirectCommandList;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.terrain.gl.GlSingleMdiTerrain;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.mojang.blaze3d.IndexType;
@@ -88,6 +89,38 @@ public final class RegionalChunkBatchPlan {
 		int firstCommand;
 		/** Lazily built indirect slice for this batch; valid until the next {@code finish} or reset. */
 		@Nullable GpuBufferSlice indirectSlice;
+		GpuBufferSlice @Nullable [] indirectChunks;
+		int indirectChunkLimit;
+
+		void drawIndirect(RenderPass pass, GpuBuffer buffer, int count, int limit) {
+			int stride = IndirectCommandList.BYTES_PER_COMMAND;
+			if (count <= limit) {
+				GpuBufferSlice slice = indirectSlice;
+				if (slice == null || slice.buffer() != buffer) {
+					slice = buffer.slice((long) firstCommand * stride, (long) count * stride);
+					indirectSlice = slice;
+				}
+				pass.drawIndexedIndirect(slice, count);
+				return;
+			}
+			GpuBufferSlice[] chunks = indirectChunks;
+			if (chunks == null || chunks[0].buffer() != buffer || indirectChunkLimit != limit) {
+				chunks = new GpuBufferSlice[1 + (count - 1) / limit];
+				for (int i = 0; i < chunks.length; i++) {
+					int first = i * limit;
+					int size = Math.min(count - first, limit);
+					chunks[i] = buffer.slice(((long) firstCommand + first) * stride, (long) size * stride);
+				}
+				indirectChunks = chunks;
+				indirectChunkLimit = limit;
+			}
+			int remaining = count;
+			for (GpuBufferSlice chunk : chunks) {
+				int size = Math.min(remaining, limit);
+				pass.drawIndexedIndirect(chunk, size);
+				remaining -= size;
+			}
+		}
 
 		void reset(int ubo, GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 				   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
@@ -97,6 +130,7 @@ public final class RegionalChunkBatchPlan {
 			this.indexBuffer = indexBuffer;
 			this.indexType = indexType;
 			this.indirectSlice = null;
+			this.indirectChunks = null;
 			commands.clear();
 		}
 
@@ -389,6 +423,7 @@ public final class RegionalChunkBatchPlan {
 				Batch b = layer.batches.get(i);
 				b.firstCommand = total;
 				b.indirectSlice = null;
+				b.indirectChunks = null;
 				total += b.commands.size();
 			}
 			batchCount += layer.batches.size();
@@ -550,7 +585,7 @@ public final class RegionalChunkBatchPlan {
 	 */
 	public boolean render(ChunkSectionLayerGroup group, GpuSampler sampler) {
 		GpuTextureView atlas = textureView;
-		if (atlas == null) {
+		if (!built || atlas == null) {
 			return false;
 		}
 		try {
@@ -559,6 +594,7 @@ public final class RegionalChunkBatchPlan {
 			TerrainFeatures.disableMultiDraw(t);
 			owner = null;
 			built = false;
+			return false;
 		}
 		return true;
 	}
@@ -574,6 +610,9 @@ public final class RegionalChunkBatchPlan {
 		GpuBuffer commands = indirect;
 		GpuBufferSlice[] sectionUbos = ubos;
 		boolean directDraw = direct;
+		int maxDrawCount = !directDraw && commands != null
+			&& "Vulkan".equals(RenderSystem.getDevice().getDeviceInfo().backendName())
+			? VulkanModernCapabilities.get().maxDrawIndirectCount() : Integer.MAX_VALUE;
 		PointerBuffer offsets = directOffsets;
 		IntBuffer counts = directCounts;
 		IntBuffer bases = directBaseVertices;
@@ -637,16 +676,8 @@ public final class RegionalChunkBatchPlan {
 						counts.position(first);
 						bases.position(first);
 						pass.multiDrawIndexed(offsets, counts, bases, count);
-					} else if (commands != null) {
-						// Cached per batch: reused frames keep the same buffer, offsets and counts.
-						GpuBufferSlice slice = b.indirectSlice;
-						if (slice == null || slice.buffer() != commands) {
-							slice = commands.slice(
-								(long) b.firstCommand * IndirectCommandList.BYTES_PER_COMMAND,
-								(long) count * IndirectCommandList.BYTES_PER_COMMAND);
-							b.indirectSlice = slice;
-						}
-						pass.drawIndexedIndirect(slice, count);
+					} else if (commands != null && maxDrawCount > 0) {
+						b.drawIndirect(pass, commands, count, maxDrawCount);
 					} else {
 						for (int k = 0; k < count; k++) {
 							pass.drawIndexed(c.indexCount(k), 1, c.firstIndex(k), c.baseVertex(k), c.firstInstance(k));

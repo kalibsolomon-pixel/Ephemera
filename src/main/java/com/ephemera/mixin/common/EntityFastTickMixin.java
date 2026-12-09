@@ -158,6 +158,11 @@ abstract class EntityFastTickMixin {
 		if (!EphemeraCommon.config().engineFastCollisions || remainingSteps <= 0) {
 			return;
 		}
+		// Vanilla's per-block visitor bails on the first dead entity (lambda$checkInsideBlocks$0);
+		// a removed-but-ticking entity must fall back so it never returns a handled count.
+		if (!((Entity) (Object) this).isAlive()) {
+			return;
+		}
 		Level lvl = this.level;
 		if (lvl == null || lvl.isDebug()) {
 			return;
@@ -199,7 +204,7 @@ abstract class EntityFastTickMixin {
 		}
 		int minLevelY = lvl.getMinY();
 		int maxLevelY = lvl.getMaxY();
-		if (y0 < minLevelY || y1 >= maxLevelY) {
+		if (y0 < minLevelY || y1 > maxLevelY) {
 			return;
 		}
 		int minSecY = minLevelY >> 4;
@@ -210,6 +215,11 @@ abstract class EntityFastTickMixin {
 		int sy0 = (y0 >> 4) - minSecY;
 		int sy1 = (y1 >> 4) - minSecY;
 		FastChunkLookup fast = lvl instanceof FastChunkLookup f ? f : null;
+		// Vanilla calls state.entityInside(...) and Entity.onInsideBlock(...) for EVERY non-air
+		// block in the swept cells (empty base hook in Entity). Entities that override it —
+		// ServerPlayer fires CriteriaTriggers.ENTER_BLOCK — must fall back to vanilla on any
+		// non-air block so the trigger can advance; pure-air sweeps keep the fast path.
+		boolean onInsideBlockOverride = EntityClassIndex.hasOnInsideBlockOverride(this.getClass());
 
 		for (int cz = cz0; cz <= cz1; cz++) {
 			int lz0 = (cz == cz0) ? (z0 & 15) : 0;
@@ -244,6 +254,9 @@ abstract class EntityFastTickMixin {
 								BlockState state = sec.getBlockState(x, y, z);
 								if (state.isAir()) {
 									continue;
+								}
+								if (onInsideBlockOverride) {
+									return;
 								}
 								if (!state.getFluidState().isEmpty()
 									|| EntityClassIndex.hasEntityInside(state.getBlock().getClass())) {

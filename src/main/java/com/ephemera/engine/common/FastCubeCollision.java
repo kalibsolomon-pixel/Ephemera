@@ -3,10 +3,12 @@ package com.ephemera.engine.common;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -66,7 +68,7 @@ public final class FastCubeCollision {
 		}
 		int minLevelY = level.getMinY();
 		int maxLevelY = level.getMaxY();
-		if (y0 < minLevelY || y1 >= maxLevelY) {
+		if (y0 < minLevelY || y1 > maxLevelY) {
 			return -1;
 		}
 		int minSecY = minLevelY >> 4;
@@ -80,6 +82,8 @@ public final class FastCubeCollision {
 
 		FastChunkLookup fastLookup = level instanceof FastChunkLookup f ? f : null;
 		boolean lavaIsEmpty = entity == null || entity instanceof ItemEntity;
+		LivingEntity fluidStander = entity instanceof LivingEntity living
+			&& EntityClassIndex.canStandOnFluidOverride(living.getClass()) ? living : null;
 		BlockPos.MutableBlockPos mpos = SCRATCH_POS.get();
 
 		for (int cz = cz0; cz <= cz1; cz++) {
@@ -130,7 +134,22 @@ public final class FastCubeCollision {
 									continue;
 								}
 								Block block = state.getBlock();
-								if (block == Blocks.WATER || (lavaIsEmpty && block == Blocks.LAVA)) {
+								if (lavaIsEmpty && (block == Blocks.WATER || block == Blocks.LAVA)) {
+									continue;
+								}
+								if (fluidStander != null && block instanceof LiquidBlock) {
+									// Vanilla LiquidBlock#getCollisionShape under CollisionContext.of(entity):
+									// standable source fluids are full solids (e.g. Strider on lava), all
+									// other fluid cells stay empty. The empty-context 2-arg query below can
+									// never produce the standable shape, so let vanilla resolve it.
+									if (!fluidStander.canStandOnFluid(state.getFluidState())) {
+										continue;
+									}
+									return -1;
+								}
+								if (block == Blocks.WATER || block == Blocks.LAVA) {
+									// Entity whose context yields an empty shape for vanilla fluids
+									// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
 									continue;
 								}
 								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {
@@ -211,7 +230,7 @@ public final class FastCubeCollision {
 
 		int minLevelY = level.getMinY();
 		int maxLevelY = level.getMaxY();
-		if (y0 < minLevelY || y1 >= maxLevelY) {
+		if (y0 < minLevelY || y1 > maxLevelY) {
 			return false;
 		}
 		int minSecY = minLevelY >> 4;
@@ -225,6 +244,8 @@ public final class FastCubeCollision {
 
 		FastChunkLookup fastLookup = level instanceof FastChunkLookup f ? f : null;
 		boolean lavaIsEmpty = entity == null || entity instanceof ItemEntity;
+		LivingEntity fluidStander = entity instanceof LivingEntity living
+			&& EntityClassIndex.canStandOnFluidOverride(living.getClass()) ? living : null;
 		BlockPos.MutableBlockPos mpos = SCRATCH_POS.get();
 		long solidMask = 0L;
 
@@ -279,7 +300,22 @@ public final class FastCubeCollision {
 									continue;
 								}
 								Block block = state.getBlock();
-								if (block == Blocks.WATER || (lavaIsEmpty && block == Blocks.LAVA)) {
+								if (lavaIsEmpty && (block == Blocks.WATER || block == Blocks.LAVA)) {
+									continue;
+								}
+								if (fluidStander != null && block instanceof LiquidBlock) {
+									// Vanilla LiquidBlock#getCollisionShape under CollisionContext.of(entity):
+									// standable source fluids are full solids (e.g. Strider on lava), all
+									// other fluid cells stay empty. The empty-context 2-arg query below can
+									// never produce the standable shape, so let vanilla resolve it.
+									if (!fluidStander.canStandOnFluid(state.getFluidState())) {
+										continue;
+									}
+									return false;
+								}
+								if (block == Blocks.WATER || block == Blocks.LAVA) {
+									// Entity whose context yields an empty shape for vanilla fluids
+									// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
 									continue;
 								}
 								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {

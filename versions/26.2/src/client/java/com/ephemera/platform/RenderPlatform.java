@@ -104,8 +104,9 @@ public final class RenderPlatform {
 		}
 	}
 
+	/** Ephemera's buffered raw mouse reader is Win32-only ({@code GetRawInputBuffer}). */
 	public static boolean supportsRawMouseInput() {
-		return true;
+		return Win32DisplayRuntime.IS_WINDOWS;
 	}
 
 	/** Whether vanilla raw mouse input is enabled (GLFW on 26.2; SDL3 manages this natively on 26.3). */

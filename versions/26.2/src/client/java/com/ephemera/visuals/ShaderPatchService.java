@@ -16,8 +16,6 @@ import net.minecraft.resources.Identifier;
  */
 public final class ShaderPatchService {
 	private static boolean failureLogged;
-	/** Whether the most recent {@code core/terrain} vertex compilation applied the held-light patch. */
-	private static boolean lastTerrainVertexHeldLightApplied;
 
 	private ShaderPatchService() {}
 
@@ -27,22 +25,24 @@ public final class ShaderPatchService {
 		}
 		try {
 			VisualsRuntime.init();
+			// Read shader-pack state live so a pack enabled moments ago never gets patched core shaders.
+			VisualsRuntime.syncExternalShadersForCompile();
 			if ("minecraft".equals(id.getNamespace()) && "core/terrain".equals(id.getPath())) {
 				// The fragment half reads a varying only the patched vertex stage writes, so it is
 				// applied only when this pipeline's own vertex stage (compiled first) was patched.
 				boolean singleMdi = GlSingleMdiTerrain.compilingTerrainProgram() && GlSingleMdiTerrain.shouldPatchShaders();
+				// Both stages derive the held-light Globals members from this one gate, never from
+				// compile order, so their UBO declarations always match (OpenGL rejects programs
+				// whose block declarations differ across stages; Vulkan tolerates the gap).
+				boolean heldLight = VisualsRuntime.heldWorldLightTerrainShader();
 				if (type == ShaderType.VERTEX) {
 					String patched = singleMdi ? ShaderSourcePatcher.patchGlSingleMdiVertex(source, GlSingleMdiTerrain.maxEntries()) : source;
 					GlSingleMdiTerrain.recordVertexPatched(patched != source);
-					if (VisualsRuntime.heldWorldLightTerrainShader()) {
+					if (heldLight) {
 						String withLight = ShaderSourcePatcher.patchExpandedTerrainHeldLightVertex(patched);
-						// Fail-soft: a resource pack that rewrote the lightmap expression leaves the
-						// vertex Globals vanilla, so the fragment must stay vanilla too (GL requires
-						// identical UBO members across the stages of one program).
-						lastTerrainVertexHeldLightApplied = withLight != patched;
-						patched = withLight;
-					} else {
-						lastTerrainVertexHeldLightApplied = false;
+						// Fail-soft: a resource pack that rewrote the lightmap expression keeps its
+						// vanilla body, but still carries the (unused) Globals members the fragment adds.
+						patched = withLight != patched ? withLight : ShaderSourcePatcher.patchGlobalsForHeldLight(patched);
 					}
 					return patched;
 				}
@@ -50,9 +50,7 @@ public final class ShaderPatchService {
 					String patched = singleMdi && GlSingleMdiTerrain.shouldPatchFragment()
 						? ShaderSourcePatcher.patchGlSingleMdiFragment(source) : source;
 					GlSingleMdiTerrain.recordFragmentPatched(patched != source);
-					if (lastTerrainVertexHeldLightApplied) {
-						// Match the patched vertex Globals UBO; OpenGL rejects programs whose block
-						// declarations differ across stages (Vulkan tolerates the gap).
+					if (heldLight) {
 						patched = ShaderSourcePatcher.patchGlobalsForHeldLight(patched);
 					}
 					source = patched;

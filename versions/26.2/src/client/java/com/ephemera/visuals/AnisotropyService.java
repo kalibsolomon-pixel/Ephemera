@@ -11,18 +11,40 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Swaps the block atlas sampler for one with configurable anisotropic filtering. The sampler is
  * created through Blaze3D, so the same code path serves OpenGL and native Vulkan; the requested
  * level is clamped to what the device reports. Samplers are cached per variant for the session.
+ *
+ * <p>When Ephemera's level is off (or an external shader pack is active) the atlas gets back the
+ * exact sampler vanilla last assigned it, so vanilla's own filtering choice is never overwritten.
  */
 public final class AnisotropyService {
 	private static final Map<String, GpuSampler> CACHE = new HashMap<>();
 	private static GpuDevice cacheDevice;
+	private static final int MAX_RETIRED = 64;
+	/** Samplers this service closed itself; treated as closed on every backend. */
+	private static final Set<GpuSampler> RETIRED = Collections.newSetFromMap(new IdentityHashMap<>());
+	/** Per-backend closed-state probe: public {@code isClosed()} where present, else the private flag. */
+	private static final ClassValue<MethodHandle> CLOSED_PROBE = new ClassValue<>() {
+		@Override
+		protected MethodHandle computeValue(Class<?> type) {
+			return closedProbe(type);
+		}
+	};
 	private static GpuSampler activeSampler;
+	/** Last sampler assigned to the block atlas by vanilla (or another mod), restored when AF is off. */
+	private static GpuSampler vanillaSampler;
 	private static boolean failureLogged;
 
 	private AnisotropyService() {}
@@ -37,30 +59,38 @@ public final class AnisotropyService {
 			}
 			if (device != cacheDevice) {
 				CACHE.clear();
+				RETIRED.clear();
 				activeSampler = null;
+				vanillaSampler = null;
 				cacheDevice = device;
+			}
+			if (!isOwned(current)) {
+				vanillaSampler = current;
 			}
 			if (requested <= 1 || device.getDeviceInfo().hintsAndWorkarounds().anisotropyHasKnownIssues()) {
 				activeSampler = null;
-				return vanilla();
+				return vanilla(current);
 			}
 			int level = Math.max(1, Math.min(requested, device.getDeviceInfo().limits().maxAnisotropy()));
 			if (level <= 1) {
 				activeSampler = null;
-				return vanilla();
+				return vanilla(current);
 			}
+			// Derive from vanilla's sampler, not a previous Ephemera variant, so level changes never
+			// compound onto an already-modified sampler.
+			GpuSampler base = vanillaSampler != null && !isSamplerClosed(vanillaSampler) ? vanillaSampler : current;
 			// Anisotropy only engages on a filtered, mipmapped minification path, so minify linearly
 			// while keeping magnification nearest for crisp close-up texels.
-			String key = level + "|" + current.getAddressModeU() + "|" + current.getAddressModeV() + "|" + current.getMagFilter() + "|" + current.getMaxLod();
+			String key = level + "|" + base.getAddressModeU() + "|" + base.getAddressModeV() + "|" + base.getMagFilter() + "|" + base.getMaxLod();
 			GpuSampler cached = CACHE.get(key);
 			if (cached == null || isSamplerClosed(cached)) {
 				cached = device.createSampler(
-					current.getAddressModeU(),
-					current.getAddressModeV(),
+					base.getAddressModeU(),
+					base.getAddressModeV(),
 					FilterMode.LINEAR,
-					current.getMagFilter(),
+					base.getMagFilter(),
 					level,
-					current.getMaxLod()
+					base.getMaxLod()
 				);
 				CACHE.put(key, cached);
 			}
@@ -101,7 +131,9 @@ public final class AnisotropyService {
 		GpuDevice device = RenderSystem.tryGetDevice();
 		if (device != cacheDevice) {
 			CACHE.clear();
+			RETIRED.clear();
 			activeSampler = null;
+			vanillaSampler = null;
 			cacheDevice = device;
 			return;
 		}
@@ -128,14 +160,62 @@ public final class AnisotropyService {
 					sampler.close();
 				}
 			} catch (Throwable ignored) {}
+			if (RETIRED.size() >= MAX_RETIRED) {
+				RETIRED.clear();
+			}
+			RETIRED.add(sampler);
 		}
 	}
 
-	private static boolean isSamplerClosed(GpuSampler sampler) {
-		return sampler instanceof GlSampler gl && gl.isClosed();
+	private static boolean isOwned(GpuSampler sampler) {
+		return RETIRED.contains(sampler) || CACHE.containsValue(sampler);
 	}
 
-	private static GpuSampler vanilla() {
+	/** Backend-agnostic closed check: GL and Vulkan samplers can both be closed underneath us. */
+	private static boolean isSamplerClosed(GpuSampler sampler) {
+		if (sampler == null || RETIRED.contains(sampler)) {
+			return true;
+		}
+		if (sampler instanceof GlSampler gl) {
+			return gl.isClosed();
+		}
+		MethodHandle probe = CLOSED_PROBE.get(sampler.getClass());
+		if (probe == null) {
+			return false;
+		}
+		try {
+			return (boolean) probe.invoke(sampler);
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	private static MethodHandle closedProbe(Class<?> type) {
+		try {
+			return MethodHandles.publicLookup().findVirtual(type, "isClosed", MethodType.methodType(boolean.class));
+		} catch (ReflectiveOperationException ignored) {
+		}
+		for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+			try {
+				Field field = c.getDeclaredField("closed");
+				if (field.getType() == boolean.class) {
+					field.setAccessible(true);
+					return MethodHandles.lookup().unreflectGetter(field);
+				}
+			} catch (ReflectiveOperationException | RuntimeException ignored) {
+			}
+		}
+		return null;
+	}
+
+	/** Vanilla's last atlas sampler, falling back to the incoming one, then vanilla's upload default. */
+	private static GpuSampler vanilla(GpuSampler current) {
+		if (vanillaSampler != null && !isSamplerClosed(vanillaSampler)) {
+			return vanillaSampler;
+		}
+		if (!isOwned(current) && !isSamplerClosed(current)) {
+			return current;
+		}
 		return RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
 	}
 }

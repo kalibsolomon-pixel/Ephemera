@@ -120,15 +120,20 @@ public final class ShaderSourcePatcher {
 			.append("    float fogValue = max(envFog, rdFog);\n")
 			.append("    vec3 fogRgb = fogColor.rgb;\n");
 		if (o.atmosphericHorizon()) {
-			// Warm the distance haze only where render-distance fog dominates (never underwater / in lava).
-			sb.append("    fogRgb *= 1.0 + vec3(0.040, 0.016, -0.026) * (rdFog * (1.0 - envFog));\n");
+			// Warm the distance haze only mid-fade of render-distance fog (never underwater / in lava).
+			// The bell 4t(1-t) is zero at rdFog = 1, so fully fogged chunks meet the exact sky color
+			// with no seam; weighting by fog luminance keeps night and End fog untinted.
+			sb.append("    float ephemeraHaze = 4.0 * rdFog * (1.0 - rdFog) * (1.0 - envFog)")
+				.append(" * dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+				.append("    fogRgb *= 1.0 + vec3(0.040, 0.016, -0.026) * ephemeraHaze;\n");
 		}
 		sb.append("    vec3 rgb = mix(inColor.rgb, fogRgb, fogValue * fogColor.a);\n");
 		if (o.ditherActive()) {
-			sb.append("    if (fogValue > 0.0) {\n")
-				.append("        rgb += (ephemera_ign(gl_FragCoord.xy) - 0.5) * ")
+			// Only dither the gradient itself: flat solid fog (fogValue == 1) stays noise-free.
+			sb.append("    if (fogValue > 0.0 && fogValue < 1.0) {\n")
+				.append("        rgb = max(rgb + (ephemera_ign(gl_FragCoord.xy) - 0.5) * ")
 				.append(String.format(Locale.ROOT, "%.6f", o.ditherStrength() / 255.0f))
-				.append(";\n")
+				.append(", vec3(0.0));\n")
 				.append("    }\n");
 		}
 		sb.append("    return vec4(rgb, inColor.a);\n}");

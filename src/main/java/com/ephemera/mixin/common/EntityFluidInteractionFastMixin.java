@@ -202,7 +202,9 @@ abstract class EntityFluidInteractionFastMixin {
 			int cx = x >> 4;
 			int lx = x & 15;
 			for (int y = y0; y <= y1; y++) {
-				if (y < minLevelY || y >= maxLevelY) {
+				// getMaxY() is inclusive (e.g. 319): dropping y == maxLevelY skipped fluid
+				// interactions for entities at the build ceiling.
+				if (y < minLevelY || y > maxLevelY) {
 					continue;
 				}
 				int secIdx = (y >> 4) - minSecY;

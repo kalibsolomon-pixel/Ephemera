@@ -72,6 +72,10 @@ public final class VulkanNativeLowLatency {
 
 	/** Called after a swapchain was created with {@code VkSwapchainLatencyCreateInfoNV}. */
 	public static void onSwapchainCreated(VkDevice vkDevice, long handle) {
+		if (device != vkDevice) {
+			onSurfaceClosed();
+			device = vkDevice;
+		}
 		if (failed) {
 			return;
 		}
@@ -81,7 +85,6 @@ public final class VulkanNativeLowLatency {
 			fail("driver did not load the VK_NV_low_latency2 entry points");
 			return;
 		}
-		device = vkDevice;
 		appliedMode = -1;
 		frameOpen = false;
 		if (semaphore == 0L && !createSemaphore(vkDevice)) {
@@ -106,6 +109,14 @@ public final class VulkanNativeLowLatency {
 		semaphore = 0L;
 		semaphoreValue = 0L;
 		device = null;
+	}
+
+	/** Releases the timeline semaphore while its owning device is still alive. */
+	public static void onDeviceClosed(VkDevice closing) {
+		if (device == closing || device == null) {
+			onSurfaceClosed();
+			failed = false;
+		}
 	}
 
 	/**
