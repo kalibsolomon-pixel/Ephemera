@@ -28,7 +28,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
+import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyConstant;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -39,6 +41,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Shadow @Final @Mutable protected HashMap<String, GpuBufferSlice> uniforms;
 	@Shadow @Final @Mutable protected HashMap<String, Object> samplers;
 	@Shadow @Final @Mutable protected Set<String> dirtyUniforms;
+	@Shadow @Final @Mutable protected GpuBufferSlice[] vertexBuffers;
 	@Shadow @Final protected int colorAttachmentCount;
 	@Shadow public abstract boolean isScissorEnabled();
 	@Shadow public abstract int getScissorX();
@@ -49,12 +52,15 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private static final HashMap<String, GpuBufferSlice> EPHEMERA_DETACHED_UNIFORMS = new HashMap<>(0);
 	@Unique private static final HashMap<String, Object> EPHEMERA_DETACHED_SAMPLERS = new HashMap<>(0);
 	@Unique private static final Set<String> EPHEMERA_DETACHED_DIRTY = Set.of();
+	@Unique private static final GpuBufferSlice[] EPHEMERA_DETACHED_VERTEX_BUFFERS = new GpuBufferSlice[16];
 
 	@Unique private SmallNameSet ephemera$dirtyDynamicUniforms;
 	@Unique private boolean ephemera$pooledUniforms;
 	@Unique private boolean ephemera$pooledSamplers;
 	@Unique private boolean ephemera$pooledDirty;
 	@Unique private boolean ephemera$pooledDynamicDirty;
+	@Unique private boolean ephemera$pooledVertexBuffers;
+	@Unique private boolean ephemera$poolVertexBuffers;
 	@Unique private boolean ephemera$detached;
 
 	@Unique
@@ -105,6 +111,20 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		}
 	}
 
+	@ModifyConstant(method = "<init>", constant = @Constant(intValue = 16))
+	private int ephemera$shrinkVertexArray(int length) {
+		ephemera$poolVertexBuffers = ephemera$canPool();
+		return ephemera$poolVertexBuffers ? 0 : length;
+	}
+
+	@Inject(method = "<init>", at = @At("RETURN"))
+	private void ephemera$installVertexBuffers(CallbackInfo ci) {
+		if (ephemera$poolVertexBuffers) {
+			ephemera$pooledVertexBuffers = true;
+			this.vertexBuffers = GlRenderPassPool.acquireVertexBuffers(16);
+		}
+	}
+
 	@Unique
 	private void ephemera$ensureAttached() {
 		if (!ephemera$detached) {
@@ -119,6 +139,9 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		}
 		if (dirtyUniforms == EPHEMERA_DETACHED_DIRTY) {
 			dirtyUniforms = new HashSet<>();
+		}
+		if (vertexBuffers == EPHEMERA_DETACHED_VERTEX_BUFFERS) {
+			vertexBuffers = new GpuBufferSlice[16];
 		}
 	}
 
@@ -149,6 +172,13 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 			if (released instanceof SmallNameSet set) {
 				GlRenderPassPool.releaseDirtySet(set);
 			}
+		}
+		if (ephemera$pooledVertexBuffers) {
+			ephemera$pooledVertexBuffers = false;
+			GpuBufferSlice[] released = vertexBuffers;
+			vertexBuffers = EPHEMERA_DETACHED_VERTEX_BUFFERS;
+			ephemera$detached = true;
+			GlRenderPassPool.releaseVertexBuffers(released);
 		}
 		if (ephemera$dirtyDynamicUniforms != null) {
 			SmallNameSet released = ephemera$dirtyDynamicUniforms;

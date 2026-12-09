@@ -18,36 +18,40 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * VMP/Lithium-style 16-slot direct-mapped server-thread chunk lookup cache mirroring
+ * VMP/Lithium-style 64-slot direct-mapped server-thread chunk lookup cache mirroring
  * {@link ServerChunkCache}'s 4-entry linear array. Eliminates thrashing on multi-chunk server
  * ticks (mob spawning, block/fluid storms, worldgen frontier, and multi-player chunk traffic)
  * while staying 100% synchronized via {@code storeInCache} and {@code clearCache}.
+ *
+ * <p>Slots are tiled by 8x8 chunk neighborhood — {@code (x & 7) | ((z & 7) << 3)} — so every
+ * local chunk working set (mob-spawn rings, fluid storms, worldgen frontiers) hashes with ZERO
+ * collisions, unlike the old multiplicative hash that thrashed colliding neighbors.
  */
 @Mixin(ServerChunkCache.class)
 abstract class ServerChunkCacheFastMixin {
-	@Unique private static final int EPHEMERA$MASK = 15;
+	@Unique private static final int EPHEMERA$Z_SHIFT = 3;
 
 	@Shadow @Final Thread mainThread;
 
 	@Unique private final long[] ephemera$dmPos = ephemera$newPosArray();
-	@Unique private final ChunkStatus[] ephemera$dmStatus = new ChunkStatus[16];
-	@Unique private final ChunkAccess[] ephemera$dmChunk = new ChunkAccess[16];
+	@Unique private final ChunkStatus[] ephemera$dmStatus = new ChunkStatus[64];
+	@Unique private final ChunkAccess[] ephemera$dmChunk = new ChunkAccess[64];
 
 	@Unique
 	private static long[] ephemera$newPosArray() {
-		long[] a = new long[16];
+		long[] a = new long[64];
 		Arrays.fill(a, ChunkPos.INVALID_CHUNK_POS);
 		return a;
 	}
 
 	@Unique
 	private static int ephemera$slot(int x, int z) {
-		return ((x * 31) ^ (z * 17)) & EPHEMERA$MASK;
+		return (x & 7) | ((z & 7) << EPHEMERA$Z_SHIFT);
 	}
 
 	@Unique
 	private static int ephemera$slot(long packed) {
-		return (((int) packed * 31) ^ ((int) (packed >>> 32) * 17)) & EPHEMERA$MASK;
+		return ((int) packed & 7) | (((int) (packed >>> 32) & 7) << EPHEMERA$Z_SHIFT);
 	}
 
 	@Inject(method = "clearCache()V", at = @At("TAIL"))

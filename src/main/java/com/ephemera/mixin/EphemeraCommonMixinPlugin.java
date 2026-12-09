@@ -25,7 +25,6 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 	protected final Map<String, List<String>> yieldRules = new HashMap<>();
 	protected final Map<String, String> requiresRules = new HashMap<>();
 	private static final Set<String> MC_26_2_ONLY = Set.of(
-		"EntityFluidInteractionFastMixin",
 		"EntityFluidTrackerMixin"
 	);
 	private static final boolean IS_MC_26_2 = FabricLoader.getInstance()
@@ -58,13 +57,14 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 
 	protected boolean isConfigEnabled(String simpleName, EphemeraConfig cfg) {
 		return switch (simpleName) {
-			case "BlockStateCacheMixin", "BlockStateMixin", "StateHolderMixin" -> cfg.memoryCompactBlockStates || cfg.memoryDeduplicateShapes;
+			case "BlockStateCacheMixin", "BlockStateMixin", "StateHolderMixin", "BlocksInterningTrimMixin" -> cfg.memoryCompactBlockStates || cfg.memoryDeduplicateShapes;
 			case "BlockShapeMixin", "ArrayVoxelShapeMixin", "VoxelShapeHashMixin" -> cfg.memoryDeduplicateShapes;
 			case "CompactTrigMixin" -> cfg.engineFastMath;
 			case "ChunkModuloMixin", "LevelChunkIndexMixin", "SectionStateMixin", "FluidAccess", "FluidStateFastMixin",
 				 "FlowingFluidFastMixin", "EntityFluidInteractionFastMixin", "EntityFluidTrackerMixin",
 				 "LegacyRandomSourceAccessor", "ServerChunkCacheFastMixin" -> cfg.engineFastChunkLookup;
-			case "CubeVoxelShapeFastMixin", "BlockCollisionsFastMixin", "BlockGetterFastMixin", "CollisionGetterFastMixin", "EntityFastTickMixin" -> cfg.engineFastCollisions;
+			case "CubeVoxelShapeFastMixin", "BlockCollisionsFastMixin", "BlockGetterFastMixin", "CollisionGetterFastMixin", "EntityFastTickMixin",
+				 "ServerLevelFastChunkLookupMixin" -> cfg.engineFastCollisions;
 			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
 			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin",
 				 "PalettedContainerDataCowMixin" -> cfg.engineFastPalettedStorage;
@@ -72,6 +72,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin", "MaterialRuleContextPoolMixin",
 				 "MaterialSystemFastMixin", "OreFeatureFastMixin", "OreVeinifierFastMixin", "PerlinNoiseFastMixin",
 				 "RandomStatePoolMixin", "SmearedPerlinNoiseFastMixin",
+				 "SurfaceSystemFastMixin", "OreVeinRuleFastMixin",
 				 "VerticalGradientFastMixin", "XoroshiroPositionalFastMixin",
 				 "DensityShiftAIdentityMixin", "DensityShiftBIdentityMixin", "DensityShiftIdentityMixin",
 				 "DensityHolderHolderIdentityMixin", "DensityMappedIdentityMixin",
@@ -115,6 +116,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("BlockGetterFastMixin", "lithium", "radium", "canary");
 		registerYield("CollisionGetterFastMixin", "lithium", "radium", "canary");
 		registerYield("EntityFastTickMixin", "lithium", "radium", "canary");
+		registerYield("ServerLevelFastChunkLookupMixin", "lithium", "radium", "canary");
 		registerYield("LeavesBlockFastMixin", "lithium", "radium", "canary");
 		registerYield("EntitySectionStorageFastMixin", "lithium", "radium", "canary", "vmp");
 		registerYield("TrackedEntityFastMixin", "lithium", "radium", "canary", "vmp");
@@ -147,6 +149,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("MaterialSystemFastMixin", "c2me", "noisium");
 		registerYield("OreFeatureFastMixin", "c2me", "noisium");
 		registerYield("OreVeinifierFastMixin", "c2me", "noisium");
+		registerYield("SurfaceSystemFastMixin", "c2me", "noisium");
+		registerYield("OreVeinRuleFastMixin", "c2me", "noisium");
 		registerYield("PerlinNoiseFastMixin", "c2me", "noisium");
 		registerYield("RandomStatePoolMixin", "c2me", "noisium");
 		registerYield("SmearedPerlinNoiseFastMixin", "c2me", "noisium");

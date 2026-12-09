@@ -15,6 +15,7 @@
     "MaterialRuleContextPoolMixin",
     "MaterialSystemFastMixin",
     "OreFeatureFastMixin",
+    "OreVeinRuleFastMixin",
     "PerlinNoiseFastMixin",
     "RandomStatePoolMixin",
     "SmearedPerlinNoiseFastMixin",

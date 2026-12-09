@@ -20,6 +20,7 @@ import java.util.List;
 abstract class ClimateRTreeNodeFastMixin {
 	@Shadow protected Climate.Parameter[] parameterSpace;
 
+	@Unique private boolean ep$is7D;
 	@Unique private long ep$min0, ep$max0;
 	@Unique private long ep$min1, ep$max1;
 	@Unique private long ep$min2, ep$max2;
@@ -39,6 +40,7 @@ abstract class ClimateRTreeNodeFastMixin {
 			this.ep$min4 = ps[4].min(); this.ep$max4 = ps[4].max();
 			this.ep$min5 = ps[5].min(); this.ep$max5 = ps[5].max();
 			this.ep$min6 = ps[6].min(); this.ep$max6 = ps[6].max();
+			this.ep$is7D = true;
 		}
 	}
 
@@ -47,7 +49,15 @@ abstract class ClimateRTreeNodeFastMixin {
 	 * @reason Unrolled inline primitive-field 7D AABB squared distance (zero Parameter[] object chasing).
 	 */
 	@Overwrite
-	public long distance(long[] values) {
+	protected long distance(long[] values) {
+		if (!this.ep$is7D || this.parameterSpace.length != 7) {
+			long distance = 0L;
+			for (int axis = 0; axis < this.parameterSpace.length; axis++) {
+				long axisDistance = this.parameterSpace[axis].distance(values[axis]);
+				distance += axisDistance * axisDistance;
+			}
+			return distance;
+		}
 		long d0 = ephemera$axisDist(values[0], this.ep$min0, this.ep$max0);
 		long dist = d0 * d0;
 		long d1 = ephemera$axisDist(values[1], this.ep$min1, this.ep$max1);

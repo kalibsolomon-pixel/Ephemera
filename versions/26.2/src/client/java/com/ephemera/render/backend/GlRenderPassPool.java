@@ -17,7 +17,9 @@ import java.util.HashMap;
  * Render-thread-only pool for MC 26.2 {@code GlRenderPass} backing storage: node-free flat-array
  * {@link SmallStringMap} instances for {@code uniforms} and {@code samplers} (eliminating
  * {@code HashMap$Node} churn on every pass) plus a node-free array-backed {@link SmallNameSet}
- * for {@code dirtyUniforms}.
+ * for {@code dirtyUniforms}, pooled 16-slot {@code vertexBuffers} arrays, and a set-associative
+ * cache of the immutable {@code TextureViewAndSampler} records that every {@code bindTexture}
+ * would otherwise allocate.
  */
 public final class GlRenderPassPool {
 	private static final int MAX_POOL = 4;
@@ -34,14 +36,21 @@ public final class GlRenderPassPool {
 	private static final SmallNameSet[] DIRTY_POOL = new SmallNameSet[MAX_POOL];
 	private static int dirtyCount;
 
-	// Render-thread-only 16-slot direct-mapped identity cache for immutable
-	// GlRenderPass$TextureViewAndSampler records. Cleared on world unload, resource reload, and
-	// encoder init; closed views are never returned.
-	private static final int TEX_CACHE_SIZE = 16;
-	private static final int TEX_CACHE_MASK = TEX_CACHE_SIZE - 1;
+	private static final GpuBufferSlice[][] VERTEX_BUFFER_POOL = new GpuBufferSlice[MAX_POOL][];
+	private static int vertexBufferCount;
+
+	// Render-thread-only identity cache for immutable GlRenderPass$TextureViewAndSampler records:
+	// 64 sets x 4 ways, round-robin replacement, closed entries reused first. The previous 16-slot
+	// direct-mapped table thrashed on frames that bind more than a handful of distinct textures
+	// (entities, GUI, particles), allocating a fresh record on nearly every bind. Cleared on world
+	// unload, resource reload, and encoder init; closed views are never returned.
+	private static final int TEX_CACHE_WAYS = 4;
+	private static final int TEX_CACHE_SETS = 64;
+	private static final int TEX_CACHE_SIZE = TEX_CACHE_SETS * TEX_CACHE_WAYS;
 	private static final GlTextureView[] TEX_CACHE_VIEWS = new GlTextureView[TEX_CACHE_SIZE];
 	private static final GlSampler[] TEX_CACHE_SAMPLERS = new GlSampler[TEX_CACHE_SIZE];
 	private static final Object[] TEX_CACHE_BINDINGS = new Object[TEX_CACHE_SIZE];
+	private static final byte[] TEX_CACHE_NEXT_VICTIM = new byte[TEX_CACHE_SETS];
 
 	private static final MethodHandle TEXTURE_BINDING_CTOR = resolveTextureBindingCtor();
 
@@ -76,18 +85,28 @@ public final class GlRenderPassPool {
 			|| view.isClosed() || sampler.isClosed()) {
 			return allocateTextureBinding(view, sampler);
 		}
-		int h = System.identityHashCode(view) * 31 ^ System.identityHashCode(sampler);
-		int slot = (h ^ (h >>> 16)) & TEX_CACHE_MASK;
-		if (TEX_CACHE_VIEWS[slot] == view && TEX_CACHE_SAMPLERS[slot] == sampler) {
-			Object cached = TEX_CACHE_BINDINGS[slot];
-			if (cached != null) {
-				return cached;
+		int h = System.identityHashCode(view) * 0x9E3779B1 + System.identityHashCode(sampler);
+		int set = (h ^ (h >>> 15)) & (TEX_CACHE_SETS - 1);
+		int base = set * TEX_CACHE_WAYS;
+		int free = -1;
+		for (int i = base; i < base + TEX_CACHE_WAYS; i++) {
+			GlTextureView cachedView = TEX_CACHE_VIEWS[i];
+			if (cachedView == view && TEX_CACHE_SAMPLERS[i] == sampler) {
+				return TEX_CACHE_BINDINGS[i];
+			}
+			if (free < 0 && (cachedView == null || cachedView.isClosed() || TEX_CACHE_SAMPLERS[i].isClosed())) {
+				free = i;
 			}
 		}
+		if (free < 0) {
+			int victim = TEX_CACHE_NEXT_VICTIM[set];
+			TEX_CACHE_NEXT_VICTIM[set] = (byte) ((victim + 1) & (TEX_CACHE_WAYS - 1));
+			free = base + victim;
+		}
 		Object created = allocateTextureBinding(view, sampler);
-		TEX_CACHE_VIEWS[slot] = view;
-		TEX_CACHE_SAMPLERS[slot] = sampler;
-		TEX_CACHE_BINDINGS[slot] = created;
+		TEX_CACHE_VIEWS[free] = view;
+		TEX_CACHE_SAMPLERS[free] = sampler;
+		TEX_CACHE_BINDINGS[free] = created;
 		return created;
 	}
 
@@ -99,6 +118,7 @@ public final class GlRenderPassPool {
 		Arrays.fill(TEX_CACHE_VIEWS, null);
 		Arrays.fill(TEX_CACHE_SAMPLERS, null);
 		Arrays.fill(TEX_CACHE_BINDINGS, null);
+		Arrays.fill(TEX_CACHE_NEXT_VICTIM, (byte) 0);
 	}
 
 	public interface Releasable {
@@ -153,6 +173,30 @@ public final class GlRenderPassPool {
 			return set;
 		}
 		return new SmallNameSet(24);
+	}
+
+	/**
+	 * A cleared {@code GlRenderPass.vertexBuffers} array of {@code length} slots. Render thread
+	 * only; the pass must hand it back through {@link #releaseVertexBuffers} once closed and never
+	 * touch it again.
+	 */
+	public static GpuBufferSlice[] acquireVertexBuffers(int length) {
+		if (vertexBufferCount > 0 && VERTEX_BUFFER_POOL[vertexBufferCount - 1].length == length) {
+			GpuBufferSlice[] buffers = VERTEX_BUFFER_POOL[--vertexBufferCount];
+			VERTEX_BUFFER_POOL[vertexBufferCount] = null;
+			return buffers;
+		}
+		return new GpuBufferSlice[length];
+	}
+
+	public static void releaseVertexBuffers(GpuBufferSlice[] buffers) {
+		if (buffers == null) {
+			return;
+		}
+		Arrays.fill(buffers, null);
+		if (vertexBufferCount < MAX_POOL) {
+			VERTEX_BUFFER_POOL[vertexBufferCount++] = buffers;
+		}
 	}
 
 	public static void releaseDirtySet(SmallNameSet set) {

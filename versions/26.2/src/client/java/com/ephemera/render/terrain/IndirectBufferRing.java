@@ -4,6 +4,7 @@ import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -21,6 +22,8 @@ import java.nio.ByteOrder;
  * Direct writes are safe because {@code FRAMES} (4) exceeds the frames either backend keeps in
  * flight (Vulkan: {@code VulkanCommandEncoder.MAX_SUBMITS_IN_FLIGHT} = 2), so a slot is idle on
  * the GPU before it is rewritten.
+ * The staging buffer is native memory from {@code MemoryUtil.memAlloc}, freed explicitly when it
+ * grows and on {@link #close} (it is allocated again on first use), never left to the GC cleaner.
  * A buffer may be drawn from again in later frames as long as nothing is committed in
  * between (frame-plan reuse). Render thread only.
  */
@@ -32,18 +35,30 @@ final class IndirectBufferRing {
 	private @Nullable GpuDevice device;
 	private boolean mapped;
 	private int frame;
-	private ByteBuffer staging = ByteBuffer.allocateDirect(MIN_BYTES).order(ByteOrder.nativeOrder());
+	private @Nullable ByteBuffer staging;
 
 	/**
 	 * Native-order staging buffer with at least {@code bytes} capacity. Fill it with absolute
 	 * writes, then {@link #commit} the same byte count; the contents are only valid until then.
 	 */
 	ByteBuffer staging(int bytes) {
-		if (staging.capacity() < bytes) {
-			staging = ByteBuffer.allocateDirect((int) capacityFor(bytes)).order(ByteOrder.nativeOrder());
+		ByteBuffer buffer = staging;
+		if (buffer == null || buffer.capacity() < bytes) {
+			// Allocate before freeing: if memAlloc throws, the old buffer stays valid and owned.
+			ByteBuffer grown = MemoryUtil.memAlloc((int) capacityFor(bytes)).order(ByteOrder.nativeOrder());
+			freeStaging();
+			staging = buffer = grown;
 		}
-		staging.clear().limit(bytes);
-		return staging;
+		buffer.clear().limit(bytes);
+		return buffer;
+	}
+
+	private void freeStaging() {
+		ByteBuffer buffer = staging;
+		if (buffer != null) {
+			staging = null;
+			MemoryUtil.memFree(buffer);
+		}
 	}
 
 	/**
@@ -54,9 +69,14 @@ final class IndirectBufferRing {
 		if (bytes == 0) {
 			return null;
 		}
+		ByteBuffer data = staging;
+		if (data == null || data.capacity() < bytes) {
+			throw new IllegalStateException("commit(" + bytes + ") without a matching staging() call");
+		}
 		GpuBuffer buffer = next(bytes);
-		staging.clear().limit(bytes);
-		RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice(0, bytes), staging);
+		data.clear().limit(bytes);
+		// Both backends copy the bytes out before returning (glBufferSubData / transient staging).
+		RenderSystem.getDevice().createCommandEncoder().writeToBuffer(buffer.slice(0, bytes), data);
 		return buffer;
 	}
 
@@ -108,9 +128,7 @@ final class IndirectBufferRing {
 			}
 			buffers[i] = null;
 		}
-		if (staging.capacity() > MIN_BYTES * 4) {
-			staging = ByteBuffer.allocateDirect(MIN_BYTES).order(ByteOrder.nativeOrder());
-		}
+		freeStaging();
 	}
 
 	private static long capacityFor(int bytes) {

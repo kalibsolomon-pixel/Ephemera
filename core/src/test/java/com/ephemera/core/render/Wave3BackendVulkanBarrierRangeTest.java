@@ -1,0 +1,120 @@
+package com.ephemera.core.render;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+final class Wave3BackendVulkanBarrierRangeTest {
+	private static final long HEAP = 0x1000L;
+	private static final long OTHER = 0x2000L;
+
+	@Test
+	void disjointWritesToOneBufferCoalesce() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		assertFalse(t.pending());
+		assertFalse(t.conflicts(HEAP, 0L, 256L, true));
+		t.recordWrite(HEAP, 0L, 256L);
+		// Adjacent, then far away in the same heap, then another buffer: none needs a barrier.
+		assertFalse(t.conflicts(HEAP, 256L, 128L, true));
+		t.recordWrite(HEAP, 256L, 128L);
+		assertFalse(t.conflicts(HEAP, 1L << 20, 4096L, true));
+		t.recordWrite(HEAP, 1L << 20, 4096L);
+		assertFalse(t.conflicts(OTHER, 0L, 256L, true));
+		t.recordWrite(OTHER, 0L, 256L);
+		assertTrue(t.pending());
+		// Adjacent writes merge, so the table grows only for truly separate ranges.
+		assertEquals(3, t.size());
+	}
+
+	@Test
+	void overlappingWriteFlushes() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		t.recordWrite(HEAP, 1024L, 512L);
+		assertTrue(t.conflicts(HEAP, 1535L, 16L, true));
+		assertTrue(t.conflicts(HEAP, 1000L, 25L, true));
+		assertTrue(t.conflicts(HEAP, 0L, TransferRangeTracker.WHOLE, true));
+		assertFalse(t.conflicts(HEAP, 1536L, 16L, true));
+		assertFalse(t.conflicts(HEAP, 1000L, 24L, true));
+		t.clear();
+		assertFalse(t.pending());
+		assertFalse(t.conflicts(HEAP, 1024L, 512L, true));
+	}
+
+	@Test
+	void copyReadingWrittenRangeFlushes() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		t.recordWrite(HEAP, 0L, 4096L);
+		// RAW: copy source overlaps the pending upload.
+		assertTrue(t.conflicts(HEAP, 2048L, 64L, false));
+		// Reading an untouched range does not.
+		assertFalse(t.conflicts(HEAP, 4096L, 64L, false));
+		t.recordRead(HEAP, 4096L, 64L);
+		t.recordWrite(OTHER, 0L, 64L);
+		// Reads never conflict with reads.
+		assertFalse(t.conflicts(HEAP, 4100L, 8L, false));
+		// WAR: overwriting the copy source in the same barrier window must wait for the copy.
+		assertTrue(t.conflicts(HEAP, 4100L, 8L, true));
+	}
+
+	@Test
+	void fullTableFlushesAndRecoversAfterClear() {
+		TransferRangeTracker t = new TransferRangeTracker(4);
+		for (int i = 0; i < 4; i++) {
+			long offset = i * 1024L;
+			assertFalse(t.conflicts(HEAP, offset, 16L, true));
+			t.recordWrite(HEAP, offset, 16L);
+		}
+		assertEquals(4, t.capacity());
+		assertEquals(t.capacity(), t.size());
+		// Disjoint, but nowhere to record it: flush first.
+		assertTrue(t.conflicts(HEAP, 1L << 30, 16L, true));
+		assertTrue(t.conflicts(OTHER, 0L, 16L, false));
+		t.clear();
+		assertFalse(t.conflicts(HEAP, 1L << 30, 16L, true));
+		t.recordWrite(HEAP, 1L << 30, 16L);
+		assertEquals(1, t.size());
+	}
+
+	@Test
+	void recordingPastCapacityBecomesUntracked() {
+		TransferRangeTracker t = new TransferRangeTracker(1);
+		t.recordRead(HEAP, 0L, 16L);
+		t.recordWrite(OTHER, 0L, 16L);
+		assertTrue(t.conflicts(0x3000L, 0L, 16L, true));
+		t.clear();
+		assertFalse(t.pending());
+	}
+
+	@Test
+	void untrackedAndUnknownTargetsAlwaysConflict() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		t.markUntracked();
+		assertTrue(t.pending());
+		assertEquals(0, t.size());
+		assertTrue(t.conflicts(HEAP, 0L, 16L, true));
+		assertTrue(t.conflicts(HEAP, 0L, 16L, false));
+		t.clear();
+
+		t.recordWrite(0L, 0L, 16L);
+		assertTrue(t.pending());
+		assertTrue(t.conflicts(HEAP, 4096L, 16L, true));
+		t.clear();
+
+		t.recordWrite(HEAP, 0L, 16L);
+		assertTrue(t.conflicts(0L, 0L, 16L, true));
+		// Nothing pending: even an unknown target needs no barrier.
+		t.clear();
+		assertFalse(t.conflicts(0L, 0L, 16L, true));
+	}
+
+	@Test
+	void degenerateLengthsStayConservative() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		t.recordWrite(HEAP, 100L, 0L);
+		assertTrue(t.conflicts(HEAP, 100L, 1L, true));
+		t.clear();
+		t.recordWrite(HEAP, Long.MAX_VALUE - 8L, 64L);
+		assertTrue(t.conflicts(HEAP, Long.MAX_VALUE - 1L, 1L, true));
+		assertFalse(t.conflicts(HEAP, 0L, 64L, true));
+	}
+}

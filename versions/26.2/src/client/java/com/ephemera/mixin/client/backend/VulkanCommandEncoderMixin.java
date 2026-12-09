@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.backend;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.pacing.VulkanReflexController;
+import com.ephemera.core.render.TransferRangeTracker;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
@@ -68,7 +69,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * full-GPU drain barriers after every single buffer/texture upload and render pass with
  * coalesced, stage-scoped Synchronization2 barriers (no redundant {@code MEMORY_READ} source
  * access flushes, and consecutive uploads coalesce into a single barrier before the next
- * render pass or dependent transfer).
+ * render pass or dependent transfer). Buffer transfers are tracked by byte range, so uploads and
+ * GPU copies into disjoint ranges of one buffer (the terrain vertex heap) share that barrier; only
+ * overlapping writes, reads of a written range, or a full table flush early.
  *
  * <p>Also hands {@code vkQueueSubmit2KHR} to {@link VulkanAsyncPresenter}'s FIFO worker and
  * records barriers / semaphore polls through one preallocated off-heap scratch block per encoder
@@ -134,10 +137,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
 	@Shadow protected abstract void memoryBarrier(MemoryStack stack);
 
-	@Unique private boolean ephemera$pendingTransfer;
 	@Unique private boolean ephemera$pendingGraphics;
-	@Unique private final long[] ephemera$transferTargets = new long[8];
-	@Unique private int ephemera$transferTargetCount;
+	@Unique private final TransferRangeTracker ephemera$transfers = new TransferRangeTracker();
 	@Unique private long ephemera$zeroPollSubmitIndex = -1L;
 	@Unique private long ephemera$submitStartNs;
 	@Unique private long ephemera$waitStartNs;
@@ -187,35 +188,32 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	}
 
 	/**
-	 * A transfer write whose destination is not recorded (copies, clears, mesh-arena uploads):
-	 * saturates the target list so the next staging upload treats any destination as a WAW
-	 * hazard and flushes instead of coalescing.
+	 * A transfer write whose destination is not recorded (texture copies, clears, mesh-arena
+	 * uploads): the next transfer treats any target as a hazard and flushes instead of coalescing.
 	 */
 	@Unique
 	private void ephemera$markUntrackedTransfer() {
-		ephemera$pendingTransfer = true;
-		ephemera$transferTargetCount = ephemera$transferTargets.length;
+		ephemera$transfers.markUntracked();
 	}
 
 	@Override
 	public void ephemera$flushBarriers() {
-		if (!ephemera$pendingTransfer && !ephemera$pendingGraphics) {
+		boolean hadTransfer = ephemera$transfers.pending();
+		if (!hadTransfer && !ephemera$pendingGraphics) {
 			return;
 		}
 		if (currentCommandBuffer == null) {
-			ephemera$pendingTransfer = false;
+			ephemera$transfers.clear();
 			ephemera$pendingGraphics = false;
-			ephemera$transferTargetCount = 0;
 			return;
 		}
 		long srcStage = 0L;
 		long srcAccess = 0L;
 		boolean hadGraphics = ephemera$pendingGraphics;
-		if (ephemera$pendingTransfer) {
+		if (hadTransfer) {
 			srcStage |= EPHEMERA$STAGE_TRANSFER;
 			srcAccess |= EPHEMERA$ACCESS_TRANSFER_WRITE;
-			ephemera$pendingTransfer = false;
-			ephemera$transferTargetCount = 0;
+			ephemera$transfers.clear();
 		}
 		if (hadGraphics) {
 			srcStage |= EPHEMERA$STAGE_ALL_GRAPHICS;
@@ -350,7 +348,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 		VulkanRenderPass suspended = ephemera$suspendedPass;
 		if (suspended != null) {
-			if (!ephemera$pendingTransfer && singleColor && cNoClear && dNoClear
+			if (!ephemera$transfers.pending() && singleColor && cNoClear && dNoClear
 				&& cView == ephemera$suspendedColorView
 				&& dView == ephemera$suspendedDepthView
 				&& Objects.equals(area, ephemera$suspendedRenderArea)
@@ -882,31 +880,28 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 	}
 
-	// --- Staging uploads (fresh staging source): coalesce disjoint destinations, flush on same-target WAW ---
+	// --- Transfers: coalesce disjoint ranges into one barrier, flush only on an overlapping hazard ---
 
+	/**
+	 * Makes pending transfers visible first when this access overlaps one of them (RAW/WAW/WAR,
+	 * unknown target, or a full table), otherwise only drains render-pass writes, then records it.
+	 * {@code readHandle == -1} means the transfer reads only fresh staging memory.
+	 */
 	@Unique
-	private void ephemera$syncBeforeDisjointWrite(long targetHandle) {
-		if (ephemera$pendingTransfer) {
-			boolean hazard = targetHandle == 0L || ephemera$transferTargetCount >= ephemera$transferTargets.length;
-			if (!hazard) {
-				for (int i = 0; i < ephemera$transferTargetCount; i++) {
-					if (ephemera$transferTargets[i] == targetHandle) {
-						hazard = true;
-						break;
-					}
-				}
-			}
-			if (hazard) {
-				ephemera$flushBarriers();
-			} else {
-				ephemera$flushGraphicsOnly();
-			}
+	private void ephemera$syncBeforeTransfer(long readHandle, long readOffset, long writeHandle, long writeOffset,
+		long length) {
+		TransferRangeTracker transfers = ephemera$transfers;
+		boolean reads = readHandle != -1L;
+		if ((reads && transfers.conflicts(readHandle, readOffset, length, false))
+			|| transfers.conflicts(writeHandle, writeOffset, length, true)) {
+			ephemera$flushBarriers();
 		} else {
 			ephemera$flushGraphicsOnly();
 		}
-		if (targetHandle != 0L && ephemera$transferTargetCount < ephemera$transferTargets.length) {
-			ephemera$transferTargets[ephemera$transferTargetCount++] = targetHandle;
+		if (reads) {
+			transfers.recordRead(readHandle, readOffset, length);
 		}
+		transfers.recordWrite(writeHandle, writeOffset, length);
 	}
 
 	@Inject(method = "writeToBuffer", at = @At("HEAD"), cancellable = true)
@@ -917,15 +912,17 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 		VulkanGpuBuffer dst = slice != null && slice.buffer() instanceof VulkanGpuBuffer vk ? vk : null;
 		long dstHandle = dst != null ? dst.vkBuffer() : 0L;
-		ephemera$syncBeforeDisjointWrite(dstHandle);
+		long dstOffset = slice != null ? slice.offset() : 0L;
+		long length = data != null ? data.remaining() : slice != null ? slice.length() : TransferRangeTracker.WHOLE;
+		ephemera$syncBeforeTransfer(-1L, 0L, dstHandle, dstOffset, length);
 		if (dst != null && data != null) {
 			long scratch = ephemera$scratch();
 			if (scratch != 0L) {
 				GpuBufferSlice staged = transientMemory.uploadStaging(data, 1L, 16);
 				long copy = scratch + EPHEMERA$COPY_OFFSET;
 				MemoryUtil.memPutLong(copy + VkBufferCopy.SRCOFFSET, staged.offset());
-				MemoryUtil.memPutLong(copy + VkBufferCopy.DSTOFFSET, slice.offset());
-				MemoryUtil.memPutLong(copy + VkBufferCopy.SIZE, data.remaining());
+				MemoryUtil.memPutLong(copy + VkBufferCopy.DSTOFFSET, dstOffset);
+				MemoryUtil.memPutLong(copy + VkBufferCopy.SIZE, length);
 				VK12.nvkCmdCopyBuffer(
 					commandBuffer(),
 					((VulkanGpuBuffer) staged.buffer()).vkBuffer(),
@@ -933,7 +930,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 					1,
 					copy
 				);
-				ephemera$pendingTransfer = true;
 				ci.cancel();
 			}
 		}
@@ -944,9 +940,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/system/MemoryStack;)V")
 	)
 	private void ephemera$deferWriteBufferBarrier(VulkanCommandEncoder self, MemoryStack stack, Operation<Void> original) {
-		if (VulkanModernCapabilities.modernSyncActive()) {
-			ephemera$pendingTransfer = true;
-		} else {
+		// The write's range was recorded at HEAD; the barrier is emitted on the next hazard or pass.
+		if (!VulkanModernCapabilities.modernSyncActive()) {
 			original.call(self, stack);
 		}
 	}
@@ -956,8 +951,9 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 												 int x, int y, int width, int height, CallbackInfo ci) {
 		ephemera$finishSuspendedPass();
 		if (VulkanModernCapabilities.modernSyncActive()) {
+			// Whole image: sub-rectangle writes share one layout and are not split by range.
 			long handle = texture instanceof VulkanGpuTexture vk ? vk.vkImage() : 0L;
-			ephemera$syncBeforeDisjointWrite(handle);
+			ephemera$syncBeforeTransfer(-1L, 0L, handle, 0L, TransferRangeTracker.WHOLE);
 		}
 	}
 
@@ -966,16 +962,42 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/system/MemoryStack;)V")
 	)
 	private void ephemera$deferWriteTextureBarrier(VulkanCommandEncoder self, MemoryStack stack, Operation<Void> original) {
-		if (VulkanModernCapabilities.modernSyncActive()) {
-			ephemera$pendingTransfer = true;
-		} else {
+		if (!VulkanModernCapabilities.modernSyncActive()) {
 			original.call(self, stack);
 		}
 	}
 
-	// --- GPU-to-GPU copies & clears: flush pending writes first, then defer transfer write barrier ---
+	/**
+	 * Buffer-to-buffer copy: flushes only when the source overlaps a pending write (RAW) or the
+	 * destination overlaps a pending access, so heap compaction / growth copies coalesce.
+	 */
+	@Inject(method = "copyToBuffer", at = @At("HEAD"))
+	private void ephemera$syncBeforeCopyBuffer(GpuBufferSlice src, GpuBufferSlice dst, CallbackInfo ci) {
+		ephemera$finishSuspendedPass();
+		if (!VulkanModernCapabilities.modernSyncActive()) {
+			return;
+		}
+		long srcHandle = src != null && src.buffer() instanceof VulkanGpuBuffer vk ? vk.vkBuffer() : 0L;
+		long dstHandle = dst != null && dst.buffer() instanceof VulkanGpuBuffer vk ? vk.vkBuffer() : 0L;
+		long length = src != null ? src.length() : TransferRangeTracker.WHOLE;
+		ephemera$syncBeforeTransfer(srcHandle, src != null ? src.offset() : 0L,
+			dstHandle, dst != null ? dst.offset() : 0L, length);
+	}
 
-	@Inject(method = {"copyToBuffer", "copyBufferToTexture", "copyTextureToTexture",
+	@WrapOperation(
+		method = "copyToBuffer",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/system/MemoryStack;)V")
+	)
+	private void ephemera$deferCopyBufferBarrier(VulkanCommandEncoder self, MemoryStack stack, Operation<Void> original) {
+		// Both ranges were recorded at HEAD; the barrier is emitted on the next hazard or pass.
+		if (!VulkanModernCapabilities.modernSyncActive()) {
+			original.call(self, stack);
+		}
+	}
+
+	// --- Texture copies & clears: flush pending writes first, then defer an untracked transfer barrier ---
+
+	@Inject(method = {"copyBufferToTexture", "copyTextureToTexture",
 		"clearColorTexture", "clearDepthTexture",
 		"clearColorAndDepthTextures"},
 		at = @At("HEAD"))
@@ -987,7 +1009,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	}
 
 	@WrapOperation(
-		method = {"copyToBuffer", "copyBufferToTexture", "copyTextureToTexture",
+		method = {"copyBufferToTexture", "copyTextureToTexture",
 			"clearColorTexture", "clearDepthTexture",
 			"clearColorAndDepthTextures(Lcom/mojang/blaze3d/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/blaze3d/textures/GpuTexture;D)V"},
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/system/MemoryStack;)V")

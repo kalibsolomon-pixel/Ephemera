@@ -9,6 +9,7 @@ import net.minecraft.world.level.levelgen.synth.GradientNoise;
 import net.minecraft.world.level.levelgen.synth.PerlinNoise;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
  * Hoists {@code perms} and replaces virtual {@code permute} / {@code permuteToGrad} calls and
@@ -17,6 +18,9 @@ import org.spongepowered.asm.mixin.Overwrite;
  */
 @Mixin(PerlinNoise.class)
 abstract class PerlinNoiseFastMixin extends GradientNoise {
+	@Unique
+	private static final ThreadLocal<VolumeScratch> EPHEMERA$SCRATCH = ThreadLocal.withInitial(VolumeScratch::new);
+
 	protected PerlinNoiseFastMixin(RandomSource random) {
 		super(random);
 	}
@@ -61,6 +65,21 @@ abstract class PerlinNoiseFastMixin extends GradientNoise {
 	 */
 	@Overwrite
 	public void addToVolume(DensityBuffer output, DensityVolume volume, double xzScale, double yScale, float amplitude) {
+		VolumeScratch cached = EPHEMERA$SCRATCH.get();
+		// A custom DensityBuffer can reenter this sampler while receiving a value.
+		VolumeScratch scratch = cached.inUse ? new VolumeScratch() : cached;
+		scratch.inUse = true;
+		try {
+			ephemera$addToVolume(output, volume, xzScale, yScale, amplitude, scratch);
+		} finally {
+			scratch.inUse = false;
+		}
+	}
+
+	@Unique
+	private void ephemera$addToVolume(
+		DensityBuffer output, DensityVolume volume, double xzScale, double yScale, float amplitude, VolumeScratch scratch
+	) {
 		byte[] p = this.perms;
 		double ox = this.offsetX;
 		double oy = this.offsetY;
@@ -68,6 +87,26 @@ abstract class PerlinNoiseFastMixin extends GradientNoise {
 		int sizeZ = volume.sizeZ();
 		int sizeX = volume.sizeX();
 		int sizeY = volume.sizeY();
+
+		scratch.ensureCapacity(sizeX, sizeY);
+		for (int ix = 0; ix < sizeX; ix++) {
+			double x = wrap((double) volume.blockX(ix) * xzScale) + ox;
+			int xi = Mth.floor(x);
+			float xf = (float) (x - (double) xi);
+			scratch.xFraction[ix] = xf;
+			scratch.xFractionMinusOne[ix] = xf - 1.0f;
+			scratch.xFade[ix] = Mth.smoothstep(xf);
+			scratch.xPermutation0[ix] = p[xi & 255] & 255;
+			scratch.xPermutation1[ix] = p[(xi + 1) & 255] & 255;
+		}
+		for (int iy = 0; iy < sizeY; iy++) {
+			double y = wrap((double) volume.blockY(iy) * yScale) + oy;
+			int yi = Mth.floor(y);
+			float yf = (float) (y - (double) yi);
+			scratch.yCells[iy] = yi;
+			scratch.yFraction[iy] = yf;
+			scratch.yFade[iy] = Mth.smoothstep(yf);
+		}
 
 		float d000 = 0.0f, d100 = 0.0f, d010 = 0.0f, d110 = 0.0f;
 		float d001 = 0.0f, d101 = 0.0f, d011 = 0.0f, d111 = 0.0f;
@@ -84,20 +123,17 @@ abstract class PerlinNoiseFastMixin extends GradientNoise {
 			float w = Mth.smoothstep(zf);
 
 			for (int ix = 0; ix < sizeX; ix++) {
-				double x = wrap((double) volume.blockX(ix) * xzScale) + ox;
-				int xi = Mth.floor(x);
-				float xf = (float) (x - (double) xi);
-				float xf1 = xf - 1.0f;
-				int px0 = p[xi & 255] & 255;
-				int px1 = p[(xi + 1) & 255] & 255;
-				float u = Mth.smoothstep(xf);
+				float xf = scratch.xFraction[ix];
+				float xf1 = scratch.xFractionMinusOne[ix];
+				int px0 = scratch.xPermutation0[ix];
+				int px1 = scratch.xPermutation1[ix];
+				float u = scratch.xFade[ix];
 
 				int prevYi = Integer.MIN_VALUE;
 				for (int iy = 0; iy < sizeY; iy++) {
-					double y = wrap((double) volume.blockY(iy) * yScale) + oy;
-					int yi = Mth.floor(y);
-					float yf = (float) (y - (double) yi);
-					float v = Mth.smoothstep(yf);
+					int yi = scratch.yCells[iy];
+					float yf = scratch.yFraction[iy];
+					float v = scratch.yFade[iy];
 					if (prevYi != yi) {
 						int pxy00 = p[(px0 + yi) & 255] & 255;
 						int pxy01 = p[(px0 + yi + 1) & 255] & 255;
@@ -151,6 +187,33 @@ abstract class PerlinNoiseFastMixin extends GradientNoise {
 						d111 + gy111 * yf1
 					));
 				}
+			}
+		}
+	}
+
+	static final class VolumeScratch {
+		boolean inUse;
+		int[] xPermutation0 = new int[0];
+		int[] xPermutation1 = new int[0];
+		float[] xFraction = new float[0];
+		float[] xFractionMinusOne = new float[0];
+		float[] xFade = new float[0];
+		int[] yCells = new int[0];
+		float[] yFraction = new float[0];
+		float[] yFade = new float[0];
+
+		void ensureCapacity(int sizeX, int sizeY) {
+			if (xPermutation0.length < sizeX) {
+				xPermutation0 = new int[sizeX];
+				xPermutation1 = new int[sizeX];
+				xFraction = new float[sizeX];
+				xFractionMinusOne = new float[sizeX];
+				xFade = new float[sizeX];
+			}
+			if (yCells.length < sizeY) {
+				yCells = new int[sizeY];
+				yFraction = new float[sizeY];
+				yFade = new float[sizeY];
 			}
 		}
 	}

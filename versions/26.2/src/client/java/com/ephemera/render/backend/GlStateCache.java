@@ -8,7 +8,16 @@ import static org.lwjgl.opengl.GL30C.GL_COLOR_ATTACHMENT0;
 import static org.lwjgl.opengl.GL31C.GL_UNIFORM_BUFFER;
 import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 
-/** Render-thread GL state. Callers gate cached dispatch with {@link DispatchSettings#glDispatch()}. */
+/**
+ * Render-thread GL state. Callers gate cached dispatch with {@link DispatchSettings#glDispatch()}.
+ *
+ * <p>Every vanilla bind of a cached binding goes through {@code GlStateManager} or a wrapped call,
+ * so uploads, copies, clears and blits keep the cache coherent and never invalidate it. Full
+ * invalidation is kept at the boundaries where foreign raw-GL code can run (encoder init, each
+ * render pass, frame submit, dispatch toggles): vanilla re-issues all of these binds per draw, so
+ * mods may legitimately leave them changed. {@link #invalidateAll()} only touches the slots that
+ * were populated since the last reset, so back-to-back boundaries cost a few stores.
+ */
 public final class GlStateCache {
 	private static final int UNKNOWN = -1;
 	private static final int[] boundSamplers = new int[32];
@@ -28,8 +37,17 @@ public final class GlStateCache {
 	private static int polygonFace;
 	private static int polygonMode;
 	private static int vaoCacheGeneration = 1;
+	// Units / bindings holding a known value since the last invalidateAll (bit i = slot i).
+	private static int knownSamplerUnits;
+	private static int knownUniformBindings;
+	// Set when a per-VAO cache read the generation; a bump is pointless until one has.
+	private static boolean generationObserved;
 
 	static {
+		Arrays.fill(boundSamplers, UNKNOWN);
+		Arrays.fill(uniformHandles, UNKNOWN);
+		Arrays.fill(uniformOffsets, UNKNOWN);
+		Arrays.fill(uniformLengths, UNKNOWN);
 		invalidateAll();
 		for (int count = 0; count < DRAW_BUFFERS.length; count++) {
 			int[] attachments = new int[count];
@@ -54,6 +72,7 @@ public final class GlStateCache {
 		} else if (boundSamplers[unit] != samplerId) {
 			GL33C.glBindSampler(unit, samplerId);
 			boundSamplers[unit] = samplerId;
+			knownSamplerUnits |= 1 << unit;
 		}
 	}
 
@@ -74,6 +93,7 @@ public final class GlStateCache {
 			uniformHandles[binding] = handle;
 			uniformOffsets[binding] = offset;
 			uniformLengths[binding] = length;
+			knownUniformBindings |= 1 << binding;
 		}
 	}
 
@@ -171,21 +191,33 @@ public final class GlStateCache {
 	}
 
 	public static int vaoCacheGeneration() {
+		generationObserved = true;
 		return vaoCacheGeneration;
 	}
 
 	public static void invalidateAll() {
-		Arrays.fill(boundSamplers, UNKNOWN);
-		Arrays.fill(uniformHandles, UNKNOWN);
-		Arrays.fill(uniformOffsets, UNKNOWN);
-		Arrays.fill(uniformLengths, UNKNOWN);
+		for (int units = knownSamplerUnits; units != 0; units &= units - 1) {
+			boundSamplers[Integer.numberOfTrailingZeros(units)] = UNKNOWN;
+		}
+		knownSamplerUnits = 0;
+		for (int bindings = knownUniformBindings; bindings != 0; bindings &= bindings - 1) {
+			int binding = Integer.numberOfTrailingZeros(bindings);
+			uniformHandles[binding] = UNKNOWN;
+			uniformOffsets[binding] = UNKNOWN;
+			uniformLengths[binding] = UNKNOWN;
+		}
+		knownUniformBindings = 0;
 		invalidateDrawIndirect();
 		boundVertexArray = UNKNOWN;
 		elementArrayVao = UNKNOWN;
 		elementArrayBuffer = UNKNOWN;
 		invalidateScissorBox();
 		invalidatePolygonMode();
-		vaoCacheGeneration++;
+		// Caches stamped with an older generation already reset on their next bind.
+		if (generationObserved) {
+			generationObserved = false;
+			vaoCacheGeneration++;
+		}
 	}
 
 	/** Returns the shared, read-only attachment list, or null outside the cached range. */

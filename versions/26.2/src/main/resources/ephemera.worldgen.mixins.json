@@ -37,6 +37,7 @@
     "RepeatingPlacementInvoker",
     "SplineCoordinateIdentityMixin",
     "SurfaceRulesSequenceFastMixin",
+    "SurfaceSystemFastMixin",
     "VerticalGradientFastMixin",
     "XoroshiroPositionalFastMixin"
   ],

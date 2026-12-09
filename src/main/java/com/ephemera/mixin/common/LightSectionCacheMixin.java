@@ -33,7 +33,7 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 
 	@Shadow public abstract void clearCache();
 
-	@Unique private ShardedCowLongObjectMap<DataLayer> ephemera$sharded;
+	@Unique private volatile ShardedCowLongObjectMap<DataLayer> ephemera$sharded;
 	@Unique private long ephemera$mruKey = Long.MAX_VALUE;
 	@Unique private @Nullable DataLayer ephemera$mruLayer;
 	@Unique private final long[] ephemera$dmKeys = ephemera$newEmptyKeys();
@@ -87,6 +87,24 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 	}
 
 	/**
+	 * Updates only the cache entries that can ever hold {@code sectionPos} after a map mutation,
+	 * instead of wiping all 16 direct-mapped slots like {@code clearCache()}. Also republishes
+	 * cached-null entries when a layer appears or disappears for that section.
+	 */
+	@Unique
+	private void ephemera$updateSlot(long sectionPos, @Nullable DataLayer layer) {
+		if (sectionPos == this.ephemera$mruKey) {
+			this.ephemera$mruLayer = layer;
+		}
+		if (sectionPos != Long.MAX_VALUE) {
+			// Long.MAX_VALUE is vanilla's empty-slot sentinel, never a real SectionPos key.
+			int slot = (int) (sectionPos ^ (sectionPos >>> 20) ^ (sectionPos >>> 40)) & EPHEMERA$MASK;
+			this.ephemera$dmKeys[slot] = sectionPos;
+			this.ephemera$dmLayers[slot] = layer;
+		}
+	}
+
+	/**
 	 * @author Ephemera
 	 * @reason Copy-on-write sharded light map avoids cloning the entire world map on swapSectionMap.
 	 */
@@ -100,7 +118,7 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 		} else {
 			this.map.put(sectionPos, copy);
 		}
-		clearCache();
+		ephemera$updateSlot(sectionPos, copy);
 		return copy;
 	}
 
@@ -116,7 +134,8 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 
 	/**
 	 * @author Ephemera
-	 * @reason O(1) MRU + 16-slot direct-mapped cache backed by sharded copy-on-write light map.
+	 * @reason O(1) MRU + 16-slot direct-mapped cache (including cached-null entries for unlit air
+	 * sections) backed by sharded copy-on-write light map.
 	 */
 	@Overwrite
 	public @Nullable DataLayer getLayer(long sectionPos) {
@@ -133,7 +152,11 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 			}
 			ShardedCowLongObjectMap<DataLayer> s = this.ephemera$sharded;
 			DataLayer layer = s != null ? s.get(sectionPos) : this.map.get(sectionPos);
-			if (layer != null) {
+			if (sectionPos != Long.MAX_VALUE) {
+				// Long.MAX_VALUE is vanilla's empty-slot sentinel, never a real SectionPos key;
+				// caching it would collide with the "no entry" marker. Every other miss (including
+				// null = unlit air) is cacheable because every mutation path re-publishes the
+				// exact slot via ephemera$updateSlot.
 				this.ephemera$mruKey = sectionPos;
 				this.ephemera$mruLayer = layer;
 				this.ephemera$dmKeys[slot] = sectionPos;
@@ -153,7 +176,7 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 	public @Nullable DataLayer removeLayer(long sectionPos) {
 		ShardedCowLongObjectMap<DataLayer> s = this.ephemera$sharded;
 		DataLayer removed = s != null ? s.remove(sectionPos) : this.map.remove(sectionPos);
-		clearCache();
+		ephemera$updateSlot(sectionPos, null);
 		return removed;
 	}
 
@@ -169,6 +192,6 @@ abstract class LightSectionCacheMixin implements LightMapStorageAccess {
 		} else {
 			this.map.put(sectionPos, layer);
 		}
-		clearCache();
+		ephemera$updateSlot(sectionPos, layer);
 	}
 }

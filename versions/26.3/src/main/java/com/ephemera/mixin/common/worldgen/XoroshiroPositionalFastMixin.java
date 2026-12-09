@@ -27,4 +27,14 @@ abstract class XoroshiroPositionalFastMixin implements XoroshiroPositionalFastAc
 		long nextBits24 = (Long.rotateLeft(lo + hi, 17) + lo) >>> 40;
 		return (float) nextBits24 * 5.9604645E-8f;
 	}
+
+	@Override
+	public long ephemera$seedLo() {
+		return this.seedLo;
+	}
+
+	@Override
+	public long ephemera$seedHi() {
+		return this.seedHi;
+	}
 }

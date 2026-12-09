@@ -308,6 +308,7 @@ public final class ShardedCowLongObjectMap<V> {
 				containsZero = false;
 				zeroValue = null;
 				size--;
+				this.maybeShrink();
 				return old;
 			}
 			long[] ks = this.keys;
@@ -327,7 +328,27 @@ public final class ShardedCowLongObjectMap<V> {
 			V old = (V) values[pos];
 			size--;
 			shiftKeys(pos);
+			this.maybeShrink();
 			return old;
+		}
+
+		/**
+		 * Shrinks an oversized table once a long-running session has unloaded most of a chunk
+		 * column's sections, so immutable CoW snapshots (and their copies) stop carrying dead
+		 * slots forever. Triggers only below a 1/8 fill on tables larger than the 16-entry floor
+		 * and rehashes to the smallest power-of-two capacity (>= 16) whose 0.75 load still holds
+		 * the remaining entries, amortizing the copy the same way {@link #rehash} growth does.
+		 */
+		private void maybeShrink() {
+			if (keys.length > 16 && size <= (keys.length >>> 3)) {
+				int target = 16;
+				while ((target * 3) >>> 2 <= size) {
+					target <<= 1;
+				}
+				if (target < keys.length) {
+					rehash(target);
+				}
+			}
 		}
 
 		private void shiftKeys(int pos) {

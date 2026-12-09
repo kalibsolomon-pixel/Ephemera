@@ -28,14 +28,32 @@ abstract class CubicSplineFastMixin<I extends BoundedFloatFunction<?>> {
 	 * @reason Direct indexed loop avoids Stream pipeline + Spliterator + lambda allocations per spline node.
 	 */
 	@Overwrite
+	@SuppressWarnings("unchecked")
 	public <R extends BoundedFloatFunction<?>> CubicSpline<R> mapCoordinates(Function<I, R> visitor) {
 		R mappedCoord = visitor.apply(this.coordinate);
 		List<CubicSpline<I>> src = this.values;
 		int n = src.size();
-		ArrayList<CubicSpline<R>> mapped = new ArrayList<>(n);
+		ArrayList<CubicSpline<R>> mapped = null;
 		for (int i = 0; i < n; i++) {
-			mapped.add(src.get(i).mapCoordinates(visitor));
+			CubicSpline<I> original = src.get(i);
+			CubicSpline<R> child = original.mapCoordinates(visitor);
+			if (mapped == null && child != original) {
+				mapped = new ArrayList<>(n);
+				for (int j = 0; j < i; j++) {
+					mapped.add((CubicSpline<R>) src.get(j));
+				}
+			}
+			if (mapped != null) {
+				mapped.add(child);
+			}
 		}
-		return new CubicSpline.Multipoint<>(mappedCoord, this.locations, Collections.unmodifiableList(mapped), this.derivatives);
+		if (mappedCoord == this.coordinate && mapped == null) {
+			return (CubicSpline<R>) (Object) this;
+		}
+		// Reusing a child is type-safe when mapping it produced the same instance.
+		List<CubicSpline<R>> children = mapped != null
+			? Collections.unmodifiableList(mapped)
+			: (List<CubicSpline<R>>) (List<?>) List.copyOf(src);
+		return new CubicSpline.Multipoint<>(mappedCoord, this.locations, children, this.derivatives);
 	}
 }

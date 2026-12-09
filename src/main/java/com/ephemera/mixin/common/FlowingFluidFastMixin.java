@@ -28,11 +28,14 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 
 /**
  * Eliminates per-call {@code MutableBlockPos}, {@code Direction.Plane.HORIZONTAL.iterator()},
  * {@code BlockPos.below()/above()}, double chunk-map lookups, and unnecessary {@code Vec3}
- * allocations inside {@link FlowingFluid#getFlow}. Compatible with both MC 26.2
+ * allocations inside {@link FlowingFluid#getFlow}, and replaces {@link FlowingFluid#getSpread}'s
+ * per-direction neighbor {@code BlockPos} with thread-local scratch. Compatible with both MC 26.2
  * ({@code BlockState.blocksMotion()}) and MC 26.3 ({@code BlockTags.BLOCKS_FLUID_FLOW}).
  */
 @Mixin(FlowingFluid.class)
@@ -51,6 +54,15 @@ abstract class FlowingFluidFastMixin {
 
 	@Unique
 	private static final ThreadLocal<BlockPos.MutableBlockPos> EPHEMERA$POS =
+		ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+
+	/**
+	 * Dedicated scratch for {@code getSpread}'s loop neighbor, separate from {@link #EPHEMERA$POS}:
+	 * a mod overriding {@code canBeReplacedWith}/fluid interaction may call {@code getFlow}
+	 * mid-spread, which mutates {@link #EPHEMERA$POS} and must not alias the outer loop position.
+	 */
+	@Unique
+	private static final ThreadLocal<BlockPos.MutableBlockPos> EPHEMERA$SPREAD_POS =
 		ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
 
 	@Unique
@@ -210,6 +222,30 @@ abstract class FlowingFluidFastMixin {
 			return;
 		}
 		cir.setReturnValue(new Vec3(fx / len, fy / len, fz / len));
+	}
+
+	/**
+	 * Reuses one thread-local {@code MutableBlockPos} for {@code getSpread}'s four neighbor
+	 * positions (byte-for-byte the same coordinates vanilla's {@code pos.relative(dir)} produces).
+	 * Every consumer inside the loop ({@code canMaybePassThrough}, {@code getNewLiquid},
+	 * {@code canHoldSpecificFluid}, {@code SpreadContext.getBlockState/isHole},
+	 * {@code getSlopeDistance}, {@code canBeReplacedWith}) reads the position synchronously and
+	 * never retains the reference — {@code SpreadContext} caches by relative-offset shorts, and
+	 * the spread map is keyed by {@code Direction} — so the scratch cannot alias into a later
+	 * iteration. Vanilla's own {@code getNewLiquid} already does exactly this internally.
+	 */
+	@WrapOperation(
+		method = "getSpread",
+		at = @At(
+			value = "INVOKE",
+			target = "Lnet/minecraft/core/BlockPos;relative(Lnet/minecraft/core/Direction;)Lnet/minecraft/core/BlockPos;"
+		)
+	)
+	private BlockPos ephemera$reuseSpreadNeighbor(BlockPos pos, Direction dir, Operation<BlockPos> original) {
+		if (!EphemeraCommon.config().engineFastChunkLookup) {
+			return original.call(pos, dir);
+		}
+		return EPHEMERA$SPREAD_POS.get().setWithOffset(pos, dir);
 	}
 
 	@Unique

@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.device.GpuDevice;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Four rotating GPU vertex buffers holding 26.3's 16-byte per-instance {@code ChunkSectionInfo}
@@ -15,7 +16,8 @@ import org.jspecify.annotations.Nullable;
  * <p>With region-relative baking, settled sections in the same 16x8x16-section region share a
  * single 16-byte entry, keeping uploads tiny (typically &lt; 1 KB) and enabling zero-upload reuse
  * across steady frames. Persistent mapping writes straight into mapped memory without a staging
- * copy or transfer barrier.
+ * copy or transfer barrier. Otherwise entries go through a {@code MemoryUtil.memAlloc} staging
+ * buffer that is freed explicitly when it grows and on {@link #close}, never left to the GC cleaner.
  */
 final class InstanceBufferRing {
 	static final int BYTES_PER_ENTRY = 16;
@@ -26,7 +28,7 @@ final class InstanceBufferRing {
 	private @Nullable GpuDevice device;
 	private boolean mapped;
 	private int frame;
-	private ByteBuffer staging = ByteBuffer.allocateDirect(MIN_BYTES).order(ByteOrder.nativeOrder());
+	private @Nullable ByteBuffer staging;
 
 	/** Uploads {@code count} packed {@code (x, y, z, visibility)} entries into the next ring slot. */
 	@Nullable GpuBufferSlice upload(int[] xs, int[] ys, int[] zs, float[] vis, int count) {
@@ -42,15 +44,33 @@ final class InstanceBufferRing {
 				writeEntries(view.data(), xs, ys, zs, vis, count);
 			}
 		} else {
-			if (staging.capacity() < bytes) {
-				staging = ByteBuffer.allocateDirect((int) capacityFor(bytes)).order(ByteOrder.nativeOrder());
-			}
-			staging.clear().limit(bytes);
-			writeEntries(staging, xs, ys, zs, vis, count);
-			staging.position(0).limit(bytes);
-			current.createCommandEncoder().writeToBuffer(buffer.slice(0L, bytes), staging);
+			ByteBuffer data = staging(bytes);
+			writeEntries(data, xs, ys, zs, vis, count);
+			data.position(0).limit(bytes);
+			// Both backends copy the bytes out before returning (glBufferSubData / transient staging).
+			current.createCommandEncoder().writeToBuffer(buffer.slice(0L, bytes), data);
 		}
 		return buffer.slice(0L, bytes);
+	}
+
+	private ByteBuffer staging(int bytes) {
+		ByteBuffer buffer = staging;
+		if (buffer == null || buffer.capacity() < bytes) {
+			// Allocate before freeing: if memAlloc throws, the old buffer stays valid and owned.
+			ByteBuffer grown = MemoryUtil.memAlloc((int) capacityFor(bytes)).order(ByteOrder.nativeOrder());
+			freeStaging();
+			staging = buffer = grown;
+		}
+		buffer.clear().limit(bytes);
+		return buffer;
+	}
+
+	private void freeStaging() {
+		ByteBuffer buffer = staging;
+		if (buffer != null) {
+			staging = null;
+			MemoryUtil.memFree(buffer);
+		}
 	}
 
 	private static void writeEntries(ByteBuffer out, int[] xs, int[] ys, int[] zs, float[] vis, int count) {
@@ -94,9 +114,7 @@ final class InstanceBufferRing {
 			}
 			buffers[i] = null;
 		}
-		if (staging.capacity() > MIN_BYTES * 8) {
-			staging = ByteBuffer.allocateDirect(MIN_BYTES).order(ByteOrder.nativeOrder());
-		}
+		freeStaging();
 	}
 
 	private static long capacityFor(int bytes) {

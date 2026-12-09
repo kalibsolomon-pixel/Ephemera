@@ -48,6 +48,7 @@
     "client/java/com/ephemera/render/terrain/vulkan/VulkanMeshTerrainEngine.java",
     "main/java/com/ephemera/engine/worldgen/DensityGraphReconstruction.java",
     "main/java/com/ephemera/engine/worldgen/DensityScratchStack.java",
+    "main/java/com/ephemera/mixin/common/EntityFluidInteractionFastMixin.java",
     "main/java/com/ephemera/mixin/common/worldgen/BeardifierFastMixin.java",
     "main/java/com/ephemera/mixin/common/worldgen/BiomeManagerFastMixin.java",
     "main/java/com/ephemera/mixin/common/worldgen/DensityFindTopSurfaceIdentityMixin.java",
@@ -75,6 +76,7 @@
     "main/java/com/ephemera/mixin/common/worldgen/RandomOffsetPlacementAccessor.java",
     "main/java/com/ephemera/mixin/common/worldgen/RepeatingPlacementInvoker.java",
     "main/java/com/ephemera/mixin/common/worldgen/SplineCoordinateIdentityMixin.java",
-    "main/java/com/ephemera/mixin/common/worldgen/SurfaceRulesSequenceFastMixin.java"
+    "main/java/com/ephemera/mixin/common/worldgen/SurfaceRulesSequenceFastMixin.java",
+    "main/java/com/ephemera/mixin/common/worldgen/SurfaceSystemFastMixin.java"
   ]
 }
