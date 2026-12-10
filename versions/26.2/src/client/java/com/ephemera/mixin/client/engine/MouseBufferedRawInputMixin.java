@@ -103,13 +103,13 @@ abstract class MouseBufferedRawInputMixin {
 		if (packed != 0L) {
 			int dx = Win32BufferedRawMouse.unpackDx(packed);
 			int dy = Win32BufferedRawMouse.unpackDy(packed);
-			// Raw deltas are relative device counts captured after activation, never a cursor-warp
-			// jump, so the first batch is real aim input: keep it and only clear the GLFW flag.
-			this.ignoreFirstMove = false;
+			// Apply relative device counts directly without touching xpos/ypos or ignoreFirstMove:
+			// GLFW's virtual cursor stays frozen at the grab origin while Win32BufferedRawMouse
+			// owns WM_INPUT, so drifting xpos/ypos causes phantom snaps (or dropped turns) whenever
+			// GLFW fires onMove, and clearing ignoreFirstMove early lets GLFW's queued post-warp
+			// callback jump the camera.
 			this.accumulatedDX += (double) dx;
 			this.accumulatedDY += (double) dy;
-			this.xpos += (double) dx;
-			this.ypos += (double) dy;
 			this.minecraft.getFramerateLimitTracker().onInputReceived();
 		}
 	}

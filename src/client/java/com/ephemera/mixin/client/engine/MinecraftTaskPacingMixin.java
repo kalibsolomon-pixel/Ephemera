@@ -186,6 +186,18 @@ abstract class MinecraftTaskPacingMixin {
 			}
 			deadlineNs = nowNs + budgetNs;
 		} else {
+			// Packets drained completely on this frame (!packetsDeferredThisFrame), so guarantee
+			// at least one pollTask() for forward progress and vanilla's delayed-crash check
+			// before enforcing the shared packet+task deadline.
+			if (!loop.ephemera$pollTask()) {
+				packetBudget.observeDrainResult(false, 0L);
+				return;
+			}
+			if (!ephemera$canBudgetClientQueue()) {
+				packetBudget.clearBacklog();
+				original.call(instance);
+				return;
+			}
 			long nowNs = System.nanoTime();
 			if (nowNs >= deadlineNs) {
 				if (!loop.ephemera$pendingRunnables().isEmpty()) {

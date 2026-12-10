@@ -54,4 +54,28 @@ final class FramePacketBudgetTest {
 		assertEquals(0L, budget.backlogAgeNs(t0 + 21_000_000L));
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, budget.computeBudgetNs(0, 0L, t0 + 21_000_000L));
 	}
+
+	@Test
+	void deadlineYieldsImmediatelyBeforeHeavyChunkPacketsButAllowsBoundedGameplayTail() {
+		long deadline = 10_000_000L;
+
+		// Before deadline: never yield regardless of packet type.
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline - 1L, deadline));
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 100, deadline - 1L, deadline));
+
+		// At/past deadline: heavy chunk/light packets yield immediately.
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline));
+
+		// At/past deadline: lightweight gameplay packets finish atomically within tail bounds.
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 0, deadline, deadline));
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(
+			false, FramePacketBudget.MAX_GAMEPLAY_TAIL_PACKETS - 1,
+			deadline + FramePacketBudget.GAMEPLAY_TAIL_EXTRA_NS - 1L, deadline));
+
+		// Tail bounds cap pathological non-chunk floods by either packet count or extra time.
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(
+			false, FramePacketBudget.MAX_GAMEPLAY_TAIL_PACKETS, deadline, deadline));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(
+			false, 0, deadline + FramePacketBudget.GAMEPLAY_TAIL_EXTRA_NS, deadline));
+	}
 }

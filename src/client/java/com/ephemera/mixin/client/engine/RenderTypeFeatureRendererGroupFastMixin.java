@@ -19,6 +19,6 @@ abstract class RenderTypeFeatureRendererGroupFastMixin {
 		at = @At(value = "NEW", target = "()Ljava/util/ArrayList;")
 	)
 	private static ArrayList<?> ephemera$presizeGroupLists() {
-		return new ArrayList<>(32);
+		return new ArrayList<>(8);
 	}
 }

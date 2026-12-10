@@ -19,6 +19,39 @@ public final class FramePacketBudget {
 	public static final long BACKLOG_STEP2_AGE_NS = 30_000_000L;    // 30 ms -> 4x
 	public static final long BACKLOG_DRAIN_AGE_NS = 40_000_000L;    // 40 ms -> unbounded catch-up drain
 
+	/**
+	 * Extra tail budget granted after {@code deadlineNs} so lightweight gameplay/combat/entity
+	 * packets from the same server tick finish atomically instead of splitting mid-burst across
+	 * adjacent high-FPS render frames. Heavy chunk/light packets still yield immediately at
+	 * {@code deadlineNs}, preserving chunk-flight smoothness and strict FIFO order.
+	 */
+	public static final long GAMEPLAY_TAIL_EXTRA_NS = 1_500_000L;
+	public static final int MAX_GAMEPLAY_TAIL_PACKETS = 64;
+
+	/**
+	 * Decides whether the packet drainer should yield before processing the next queued packet
+	 * once the base frame deadline has elapsed.
+	 *
+	 * @param nextIsHeavyChunkPacket true if the next queued packet is a heavy chunk/light/section
+	 *                               update (or unknown)
+	 * @param gameplayTailPackets    number of lightweight gameplay packets already drained past
+	 *                               {@code deadlineNs} on this frame
+	 * @param nowNs                  current monotonic timestamp
+	 * @param deadlineNs             base frame packet deadline
+	 * @return {@code true} to defer the next packet (and everything after it, preserving FIFO)
+	 */
+	public static boolean shouldYieldAtDeadline(boolean nextIsHeavyChunkPacket, int gameplayTailPackets,
+												long nowNs, long deadlineNs) {
+		if (nowNs < deadlineNs) {
+			return false;
+		}
+		if (nextIsHeavyChunkPacket) {
+			return true;
+		}
+		return gameplayTailPackets >= MAX_GAMEPLAY_TAIL_PACKETS
+			|| (nowNs - deadlineNs) >= GAMEPLAY_TAIL_EXTRA_NS;
+	}
+
 	private long backlogSinceNs;
 	private long deferredFrames;
 	private long escalationDrains;

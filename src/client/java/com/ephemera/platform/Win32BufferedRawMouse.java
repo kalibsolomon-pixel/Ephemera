@@ -36,7 +36,15 @@ public final class Win32BufferedRawMouse {
 	private static final boolean SUPPORTED =
 		Win32DisplayRuntime.IS_WINDOWS
 			&& Pointer.POINTER_SIZE == 8
-			&& !FabricLoader.getInstance().isModLoaded("ixeris");
+			&& !isIxerisLoaded();
+
+	private static boolean isIxerisLoaded() {
+		try {
+			return FabricLoader.getInstance().isModLoaded("ixeris");
+		} catch (Throwable ignored) {
+			return false;
+		}
+	}
 
 	private static final long HWND_MESSAGE = -3L;
 	private static final int WM_QUIT = 0x0012;
@@ -52,8 +60,14 @@ public final class Win32BufferedRawMouse {
 
 	/** Atomic packed relative motion: high 32 bits = signed int dx, low 32 bits = signed int dy. */
 	private static final AtomicLong PENDING_XY = new AtomicLong();
+	/** Monotonic sync generation bumped by activate, deactivate, and reassert requests. */
+	private static final AtomicLong TARGET_GEN = new AtomicLong();
 	/** Set while a reassert {@code WM_APP_SYNC} is queued; the input thread clears it on receipt. */
 	private static final AtomicBoolean REASSERT_PENDING = new AtomicBoolean();
+	/** Coordinates bounded deactivate handoff so RIDEV_REMOVE finishes before GLFW re-configures cursor mode. */
+	private static final Object SYNC_LOCK = new Object();
+	/** Maximum time deactivate() waits for the MAX_PRIORITY input thread to finish RIDEV_REMOVE (~10-50 us typical). */
+	private static final long DEACTIVATE_SYNC_TIMEOUT_NS = 5_000_000L;
 	/** Re-armed once per frame so GLFW cursor callbacks (up to the mouse polling rate) post at most one reassert. */
 	private static boolean reassertArmed = true;
 
@@ -69,7 +83,7 @@ public final class Win32BufferedRawMouse {
 	private static volatile boolean desiredRegistered;
 	private static volatile boolean registered;
 	private static volatile long msgHwnd;
-	private static volatile long targetGen;
+	private static volatile long activationGen;
 	private static volatile long appliedGen;
 	private static volatile boolean loggedActivation;
 
@@ -80,7 +94,8 @@ public final class Win32BufferedRawMouse {
 	}
 
 	public static boolean isActive() {
-		return registered && desiredRegistered && !unavailable && !sawAbsolutePointer;
+		return registered && desiredRegistered && !unavailable && !sawAbsolutePointer
+			&& appliedGen >= activationGen;
 	}
 
 	/** True once capture was requested, including while the input thread has not yet applied it. */
@@ -156,20 +171,27 @@ public final class Win32BufferedRawMouse {
 		if (!REASSERT_PENDING.compareAndSet(false, true)) {
 			return;
 		}
-		targetGen++;
+		TARGET_GEN.incrementAndGet();
 		if (!User32.PostMessage(null, hwnd, WM_APP_SYNC, 1L, 0L)) {
 			REASSERT_PENDING.set(false);
 		}
 	}
 
-	/** Deactivates capture and unregisters RIDEV_REMOVE so GLFW handles desktop/menu cursor natively. */
+	/**
+	 * Deactivates capture and waits briefly for {@code RIDEV_REMOVE} to finish on the input thread
+	 * so a subsequent GLFW {@code grabMouse()} / {@code updateRawMouseInput()} can never race with
+	 * an out-of-order {@code RIDEV_REMOVE} or observe a stale {@code registered == true}.
+	 */
 	public static void deactivate() {
 		PENDING_XY.set(0L);
 		if (!started) {
 			desiredRegistered = false;
 			return;
 		}
-		requestSync(false);
+		long gen = requestSync(false);
+		if (gen > 0L) {
+			awaitApplied(gen, DEACTIVATE_SYNC_TIMEOUT_NS);
+		}
 		PENDING_XY.set(0L);
 	}
 
@@ -237,15 +259,49 @@ public final class Win32BufferedRawMouse {
 		return true;
 	}
 
-	/** Posts the desired registration state to the input thread without waiting for it to apply. */
-	private static void requestSync(boolean enable) {
+	/**
+	 * Posts the desired registration state to the input thread and returns its monotonic generation
+	 * (or {@code 0L} if no message window is alive to receive it).
+	 */
+	private static long requestSync(boolean enable) {
 		long hwnd = msgHwnd;
-		desiredRegistered = enable;
+		long gen;
+		synchronized (SYNC_LOCK) {
+			gen = TARGET_GEN.incrementAndGet();
+			if (enable) {
+				// Gate isActive() on this activation generation before flipping desiredRegistered so
+				// a rapid release->grab can never misreport active while GLFW still owns WM_INPUT.
+				activationGen = gen;
+			}
+			desiredRegistered = enable;
+		}
 		if (hwnd == 0L) {
+			return 0L;
+		}
+		return User32.PostMessage(null, hwnd, WM_APP_SYNC, 0L, 0L) ? gen : 0L;
+	}
+
+	private static void awaitApplied(long gen, long timeoutNs) {
+		if (appliedGen >= gen || msgHwnd == 0L || shutdownRequested || unavailable) {
 			return;
 		}
-		targetGen++;
-		User32.PostMessage(null, hwnd, WM_APP_SYNC, 0L, 0L);
+		long deadline = System.nanoTime() + timeoutNs;
+		synchronized (SYNC_LOCK) {
+			while (appliedGen < gen && msgHwnd != 0L && !shutdownRequested && !unavailable) {
+				long remainingNs = deadline - System.nanoTime();
+				if (remainingNs <= 0L) {
+					break;
+				}
+				try {
+					long ms = remainingNs / 1_000_000L;
+					int ns = (int) (remainingNs % 1_000_000L);
+					SYNC_LOCK.wait(ms, ns);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					break;
+				}
+			}
+		}
 	}
 
 	private static void shutdown() {
@@ -315,8 +371,14 @@ public final class Win32BufferedRawMouse {
 				if (sawQuit || shutdownRequested) {
 					break;
 				}
-				if (forceReassert || desiredRegistered != registered || appliedGen < targetGen) {
-					applyRegistration(hwnd, ridBuf, ridBufAddr, desiredRegistered);
+				if (forceReassert || desiredRegistered != registered || appliedGen < TARGET_GEN.get()) {
+					long curTargetGen;
+					boolean want;
+					synchronized (SYNC_LOCK) {
+						curTargetGen = TARGET_GEN.get();
+						want = desiredRegistered;
+					}
+					applyRegistration(hwnd, ridBuf, ridBufAddr, want, curTargetGen);
 				}
 				if (registered) {
 					drainRawInputBuffer(hwnd, rawBuf, rawBufAddr, cbSizeBuf, cbSizeAddr, ridBuf, ridBufAddr, batch);
@@ -349,6 +411,9 @@ public final class Win32BufferedRawMouse {
 				registered = false;
 			}
 			msgHwnd = 0L;
+			synchronized (SYNC_LOCK) {
+				SYNC_LOCK.notifyAll();
+			}
 			if (hwnd != 0L) {
 				try {
 					User32.DestroyWindow(null, hwnd);
@@ -362,10 +427,13 @@ public final class Win32BufferedRawMouse {
 		}
 	}
 
-	private static void applyRegistration(long hwnd, ByteBuffer ridBuf, long ridBufAddr, boolean enable) {
-		long seenGen = targetGen;
+	private static void applyRegistration(long hwnd, ByteBuffer ridBuf, long ridBufAddr, boolean enable, long seenGen) {
+		boolean wasRegistered = registered;
 		if (enable && !sawAbsolutePointer && !unavailable) {
 			if (registerDevice(ridBuf, ridBufAddr, true, hwnd)) {
+				if (!wasRegistered) {
+					PENDING_XY.set(0L);
+				}
 				registered = true;
 				if (!loggedActivation) {
 					loggedActivation = true;
@@ -381,8 +449,14 @@ public final class Win32BufferedRawMouse {
 				registerDevice(ridBuf, ridBufAddr, false, 0L);
 				registered = false;
 			}
+			PENDING_XY.set(0L);
 		}
-		appliedGen = seenGen;
+		synchronized (SYNC_LOCK) {
+			if (seenGen > appliedGen) {
+				appliedGen = seenGen;
+			}
+			SYNC_LOCK.notifyAll();
+		}
 	}
 
 	private static void drainRawInputBuffer(long hwnd, ByteBuffer rawBuf, long rawBufAddr,
@@ -410,12 +484,12 @@ public final class Win32BufferedRawMouse {
 				LOGGER.info("Detected absolute pointer input (tablet/remote desktop); reverting to vanilla mouse input");
 				sawAbsolutePointer = true;
 				desiredRegistered = false;
-				applyRegistration(hwnd, ridBuf, ridBufAddr, false);
+				applyRegistration(hwnd, ridBuf, ridBufAddr, false, TARGET_GEN.get());
 				needsGlfwRestore = true;
 				PENDING_XY.set(0L);
 				return;
 			}
-			if (registered && desiredRegistered && (batch.dx != 0L || batch.dy != 0L)) {
+			if (registered && desiredRegistered && appliedGen >= activationGen && (batch.dx != 0L || batch.dy != 0L)) {
 				addPendingXY(batch.dx, batch.dy);
 			}
 		}
@@ -427,5 +501,57 @@ public final class Win32BufferedRawMouse {
 		ridBuf.putInt(4, enable ? RIDEV_INPUTSINK : RIDEV_REMOVE);
 		ridBuf.putLong(8, enable ? targetHwnd : 0L);
 		return JNI.invokePI(ridBufAddr, 1, RAWINPUTDEVICE_SIZE_X64, pRegisterRawInputDevices) != 0;
+	}
+
+	/** Package-private test seams for verifying registration generation & handoff invariants without Win32 hooks. */
+	static void resetStateForTest() {
+		synchronized (SYNC_LOCK) {
+			PENDING_XY.set(0L);
+			TARGET_GEN.set(0L);
+			REASSERT_PENDING.set(false);
+			reassertArmed = true;
+			unavailable = false;
+			sawAbsolutePointer = false;
+			needsGlfwRestore = false;
+			started = false;
+			shutdownRequested = false;
+			desiredRegistered = false;
+			registered = false;
+			msgHwnd = 0L;
+			activationGen = 0L;
+			appliedGen = 0L;
+			SYNC_LOCK.notifyAll();
+		}
+	}
+
+	static long beginSyncStateForTest(boolean enable, boolean keepRegistered, long fakeHwnd) {
+		synchronized (SYNC_LOCK) {
+			msgHwnd = fakeHwnd;
+			registered = keepRegistered;
+			long gen = TARGET_GEN.incrementAndGet();
+			if (enable) {
+				activationGen = gen;
+			}
+			desiredRegistered = enable;
+			return gen;
+		}
+	}
+
+	static long bumpReassertGenForTest() {
+		return TARGET_GEN.incrementAndGet();
+	}
+
+	static void completeAppliedForTest(boolean nowRegistered, long seenGen) {
+		synchronized (SYNC_LOCK) {
+			registered = nowRegistered;
+			if (seenGen > appliedGen) {
+				appliedGen = seenGen;
+			}
+			SYNC_LOCK.notifyAll();
+		}
+	}
+
+	static void awaitAppliedForTest(long gen, long timeoutNs) {
+		awaitApplied(gen, timeoutNs);
 	}
 }
