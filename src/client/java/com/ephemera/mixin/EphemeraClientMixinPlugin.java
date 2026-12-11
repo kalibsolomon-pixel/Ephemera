@@ -226,6 +226,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"shouldersurfing", "freecam", "betterthirdperson", "cameraoverhaul", "camerautils");
 		registerYield("CameraSmoothEyeHeightMixin",
 			"shouldersurfing", "freecam", "betterthirdperson", "cameraoverhaul", "camerautils");
+		registerYield("CameraSmoothFovMixin",
+			"shouldersurfing", "freecam", "betterthirdperson", "cameraoverhaul", "camerautils");
 		registerYield("GlobalSettingsUniformMixin",
 			"sodium", "vulkanmod", "canvas", "nvidium", "optifabric",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights");

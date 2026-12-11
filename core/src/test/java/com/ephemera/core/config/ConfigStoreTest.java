@@ -92,6 +92,7 @@ final class ConfigStoreTest {
 		expected.visualSmoothLightmap = false;
 		expected.visualSmoothThirdPersonCamera = false;
 		expected.visualSmoothEyeHeight = false;
+		expected.visualSmoothFov = false;
 		expected.visualHeldWorldLight = true;
 		expected.visualAnisotropicLevel = 16;
 		expected.extendedFpsLimit = 300;

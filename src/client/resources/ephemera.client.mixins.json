@@ -150,6 +150,7 @@
     "visuals.BlockEntityLightMixin",
     "visuals.BlockModelLighterAoMixin",
     "visuals.CameraSmoothEyeHeightMixin",
+    "visuals.CameraSmoothFovMixin",
     "visuals.CameraSmoothZoomMixin",
     "visuals.EntityRendererLightMixin",
     "visuals.EntitySmoothLightMixin",

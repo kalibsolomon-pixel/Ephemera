@@ -730,6 +730,8 @@ abstract class SettingRow {
 		static final int ARROW_HIT = 18;
 
 		private final Supplier<List<T>> values;
+		/** Eased active segment index for segmented controls (-1 until first render). */
+		private double segAnim = -1.0;
 
 		Choice(Binding<T> binding, Supplier<List<T>> values) {
 			super(binding);
@@ -738,6 +740,26 @@ abstract class SettingRow {
 
 		Choice(Binding<T> binding, List<T> values) {
 			this(binding, () -> values);
+		}
+
+		/** Pixel X and width of a gliding segmented pill at fractional {@code animIdx}. */
+		static int segmentPillX(int cx, int cw, int count, double animIdx) {
+			if (count <= 1) {
+				return cx + 1;
+			}
+			int seg = cw / count;
+			double clamped = Math.max(0.0, Math.min(count - 1.0, animIdx));
+			return cx + (int) Math.round(clamped * seg) + 1;
+		}
+
+		static int segmentPillW(int cx, int cw, int count, int pillX) {
+			if (count <= 1) {
+				return Math.max(0, cw - 2);
+			}
+			int seg = cw / count;
+			int maxEnd = cx + cw - 1;
+			int desiredW = seg - 2;
+			return Math.max(0, Math.min(desiredW, maxEnd - pillX));
 		}
 
 		/** Step direction for a left click on a cycling control at {@code mouseX}. */
@@ -776,16 +798,28 @@ abstract class SettingRow {
 			T current = binding.get();
 			UiTheme.box(g, cx, cy, cw, ch, UiTheme.SURFACE_SUNKEN);
 			if (segmented(font, list, cw)) {
-				int seg = cw / list.size();
-				for (int i = 0; i < list.size(); i++) {
+				int count = list.size();
+				int seg = cw / count;
+				int selectedIdx = list.indexOf(current);
+				if (selectedIdx >= 0) {
+					if (segAnim < 0.0 || segAnim > count - 1) {
+						segAnim = selectedIdx;
+					} else {
+						segAnim = UiTheme.approach(segAnim, selectedIdx, host.frameDtSeconds(), 0.005);
+					}
+					int pillX = segmentPillX(cx, cw, count, segAnim);
+					int pillW = selectedIdx == count - 1 && Math.abs(segAnim - selectedIdx) < 0.01
+						? (cx + cw - 1) - pillX
+						: segmentPillW(cx, cw, count, pillX);
+					UiTheme.box(g, pillX, cy + 1, pillW, ch - 2, active ? UiTheme.ACCENT : UiTheme.TICK);
+				}
+				for (int i = 0; i < count; i++) {
 					T v = list.get(i);
 					int sx = cx + i * seg;
-					int sw = i == list.size() - 1 ? cw - i * seg : seg;
-					boolean selected = v.equals(current);
+					int sw = i == count - 1 ? cw - i * seg : seg;
+					boolean selected = i == selectedIdx;
 					boolean over = active && hovered && mouseX >= sx && mouseX < sx + sw && mouseY >= cy && mouseY < cy + ch;
-					if (selected) {
-						UiTheme.box(g, sx + 1, cy + 1, sw - 2, ch - 2, active ? UiTheme.ACCENT : UiTheme.TICK);
-					} else if (over) {
+					if (!selected && over) {
 						UiTheme.box(g, sx + 1, cy + 1, sw - 2, ch - 2, UiTheme.SURFACE_HOVER);
 					}
 					Component label = binding.format(v);
@@ -850,6 +884,7 @@ abstract class SettingRow {
 		private Component feedbackLabel;
 		private long feedbackDurationMs;
 		private long feedbackUntilMs;
+		private double hoverAnim;
 
 		Action(String id, Consumer<Host> action) {
 			this.id = id;
@@ -889,7 +924,8 @@ abstract class SettingRow {
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			boolean pending = "reloadShaders".equals(id) && host.shadersDirty();
 			boolean showingFeedback = feedbackLabel != null && System.currentTimeMillis() < feedbackUntilMs;
-			UiTheme.box(g, x, y, w, BOX_H, hovered ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
+			hoverAnim = UiTheme.approach(hoverAnim, hovered ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
+			UiTheme.box(g, x, y, w, BOX_H, UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, hoverAnim));
 			UiTheme.outline(g, x, y, w, BOX_H, pending ? UiTheme.WARN : showingFeedback ? UiTheme.ACCENT_LINE : hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
 			Font font = host.font();
 			String raw = showingFeedback ? feedbackLabel.getString() : label.getString();
