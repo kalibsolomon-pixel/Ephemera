@@ -104,6 +104,7 @@
   "ephemera.ui.resetConfirm": "Confirm Reset",
   "ephemera.ui.done": "Done",
   "ephemera.ui.undo": "Undo",
+  "ephemera.ui.undoCount": "Undo (%s)",
   "ephemera.ui.default": "Default: %s",
   "ephemera.ui.unsaved": "Changes apply live and save when you press Done.",
   "ephemera.ui.vanillaScreen": "Vanilla screen...",

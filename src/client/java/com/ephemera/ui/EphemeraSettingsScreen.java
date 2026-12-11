@@ -39,7 +39,9 @@ import net.minecraft.util.FormattedCharSequence;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
@@ -87,6 +89,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int TOOLTIP_LINE_H = 12;
 	private static final long TOOLTIP_DELAY_MS = 350;
 	private static final int EMPTY_CARD_H = 52;
+	/** Reserved search filter that lists all modified and pending-gate options across every page. */
+	static final String MODIFIED_QUERY = ":modified";
+	private static final int MAX_UNDO_STEPS = 64;
 	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
 	/** Faint keyboard shortcut shown inside an empty, unfocused search bar. */
 	private static final Component SEARCH_HINT = Component.translatable("ephemera.ui.searchHint");
@@ -96,12 +101,18 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	/** Shader-backed visuals as of the last completed reload; survives closing the screen. */
 	private static ShaderSettings appliedShaders;
 
+	private record UndoState(EphemeraConfig cfg, Map<OptionInstance<?>, Object> vanilla) {}
+
 	private final Screen parent;
 	private final EphemeraConfig cfg = EphemeraCommon.config();
 	private final EphemeraConfig openingConfig = copyOf(cfg);
 	private final VanillaVideoOptions vanilla;
 	private final GpuWarnlistManager gpuWarnings;
 	private final Map<SettingsTab, Integer> matches = new EnumMap<>(SettingsTab.class);
+	private final Deque<UndoState> undoStack = new ArrayDeque<>();
+	private final Deque<UndoState> redoStack = new ArrayDeque<>();
+	private UndoState lastCommittedState;
+	private UndoState dragStartState;
 
 	private SettingsTab tab = lastTab;
 	private List<SettingRow> rows;
@@ -156,6 +167,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private boolean cachedToolbarSearching;
 	private boolean cachedToolbarDirty;
 	private boolean cachedToolbarPageModified;
+	private int cachedToolbarUndoCount;
+	private int toolbarStatusX;
+	private int toolbarStatusW;
+	private boolean toolbarStatusClickable;
 	private SettingRow cachedTipRow;
 	private int cachedTipWrapW = -1;
 	private Component cachedTipDesc;
@@ -203,6 +218,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		// default, so fullscreen players are not permanently "modified".
 		FullscreenModeBinding.captureOpeningMode(minecraft);
 		this.rows = tab.rows(cfg, vanilla);
+		this.lastCommittedState = captureState();
 		refreshCachedGates();
 		refreshModifiedCounts();
 	}
@@ -285,6 +301,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			// Back from vanilla Video Settings, which saved its changes itself.
 			vanilla.adoptChangesSince(vanillaBeforeVisit);
 			vanillaBeforeVisit = null;
+			undoStack.clear();
+			lastCommittedState = captureState();
 		}
 		recomputeDirty();
 		refreshCachedGates();
@@ -395,9 +413,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private void onResetPage() {
 		if (!resetArmed) {
 			resetArmed = true;
+			cachedToolbarButtons = null;
 			return;
 		}
 		resetArmed = false;
+		UndoState before = captureState();
 		bulk = true;
 		try {
 			for (SettingRow row : rows) {
@@ -408,6 +428,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		} finally {
 			bulk = false;
 		}
+		if (!sameState(before, cfg, vanilla)) {
+			pushUndo(before);
+		}
+		lastCommittedState = captureState();
 		afterBulkChange();
 	}
 
@@ -421,13 +445,67 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private boolean undoable() {
-		return dirty;
+		return !undoStack.isEmpty() || dirty;
 	}
 
+	private boolean redoable() {
+		return !redoStack.isEmpty();
+	}
+
+	/** Steps back one edit (Ctrl+Z / Undo button); pushes current state to Redo so nothing is lost. */
 	private void onUndo() {
-		copyInto(cfg, openingConfig);
-		vanilla.revert();
+		UndoState current = captureState();
+		UndoState prev = undoStack.pollLast();
+		if (prev != null) {
+			copyInto(cfg, prev.cfg());
+			vanilla.restore(prev.vanilla());
+		} else {
+			copyInto(cfg, openingConfig);
+			vanilla.revert();
+		}
+		if (!sameState(current, cfg, vanilla)) {
+			if (redoStack.size() >= MAX_UNDO_STEPS) {
+				redoStack.pollFirst();
+			}
+			redoStack.addLast(current);
+		}
+		lastCommittedState = captureState();
 		afterBulkChange();
+	}
+
+	/** Steps forward one undone edit (Ctrl+Shift+Z / Ctrl+Y). */
+	private void onRedo() {
+		UndoState next = redoStack.pollLast();
+		if (next == null) {
+			return;
+		}
+		UndoState current = captureState();
+		copyInto(cfg, next.cfg());
+		vanilla.restore(next.vanilla());
+		if (!sameState(current, cfg, vanilla)) {
+			if (undoStack.size() >= MAX_UNDO_STEPS) {
+				undoStack.pollFirst();
+			}
+			undoStack.addLast(current);
+		}
+		lastCommittedState = captureState();
+		afterBulkChange();
+	}
+
+	private UndoState captureState() {
+		return new UndoState(copyOf(cfg), vanilla.values());
+	}
+
+	private void pushUndo(UndoState state) {
+		redoStack.clear();
+		if (undoStack.size() >= MAX_UNDO_STEPS) {
+			undoStack.pollFirst();
+		}
+		undoStack.addLast(state);
+	}
+
+	private static boolean sameState(UndoState a, EphemeraConfig currentCfg, VanillaVideoOptions currentVanilla) {
+		return sameConfig(a.cfg(), currentCfg) && Objects.equals(a.vanilla(), currentVanilla.values());
 	}
 
 	/** One pass of the side effects {@link #changed} would run per row. */
@@ -695,9 +773,21 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		focusedRow = null;
 		jumpedTab = null;
 		matches.clear();
-		rows = searching() ? SettingsTab.search(query, cfg, vanilla, matches) : tab.rows(cfg, vanilla);
+		if (MODIFIED_QUERY.equalsIgnoreCase(query)) {
+			rows = SettingsTab.searchModified(cfg, vanilla, matches, this::restartPending, this::shaderPending);
+		} else {
+			rows = searching() ? SettingsTab.search(query, cfg, vanilla, matches) : tab.rows(cfg, vanilla);
+		}
 		scrollPos = 0;
 		targetScroll = 0;
+		if (dragStartState != null) {
+			UndoState before = dragStartState;
+			dragStartState = null;
+			if (!sameState(before, cfg, vanilla)) {
+				pushUndo(before);
+				lastCommittedState = captureState();
+			}
+		}
 		dragged = null;
 		tooltipRow = null;
 		cachedTipRow = null;
@@ -726,6 +816,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (bulk) {
 			bulkVanilla |= binding.isVanilla();
 			return;
+		}
+		if (dragStartState == null && lastCommittedState != null && !sameState(lastCommittedState, cfg, vanilla)) {
+			pushUndo(lastCommittedState);
+			lastCommittedState = captureState();
 		}
 		recomputeDirty();
 		if (binding.isVanilla()) {
@@ -1239,17 +1333,21 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private List<ToolbarButton> toolbarButtons() {
 		boolean search = searching();
 		boolean pageMod = !search && pageModified();
+		int undoCount = undoStack.size();
 		if (cachedToolbarButtons != null
 			&& frameW == cachedToolbarFrameW
 			&& resetArmed == cachedToolbarResetArmed
 			&& shadersDirty == cachedToolbarShadersDirty
 			&& search == cachedToolbarSearching
 			&& dirty == cachedToolbarDirty
-			&& pageMod == cachedToolbarPageModified) {
+			&& pageMod == cachedToolbarPageModified
+			&& undoCount == cachedToolbarUndoCount) {
 			return cachedToolbarButtons;
 		}
 		Component done = Component.translatable("ephemera.ui.done");
-		Component undo = Component.translatable("ephemera.ui.undo");
+		Component undo = undoCount > 1
+			? Component.translatable("ephemera.ui.undoCount", undoCount)
+			: Component.translatable("ephemera.ui.undo");
 		Component reset = Component.translatable(resetArmed ? "ephemera.ui.resetConfirm" : "ephemera.ui.resetPage");
 		int right = frameX + frameW;
 		List<ToolbarButton> buttons = new ArrayList<>(5);
@@ -1289,6 +1387,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		cachedToolbarSearching = search;
 		cachedToolbarDirty = dirty;
 		cachedToolbarPageModified = pageMod;
+		cachedToolbarUndoCount = undoCount;
 		return buttons;
 	}
 
@@ -1324,13 +1423,27 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		Component status = status(kind);
 		Object tipAnchor = null;
 		Component tipText = status;
+		toolbarStatusClickable = false;
 		if (status != null) {
 			int sx = leftEnd + 8;
 			int room = rightStart - sx - 8;
 			String full = status.getString();
 			String text = UiTheme.fit(font, full, room);
-			g.text(font, text, sx, UiTheme.centerY(font, toolbarY, TOOLBAR_H), statusColor(kind), false);
-			boolean overStatus = room > 0 && inside(mouseX, mouseY, sx, toolbarY, room, TOOLBAR_H);
+			int textW = room > 0 ? Math.min(room, font.width(text)) : 0;
+			boolean alreadyModified = MODIFIED_QUERY.equalsIgnoreCase(query);
+			toolbarStatusX = sx;
+			toolbarStatusW = textW;
+			toolbarStatusClickable = textW > 0 && !alreadyModified;
+			boolean overStatus = textW > 0 && inside(mouseX, mouseY, sx, toolbarY, textW, TOOLBAR_H);
+			int color = statusColor(kind);
+			if (overStatus && toolbarStatusClickable && kind == StatusKind.UNSAVED) {
+				color = UiTheme.TEXT;
+			}
+			int ty = UiTheme.centerY(font, toolbarY, TOOLBAR_H);
+			g.text(font, text, sx, ty, color, false);
+			if (overStatus && toolbarStatusClickable) {
+				g.fill(sx, ty + font.lineHeight, sx + textW, ty + font.lineHeight + 1, color);
+			}
 			if (overStatus && (kind == StatusKind.RESTART || kind == StatusKind.SHADER || !text.equals(full))) {
 				tipAnchor = kind;
 				tipText = statusDetail(kind, status);
@@ -1676,6 +1789,12 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 					return true;
 				}
 			}
+			if (toolbarStatusClickable && inside(mx, my, toolbarStatusX, toolbarY, toolbarStatusW, TOOLBAR_H)) {
+				searchBox.setValue(MODIFIED_QUERY);
+				setFocused(null);
+				click();
+				return true;
+			}
 			if (rows.isEmpty() && searching() && emptyClearButton().contains(mx, my)) {
 				clearSearch();
 				click();
@@ -1698,10 +1817,15 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			return true;
 		}
-		if (row != null && row.mouseClicked(this, rowsX, rowTop(row), rowsW, mx, my, button)) {
-			dragged = row;
-			click();
-			return true;
+		if (row != null) {
+			UndoState beforeClick = row instanceof SettingRow.Slider<?> ? captureState() : null;
+			dragStartState = beforeClick;
+			if (row.mouseClicked(this, rowsX, rowTop(row), rowsW, mx, my, button)) {
+				dragged = row;
+				click();
+				return true;
+			}
+			dragStartState = null;
 		}
 		return false;
 	}
@@ -1725,6 +1849,17 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			SettingRow row = dragged;
 			dragged = null;
 			row.mouseReleased(this);
+			if (dragStartState != null) {
+				UndoState before = dragStartState;
+				dragStartState = null;
+				if (!sameState(before, cfg, vanilla)) {
+					pushUndo(before);
+					lastCommittedState = captureState();
+					cachedToolbarButtons = null;
+				}
+			}
+		} else {
+			dragStartState = null;
 		}
 		return super.mouseReleased(event);
 	}
@@ -1767,9 +1902,38 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			return true;
 		}
 		if (key == InputConstants.KEY_Z && event.hasControlDown() && !typing) {
-			if (undoable()) {
+			if (event.hasShiftDown()) {
+				if (redoable()) {
+					onRedo();
+					click();
+				}
+			} else if (undoable()) {
 				onUndo();
 				click();
+			}
+			return true;
+		}
+		if (key == InputConstants.KEY_Y && event.hasControlDown() && !typing) {
+			if (redoable()) {
+				onRedo();
+				click();
+			}
+			return true;
+		}
+		if (event.hasControlDown() && (key == InputConstants.KEY_PAGEDOWN || key == InputConstants.KEY_PAGEUP)) {
+			SettingsTab[] tabs = SettingsTab.values();
+			int step = key == InputConstants.KEY_PAGEUP ? tabs.length - 1 : 1;
+			SettingsTab base = searching() && jumpedTab != null ? jumpedTab : tab;
+			if (searching()) {
+				for (int i = 1; i <= tabs.length; i++) {
+					SettingsTab candidate = tabs[(base.ordinal() + step * i) % tabs.length];
+					if (matches.containsKey(candidate)) {
+						selectTab(candidate);
+						break;
+					}
+				}
+			} else {
+				selectTab(tabs[(base.ordinal() + step) % tabs.length]);
 			}
 			return true;
 		}

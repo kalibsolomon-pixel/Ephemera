@@ -154,11 +154,15 @@ final class VanillaVideoOptions {
 		}
 	}
 
-	@SuppressWarnings({"unchecked", "rawtypes"})
 	void revert() {
+		restore(snapshot);
+	}
+
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	void restore(Map<OptionInstance<?>, Object> target) {
 		boolean wasFullscreen = options.fullscreen().get();
 		boolean wasExclusive = options.exclusiveFullscreen().get();
-		for (Map.Entry<OptionInstance<?>, Object> e : snapshot.entrySet()) {
+		for (Map.Entry<OptionInstance<?>, Object> e : target.entrySet()) {
 			OptionInstance option = e.getKey();
 			if (!option.get().equals(e.getValue())) {
 				new Binding.Vanilla<>(option).set(e.getValue());

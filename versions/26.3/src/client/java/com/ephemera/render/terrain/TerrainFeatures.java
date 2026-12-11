@@ -61,6 +61,10 @@ public final class TerrainFeatures {
 		return !compilerFailed && c.terrainEngineEnabled && c.terrainBitmaskMeshing;
 	}
 
+	public static boolean compilerHealthy() {
+		return !compilerFailed && cfg().terrainEngineEnabled;
+	}
+
 	public static boolean fastTranslucentSort() {
 		EphemeraConfig c = cfg();
 		return !sortFailed && c.terrainEngineEnabled && c.terrainFastTranslucentSort;

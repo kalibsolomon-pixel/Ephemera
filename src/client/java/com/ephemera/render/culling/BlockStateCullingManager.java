@@ -20,7 +20,25 @@ import org.joml.Matrix4fc;
 public final class BlockStateCullingManager {
     private static final Direction[] DIRECTIONS = Direction.values();
     private static final ThreadLocal<BlockPos.MutableBlockPos> LEAF_POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
+    /** Active section region when {@code FastSectionCompiler} already runs bitmask-filtered CHECK_SURROUNDING leaf culling. */
+    private static final ThreadLocal<BlockAndTintGetter> COMPILER_LEAF_REGION = new ThreadLocal<>();
     private BlockStateCullingManager() { }
+
+    public static void beginCompilerLeafCulling(BlockAndTintGetter region) {
+        COMPILER_LEAF_REGION.set(region);
+    }
+
+    public static void endCompilerLeafCulling() {
+        COMPILER_LEAF_REGION.remove();
+    }
+
+    public static boolean isCompilerHandlingCheckSurrounding(BlockAndTintGetter world) {
+        if (world == null || COMPILER_LEAF_REGION.get() != world) {
+            return false;
+        }
+        EphemeraConfig cfg = EphemeraCommon.config();
+        return cfg.blockStateCulling && cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.CHECK_SURROUNDING;
+    }
 
     /** Whole-block leaf culling for CHECK_SURROUNDING (all 6 neighbors opaque solid). */
     public static boolean enclosedLeaf(BlockAndTintGetter world, BlockPos pos, BlockState state) {

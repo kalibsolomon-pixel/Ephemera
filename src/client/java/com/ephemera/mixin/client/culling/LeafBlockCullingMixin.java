@@ -23,7 +23,10 @@ public abstract class LeafBlockCullingMixin {
     @Inject(method = "tesselateBlock", at = @At("HEAD"), cancellable = true)
     private void ephemera$enclosedLeaf(BlockQuadOutput output, float x, float y, float z, BlockAndTintGetter world,
                                        BlockPos pos, BlockState state, BlockStateModel model, long seed, CallbackInfo ci) {
-        if (cull && BlockStateCullingManager.enclosedLeaf(world, pos, state)) ci.cancel();
+        if (cull && !BlockStateCullingManager.isCompilerHandlingCheckSurrounding(world)
+                && BlockStateCullingManager.enclosedLeaf(world, pos, state)) {
+            ci.cancel();
+        }
     }
 
     /**

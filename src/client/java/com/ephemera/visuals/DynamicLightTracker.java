@@ -2,6 +2,8 @@ package com.ephemera.visuals;
 
 import com.ephemera.core.visuals.DynamicLightGrid;
 import com.ephemera.core.visuals.HeldWorldLightMath;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -40,6 +42,10 @@ import java.util.IdentityHashMap;
  */
 public final class DynamicLightTracker {
 	private static final DynamicLightGrid GRID = new DynamicLightGrid(256);
+	/** Per-entity smoothed light levels (0..15) so non-local emitters fade cleanly instead of popping. */
+	private static Int2FloatOpenHashMap smoothedLevels = new Int2FloatOpenHashMap(64);
+	private static Int2FloatOpenHashMap nextSmoothedLevels = new Int2FloatOpenHashMap(64);
+	private static final int MAX_TRACKED_SMOOTHED = 512;
 	private static final IdentityHashMap<Item, Integer> ITEM_LIGHT_FALLBACK = new IdentityHashMap<>();
 	private static final long MIN_REBUILD_NS = 1_000_000L;
 	private static final double TRACK_RADIUS = 128.0;
@@ -71,6 +77,7 @@ public final class DynamicLightTracker {
 	private static double lastCamZ;
 	private static boolean frameTicked;
 	private static boolean frameActiveWithEmitters;
+	private static boolean anyEmitterFading;
 	/** The local player while it emits this frame (kept out of the grid), else null. */
 	private static LocalPlayer localEmitter;
 	private static int localEmission;
@@ -205,6 +212,9 @@ public final class DynamicLightTracker {
 		localEmitter = null;
 		localEmission = 0;
 		localFireEmission = 0;
+		smoothedLevels.clear();
+		nextSmoothedLevels.clear();
+		anyEmitterFading = false;
 		GRID.clear();
 	}
 
@@ -241,13 +251,24 @@ public final class DynamicLightTracker {
 			}
 		}
 
-		if (hasRebuilt && !levelOrCameraChanged) {
-			long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
-			if (now - lastRebuildNs < interval) {
+		if (level != lastLevel) {
+			smoothedLevels.clear();
+			nextSmoothedLevels.clear();
+			anyEmitterFading = false;
+		}
+		long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
+		// Synchronize to game ticks only when configured for default/faster refresh (<= 50 ms); slower user intervals stay respected.
+		boolean tickSync = interval <= 50_000_000L && EphemeraPacerRuntime.frameHadGameTick();
+		if (hasRebuilt && !levelOrCameraChanged && !tickSync) {
+			// While an emitter is actively mid-fade, refresh at ~60 Hz so transitions glide smoothly.
+			if (now - lastRebuildNs < (anyEmitterFading ? Math.min(interval, 16_000_000L) : interval)) {
 				return;
 			}
 		}
 
+		float dtSec = hasRebuilt && lastRebuildNs != 0L
+			? Math.max(0.0f, Math.min(0.5f, (now - lastRebuildNs) / 1_000_000_000.0f))
+			: 1.0f;
 		lastLevel = level;
 		lastRebuildNs = now;
 		hasRebuilt = true;
@@ -257,6 +278,9 @@ public final class DynamicLightTracker {
 		lastCamZ = camZ;
 
 		GRID.clear();
+		nextSmoothedLevels.clear();
+		boolean hadSmoothed = !smoothedLevels.isEmpty();
+		boolean stillFading = false;
 		for (Entity entity : level.entitiesForRendering()) {
 			if (entity == player) {
 				continue;
@@ -271,8 +295,29 @@ public final class DynamicLightTracker {
 					continue;
 				}
 			}
-			int emission = emission(entity);
-			if (emission > 0) {
+			int targetEmission = emission(entity);
+			int id = entity.getId();
+			float prev = hadSmoothed ? smoothedLevels.getOrDefault(id, -1.0f) : -1.0f;
+			if (targetEmission <= 0 && prev <= 0.001f) {
+				continue;
+			}
+			float levelNow;
+			boolean tracked = nextSmoothedLevels.size() < MAX_TRACKED_SMOOTHED;
+			if (prev < 0.0f) {
+				// First observation (e.g. world load, entering range, or beyond smooth tracking cap):
+				// snap when untracked or after a long gap so stillFading cannot pin 60 Hz forever.
+				levelNow = (!tracked || dtSec >= 0.5f) ? (float) targetEmission
+					: HeldWorldLightMath.smoothLevel(0.0f, targetEmission, dtSec);
+			} else {
+				levelNow = HeldWorldLightMath.smoothLevel(prev, targetEmission, dtSec);
+			}
+			if (tracked && Math.abs(levelNow - targetEmission) > 0.001f) {
+				stillFading = true;
+			}
+			if (levelNow > 0.001f) {
+				if (tracked) {
+					nextSmoothedLevels.put(id, levelNow);
+				}
 				double halfH = entity.getBbHeight() * 0.5;
 				double ex = entity.getX();
 				double ey = entity.getY() + halfH;
@@ -281,12 +326,17 @@ public final class DynamicLightTracker {
 				double vy = entity.getY() - entity.yOld;
 				double vz = ez - entity.zOld;
 				if (vx * vx + vy * vy + vz * vz <= MAX_INTERP_STEP_SQ) {
-					GRID.addPrioritized(entity.xOld, entity.yOld + halfH, entity.zOld, vx, vy, vz, emission, distSq);
+					GRID.addPrioritized(entity.xOld, entity.yOld + halfH, entity.zOld, vx, vy, vz, levelNow, distSq);
 				} else {
-					GRID.addPrioritized(ex, ey, ez, 0.0, 0.0, 0.0, emission, distSq);
+					GRID.addPrioritized(ex, ey, ez, 0.0, 0.0, 0.0, levelNow, distSq);
 				}
 			}
 		}
+		anyEmitterFading = stillFading;
+		Int2FloatOpenHashMap swap = smoothedLevels;
+		smoothedLevels = nextSmoothedLevels;
+		nextSmoothedLevels = swap;
+		nextSmoothedLevels.clear();
 	}
 
 	private static int emission(Entity entity) {

@@ -8,6 +8,7 @@ import com.ephemera.mixin.client.particle.FrustumAccessor;
 import com.ephemera.mixin.client.particle.ParticleAccessor;
 import com.ephemera.mixin.client.particle.SingleQuadParticleAccessor;
 import com.ephemera.render.terrain.FrustumFastCube;
+import com.ephemera.visuals.DynamicLightTracker;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.Arrays;
 import java.util.Queue;
@@ -578,42 +579,62 @@ public final class ParticleCullingManager {
     }
 
     /** Redirect target for {@code LightCoordsUtil.getLightCoords} inside {@code Particle.getLightCoords}. */
-    public static int getCachedLightCoords(Particle particle, BlockAndLightGetter level, BlockPos pos) {
+    public static int getCachedLightCoords(Particle particle, BlockAndLightGetter level, BlockPos pos, float partialTick) {
+        int base;
         if (extracting && level != null && level == frameLevel && frameLightmapCache
                 && Thread.currentThread() == renderThread) {
             long epoch = lightEpoch;
             int bx = pos.getX(), by = pos.getY(), bz = pos.getZ();
             ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
             if ((cachedLightState(cache, epoch, bx, by, bz) & 1L) != 0L) {
-                return cache.ephemera$lightValue();
-            }
-            if (lastLightMruEpoch == epoch && lastLightMruLoaded
+                base = cache.ephemera$lightValue();
+            } else if (lastLightMruEpoch == epoch && lastLightMruLoaded
                     && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
                 if (cache != null) {
                     cache.ephemera$setLightCache((epoch << 1) | 1L, bx, by, bz, lastLightMruValue);
                 }
-                return lastLightMruValue;
-            }
-            int value = LightCoordsUtil.getLightCoords(level, pos);
-            if (lightEpoch == epoch) {
-                long key = BlockPos.asLong(bx, by, bz);
-                int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
-                long loadedState = (epoch << 1) | 1L;
-                LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = loadedState; LIGHT_VALUES[s] = value;
-                LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
-                lastLightMruEpoch = epoch;
-                lastLightMruLoaded = true;
-                lastLightMruBx = bx;
-                lastLightMruBy = by;
-                lastLightMruBz = bz;
-                lastLightMruValue = value;
-                if (cache != null) {
-                    cache.ephemera$setLightCache(loadedState, bx, by, bz, value);
+                base = lastLightMruValue;
+            } else {
+                int value = LightCoordsUtil.getLightCoords(level, pos);
+                if (lightEpoch == epoch) {
+                    long key = BlockPos.asLong(bx, by, bz);
+                    int s = (int) (key ^ key >>> 31 ^ key >>> 47) & 4095;
+                    long loadedState = (epoch << 1) | 1L;
+                    LIGHT_KEYS[s] = key; LIGHT_EPOCHS[s] = loadedState; LIGHT_VALUES[s] = value;
+                    LIGHT_XS[s] = bx; LIGHT_YS[s] = by; LIGHT_ZS[s] = bz;
+                    lastLightMruEpoch = epoch;
+                    lastLightMruLoaded = true;
+                    lastLightMruBx = bx;
+                    lastLightMruBy = by;
+                    lastLightMruBz = bz;
+                    lastLightMruValue = value;
+                    if (cache != null) {
+                        cache.ephemera$setLightCache(loadedState, bx, by, bz, value);
+                    }
                 }
+                base = value;
             }
-            return value;
+        } else {
+            base = LightCoordsUtil.getLightCoords(level, pos);
         }
-        return LightCoordsUtil.getLightCoords(level, pos);
+        // Apply dynamic/held light AFTER the static block-light cache so moving lights never pollute cached cells.
+        if (DynamicLightTracker.hasActiveEmitters() && Thread.currentThread() == renderThread) {
+            double dx, dy, dz;
+            if (particle instanceof ParticleAccessor p) {
+                double xo = p.ephemera$xo();
+                double yo = p.ephemera$yo();
+                double zo = p.ephemera$zo();
+                dx = xo + (p.ephemera$x() - xo) * partialTick;
+                dy = yo + (p.ephemera$y() - yo) * partialTick;
+                dz = zo + (p.ephemera$z() - zo) * partialTick;
+            } else {
+                dx = pos.getX() + 0.5;
+                dy = pos.getY() + 0.5;
+                dz = pos.getZ() + 0.5;
+            }
+            return DynamicLightTracker.applyAt(dx, dy, dz, base, partialTick);
+        }
+        return base;
     }
 
     /**
@@ -965,6 +986,9 @@ public final class ParticleCullingManager {
                                     // A preceding particle callback can invalidate light during this group.
                                     long epoch = lightEpoch;
                                     int base = lightDirectRenderThread(cache, cachedLevel, epoch, px, py, pz);
+                                    if (xform != XFORM_WITH_BLOCK_15 && DynamicLightTracker.hasActiveEmitters()) {
+                                        base = DynamicLightTracker.applyAt(x, y, z, base, tick);
+                                    }
                                     light = xform == XFORM_NONE ? base : inlineLight(p, xform, tick, base);
                                 } else {
                                     light = p.ephemera$lightCoords(tick);

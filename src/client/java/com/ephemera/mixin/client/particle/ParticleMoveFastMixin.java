@@ -1,7 +1,7 @@
 package com.ephemera.mixin.client.particle;
 
-import com.ephemera.EphemeraCommon;
-import com.ephemera.engine.common.FastCubeCollision;
+import com.ephemera.render.culling.FastParticleMove;
+import com.ephemera.render.culling.ParticleMoveAccess;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.world.phys.AABB;
@@ -15,14 +15,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * Zero-allocation full-cube + air/fluid collision fast path for {@link Particle#move}.
  *
- * <p>Resolves particle motion through air, fluids, and adjacent full-cube terrain blocks via
- * {@link FastCubeCollision} without allocating {@code CollisionContext}, {@code Vec3}, expanded
- * {@code AABB}, {@code BlockCollisions}, {@code MutableBlockPos}, or {@code ImmutableList},
- * while matching vanilla's {@code stoppedByCollision}, {@code onGround}, and velocity damping
- * semantics bit-for-bit.
+ * <p>Uses a minimal 2-line static trampoline into {@link FastParticleMove#tryMove} so HotSpot C2
+ * inlines the handler and scalar-replaces {@code CallbackInfo} on every particle tick.
  */
 @Mixin(Particle.class)
-abstract class ParticleMoveFastMixin {
+abstract class ParticleMoveFastMixin implements ParticleMoveAccess {
 	@Shadow @Final private static double MAXIMUM_COLLISION_VELOCITY_SQUARED;
 	@Shadow @Final protected ClientLevel level;
 	@Shadow protected boolean hasPhysics;
@@ -36,42 +33,19 @@ abstract class ParticleMoveFastMixin {
 
 	@Inject(method = "move", at = @At("HEAD"), cancellable = true)
 	private void ephemera$fastCubeMove(double dx, double dy, double dz, CallbackInfo ci) {
-		if (this.stoppedByCollision || !this.hasPhysics || !EphemeraCommon.config().engineFastCollisions) {
-			return;
+		if (FastParticleMove.tryMove(this, dx, dy, dz, MAXIMUM_COLLISION_VELOCITY_SQUARED)) {
+			ci.cancel();
 		}
-		if (dx == 0.0 && dy == 0.0 && dz == 0.0) {
-			return;
-		}
-		if (dx * dx + dy * dy + dz * dz >= MAXIMUM_COLLISION_VELOCITY_SQUARED) {
-			return;
-		}
-		ClientLevel lvl = this.level;
-		if (lvl == null) {
-			return;
-		}
-		AABB bb = this.getBoundingBox();
-		double[] out = FastCubeCollision.scratchOut();
-		if (!FastCubeCollision.tryCollide(lvl, null, bb, dx, dy, dz, out)) {
-			return;
-		}
-
-		double rx = out[0];
-		double ry = out[1];
-		double rz = out[2];
-		if (rx != 0.0 || ry != 0.0 || rz != 0.0) {
-			this.setBoundingBox(bb.move(rx, ry, rz));
-			this.setLocationFromBoundingbox();
-		}
-		if (Math.abs(dy) >= 9.999999747378752E-6 && Math.abs(ry) < 9.999999747378752E-6) {
-			this.stoppedByCollision = true;
-		}
-		this.onGround = dy != ry && dy < 0.0;
-		if (dx != rx) {
-			this.xd = 0.0;
-		}
-		if (dz != rz) {
-			this.zd = 0.0;
-		}
-		ci.cancel();
 	}
+
+	@Override public ClientLevel ephemera$moveLevel() { return this.level; }
+	@Override public boolean ephemera$hasPhysics() { return this.hasPhysics; }
+	@Override public boolean ephemera$stoppedByCollision() { return this.stoppedByCollision; }
+	@Override public void ephemera$setStoppedByCollision(boolean stopped) { this.stoppedByCollision = stopped; }
+	@Override public void ephemera$setOnGround(boolean onGround) { this.onGround = onGround; }
+	@Override public void ephemera$zeroXd() { this.xd = 0.0; }
+	@Override public void ephemera$zeroZd() { this.zd = 0.0; }
+	@Override public AABB ephemera$getBoundingBox() { return this.getBoundingBox(); }
+	@Override public void ephemera$setBoundingBox(AABB bb) { this.setBoundingBox(bb); }
+	@Override public void ephemera$setLocationFromBoundingbox() { this.setLocationFromBoundingbox(); }
 }

@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.particle;
 
 import com.ephemera.render.culling.ParticleCullingManager;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.core.BlockPos;
@@ -45,7 +46,7 @@ public abstract class ParticleLightmapMixin {
         at = @At(value = "INVOKE", target = "Lnet/minecraft/util/LightCoordsUtil;getLightCoords(Lnet/minecraft/world/level/BlockAndLightGetter;Lnet/minecraft/core/BlockPos;)I"),
         require = 1
     )
-    private int ephemera$cachedLightCoords(BlockAndLightGetter level, BlockPos pos) {
-        return ParticleCullingManager.getCachedLightCoords((Particle) (Object) this, level, pos);
+    private int ephemera$cachedLightCoords(BlockAndLightGetter level, BlockPos pos, @Local(argsOnly = true) float partialTick) {
+        return ParticleCullingManager.getCachedLightCoords((Particle) (Object) this, level, pos, partialTick);
     }
 }

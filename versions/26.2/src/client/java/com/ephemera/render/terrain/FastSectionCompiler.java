@@ -1,6 +1,9 @@
 package com.ephemera.render.terrain;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.terrain.BitmaskFaceCuller;
+import com.ephemera.render.culling.BlockStateCullingManager;
 import com.ephemera.mixin.client.terrain.SingleVariantAccessor;
 import com.ephemera.mixin.client.terrain.TerrainFluidStateModelSetAccessor;
 import com.ephemera.mixin.client.terrain.WeightedVariantsAccessor;
@@ -25,6 +28,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.util.RandomSource;
 import net.minecraft.util.random.Weighted;
 import net.minecraft.util.random.WeightedList;
+import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
@@ -199,16 +203,27 @@ public final class FastSectionCompiler {
 		try {
 			boolean skip = TerrainFeatures.bitmaskMeshing();
 			boolean sprites = TerrainFeatures.animateOnlyVisible();
-			if (!skip && !sprites) {
+			EphemeraConfig cfg = EphemeraCommon.config();
+			boolean cullLeaves = TerrainFeatures.compilerHealthy()
+				&& cfg.blockStateCulling
+				&& cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.CHECK_SURROUNDING;
+			if (!skip && !sprites && !cullLeaves) {
+				BlockStateCullingManager.endCompilerLeafCulling();
 				return null;
 			}
 			Pass pass = PASSES.get();
-			pass.reset(sectionPos, region, blockModels, skip, sprites);
+			pass.reset(sectionPos, region, blockModels, skip, sprites, cullLeaves);
+			if (cullLeaves) {
+				BlockStateCullingManager.beginCompilerLeafCulling(region);
+			} else {
+				BlockStateCullingManager.endCompilerLeafCulling();
+			}
 			if (sprites) {
 				scanFluidSprites(pass.generation, fluidModels);
 			}
 			return pass;
 		} catch (Throwable t) {
+			BlockStateCullingManager.endCompilerLeafCulling();
 			TerrainFeatures.disableCompiler(t);
 			return null;
 		}
@@ -254,6 +269,7 @@ public final class FastSectionCompiler {
 		private int originZ;
 		private boolean skipBuried;
 		private boolean trackSprites;
+		private boolean cullLeaves;
 		private boolean maskBuilt;
 		private boolean untracked;
 		private VisibleSpriteTracker.Generation generation;
@@ -307,7 +323,8 @@ public final class FastSectionCompiler {
 			return decision;
 		}
 
-		void reset(SectionPos sectionPos, RenderSectionRegion region, BlockStateModelSet blockModels, boolean skip, boolean sprites) {
+		void reset(SectionPos sectionPos, RenderSectionRegion region, BlockStateModelSet blockModels,
+				   boolean skip, boolean sprites, boolean cullLeaves) {
 			this.region = region;
 			this.blockModels = blockModels;
 			this.originX = sectionPos.minBlockX();
@@ -315,6 +332,7 @@ public final class FastSectionCompiler {
 			this.originZ = sectionPos.minBlockZ();
 			this.skipBuried = skip;
 			this.trackSprites = sprites;
+			this.cullLeaves = cullLeaves;
 			this.maskBuilt = false;
 			this.untracked = false;
 			clearMemo();
@@ -374,6 +392,14 @@ public final class FastSectionCompiler {
 		 * block's tesselation can be skipped because it would produce no quads.
 		 */
 		public boolean onModelBlock(BlockState state, BlockPos pos) {
+			// Bitmask-filtered CHECK_SURROUNDING leaf culling: every full-opaque neighbor sets its
+			// culler bit, so !isBuried(pos) is an exact negative filter saving 6 neighbor lookups
+			// per exposed leaf block.
+			if (cullLeaves && state.getBlock() instanceof LeavesBlock && !state.hasOffsetFunction()) {
+				if ((!skipBuried || isBuried(pos)) && BlockStateCullingManager.enclosedLeaf(region, pos, state)) {
+					return true;
+				}
+			}
 			// Cheap cached flag and bitmask test first; the model lookup is a hash map get.
 			boolean buried = skipBuried && state.isSolidRender() && isBuried(pos);
 			if (!buried && !trackSprites) {
@@ -522,6 +548,7 @@ public final class FastSectionCompiler {
 
 		/** Publishes the recorded sprites onto the compile results. */
 		public void finish(SectionCompiler.@Nullable Results results) {
+			BlockStateCullingManager.endCompilerLeafCulling();
 			region = null;
 			blockModels = null;
 			// Release memo state even when reset() is skipped (abnormal compile exits).

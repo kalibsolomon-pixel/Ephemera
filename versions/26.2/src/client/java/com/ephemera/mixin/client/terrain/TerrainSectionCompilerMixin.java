@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.terrain;
 
+import com.ephemera.render.culling.BlockStateCullingManager;
 import com.ephemera.render.terrain.FastSectionCompiler;
 import com.ephemera.render.terrain.RegionVertexBaking;
 import com.ephemera.render.terrain.TerrainFeatures;
@@ -73,6 +74,7 @@ public abstract class TerrainSectionCompilerMixin {
 		try {
 			return p.shouldSkipBuriedFluid(fluidState, pos);
 		} catch (Throwable t) {
+			BlockStateCullingManager.endCompilerLeafCulling();
 			TerrainFeatures.disableCompiler(t);
 			pass.set(null);
 			return false;
@@ -92,6 +94,7 @@ public abstract class TerrainSectionCompilerMixin {
 		try {
 			return p.onModelBlock(blockState, pos) ? RenderShape.INVISIBLE : shape;
 		} catch (Throwable t) {
+			BlockStateCullingManager.endCompilerLeafCulling();
 			TerrainFeatures.disableCompiler(t);
 			pass.set(null);
 			return shape;

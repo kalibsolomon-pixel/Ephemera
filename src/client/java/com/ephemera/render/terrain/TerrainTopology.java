@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class TerrainTopology {
 	private static final AtomicLong TOPOLOGY = new AtomicLong();
+	/** Bumped on custom index-buffer replacements (translucent re-sorts) that do not alter mesh-shader sections or translucent visibility membership. */
+	private static final AtomicLong INDEX_REPLACE = new AtomicLong();
 	private static final AtomicLong DIRTY_SECTIONS = new AtomicLong(1L);
 	private static final AtomicLong BLOCK_ENTITY_MESHES = new AtomicLong(1L);
 	private static final AtomicInteger BLOCK_ENTITY_PUBLISH_IN_FLIGHT = new AtomicInteger();
@@ -44,6 +46,14 @@ public final class TerrainTopology {
 
 	public static void bumpTopology() {
 		TOPOLOGY.incrementAndGet();
+	}
+
+	public static long indexReplace() {
+		return INDEX_REPLACE.get();
+	}
+
+	public static void bumpIndexReplace() {
+		INDEX_REPLACE.incrementAndGet();
 	}
 
 	public static long visibleSections() {

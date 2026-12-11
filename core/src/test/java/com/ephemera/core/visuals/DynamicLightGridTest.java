@@ -138,4 +138,25 @@ class DynamicLightGridTest {
 		// Outside AABB fast-reject returns 0
 		assertEquals(0.0f, large.lightAt(-50.0, 64.0, 0.0, 0.5f));
 	}
+
+	@Test
+	void fractionalFloatLevelsSmoothlyFadeAcrossLinearAndHashPaths() {
+		DynamicLightGrid small = new DynamicLightGrid(16);
+		assertFalse(small.add(0.0, 0.0, 0.0, 0.0f));
+		assertFalse(small.add(0.0, 0.0, 0.0, Float.NaN));
+		assertTrue(small.add(0.0, 0.0, 0.0, 7.25f));
+		assertEquals(7.25f, small.lightAt(0.0, 0.0, 0.0), 1e-5f);
+		// Halfway to reach (d = 3.625): L * 0.25
+		assertEquals(7.25f * 0.25f, small.lightAt(3.625, 0.0, 0.0), 1e-4f);
+		assertEquals(0.0f, small.lightAt(7.25, 0.0, 0.0), 1e-6f);
+
+		// Hash path (> 16 emitters) with fractional level and velocity
+		DynamicLightGrid large = new DynamicLightGrid(64);
+		for (int i = 0; i < 20; i++) {
+			assertTrue(large.addPrioritized(200.0 + i * 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.5f, 40_000.0 + i));
+		}
+		assertTrue(large.addPrioritized(10.0, 0.0, 0.0, 1.0, 0.0, 0.0, 6.4f, 100.0));
+		assertEquals(6.4f, large.lightAt(10.5, 0.0, 0.0, 0.5f), 1e-5f);
+		assertEquals(5.5f, large.lightAt(200.0, 0.0, 0.0, 0.5f), 1e-5f);
+	}
 }

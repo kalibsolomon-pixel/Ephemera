@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
 /** The pages of the settings screen, in sidebar order, and the rows each one shows. */
@@ -357,6 +358,34 @@ enum SettingsTab {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * Returns every modified or gate-pending option row across all pages, grouped under one header
+	 * per page (invoked by the {@code :modified} search filter and clickable toolbar status).
+	 */
+	static List<SettingRow> searchModified(EphemeraConfig c, VanillaVideoOptions vanilla, Map<SettingsTab, Integer> matches,
+			Predicate<String> restartPending, Predicate<String> shaderPending) {
+		List<SettingRow> results = new ArrayList<>();
+		for (SettingsTab tab : values()) {
+			List<SettingRow> found = new ArrayList<>();
+			for (SettingRow row : tab.rows(c, vanilla)) {
+				if (row instanceof SettingRow.OptionRow<?> option && option.enabled()) {
+					String id = option.binding.id();
+					boolean pendingGate = (option.gate() == SettingRow.OptionRow.Gate.RESTART && restartPending.test(id))
+						|| (option.gate() == SettingRow.OptionRow.Gate.SHADER && shaderPending.test(id));
+					if (option.binding.modified() || pendingGate) {
+						found.add(option);
+					}
+				}
+			}
+			if (!found.isEmpty()) {
+				results.add(new SettingRow.Header(Component.translatable(tab.titleKey())));
+				results.addAll(found);
+				matches.put(tab, found.size());
+			}
+		}
+		return results;
 	}
 
 	/** Counts enabled modified options on this tab (matching Reset Page; cached on screen, never called per frame). */

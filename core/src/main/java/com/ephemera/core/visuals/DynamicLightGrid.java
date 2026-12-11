@@ -23,7 +23,7 @@ public final class DynamicLightGrid {
 	private final double[] vxs;
 	private final double[] vys;
 	private final double[] vzs;
-	private final int[] levels;
+	private final float[] levels;
 	private final double[] reachSqs;
 	private final double[] distSqs;
 	private final int[] next;
@@ -48,7 +48,7 @@ public final class DynamicLightGrid {
 		this.vxs = new double[this.capacity];
 		this.vys = new double[this.capacity];
 		this.vzs = new double[this.capacity];
-		this.levels = new int[this.capacity];
+		this.levels = new float[this.capacity];
 		this.reachSqs = new double[this.capacity];
 		this.distSqs = new double[this.capacity];
 		this.next = new int[this.capacity];
@@ -83,13 +83,18 @@ public final class DynamicLightGrid {
 		return count == 0;
 	}
 
-	/** Adds a stationary emitter. Levels outside 1..15 are clamped or ignored; a full grid drops the emitter. */
+	/** Adds a stationary emitter. Levels outside (0..15] are clamped or ignored; a full grid drops the emitter. */
 	public boolean add(double x, double y, double z, int level) {
-		if (level <= 0 || count >= capacity) {
+		return add(x, y, z, (float) level);
+	}
+
+	/** Adds a stationary emitter with fractional light level (0..15] for smooth temporal fades. */
+	public boolean add(double x, double y, double z, float level) {
+		if (!Float.isFinite(level) || level <= 0.001f || count >= capacity) {
 			return false;
 		}
 		int idx = count++;
-		int clamped = Math.min(level, MAX_LEVEL);
+		float clamped = Math.min(level, (float) MAX_LEVEL);
 		xs[idx] = x;
 		ys[idx] = y;
 		zs[idx] = z;
@@ -107,25 +112,29 @@ public final class DynamicLightGrid {
 		return true;
 	}
 
-	/**
-	 * Distance-prioritized insert for a stationary emitter.
-	 */
+	/** Distance-prioritized insert for a stationary emitter. */
 	public boolean addPrioritized(double x, double y, double z, int level, double distSq) {
-		return addPrioritized(x, y, z, 0.0, 0.0, 0.0, level, distSq);
+		return addPrioritized(x, y, z, 0.0, 0.0, 0.0, (float) level, distSq);
+	}
+
+	/** Distance-prioritized insert with integer level and per-tick motion. */
+	public boolean addPrioritized(double xOld, double yOld, double zOld, double vx, double vy, double vz,
+			int level, double distSq) {
+		return addPrioritized(xOld, yOld, zOld, vx, vy, vz, (float) level, distSq);
 	}
 
 	/**
-	 * Distance-prioritized insert with per-tick motion ({@code xOld + vx * partialTick}).
-	 * When the grid is full in crowded multiplayer hubs (> {@code capacity} emitters), evicts the
-	 * farthest tracked emitter if {@code distSq} is strictly closer so lights near the player/camera
-	 * never silently vanish behind far-away emitters.
+	 * Distance-prioritized insert with fractional light level (0..15] and per-tick motion
+	 * ({@code xOld + vx * partialTick}). When the grid is full in crowded multiplayer hubs
+	 * (> {@code capacity} emitters), evicts the farthest tracked emitter if {@code distSq} is
+	 * strictly closer so lights near the player/camera never silently vanish behind far-away emitters.
 	 */
 	public boolean addPrioritized(double xOld, double yOld, double zOld, double vx, double vy, double vz,
-			int level, double distSq) {
-		if (level <= 0) {
+			float level, double distSq) {
+		if (!Float.isFinite(level) || level <= 0.001f) {
 			return false;
 		}
-		int clamped = Math.min(level, MAX_LEVEL);
+		float clamped = Math.min(level, (float) MAX_LEVEL);
 		double reachSq = (double) clamped * clamped;
 		double cx = xOld + vx;
 		double cy = yOld + vy;
@@ -309,7 +318,7 @@ public final class DynamicLightGrid {
 		return best;
 	}
 
-	private static float falloffInRange(double distanceSq, int level) {
+	private static float falloffInRange(double distanceSq, float level) {
 		double t = 1.0 - Math.sqrt(distanceSq) / level;
 		return (float) (level * t * t);
 	}

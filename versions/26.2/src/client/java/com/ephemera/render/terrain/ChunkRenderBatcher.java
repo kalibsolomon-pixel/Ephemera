@@ -155,6 +155,7 @@ public final class ChunkRenderBatcher {
 	private @Nullable SectionRenderDispatcher planDispatcher;
 	private int planEpoch;
 	private long planTopology;
+	private long planIndexReplace;
 	private long planDigest1;
 	private long planDigest2;
 	private int planDigestSize = -1;
@@ -562,6 +563,7 @@ public final class ChunkRenderBatcher {
 		if (!planValid || !TerrainFeatures.planReuse()
 			|| dispatcher != planDispatcher || epoch != planEpoch
 			|| planTopology != TerrainTopology.topology()
+			|| planIndexReplace != TerrainTopology.indexReplace()
 			|| hasCamera != planHasCamera
 			|| (!planCamIndependent && !(Math.abs(camX - planCamX) <= REUSE_MOVE_RADIUS
 				&& Math.abs(camY - planCamY) <= REUSE_MOVE_RADIUS
@@ -788,6 +790,7 @@ public final class ChunkRenderBatcher {
 		// Read the counters before looking at any section: a change racing the build then
 		// only causes one extra rebuild, never a stale reuse.
 		long topology = TerrainTopology.topology();
+		long indexReplace = TerrainTopology.indexReplace();
 		planValid = false;
 		// Reuse fading arrays in place across rebuilds and only null shrinking tails at method end
 		// to avoid millions of G1 SATB write barriers during rapid camera motion + concurrent marking.
@@ -1301,6 +1304,7 @@ public final class ChunkRenderBatcher {
 		planDispatcher = dispatcher;
 		planEpoch = epoch;
 		planTopology = topology;
+		planIndexReplace = indexReplace;
 		// Snapshot the refill content digest: the rolling digest is order-sensitive over the same
 		// packed section nodes, so a matching snapshot proves this frame's list is the plan's list.
 		planDigest1 = TerrainTopology.visibleSectionsDigest1;

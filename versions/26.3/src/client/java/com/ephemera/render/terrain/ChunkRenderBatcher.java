@@ -146,6 +146,7 @@ public final class ChunkRenderBatcher {
 	private @Nullable SectionRenderDispatcher planDispatcher;
 	private int planEpoch;
 	private long planTopology;
+	private long planIndexReplace;
 	private long planDigest1;
 	private long planDigest2;
 	private int planDigestSize = -1;
@@ -435,6 +436,7 @@ public final class ChunkRenderBatcher {
 		if (!planValid || !TerrainFeatures.planReuse()
 			|| dispatcher != planDispatcher || epoch != planEpoch
 			|| planTopology != TerrainTopology.topology()
+			|| planIndexReplace != TerrainTopology.indexReplace()
 			|| hasCamera != planHasCamera
 			|| (!planCamIndependent && !(Math.abs(camX - planCamX) <= REUSE_MOVE_RADIUS
 				&& Math.abs(camY - planCamY) <= REUSE_MOVE_RADIUS
@@ -555,6 +557,7 @@ public final class ChunkRenderBatcher {
 												  long now, boolean trackSprites, int cullMask,
 												  boolean meshActive, boolean dirCull, boolean sortTranslucent) {
 		long topology = TerrainTopology.topology();
+		long indexReplace = TerrainTopology.indexReplace();
 		planValid = false;
 		int prevFadingCount = fadingCount;
 		fadingCount = 0;
@@ -995,6 +998,7 @@ public final class ChunkRenderBatcher {
 		planDispatcher = dispatcher;
 		planEpoch = epoch;
 		planTopology = topology;
+		planIndexReplace = indexReplace;
 		planDigest1 = TerrainTopology.visibleSectionsDigest1;
 		planDigest2 = TerrainTopology.visibleSectionsDigest2;
 		planDigestSize = digestActive ? size : -1;

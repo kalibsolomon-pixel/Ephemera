@@ -210,7 +210,11 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 		ephemera$drawState.refresh(layer, ephemera$draw(layer), ephemera$layout,
 			allocations[SectionMeshRenderCache.vertexSlot(layer)], allocations[SectionMeshRenderCache.indexSlot(layer)]);
 		ephemera$readyMask = ephemera$drawState.readyMask;
-		TerrainTopology.bumpTopology();
+		if ((slot & 1) == 1) {
+			TerrainTopology.bumpIndexReplace();
+		} else {
+			TerrainTopology.bumpTopology();
+		}
 	}
 
 	@Override
