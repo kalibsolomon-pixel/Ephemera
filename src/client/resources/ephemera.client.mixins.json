@@ -155,6 +155,7 @@
     "visuals.GameRendererSmoothLightmapMixin",
     "visuals.ItemDynamicLightCacheMixin",
     "visuals.LightmapExtractorSmoothingMixin",
+    "visuals.LocalPlayerWaterVisionMixin",
     "visuals.WaterFogEnvironmentMixin"
   ],
   "injectors": {

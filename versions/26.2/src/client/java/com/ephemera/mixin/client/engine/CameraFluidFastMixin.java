@@ -1,8 +1,5 @@
 package com.ephemera.mixin.client.engine;
 
-import com.ephemera.EphemeraCommon;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.Projection;
@@ -17,6 +14,7 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
@@ -40,11 +38,13 @@ public abstract class CameraFluidFastMixin {
 
 	@Unique private final BlockPos.MutableBlockPos ephemera$probePos = new BlockPos.MutableBlockPos();
 
-	@WrapMethod(method = "getFluidInCamera")
-	private FogType ephemera$zeroAllocFluidInCamera(Operation<FogType> original) {
-		if (!EphemeraCommon.config().engineIdleShortCircuits) {
-			return original.call();
-		}
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation fluid probe without per-frame {@code @WrapMethod} closure allocation.
+	 *         Gated at load time by {@code engineIdleShortCircuits} and stands down for BadOptimizations.
+	 */
+	@Overwrite
+	public FogType getFluidInCamera() {
 		if (!this.initialized) {
 			return FogType.NONE;
 		}

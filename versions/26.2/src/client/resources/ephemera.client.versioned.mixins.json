@@ -32,6 +32,7 @@
     "backend.VulkanCommandEncoderMixin",
     "backend.VulkanDevicePipelineCacheFastMixin",
     "backend.VulkanDevicePipelineCacheSaveMixin",
+    "backend.VulkanDevicePipelineInvoker",
     "backend.VulkanDirectBufferMixin",
     "backend.VulkanGpuSurfaceMixin",
     "backend.VulkanInstanceMixin",

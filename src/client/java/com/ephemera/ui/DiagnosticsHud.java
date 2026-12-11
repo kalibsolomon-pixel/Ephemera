@@ -239,17 +239,20 @@ public final class DiagnosticsHud {
 		boolean hasBeneficial = false;
 		boolean hasHarmful = false;
 		if (corner == EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT && mc.player != null) {
-			for (MobEffectInstance effect : mc.player.getActiveEffects()) {
-				if (!effect.showIcon()) {
-					continue;
-				}
-				if (effect.getEffect().value().isBeneficial()) {
-					hasBeneficial = true;
-				} else {
-					hasHarmful = true;
-				}
-				if (hasBeneficial && hasHarmful) {
-					break;
+			var effects = mc.player.getActiveEffects();
+			if (!effects.isEmpty()) {
+				for (MobEffectInstance effect : effects) {
+					if (!effect.showIcon()) {
+						continue;
+					}
+					if (effect.getEffect().value().isBeneficial()) {
+						hasBeneficial = true;
+					} else {
+						hasHarmful = true;
+					}
+					if (hasBeneficial && hasHarmful) {
+						break;
+					}
 				}
 			}
 		}

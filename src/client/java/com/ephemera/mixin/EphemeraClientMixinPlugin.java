@@ -107,6 +107,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		for (String m : new String[] {
 			"CommandEncoderBackendAccessor", "RenderPassBackendAccessor",
 			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
+			"VulkanDevicePipelineInvoker",
 			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 			"VulkanRenderPassMixin", "VulkanRenderPassFormatsMixin",
 			"VulkanTextureBindingAccess", "VulkanBufferViewMixin", "VulkanDirectBufferMixin"
@@ -207,6 +208,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ServerNameResolverFastMixin", "fast-ip-ping");
 		registerYield("ScreenEffectRendererFastMixin", "badoptimizations");
 		registerYield("CameraFluidFastMixin", "badoptimizations");
+		registerYield("TextureTransformFastMixin", "iris", "oculus", "optifabric");
 
 		// Window
 		registerYield("WindowBorderlessMixin", "borderless-mining", "cubes-without-borders", "fullscreen-windowed");
@@ -235,6 +237,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			MixinHealth.recordStoodDown(simple, "native fast-write bridge");
 			return false;
 		}
+		if ("ClientChunkCacheFastMixin".equals(simple) && disabledViaProp.contains("ClientChunkCacheStorageMixin")) {
+			MixinHealth.recordStoodDown(simple, "ClientChunkCacheStorageMixin disabled");
+			return false;
+		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
 	}
 
@@ -257,7 +263,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "GlDeviceNoErrorMixin", "MinecraftGlDebugOptionsMixin", "WindowGlNoErrorMixin" -> cfg.backendGlNoErrorContext;
-			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess" -> cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
+			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess", "VulkanDevicePipelineInvoker" ->
+				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
 				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",

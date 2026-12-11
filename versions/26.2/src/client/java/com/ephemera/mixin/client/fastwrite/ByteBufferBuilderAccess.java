@@ -1,10 +1,9 @@
 package com.ephemera.mixin.client.fastwrite;
 
 import com.ephemera.render.fastwrite.FastBufferState;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
 @Mixin(ByteBufferBuilder.class)
@@ -14,10 +13,15 @@ public abstract class ByteBufferBuilderAccess implements FastBufferState.Storage
 	@Shadow private long writeOffset;
 
 	@Shadow protected abstract void checkOpen();
-	@Shadow public abstract long reserve(int bytes);
+	@Shadow private void ensureCapacity(long requiredCapacity) {}
 
-	@WrapMethod(method = "reserve")
-	private long ephemera$inlineReserveFastPath(int bytes, Operation<Long> original) {
+	/**
+	 * @author Ephemera
+	 * @reason Inlined fast path for {@link ByteBufferBuilder#reserve(int)} without MixinExtras
+	 *         {@code @WrapMethod} {@code Operation} closure allocations on every vertex reserve.
+	 */
+	@Overwrite
+	public long reserve(int bytes) {
 		long ptr = this.pointer;
 		long off = this.writeOffset;
 		long next = off + bytes;
@@ -25,7 +29,10 @@ public abstract class ByteBufferBuilderAccess implements FastBufferState.Storage
 			this.writeOffset = next;
 			return ptr + off;
 		}
-		return original.call(bytes);
+		long exactNext = Math.addExact(off, (long) bytes);
+		this.ensureCapacity(exactNext);
+		this.writeOffset = exactNext;
+		return Math.addExact(this.pointer, off);
 	}
 
 	@Override

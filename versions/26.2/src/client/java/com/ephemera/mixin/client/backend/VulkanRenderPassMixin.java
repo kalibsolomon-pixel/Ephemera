@@ -5,8 +5,6 @@ import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.VulkanDescriptorBindings;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.buffers.GpuBuffer;
@@ -80,19 +78,31 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Unique private int ephemera$scissorWidth;
 	@Unique private int ephemera$scissorHeight;
 
-	@WrapMethod(method = "setPipeline")
-	private void ephemera$bindPipeline(RenderPipeline requested, Operation<Void> original) {
-		if (!ephemera$descriptorCacheEnabled) {
-			ephemera$boundPipeline = null;
-			original.call(requested);
-			return;
-		}
-		if (pipeline != null && pipeline == ephemera$boundPipeline && pipeline.info() == requested) {
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates redundant {@code vkCmdBindPipeline} calls and MixinExtras {@code @WrapMethod}
+	 *         {@code Operation} closure allocations on every pipeline bind while preserving exact
+	 *         vanilla validation and bind semantics.
+	 */
+	@Overwrite
+	public void setPipeline(RenderPipeline requested) {
+		if (ephemera$descriptorCacheEnabled
+				&& pipeline != null && pipeline == ephemera$boundPipeline && pipeline.info() == requested) {
 			return;
 		}
 		ephemera$boundPipeline = null;
-		original.call(requested);
-		ephemera$boundPipeline = pipeline;
+		VulkanRenderPipeline compiled = ((VulkanDevicePipelineInvoker) (Object) this.device)
+			.ephemera$invokeGetOrCompilePipeline(requested);
+		this.pipeline = compiled;
+		if (!compiled.isValid()) {
+			throw new IllegalStateException("Pipeline is not valid (may contain invalid shaders?)");
+		}
+		this.anyDescriptorDirty = true;
+		VK12.vkCmdBindPipeline(this.commandBuffer(), VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
+			this.hasDepth ? compiled.withDepthPipeline() : compiled.withoutDepthPipeline());
+		if (ephemera$descriptorCacheEnabled) {
+			ephemera$boundPipeline = compiled;
+		}
 	}
 
 	@Inject(method = "bindTexture", at = @At("HEAD"), cancellable = true)

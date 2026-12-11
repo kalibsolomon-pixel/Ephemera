@@ -26,6 +26,7 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.UnsupportedGraphicsWarningScreen;
 import net.minecraft.client.gui.screens.options.VideoSettingsScreen;
+import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.renderer.GpuWarnlistManager;
@@ -193,6 +194,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private SettingsTab indicatorTab;
 	private int lastMouseX;
 	private int lastMouseY;
+	private boolean keyboardNavActive;
 
 	// layout, recomputed in init()
 	private int frameX;
@@ -787,6 +789,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private void rebuildRows() {
 		focusedRow = null;
 		focusedToolbar = null;
+		keyboardNavActive = false;
 		jumpedTab = null;
 		matches.clear();
 		SettingsTab.FilterKind filter = filterForQuery(query);
@@ -902,8 +905,22 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	// --- rendering ---
 
+	/**
+	 * Picks the row whose description tooltip should show: keyboard navigation takes precedence while
+	 * the pointer stays still so a stationary cursor never steals the tooltip from the focused row.
+	 */
+	static <T> T selectDescribedRow(T hovered, T focused, boolean keyboardActive) {
+		if (keyboardActive && focused != null) {
+			return focused;
+		}
+		return hovered != null ? hovered : focused;
+	}
+
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+		if (mouseX != lastMouseX || mouseY != lastMouseY) {
+			keyboardNavActive = false;
+		}
 		lastMouseX = mouseX;
 		lastMouseY = mouseY;
 		long now = System.nanoTime();
@@ -915,7 +932,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 		g.fill(0, 0, width, height, UiTheme.BACKDROP);
 		SettingRow hovered = rowAt(mouseX, mouseY);
-		SettingRow described = hovered != null ? hovered : focusedRow;
+		SettingRow described = selectDescribedRow(hovered, focusedRow, keyboardNavActive);
 		// The row description box outranks the rail and toolbar mini-tooltips so they never stack.
 		boolean rowTipPending = dragged == null && !scrollDragging && described != null && described.hasTooltip();
 		renderTopRow(g, mouseX, mouseY, rowTipPending);
@@ -969,7 +986,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int chipX = frameX + frameW - chipW;
 		boolean chipHover = inside(mouseX, mouseY, chipX, searchY, chipW, TOP_ROW_H);
 		UiTheme.box(g, chipX, searchY, chipW, TOP_ROW_H, chipHover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-		UiTheme.outline(g, chipX, searchY, chipW, TOP_ROW_H, UiTheme.BORDER);
+		UiTheme.outline(g, chipX, searchY, chipW, TOP_ROW_H, chipHover ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
 		int nameW = font.width(backend);
 		int dot = 4;
 		int startX = chipX + (chipW - nameW - dot - 4) / 2;
@@ -1944,6 +1961,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	@Override
 	public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
 		focusedRow = null;
+		keyboardNavActive = false;
 		boolean wasArmed = resetArmed;
 		try {
 			if (super.mouseClicked(event, doubleClick)) {
@@ -2086,6 +2104,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	@Override
 	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+		keyboardNavActive = false;
 		if (mouseY >= contentTop && mouseY < contentBottom) {
 			if (mouseX >= frameX && mouseX < frameX + railW) {
 				if (maxRailScroll() > 0) {
@@ -2117,11 +2136,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			return true;
 		}
 		if (key == InputConstants.KEY_F && event.hasControlDown()) {
-			focusedRow = null;
-			focusedToolbar = null;
-			setFocused(searchBox);
-			searchBox.moveCursorToEnd(false);
-			searchBox.setHighlightPos(0);
+			focusSearchBox();
 			return true;
 		}
 		if (key == InputConstants.KEY_Z && event.hasControlDown() && !typing) {
@@ -2264,6 +2279,24 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return true;
 	}
 
+	private void focusSearchBox() {
+		focusedRow = null;
+		focusedToolbar = null;
+		keyboardNavActive = false;
+		setFocused(searchBox);
+		searchBox.moveCursorToEnd(false);
+		searchBox.setHighlightPos(0);
+	}
+
+	@Override
+	public boolean charTyped(CharacterEvent event) {
+		if (getFocused() != searchBox && event.codepoint() == '/') {
+			focusSearchBox();
+			return true;
+		}
+		return super.charTyped(event);
+	}
+
 	/**
 	 * Moves keyboard focus to the next interactive row in {@code step}'s direction, starting from
 	 * the focused row or else the first row in view, and scrolls it into view. In search results,
@@ -2279,17 +2312,20 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			if (row.focusable()) {
 				setFocused(null);
 				focusedRow = row;
+				keyboardNavActive = true;
 				revealRow(index);
 				return;
 			}
 		}
 		if (searching()) {
 			focusedRow = null;
+			keyboardNavActive = false;
 			setFocused(searchBox);
 		} else if (step > 0) {
 			ToolbarSlot entry = defaultToolbarFocus();
 			if (entry != null) {
 				focusedRow = null;
+				keyboardNavActive = false;
 				focusedToolbar = entry;
 			}
 		}
@@ -2301,6 +2337,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			if (row.focusable()) {
 				setFocused(null);
 				focusedRow = row;
+				keyboardNavActive = true;
 				revealRow(i);
 				return;
 			}

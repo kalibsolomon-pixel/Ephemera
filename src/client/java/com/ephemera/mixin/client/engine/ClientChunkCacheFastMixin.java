@@ -1,9 +1,7 @@
 package com.ephemera.mixin.client.engine;
 
-import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.multiplayer.ClientChunkCache;
@@ -13,6 +11,7 @@ import org.jspecify.annotations.Nullable;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -50,25 +49,20 @@ abstract class ClientChunkCacheFastMixin implements ClientChunkCacheFastAccess {
 		this.ephemera$storage = (value instanceof ClientChunkStorageFastLookup lookup) ? lookup : null;
 	}
 
-	@WrapMethod(method = "getChunk(IILnet/minecraft/world/level/chunk/status/ChunkStatus;Z)Lnet/minecraft/world/level/chunk/LevelChunk;")
-	private @Nullable LevelChunk ephemera$fastGetChunk(
-		int x,
-		int z,
-		ChunkStatus status,
-		boolean load,
-		Operation<LevelChunk> original
-	) {
-		if (!EphemeraCommon.config().engineFastChunkLookup) {
-			return original.call(x, z, status, load);
-		}
+	/**
+	 * @author Ephemera
+	 * @reason Single-volatile-read client chunk lookup without MixinExtras {@code @WrapMethod}
+	 *         {@code Operation} closure allocations on every block/light/entity lookup.
+	 */
+	@Overwrite
+	public @Nullable LevelChunk getChunk(int x, int z, ChunkStatus status, boolean load) {
 		ClientChunkStorageFastLookup lookup = this.ephemera$storage;
 		if (lookup != null) {
 			LevelChunk chunk = lookup.ephemera$getChunkIfValid(x, z);
 			if (chunk != null) {
 				return chunk;
 			}
-			return load ? this.emptyChunk : null;
 		}
-		return original.call(x, z, status, load);
+		return load ? this.emptyChunk : null;
 	}
 }
