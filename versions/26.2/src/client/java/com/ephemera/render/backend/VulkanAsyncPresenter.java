@@ -74,6 +74,10 @@ public final class VulkanAsyncPresenter {
 	private static volatile Thread worker;
 	private static volatile Thread renderWaiter;
 	private static volatile boolean workerParked;
+	/** Monotonic deadline until which the worker stays warm (spinning) for an imminent Stage 2 present. */
+	private static volatile long spinHoldUntilNs;
+	/** Hard upper bound on a pre-wake spin hold so a stalled render thread can never pin a core. */
+	static final long MAX_SPIN_HOLD_NS = 5_000_000L;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
 	/**
@@ -434,6 +438,36 @@ public final class VulkanAsyncPresenter {
 		}
 	}
 
+	/**
+	 * Pre-wakes an already-running async present worker immediately before the Stage 2 spin tail
+	 * so {@code dispatch()} does not pay an OS thread-unpark delay right after precision pacing.
+	 */
+	public static void holdSpinUntil(long deadlineNs) {
+		if (LOW_CORE_CPU || !surfaceReady || !uncappedPresent) {
+			return;
+		}
+		Thread w = worker;
+		if (w == null) {
+			return;
+		}
+		spinHoldUntilNs = deadlineNs;
+		if (workerParked) {
+			LockSupport.unpark(w);
+		}
+	}
+
+	/** Pure worker parking rule: parks only after its base spin AND any bounded Stage 2 hold expire. */
+	public static boolean shouldParkWorker(long nowNs, long spinStartNs, long workerSpinNs, long holdUntilNs) {
+		if (nowNs - spinStartNs < workerSpinNs) {
+			return false;
+		}
+		if (holdUntilNs == 0L) {
+			return true;
+		}
+		long holdRemaining = holdUntilNs - nowNs;
+		return holdRemaining <= 0L || holdRemaining > MAX_SPIN_HOLD_NS;
+	}
+
 	/** Brief worker spin before parking so back-to-back uncapped submits skip OS unpark jitter. */
 	private static final long WORKER_SPIN_NS = LOW_CORE_CPU ? 40_000L : 80_000L;
 	private static final long CAPTURE_WORKER_SPIN_NS = 40_000L;
@@ -457,9 +491,9 @@ public final class VulkanAsyncPresenter {
 				int spins = 0;
 				while (h == tail) {
 					Thread.onSpinWait();
-					if ((++spins & 31) == 0 && System.nanoTime() - spinStart >= workerSpin) {
+					if ((++spins & 31) == 0 && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
 						workerParked = true;
-						if (head == tail) {
+						if (head == tail && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
 							LockSupport.park(VulkanAsyncPresenter.class);
 						}
 						workerParked = false;

@@ -197,4 +197,20 @@ final class VsyncEffectivenessMonitorTest {
 		monitor.observePresentBlock(3_200_000L, 240);
 		assertFalse(monitor.isBypassed());
 	}
+
+	@Test
+	void prePresentPacesUnderVsyncCoversSubRefreshTruthTable() {
+		// VRR / G-Sync or sub-refresh cap under VSync: use two-stage pre-present pacing.
+		assertTrue(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 141, 144));
+		assertTrue(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 120, 240));
+		// Cap >= refresh or uncapped -> false (VBlank caps the frame).
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 144, 144));
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 200, 144));
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 0, 144));
+		// FIFO_LATEST_READY, bypassed, VSync off, or unknown refresh -> false.
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, true, false, 141, 144));
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, true, 141, 144));
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(false, false, false, 141, 144));
+		assertFalse(VsyncEffectivenessMonitor.prePresentPacesUnderVsync(true, false, false, 141, 0));
+	}
 }

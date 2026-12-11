@@ -23,6 +23,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 
 	@Override
 	public void onLoad(String mixinPackage) {
+		ensureErrorHandlerRegistered();
 		// Terrain engine yields to Sodium when both are installed
 		String[] terrainMixins = {
 			"BlockModelLighterCacheFastMixin",

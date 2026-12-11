@@ -136,6 +136,20 @@ public final class VsyncEffectivenessMonitor {
 	}
 
 	/**
+	 * Whether a VSync frame with an explicit sub-refresh FPS cap (such as the standard G-Sync/VRR
+	 * setup of VSync On + cap below refresh, or a 60 fps cap on a 144 Hz display) should use
+	 * two-stage pre-present pacing instead of falling through to post-swap limiting.
+	 *
+	 * <p>Below display refresh, Ephemera already paces in software (the presentation queue does not
+	 * fill and block on VBlank); using two-stage pre-present pacing aligns present cadence and
+	 * eliminates the 20 Hz tick-frame sawtooth that post-swap limiting introduces.
+	 */
+	public static boolean prePresentPacesUnderVsync(boolean vsync, boolean fifoLatestReady, boolean bypassed,
+													int targetFps, int refreshHz) {
+		return vsync && !fifoLatestReady && !bypassed && targetFps > 0 && refreshHz > 0 && targetFps < refreshHz;
+	}
+
+	/**
 	 * Whether this frame should yield its cadence to the presentation engine instead of software
 	 * pacing. {@code FIFO_LATEST_READY} never blocks in {@code present()}, so fast frame heads are
 	 * expected there rather than a sign of bypassed VSync: it defers unless an explicit cap is set

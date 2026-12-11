@@ -481,11 +481,14 @@ public final class ChunkRenderBatcher {
 		camProjection = camera.projectionMatrix;
 		if (TerrainFeatures.fogOcclusion() && TerrainFogRendererAccessor.getEphemeraFogEnabled()) {
 			FogData fog = camera.fogData;
-			if (fog != null && fog.color.w() >= 1.0f
-				&& (fog.environmentalEnd < Float.MAX_VALUE || fog.renderDistanceEnd < Float.MAX_VALUE)) {
-				fogCull = true;
-				envEnd = fog.environmentalEnd;
-				rdEnd = fog.renderDistanceEnd;
+			if (fog != null && fog.color.w() >= 1.0f) {
+				float effectiveEnv = FastFrustumMath.effectiveFogEnd(fog.environmentalStart, fog.environmentalEnd);
+				float effectiveRd = FastFrustumMath.effectiveFogEnd(fog.renderDistanceStart, fog.renderDistanceEnd);
+				if (effectiveEnv < Float.MAX_VALUE || effectiveRd < Float.MAX_VALUE) {
+					fogCull = true;
+					envEnd = effectiveEnv;
+					rdEnd = effectiveRd;
+				}
 			}
 		}
 	}

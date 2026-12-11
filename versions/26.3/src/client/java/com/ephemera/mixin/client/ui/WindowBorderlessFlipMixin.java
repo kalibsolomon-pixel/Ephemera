@@ -132,6 +132,17 @@ public abstract class WindowBorderlessFlipMixin implements BorderlessFlipWindow 
 		ephemera$invalidateSurfaceIfReady();
 	}
 
+	@Inject(method = "onDisplayModeChanged", at = @At("RETURN"))
+	private void ephemera$reapplyBorderlessOnDisplayModeChange(int displayId, CallbackInfo ci) {
+		if (!borderlessFullscreen) {
+			return;
+		}
+		int ownDisplay = SDLVideo.SDL_GetDisplayForWindow(handle());
+		if (displayId == 0 || ownDisplay == 0 || ownDisplay == displayId) {
+			ephemera$reapplyBorderlessFlip();
+		}
+	}
+
 	@Inject(method = "framebufferWidthPadding", at = @At("HEAD"), cancellable = true)
 	private void ephemera$noPadding(CallbackInfoReturnable<Integer> cir) {
 		if (borderlessFullscreen && ephemera$flip && ephemera$rectApplied) {

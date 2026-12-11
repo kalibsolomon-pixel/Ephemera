@@ -356,7 +356,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		EphemeraCommon.saveConfig();
 		RenderPlatform.refreshBlockAtlasAnisotropy();
 		vanilla.apply();
+		boolean shouldReload = shouldReloadOnClose(
+			appliedShaders, ShaderSettings.from(cfg), meshShadersActive(),
+			VisualsRuntime.externalShadersActive(), VisualsRuntime.heldWorldLightBlocker() != null);
 		minecraft.gui.setScreen(parent);
+		if (shouldReload) {
+			reloadShaders();
+		}
 	}
 
 	// --- actions ---
@@ -453,6 +459,30 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				default -> false;
 			};
 		}
+
+		/**
+		 * Whether closing the settings screen should trigger a shader reload to apply pending visual
+		 * edits. Skips when an external shader pack owns shaders, and ignores Held World Light
+		 * activation when a competing mod blocks it from running.
+		 */
+		static boolean shouldReloadOnClose(ShaderSettings applied, ShaderSettings current,
+										   boolean meshShadersActive, boolean externalShadersActive,
+										   boolean heldWorldLightBlocked) {
+			if (externalShadersActive) {
+				return false;
+			}
+			ShaderSettings effective = heldWorldLightBlocked
+				? new ShaderSettings(current.smoothFog, current.dithering, current.ditherStrength,
+					current.atmosphericHorizon, applied.heldWorldLight)
+				: current;
+			return needsReload(applied, effective, meshShadersActive);
+		}
+	}
+
+	static boolean shouldReloadOnClose(ShaderSettings applied, ShaderSettings current,
+									   boolean meshShadersActive, boolean externalShadersActive,
+									   boolean heldWorldLightBlocked) {
+		return ShaderSettings.shouldReloadOnClose(applied, current, meshShadersActive, externalShadersActive, heldWorldLightBlocked);
 	}
 
 	private boolean meshShadersActive() {
@@ -506,12 +536,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	@Override
 	public int targetFpsCap() {
-		// With VSync on the cap is the monitor's refresh rate, which the frametime graph does not
-		// know, so only a real FPS limit draws its reference line.
-		if (vanilla.options.enableVsync().get()) {
-			return 0;
-		}
-		return Math.max(0, FrameRateLimitPolicy.resolveEffectiveLimit(vanilla.options.framerateLimit().get(), cfg.extendedFpsLimit));
+		return VisualsDiagnostics.targetFps(minecraft);
 	}
 
 	@Override

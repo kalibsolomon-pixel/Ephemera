@@ -19,7 +19,7 @@ public final class AoContrast {
 			return;
 		}
 		float strength = VisualsRuntime.cfg().visualAoStrength;
-		if (strength == 1.0f) {
+		if (!Float.isFinite(strength) || strength <= 0.0f || strength == 1.0f) {
 			return;
 		}
 		int[] table = lut(strength);

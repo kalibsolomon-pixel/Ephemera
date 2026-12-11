@@ -2,11 +2,17 @@ package com.ephemera.visuals;
 
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
+import com.ephemera.core.diagnostics.FrameBudget;
 import com.ephemera.core.diagnostics.FrameMetrics;
+import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.culling.EphemeraVisibilityService;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import net.minecraft.client.Minecraft;
 
 import java.util.Locale;
+import java.util.function.ToIntFunction;
 
 /**
  * Live frame statistics for the settings screen and the diagnostics HUD. Frames are only sampled
@@ -119,5 +125,50 @@ public final class VisualsDiagnostics {
 
 	public static EphemeraVisibilityProvider visibility() {
 		return EphemeraApi.get().map(EphemeraApi.Service::visibility).orElse(null);
+	}
+
+	/**
+	 * Effective FPS target (reflecting the active limiter: title/menu/unfocused caps, extended cap,
+	 * Aurora/capture cap, and VSync refresh rate), or {@code 0} when uncapped. Uses
+	 * {@link EphemeraPacerRuntime}'s zero-allocation budget target / cached refresh rate so calling
+	 * it from UI color suppliers never triggers uncached monitor queries.
+	 */
+	public static int targetFps(Minecraft mc) {
+		if (EphemeraPacerRuntime.ownsFrameDiagnostics()) {
+			return Math.max(0, EphemeraPacerRuntime.budget().effectiveTargetFps());
+		}
+		if (mc == null || mc.options == null) {
+			return 0;
+		}
+		boolean vsync = mc.options.enableVsync().get();
+		int nativeLimit = mc.getFramerateLimitTracker() != null
+			? mc.getFramerateLimitTracker().getFramerateLimit()
+			: mc.options.framerateLimit().get();
+		int capFps = Math.max(0, FrameRateLimitPolicy.resolveEffectiveLimit(
+			nativeLimit, VisualsRuntime.cfg().extendedFpsLimit));
+		int refreshHz = vsync ? EphemeraPacerRuntime.cachedRefreshRate(mc) : 0;
+		return FrameBudget.targetFps(capFps, vsync, refreshHz);
+	}
+
+	/**
+	 * Shared culling counter lookup for both the Diagnostics HUD and the Diagnostics settings page.
+	 * Returns {@code -1} when the provider is absent/no-op, the feature is disabled, no world is
+	 * loaded, or its culling mixin is inactive.
+	 */
+	public static int cullingStat(String mixin, boolean enabled, ToIntFunction<EphemeraVisibilityProvider> count) {
+		EphemeraVisibilityProvider provider = visibility();
+		// The no-op provider publishes revision zero (and is an enum); Ephemera's revisions start at one.
+		if (provider == null || provider instanceof Enum || provider.terrainRevisionStamp() == 0L) {
+			return -1;
+		}
+		if (provider instanceof EphemeraVisibilityService) {
+			Minecraft mc = Minecraft.getInstance();
+			if (!enabled || mc == null || mc.level == null
+				|| !MixinHealth.isApplied("LevelExtractorCullingMixin")
+				|| !MixinHealth.isApplied(mixin)) {
+				return -1;
+			}
+		}
+		return count.applyAsInt(provider);
 	}
 }

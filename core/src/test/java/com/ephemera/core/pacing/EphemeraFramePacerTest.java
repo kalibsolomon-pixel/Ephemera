@@ -15,6 +15,7 @@ final class EphemeraFramePacerTest {
 		boolean interrupted;
 		boolean precise;
 		final List<Long> parkRequests = new ArrayList<>();
+		final List<Long> spinTailDeadlines = new ArrayList<>();
 		int spins;
 
 		FakeWaitOps(long startNs) {
@@ -46,6 +47,11 @@ final class EphemeraFramePacerTest {
 		@Override
 		public boolean isInterrupted() {
 			return interrupted;
+		}
+
+		@Override
+		public void beforeSpinTail(long deadlineNs) {
+			spinTailDeadlines.add(deadlineNs);
 		}
 
 		@Override
@@ -464,5 +470,48 @@ final class EphemeraFramePacerTest {
 		long nextTarget = pacer.latchedTargetPresentNs();
 		assertTrue(nextTarget >= stallEnd + 4_000_000L,
 			"Single-frame present stall must re-anchor a full period ahead; delta=" + (nextTarget - stallEnd));
+	}
+
+	@Test
+	void beforeSpinTailFiresOnlyForNonCaptureStage2() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		ops.parkOvershootNs = 0L;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+
+		int fps = 141; // VRR cap below 144 Hz
+		// Arm
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		assertTrue(ops.spinTailDeadlines.isEmpty());
+
+		// Stage 1 (park-only) must NEVER fire beforeSpinTail.
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+		assertTrue(ops.spinTailDeadlines.isEmpty(), "Stage 1 park-only must not pre-wake present worker");
+
+		// Simulate light CPU work then Stage 2 (non-capture): must fire beforeSpinTail once.
+		long expectedTarget = pacer.latchedTargetPresentNs();
+		ops.nowNs += 500_000L;
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+		assertEquals(1, ops.spinTailDeadlines.size());
+		assertEquals(expectedTarget, ops.spinTailDeadlines.get(0));
+
+		// Capture mode Stage 2 must NOT pre-wake a second spinning core.
+		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, true);
+		ops.nowNs += 500_000L;
+		pacer.paceTwoStagePrePresent(fps, 500, true);
+		assertEquals(1, ops.spinTailDeadlines.size(), "Capture mode must not pre-wake present worker");
+
+		// Pure frame-head and post-swap waits must NEVER fire beforeSpinTail (next present is a full frame away).
+		pacer.reset();
+		pacer.paceFrameHead(fps, true, 500, false);
+		ops.nowNs += 500_000L;
+		pacer.paceFrameHead(fps, true, 500, false);
+		assertEquals(1, ops.spinTailDeadlines.size(), "paceFrameHead must not pre-wake present worker");
+
+		pacer.reset();
+		pacer.pacePostSwap(fps, 500, false);
+		ops.nowNs += 500_000L;
+		pacer.pacePostSwap(fps, 500, false);
+		assertEquals(1, ops.spinTailDeadlines.size(), "pacePostSwap must not pre-wake present worker");
 	}
 }

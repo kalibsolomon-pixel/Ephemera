@@ -1,0 +1,105 @@
+package com.ephemera.core.config;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+final class ConfigStoreTest {
+	@Test
+	void corruptJsonIsBackedUpPreservingOriginalBytes(@TempDir Path dir) throws Exception {
+		Path cfgPath = dir.resolve("ephemera.json");
+		String broken = "{ \"visualAoStrength\": 1.2, BROKEN";
+		Files.writeString(cfgPath, broken, StandardCharsets.UTF_8);
+
+		ConfigStore store = new ConfigStore(cfgPath);
+		EphemeraConfig loaded = store.load();
+		assertNotNull(loaded);
+		assertEquals(1.08f, loaded.visualAoStrength, 1e-6f);
+
+		List<Path> backups;
+		try (var stream = Files.list(dir)) {
+			backups = stream.filter(p -> p.getFileName().toString().startsWith("ephemera.json.corrupt-")).toList();
+		}
+		assertEquals(1, backups.size(), "Corrupt config must be backed up instead of silently overwritten");
+		assertEquals(broken, Files.readString(backups.get(0), StandardCharsets.UTF_8));
+
+		// Saving defaults afterwards writes a fresh valid config without disturbing the backup.
+		store.save(loaded);
+		assertTrue(Files.exists(cfgPath));
+		assertEquals(broken, Files.readString(backups.get(0), StandardCharsets.UTF_8));
+	}
+
+	@Test
+	void nanAndInfinityFloatsAreSanitizedAndSaveNeverThrows(@TempDir Path dir) throws Exception {
+		Path cfgPath = dir.resolve("ephemera.json");
+		String json = """
+			{
+			  "visualAoStrength": NaN,
+			  "visualDitherStrength": Infinity,
+			  "visualChunkFadeDurationSeconds": -Infinity,
+			  "visualHeldWorldLightRadius": NaN,
+			  "visualHeldWorldLightStrength": NaN
+			}
+			""";
+		Files.writeString(cfgPath, json, StandardCharsets.UTF_8);
+
+		ConfigStore store = new ConfigStore(cfgPath);
+		EphemeraConfig loaded = store.load();
+		assertEquals(1.08f, loaded.visualAoStrength, 1e-6f);
+		assertEquals(2.0f, loaded.visualDitherStrength, 1e-6f);
+		assertEquals(0.0f, loaded.visualChunkFadeDurationSeconds, 1e-6f);
+		assertTrue(Float.isFinite(loaded.visualHeldWorldLightRadius));
+		assertTrue(Float.isFinite(loaded.visualHeldWorldLightStrength));
+
+		assertDoesNotThrow(() -> store.save(loaded));
+		EphemeraConfig reloaded = store.load();
+		assertEquals(1.08f, reloaded.visualAoStrength, 1e-6f);
+	}
+
+	@Test
+	void unknownEnumAndBlankFileFallBackToDefaults(@TempDir Path dir) throws Exception {
+		Path cfgPath = dir.resolve("ephemera.json");
+		Files.writeString(cfgPath, "   \n  ", StandardCharsets.UTF_8);
+		ConfigStore store = new ConfigStore(cfgPath);
+		EphemeraConfig blank = store.load();
+		assertEquals(EphemeraConfig.LeavesCullingMode.DEPTH, blank.leavesCullingMode);
+
+		Files.writeString(cfgPath, "{\"leavesCullingMode\":\"UNKNOWN_MODE\",\"schemaVersion\":0}", StandardCharsets.UTF_8);
+		EphemeraConfig unknownEnum = store.load();
+		assertEquals(EphemeraConfig.LeavesCullingMode.DEPTH, unknownEnum.leavesCullingMode);
+		assertEquals(ConfigStore.CURRENT_SCHEMA_VERSION, unknownEnum.schemaVersion);
+	}
+
+	@Test
+	void saveAndLoadRoundTripsEveryField(@TempDir Path dir) throws Exception {
+		Path cfgPath = dir.resolve("ephemera.json");
+		ConfigStore store = new ConfigStore(cfgPath);
+		EphemeraConfig expected = new EphemeraConfig();
+		expected.visualSmoothFog = false;
+		expected.visualAoStrength = 1.24f;
+		expected.visualDitherStrength = 0.75f;
+		expected.visualChunkFadeDurationSeconds = 1.15f;
+		expected.visualHeldWorldLight = true;
+		expected.visualAnisotropicLevel = 16;
+		expected.extendedFpsLimit = 300;
+		expected.diagnosticsHudCorner = EphemeraConfig.DiagnosticsHudCorner.BOTTOM_RIGHT;
+
+		store.save(expected);
+		EphemeraConfig actual = store.load();
+
+		for (Field f : EphemeraConfig.class.getDeclaredFields()) {
+			if (Modifier.isStatic(f.getModifiers())) {
+				continue;
+			}
+			assertEquals(f.get(expected), f.get(actual), "Mismatch on field " + f.getName());
+		}
+	}
+}

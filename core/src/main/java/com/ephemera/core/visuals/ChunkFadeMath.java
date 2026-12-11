@@ -38,13 +38,14 @@ public final class ChunkFadeMath {
 
 	/**
 	 * AO contrast: {@code ao^strength}. 1.0 is the identity; fully lit corners (1.0) never change,
-	 * occluded corners deepen as strength rises and lighten as it falls.
+	 * occluded corners deepen as strength rises and lighten as it falls. Non-finite or non-positive
+	 * {@code strength} falls back to 1.0 (identity) so a corrupt value never blacks out lighting.
 	 */
 	public static float aoContrast(float ao, float strength) {
-		if (ao <= 0.0f) {
+		if (!Float.isFinite(ao) || ao <= 0.0f) {
 			return 0.0f;
 		}
-		if (ao >= 1.0f || strength == 1.0f) {
+		if (ao >= 1.0f || !Float.isFinite(strength) || strength <= 0.0f || strength == 1.0f) {
 			return Math.min(ao, 1.0f);
 		}
 		return (float) Math.pow(ao, strength);

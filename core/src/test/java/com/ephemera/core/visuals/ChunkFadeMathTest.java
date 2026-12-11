@@ -80,4 +80,16 @@ class ChunkFadeMathTest {
 			assertEquals(i, identity[i]);
 		}
 	}
+
+	@Test
+	void aoContrastAndLutNeverBlackOutOnNonFiniteOrNonPositiveStrength() {
+		for (float bad : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0.0f, -1.0f}) {
+			assertEquals(0.5f, ChunkFadeMath.aoContrast(0.5f, bad), 1e-6f);
+			int[] lut = ChunkFadeMath.buildAoLut(bad);
+			for (int i = 0; i < 256; i++) {
+				assertEquals(i, lut[i], "Bad strength " + bad + " must fall back to identity LUT at " + i);
+			}
+		}
+		assertEquals(0.0f, ChunkFadeMath.aoContrast(Float.NaN, 1.08f), 1e-6f);
+	}
 }

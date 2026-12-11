@@ -5,6 +5,7 @@ import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraShaderHooks;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.core.visuals.StandDownPolicy;
 import com.ephemera.platform.RenderPlatform;
 import net.fabricmc.loader.api.FabricLoader;
 
@@ -158,21 +159,48 @@ public final class VisualsRuntime {
 		return heldWorldLight() && MixinHealth.applied().contains("GlobalSettingsUniformMixin");
 	}
 
-	/** Human-readable stand-down reason for Diagnostics UI, or null when not standing down. */
-	public static String heldWorldLightStandDownReason() {
-		if (externalShadersActive()) {
-			return "shader pack";
+	/** Stand-down reason for Entity Dynamic Lights when enabled in config, or {@code null}. */
+	public static StandDownPolicy.Reason dynamicLightsStandDown() {
+		return StandDownPolicy.dynamicLights(
+			cfg().visualDynamicLights,
+			externalShadersActive(),
+			DYNAMIC_LIGHT_COMPETITOR_ID,
+			hooks().ownsDynamicLighting()
+		);
+	}
+
+	/** Stand-down reason for Held World Light when enabled in config, or {@code null}. */
+	public static StandDownPolicy.Reason heldWorldLightStandDown() {
+		return StandDownPolicy.heldWorldLight(
+			cfg().visualHeldWorldLight,
+			externalShadersActive(),
+			DYNAMIC_LIGHT_COMPETITOR_ID,
+			TERRAIN_SHADER_CONFLICT_ID,
+			hooks().ownsHeldWorldLight()
+		);
+	}
+
+	/** Unconditional blocker preventing Entity Dynamic Lights from running (for disabling the UI toggle). */
+	public static StandDownPolicy.Reason dynamicLightsBlocker() {
+		return StandDownPolicy.blockerForDynamicLights(externalShadersActive(), DYNAMIC_LIGHT_COMPETITOR_ID);
+	}
+
+	/** Unconditional blocker preventing Held World Light from running (for disabling the UI toggle). */
+	public static StandDownPolicy.Reason heldWorldLightBlocker() {
+		return StandDownPolicy.blockerForHeldWorldLight(
+			externalShadersActive(), DYNAMIC_LIGHT_COMPETITOR_ID, TERRAIN_SHADER_CONFLICT_ID);
+	}
+
+	/** Friendly Fabric display name for a competing mod id, falling back to the raw id. */
+	public static String modDisplayName(String modId) {
+		if (modId == null) {
+			return "";
 		}
-		if (DYNAMIC_LIGHT_COMPETITOR_ID != null) {
-			return DYNAMIC_LIGHT_COMPETITOR_ID;
-		}
-		if (TERRAIN_SHADER_CONFLICT_ID != null) {
-			return TERRAIN_SHADER_CONFLICT_ID;
-		}
-		if (cfg().visualHeldWorldLight && !hooks().ownsHeldWorldLight()) {
-			return "shader hooks";
-		}
-		return null;
+		return FabricLoader.getInstance()
+			.getModContainer(modId)
+			.map(c -> c.getMetadata().getName())
+			.filter(name -> name != null && !name.isBlank())
+			.orElse(modId);
 	}
 
 	public static boolean smoothChunkFade() {

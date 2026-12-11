@@ -2,6 +2,7 @@ package com.ephemera.render.terrain;
 
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.FrameBudgetPacer;
+import com.ephemera.core.terrain.FastFrustumMath;
 import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.mixin.client.terrain.TerrainFogRendererAccessor;
@@ -383,11 +384,14 @@ public final class ChunkRenderBatcher {
 		camProjection = camera.projectionMatrix;
 		if (TerrainFeatures.fogOcclusion() && TerrainFogRendererAccessor.getEphemeraFogEnabled()) {
 			FogData fog = camera.fogData;
-			if (fog != null && fog.color.w() >= 1.0f
-				&& (fog.environmentalEnd < Float.MAX_VALUE || fog.renderDistanceEnd < Float.MAX_VALUE)) {
-				fogCull = true;
-				envEnd = fog.environmentalEnd;
-				rdEnd = fog.renderDistanceEnd;
+			if (fog != null && fog.color.w() >= 1.0f) {
+				float effectiveEnv = FastFrustumMath.effectiveFogEnd(fog.environmentalStart, fog.environmentalEnd);
+				float effectiveRd = FastFrustumMath.effectiveFogEnd(fog.renderDistanceStart, fog.renderDistanceEnd);
+				if (effectiveEnv < Float.MAX_VALUE || effectiveRd < Float.MAX_VALUE) {
+					fogCull = true;
+					envEnd = effectiveEnv;
+					rdEnd = effectiveRd;
+				}
 			}
 		}
 	}

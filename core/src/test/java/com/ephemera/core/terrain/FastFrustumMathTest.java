@@ -45,6 +45,26 @@ class FastFrustumMathTest {
 	}
 
 	@Test
+	void effectiveFogEndDisablesCullingWhenStartIsAtOrPastEndOrNonFinite() {
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(64.0f, 64.0f));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(100.0f, 32.0f));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(0.0f, 0.0f));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(Float.NaN, 64.0f));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(16.0f, Float.NaN));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(Float.NEGATIVE_INFINITY, 64.0f));
+		assertEquals(Float.MAX_VALUE, FastFrustumMath.effectiveFogEnd(16.0f, Float.POSITIVE_INFINITY));
+
+		// Valid fog intervals (including negative start with zero end) pass through intact.
+		assertEquals(64.0f, FastFrustumMath.effectiveFogEnd(16.0f, 64.0f));
+		assertEquals(0.0f, FastFrustumMath.effectiveFogEnd(-8.0f, 0.0f));
+		assertFalse(FastFrustumMath.isFullyFogged(
+			50, 0, 0, 66, 16, 16,
+			FastFrustumMath.effectiveFogEnd(100.0f, 32.0f),
+			Float.MAX_VALUE));
+		assertFalse(FastFrustumMath.isFullyFogged(50, 0, 0, 66, 16, 16, Float.NaN, Float.NaN));
+	}
+
+	@Test
 	void intersectsCubeMatchesAabbAcrossRandomPlanes() {
 		SplittableRandom rng = new SplittableRandom(0xE0E4E8AL);
 		FastFrustumMath frustum = new FastFrustumMath();

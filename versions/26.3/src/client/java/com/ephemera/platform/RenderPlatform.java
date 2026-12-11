@@ -4,7 +4,9 @@ import com.ephemera.EphemeraClient;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.mixin.client.engine.MinecraftSdlEventHandlerAccessor;
+import com.ephemera.render.backend.RenderThreadTextureBindings;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
@@ -46,12 +48,17 @@ public final class RenderPlatform {
 	/** Leaving a world: drop GPU-side caches tied to its render data. */
 	public static void onWorldUnload() {
 		TextureSetupCache.clear();
+		RenderThreadTextureBindings.INSTANCE.clear();
 		ChunkRenderBatcher.get().release();
 	}
 
 	/** Resource reload finished: textures and samplers were recreated. */
 	public static void onResourceReloadComplete() {
 		TextureSetupCache.clear();
+		RenderThreadTextureBindings.INSTANCE.clear();
+		if (RenderSystem.isOnRenderThread()) {
+			VulkanDescriptorPlan.clearRenderThreadCache();
+		}
 		AnisotropyService.clearCache();
 		ShaderPatchService.clearTextCache();
 		VulkanMeshTerrainEngine.get().prewarm();
@@ -75,6 +82,11 @@ public final class RenderPlatform {
 
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
+	}
+
+	/** Pre-wakes the async Vulkan present worker so it is warm when Stage 2 hands off {@code present()}. */
+	public static void holdVulkanPresentSpinUntil(long deadlineNs) {
+		VulkanAsyncPresenter.holdSpinUntil(deadlineNs);
 	}
 
 	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
@@ -140,6 +152,12 @@ public final class RenderPlatform {
 			return VulkanModernCapabilities.get().taskShaderEnabled() ? "Vulkan • Task+Mesh" : "Vulkan • Mesh";
 		}
 		return backend;
+	}
+
+	/** True when the game window is minimized (zero framebuffer dimensions on 26.3). */
+	public static boolean isWindowMinimized(Minecraft mc) {
+		Window win = mc != null ? mc.getWindow() : null;
+		return win != null && (win.getWidth() == 0 || win.getHeight() == 0);
 	}
 
 	/**

@@ -146,10 +146,14 @@ abstract class SettingRow {
 			return;
 		}
 		int start = 0;
-		while (start < query.length()) {
-			int end = query.indexOf(' ', start);
-			if (end < 0) {
-				end = query.length();
+		int len = query.length();
+		while (start < len) {
+			while (start < len && Character.isWhitespace(query.charAt(start))) {
+				start++;
+			}
+			int end = start;
+			while (end < len && !Character.isWhitespace(query.charAt(end))) {
+				end++;
 			}
 			if (end > start) {
 				String word = query.substring(start, end);
@@ -161,7 +165,7 @@ abstract class SettingRow {
 					g.fill(mx, y + font.lineHeight - 1, mx + mw, y + font.lineHeight, UiTheme.ACCENT_TEXT);
 				}
 			}
-			start = end + 1;
+			start = end;
 		}
 	}
 
@@ -791,6 +795,7 @@ abstract class SettingRow {
 		private final Component label;
 		private final Supplier<String> value;
 		private final Supplier<Integer> color;
+		private Supplier<Component> hint;
 		private String fullValue = "";
 		private boolean truncated;
 
@@ -800,19 +805,35 @@ abstract class SettingRow {
 			this.color = color;
 		}
 
+		Stat hintWhen(Supplier<Component> hint) {
+			this.hint = hint;
+			return this;
+		}
+
 		@Override
 		int height() {
 			return HEIGHT;
 		}
 
-		/** Only a truncated line has more to show than the row itself. */
+		private Component activeHint() {
+			return hint != null ? hint.get() : null;
+		}
+
+		/** Truncated lines or rows with an active explanatory hint show a tooltip. */
 		@Override
 		boolean hasTooltip() {
-			return truncated;
+			return truncated || activeHint() != null;
 		}
 
 		@Override
 		Component description() {
+			Component note = activeHint();
+			if (truncated && note != null) {
+				return Component.literal(label.getString() + ": " + fullValue + " — " + note.getString());
+			}
+			if (note != null) {
+				return note;
+			}
 			return truncated ? Component.literal(label.getString() + ": " + fullValue) : null;
 		}
 
@@ -828,7 +849,8 @@ abstract class SettingRow {
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
 			int ty = UiTheme.centerY(font, y, HEIGHT);
-			UiTheme.box(g, x, y, w, HEIGHT, hovered && truncated ? UiTheme.PANEL : UiTheme.ROW);
+			boolean interactiveTip = truncated || activeHint() != null;
+			UiTheme.box(g, x, y, w, HEIGHT, hovered && interactiveTip ? UiTheme.PANEL : UiTheme.ROW);
 			g.fill(x, y + HEIGHT - 1, x + w, y + HEIGHT, UiTheme.DIVIDER);
 			String labelText = label.getString();
 			fullValue = value.get();
@@ -888,9 +910,12 @@ abstract class SettingRow {
 			FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
 			if (s != summarized) {
 				summarized = s;
-				summary = s.samples() == 0 ? "" : String.format(Locale.ROOT,
-					"Avg %.0f  1%% %.0f  0.1%% %.0f  p99 %.1f  peak %.1f ms",
-					s.avgFps(), s.onePercentLowFps(), s.pointOnePercentLowFps(), s.p99Ms(), peakMs);
+				summary = s.samples() == 0 ? "" : Component.translatable("ephemera.hud.graphSummary",
+					String.format(Locale.ROOT, "%.0f", s.avgFps()),
+					String.format(Locale.ROOT, "%.0f", s.onePercentLowFps()),
+					String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps()),
+					String.format(Locale.ROOT, "%.1f", s.p99Ms()),
+					String.format(Locale.ROOT, "%.1f", peakMs)).getString();
 			}
 			return summary;
 		}
@@ -935,21 +960,19 @@ abstract class SettingRow {
 			// Inset by 1 px so the 3x3 diamond point markers stay cleanly inside the outer border.
 			int yMin = plotTop + 1;
 			int yMax = bottom - 2;
+			int capFps = host.targetFpsCap();
+			float budgetMs = capFps > 0 ? 1000f / capFps : 0f;
 			int y60 = plotY(1000f / 60f, scale, yMin, yMax);
 			int y120 = plotY(1000f / 120f, scale, yMin, yMax);
-			g.fill(plotLeft, y60, plotRight, y60 + 1, UiTheme.GRID);
-			g.fill(plotLeft, y120, plotRight, y120 + 1, UiTheme.GRID);
-			int capFps = host.targetFpsCap();
-			if (capFps > 0) {
-				float capMs = 1000f / capFps;
-				if (capMs <= scale) {
-					int yCap = plotY(capMs, scale, yMin, yMax);
-					// The user cap only helps as a reference when it sits inside the plotted range,
-					// clear of the fixed 60/120 marks it would otherwise be drawn over.
-					if (yCap != y60 && yCap != y120) {
-						g.fill(plotLeft, yCap, plotRight, yCap + 1, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.45));
-					}
+			int yTarget = -1;
+			if (budgetMs > 0f) {
+				if (budgetMs <= scale) {
+					yTarget = plotY(budgetMs, scale, yMin, yMax);
+					g.fill(plotLeft, yTarget, plotRight, yTarget + 1, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.45));
 				}
+			} else {
+				g.fill(plotLeft, y60, plotRight, y60 + 1, UiTheme.GRID);
+				g.fill(plotLeft, y120, plotRight, y120 + 1, UiTheme.GRID);
 			}
 			int rightPx = plotRight - 2;
 			// Pass 1: unfilled connecting lines between consecutive samples.
@@ -959,7 +982,7 @@ abstract class SettingRow {
 				for (int i = 1; i < n; i++) {
 					int px = rightPx - (n - 1 - i) * POINT_STEP;
 					int py = plotY(SAMPLES[i], scale, yMin, yMax);
-					int segColor = UiTheme.withAlpha(UiTheme.frameTimeColor(Math.max(SAMPLES[i - 1], SAMPLES[i])), 0.72);
+					int segColor = UiTheme.withAlpha(UiTheme.frameTimeColor(Math.max(SAMPLES[i - 1], SAMPLES[i]), budgetMs), 0.72);
 					UiTheme.drawLine(g, prevX, prevY, px, py, segColor);
 					prevX = px;
 					prevY = py;
@@ -969,15 +992,21 @@ abstract class SettingRow {
 			for (int i = 0; i < n; i++) {
 				int px = rightPx - (n - 1 - i) * POINT_STEP;
 				int py = plotY(SAMPLES[i], scale, yMin, yMax);
-				int color = UiTheme.frameTimeColor(SAMPLES[i]);
+				int color = UiTheme.frameTimeColor(SAMPLES[i], budgetMs);
 				g.fill(px - 1, py, px + 2, py + 1, color);
 				g.fill(px, py - 1, px + 1, py + 2, color);
 			}
 			UiTheme.outline(g, gx, gy, gw, gh, UiTheme.BORDER);
 			int lx = x + w - 6;
-			g.text(font, "60", lx - font.width("60"), y60 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
-			if (y120 - y60 >= font.lineHeight) {
-				g.text(font, "120", lx - font.width("120"), y120 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
+			if (capFps > 0) {
+				String capLabel = Integer.toString(capFps);
+				int labelY = yTarget >= 0 ? yTarget - font.lineHeight / 2 : yMin;
+				g.text(font, capLabel, lx - font.width(capLabel), labelY, UiTheme.TEXT_FAINT, false);
+			} else {
+				g.text(font, "60", lx - font.width("60"), y60 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
+				if (y120 - y60 >= font.lineHeight) {
+					g.text(font, "120", lx - font.width("120"), y120 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
+				}
 			}
 			if (n == 0) {
 				String waiting = "...";

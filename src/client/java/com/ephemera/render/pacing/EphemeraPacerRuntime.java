@@ -58,6 +58,9 @@ public final class EphemeraPacerRuntime {
 		}
 		@Override public boolean isInterrupted() { return Thread.currentThread().isInterrupted(); }
 		@Override public boolean preciseWakeSource() { return Win32DisplayRuntime.isHighResWaitTimerActive(); }
+		@Override public void beforeSpinTail(long deadlineNs) {
+			RenderPlatform.holdVulkanPresentSpinUntil(deadlineNs + 150_000L);
+		}
 	});
 	private static final FrameBudgetPacer BUDGET = new FrameBudgetPacer();
 	private static final FramePacketBudget PACKET_BUDGET = new FramePacketBudget();
@@ -99,6 +102,8 @@ public final class EphemeraPacerRuntime {
 	private static int cachedWinH = -1;
 	private static boolean cachedFullscreen;
 	private static long cachedRefreshAtNs = Long.MIN_VALUE;
+	private static boolean lastWindowActive = true;
+	private static boolean lastWindowMinimized;
 
 	private record AuroraLimits(IntUnaryOperator cap, BooleanSupplier forceVsyncOff) {}
 
@@ -114,6 +119,11 @@ public final class EphemeraPacerRuntime {
 
 	public static FramePacketBudget packetBudget() {
 		return PACKET_BUDGET;
+	}
+
+	/** Cached monitor refresh rate (1 s TTL, zero per-frame {@code findBestMonitor} allocation). */
+	public static int cachedRefreshRate(Minecraft mc) {
+		return safeRefreshRate(mc, System.nanoTime());
 	}
 
 	public static void setAuroraLimits(IntUnaryOperator cap, BooleanSupplier forceVsyncOff) {
@@ -308,6 +318,15 @@ public final class EphemeraPacerRuntime {
 		// FIFO_LATEST_READY never blocks in present(), so the fast-frame bypass detector would
 		// always trip there and lock in a software refresh cap that drifts against VBlank.
 		boolean fifoLatestReady = vsync && RenderPlatform.isVulkanFifoLatestReadyActive();
+		boolean windowActive = mc.isWindowActive();
+		boolean windowMinimized = RenderPlatform.isWindowMinimized(mc);
+		if ((windowActive && !lastWindowActive) || (!windowMinimized && lastWindowMinimized)) {
+			// Clear any transient occlusion/alt-tab bypass latch when returning to an active visible window.
+			VSYNC_MONITOR.reset();
+			vsyncBypassLogged = false;
+		}
+		lastWindowActive = windowActive;
+		lastWindowMinimized = windowMinimized;
 		int refresh = safeRefreshRate(mc, now);
 		lastRefreshHz = refresh;
 		boolean bypassed = false;
@@ -357,9 +376,11 @@ public final class EphemeraPacerRuntime {
 		int spinTailMicros = CapturePacingPolicy.effectiveSpinTailMicros(
 			cfg.framePacerSpinTailMicros, captureActive, Win32DisplayRuntime.isHighResTimerActive());
 		boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(vsync, fifoLatestReady, bypassed, target);
-		if (effectiveVsync) {
-			// Never sleep before render or before present under working VSync: present already
-			// blocks on VBlank, so pre-frame/pre-present waits phase-lock into missed VBlanks.
+		boolean subRefreshTwoStage = VsyncEffectivenessMonitor.prePresentPacesUnderVsync(
+			vsync, fifoLatestReady, bypassed, target, refresh);
+		if (effectiveVsync && !subRefreshTwoStage) {
+			// Never sleep before render or before present when VBlank itself caps the frame: present
+			// already blocks on VBlank, so pre-frame/pre-present waits phase-lock into missed VBlanks.
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
 			BUDGET.clearCadence();
 			int effectiveBudgetFps = target > 0 ? Math.min(target, refresh) : refresh;
@@ -565,6 +586,10 @@ public final class EphemeraPacerRuntime {
 			return false;
 		}
 		boolean vsync = usesVsync(mc, managedAurora);
+		if (PACER.activeOwner() == EphemeraFramePacer.HookPoint.PRE_PRESENT) {
+			// Two-stage pre-present already paced this frame (including VRR VSync + sub-refresh cap).
+			return PACER.pacePostSwap(active, cfg.framePacerSpinTailMicros, captureActive);
+		}
 		// Same deferral rule as onFrameHead: under FIFO_LATEST_READY an explicit cap is software
 		// paced (resetting the pacer here would drop the frame-head cadence every frame).
 		boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(

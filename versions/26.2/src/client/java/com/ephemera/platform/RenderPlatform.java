@@ -5,6 +5,7 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
@@ -33,6 +34,8 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.lwjgl.glfw.GLFW;
+import org.lwjgl.glfw.GLFWVidMode;
 
 /**
  * Minecraft 26.2 side of the version seam: everything shared code needs from the Blaze3D GPU
@@ -53,6 +56,9 @@ public final class RenderPlatform {
 	public static void onResourceReloadComplete() {
 		TextureSetupCache.clear();
 		GlRenderPassPool.clearTextureCache();
+		if (RenderSystem.isOnRenderThread()) {
+			VulkanDescriptorPlan.clearRenderThreadCache();
+		}
 		AnisotropyService.clearCache();
 		VulkanMeshTerrainEngine.get().prewarm();
 	}
@@ -75,6 +81,11 @@ public final class RenderPlatform {
 
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
+	}
+
+	/** Pre-wakes the async Vulkan present worker so it is warm when Stage 2 hands off {@code present()}. */
+	public static void holdVulkanPresentSpinUntil(long deadlineNs) {
+		VulkanAsyncPresenter.holdSpinUntil(deadlineNs);
 	}
 
 	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
@@ -145,6 +156,12 @@ public final class RenderPlatform {
 		return backend;
 	}
 
+	/** True when the game window is minimized (uses 26.2's {@code Window.isMinimized()} flag). */
+	public static boolean isWindowMinimized(Minecraft mc) {
+		Window win = mc != null ? mc.getWindow() : null;
+		return win != null && (win.isMinimized() || win.getWidth() == 0 || win.getHeight() == 0);
+	}
+
 	/**
 	 * Refresh rate of the monitor the window actually lives on ({@code Window.getRefreshRate()}
 	 * only queries the primary display in windowed/borderless mode, which can under-report a
@@ -157,6 +174,13 @@ public final class RenderPlatform {
 		}
 		Monitor monitor = win.findBestMonitor();
 		if (monitor != null) {
+			long handle = monitor.monitor();
+			if (handle != 0L && RenderSystem.isOnRenderThread()) {
+				GLFWVidMode live = GLFW.glfwGetVideoMode(handle);
+				if (live != null && live.refreshRate() > 0) {
+					return live.refreshRate();
+				}
+			}
 			int monitorHz = monitor.currentMode().getRefreshRate();
 			if (monitorHz > 0) {
 				return monitorHz;

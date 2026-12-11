@@ -21,6 +21,11 @@ public final class ShaderPatchService {
 
 	private ShaderPatchService() {}
 
+	/** True when 26.2's near-chunk fade fragment fix should be applied (always unless an external shader pack is active; no-op at visibility 1.0). */
+	static boolean nearFadePatchEnabled(boolean externalShadersActive) {
+		return !externalShadersActive;
+	}
+
 	public static String patch(Identifier id, ShaderType type, String source) {
 		if (source == null || !id.getPath().startsWith("core/")) {
 			return source;
@@ -60,7 +65,7 @@ public final class ShaderPatchService {
 					}
 					// After the single multi-draw patch so its visibility anchor is still vanilla
 					// (the near-fade rewrite keeps the visibility argument last either way).
-					if (VisualsRuntime.smoothChunkFade()) {
+					if (nearFadePatchEnabled(VisualsRuntime.externalShadersActive())) {
 						patched = ShaderSourcePatcher.patchNearChunkFadeFragment(patched);
 					}
 					source = patched;

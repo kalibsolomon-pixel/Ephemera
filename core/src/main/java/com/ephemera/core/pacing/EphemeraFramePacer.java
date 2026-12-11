@@ -46,6 +46,13 @@ public final class EphemeraFramePacer {
 		default boolean preciseWakeSource() {
 			return false;
 		}
+
+		/**
+		 * Invoked once immediately before entering the final spin tail toward {@code deadlineNs}
+		 * (never on Stage 1 park-only waits), so an off-thread present worker can be pre-woken
+		 * before the exact present deadline arrives.
+		 */
+		default void beforeSpinTail(long deadlineNs) {}
 	}
 
 	private static final WaitOps SYSTEM_OPS = new WaitOps() {
@@ -341,7 +348,7 @@ public final class EphemeraFramePacer {
 			lastPresentStartNs = nowNs;
 			return true;
 		}
-		waitUntil(target, configuredSpinTailMicros, captureMode, Math.round(periodNs));
+		waitUntil(target, configuredSpinTailMicros, captureMode, Math.round(periodNs), !captureMode);
 		long afterWaitNs = ops.nanoTime();
 		lastPresentStartNs = afterWaitNs;
 		long wakeOvershoot = afterWaitNs - target;
@@ -479,11 +486,20 @@ public final class EphemeraFramePacer {
 	}
 
 	long waitUntil(long deadlineNs, int configuredSpinTailMicros, boolean captureMode, long periodNs) {
+		return waitUntil(deadlineNs, configuredSpinTailMicros, captureMode, periodNs, false);
+	}
+
+	long waitUntil(long deadlineNs, int configuredSpinTailMicros, boolean captureMode, long periodNs,
+				   boolean notifyBeforeSpinTail) {
 		long startNs = ops.nanoTime();
 		if (deadlineNs - startNs <= 0L) {
 			return 0L;
 		}
 		long now = parkPhase(startNs, deadlineNs, configuredSpinTailMicros, captureMode, periodNs, false);
+		if (notifyBeforeSpinTail && now < deadlineNs) {
+			ops.beforeSpinTail(deadlineNs);
+			now = ops.nanoTime();
+		}
 		while (now < deadlineNs) {
 			ops.onSpinWait();
 			now = ops.nanoTime();

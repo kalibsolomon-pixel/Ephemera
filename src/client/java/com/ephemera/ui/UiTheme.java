@@ -1,5 +1,6 @@
 package com.ephemera.ui;
 
+import com.ephemera.core.diagnostics.FrameBudget;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.locale.Language;
@@ -105,9 +106,30 @@ final class UiTheme {
 		return -1;
 	}
 
-	/** Bar color for one frame time: under 120 FPS good, under 60 FPS warning, slower bad. */
+	/** Bar color for one frame time (uncapped legacy 120 / 60 FPS thresholds). */
 	static int frameTimeColor(float ms) {
-		return ms < 1000f / 120f ? GOOD : ms < 1000f / 60f ? WARN : BAD;
+		return frameTimeColor(ms, 0.0f);
+	}
+
+	/** Bar color for one frame time against an active frame budget ({@code <= 0} uses legacy 120/60 bands). */
+	static int frameTimeColor(float ms, float budgetMs) {
+		return bandColor(FrameBudget.frameTimeBand(ms, budgetMs));
+	}
+
+	/** Health color for 1% / 0.1% low FPS against an active target FPS ({@code <= 0} uses legacy 60/30 bands). */
+	static int lowFpsColor(double lowFps, int targetFps, int zeroColor) {
+		if (!Double.isFinite(lowFps) || lowFps <= 0.0) {
+			return zeroColor;
+		}
+		return bandColor(FrameBudget.lowFpsBand(lowFps, targetFps));
+	}
+
+	private static int bandColor(FrameBudget.Band band) {
+		return switch (band) {
+			case GOOD -> GOOD;
+			case WARN -> WARN;
+			case BAD -> BAD;
+		};
 	}
 
 	/**

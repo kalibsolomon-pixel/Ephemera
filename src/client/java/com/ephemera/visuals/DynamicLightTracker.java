@@ -283,12 +283,10 @@ public final class DynamicLightTracker {
 		}
 	}
 
-	/** Living-entity held light, extinguished underwater for the local player like hand tracking. */
+	/** Living-entity held light, extinguished underwater for non-waterproof light sources. */
 	private static int heldEntityLight(LivingEntity living, ItemStack stack) {
 		int level = itemLight(stack);
-		LocalPlayer player = Minecraft.getInstance().player;
-		if (level > 0 && player != null && living == player && player.isUnderWater()
-			&& !isWaterSafeLight(stack.getItem())) {
+		if (level > 0 && living.isUnderWater() && !isWaterSafeLight(stack.getItem())) {
 			return 0;
 		}
 		return level;

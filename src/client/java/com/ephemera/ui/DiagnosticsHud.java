@@ -3,12 +3,14 @@ package com.ephemera.ui;
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.diagnostics.FrameBudget;
 import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.network.chat.Component;
 
 import java.util.Locale;
 
@@ -48,6 +50,8 @@ public final class DiagnosticsHud {
 	private static String version = "";
 	private static long cachedTextAtNs;
 	private static int boxWidth;
+	private static int cachedTargetFps;
+	private static float cachedBudgetMs;
 
 	static {
 		for (int i = 0; i < LINES; i++) {
@@ -146,7 +150,10 @@ public final class DiagnosticsHud {
 	}
 
 	private static void refreshLines(Minecraft mc) {
+		EphemeraConfig cfg = VisualsRuntime.cfg();
 		FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
+		cachedTargetFps = VisualsDiagnostics.targetFps(mc);
+		cachedBudgetMs = cachedTargetFps > 0 ? 1000.0f / cachedTargetFps : 0.0f;
 		if (version.isEmpty()) {
 			// Resolved once; retrying until the API registers is free because an unresolved
 			// version stays empty and re-checks on the next 10 Hz refresh.
@@ -156,30 +163,44 @@ public final class DiagnosticsHud {
 		// The version is empty until the API registers, so collapse the gap instead of printing one.
 		setSeg(0, version.isEmpty() ? "Ephemera  " + backend : "Ephemera " + version + "  " + backend, UiTheme.TEXT);
 		if (s.samples() == 0) {
-			setSeg(1, "FPS " + mc.getFps(), UiTheme.TEXT);
+			setSeg(1, hudText("ephemera.hud.fps", mc.getFps()), UiTheme.TEXT);
 			setSeg(2, "...", UiTheme.TEXT);
 		} else {
-			// FPS stays bright white; only the low-percentile and p99 tokens carry health colors.
-			set(1, 0, String.format(Locale.ROOT, "FPS %.0f", s.avgFps()), UiTheme.TEXT);
-			set(1, 1, String.format(Locale.ROOT, "  1%% low %.0f", s.onePercentLowFps()), lowColor(s.onePercentLowFps()));
-			set(1, 2, String.format(Locale.ROOT, "  0.1%% %.0f", s.pointOnePercentLowFps()), lowColor(s.pointOnePercentLowFps()));
+			// FPS stays bright white; only the low-percentile and p99 tokens carry target-aware health colors.
+			set(1, 0, hudText("ephemera.hud.fps", String.format(Locale.ROOT, "%.0f", s.avgFps())), UiTheme.TEXT);
+			set(1, 1, hudText("ephemera.hud.onePercentLow", String.format(Locale.ROOT, "%.0f", s.onePercentLowFps())),
+				UiTheme.lowFpsColor(s.onePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
+			set(1, 2, hudText("ephemera.hud.pointOnePercentLow", String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps())),
+				UiTheme.lowFpsColor(s.pointOnePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
 			SEG_COUNT[1] = 3;
-			set(2, 0, String.format(Locale.ROOT, "%.2f ms med", s.medianMs()), UiTheme.TEXT);
-			set(2, 1, String.format(Locale.ROOT, "  %.2f ms p99", s.p99Ms()), msColor(s.p99Ms()));
+			set(2, 0, hudText("ephemera.hud.medianMs", String.format(Locale.ROOT, "%.2f", s.medianMs())), UiTheme.TEXT);
+			set(2, 1, hudText("ephemera.hud.p99Ms", String.format(Locale.ROOT, "%.2f", s.p99Ms())),
+				UiTheme.frameTimeColor((float) s.p99Ms(), cachedBudgetMs));
 			SEG_COUNT[2] = 2;
 		}
-		// Ephemera installs its real visibility service at init; its built-in no-op provider
-		// (an enum) reports constant zeros, so a zero row would read as bogus culling stats.
-		EphemeraVisibilityProvider vis = VisualsDiagnostics.visibility();
-		if (vis != null && !(vis instanceof Enum)) {
-			setSeg(3, String.format(Locale.ROOT, "Sections %d  Occluded E %d  BE %d",
-				vis.visibleSectionCount(), vis.occludedEntityCount(), vis.occludedBlockEntityCount()), UiTheme.TEXT_DIM);
+		int visSections = VisualsDiagnostics.cullingStat(
+			"LevelExtractorCullingMixin", cfg.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount);
+		int occEntities = VisualsDiagnostics.cullingStat(
+			"EntityOcclusionMixin", cfg.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount);
+		int occBlockEntities = VisualsDiagnostics.cullingStat(
+			"BlockEntityOcclusionMixin", cfg.blockEntityOcclusionCulling, EphemeraVisibilityProvider::occludedBlockEntityCount);
+		if (visSections >= 0 || occEntities >= 0 || occBlockEntities >= 0) {
+			setSeg(3, hudText("ephemera.hud.culling",
+				formatStat(visSections), formatStat(occEntities), formatStat(occBlockEntities)), UiTheme.TEXT_DIM);
 		} else {
 			SEG_COUNT[3] = 0;
 		}
 	}
 
-	/** Live unfilled frametime point-line trace in a sunken trough, over faint 120 and 60 FPS hairlines. */
+	private static String hudText(String key, Object... args) {
+		return Component.translatable(key, args).getString();
+	}
+
+	static String formatStat(int value) {
+		return value < 0 ? "–" : Integer.toString(value);
+	}
+
+	/** Live unfilled frametime point-line trace in a sunken trough, over target or 120/60 FPS hairlines. */
 	private static void drawSparkline(GuiGraphicsExtractor g, int gx, int gy, int gw) {
 		int n = VisualsDiagnostics.copyRecentFrameMs(FRAME_MS, GRAPH_BARS);
 		// The 1 px trough border leaves a 2 px-wider interior; nothing to plot inside a thinner strip.
@@ -187,7 +208,8 @@ public final class DiagnosticsHud {
 		if (n <= 0 || columns <= 0) {
 			return;
 		}
-		float peak = WARN_MS;
+		float budgetMs = cachedBudgetMs;
+		float peak = budgetMs > 0f ? Math.max(WARN_MS, budgetMs * FrameBudget.WARN_MULTIPLIER) : WARN_MS;
 		for (int i = 0; i < n; i++) {
 			if (FRAME_MS[i] > peak) {
 				peak = FRAME_MS[i];
@@ -198,11 +220,16 @@ public final class DiagnosticsHud {
 		UiTheme.box(g, gx, gy, gw, GRAPH_H, UiTheme.SURFACE_SUNKEN);
 		UiTheme.outline(g, gx, gy, gw, GRAPH_H, UiTheme.BORDER);
 		int bottom = gy + GRAPH_H - 1;
-		int y120 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(GOOD_MS * scale)));
-		int y60 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(WARN_MS * scale)));
-		g.fill(gx + 1, y120, gx + 1 + columns, y120 + 1, UiTheme.GRID);
-		g.fill(gx + 1, y60, gx + 1 + columns, y60 + 1, UiTheme.TEXT_FAINT);
-		int painted = aggregateSparkColumns(FRAME_MS, n, GRAPH_BARS, columns, innerH, scale, GOOD_MS, WARN_MS, COL_H, COL_COLOR);
+		if (budgetMs > 0f) {
+			int yTarget = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(budgetMs * scale)));
+			g.fill(gx + 1, yTarget, gx + 1 + columns, yTarget + 1, UiTheme.GRID);
+		} else {
+			int y120 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(GOOD_MS * scale)));
+			int y60 = Math.max(gy + 1, Math.min(bottom - 1, bottom - Math.round(WARN_MS * scale)));
+			g.fill(gx + 1, y120, gx + 1 + columns, y120 + 1, UiTheme.GRID);
+			g.fill(gx + 1, y60, gx + 1 + columns, y60 + 1, UiTheme.TEXT_FAINT);
+		}
+		int painted = aggregateSparkColumns(FRAME_MS, n, GRAPH_BARS, columns, innerH, scale, budgetMs, COL_H, COL_COLOR);
 		int prevY = -1;
 		int prevColor = 0;
 		for (int x = 0; x < painted; x++) {
@@ -225,14 +252,12 @@ public final class DiagnosticsHud {
 	}
 
 	/**
-	 * Peak-preserving per-column aggregation for the sparkline: every sample feeds at least one
-	 * output column (the old per-sample loop dropped any stutter whose slice rounded to zero
-	 * pixels), and each column keeps the height and health color of its tallest sample. Writes
-	 * bar heights (in {@code 1..innerH}) and colors into the caller's scratch arrays; entries for
-	 * columns without a sample stay at 0. Returns the number of columns holding at least one sample.
+	 * Peak-preserving per-column aggregation for the sparkline using target-aware budget coloring
+	 * ({@code budgetMs <= 0} uses legacy 120/60 FPS bands). Writes bar heights (in {@code 1..innerH})
+	 * and colors into the caller's scratch arrays; entries for columns without a sample stay at 0.
 	 */
 	static int aggregateSparkColumns(float[] frameMs, int n, int bars, int columns, int innerH, float scale,
-		float goodMs, float warnMs, int[] colH, int[] colColor) {
+		float budgetMs, int[] colH, int[] colColor) {
 		java.util.Arrays.fill(colH, 0, columns, 0);
 		java.util.Arrays.fill(colColor, 0, columns, 0);
 		int painted = 0;
@@ -240,6 +265,31 @@ public final class DiagnosticsHud {
 			int x0 = i * columns / bars;
 			// A sample whose pixel slice rounds to zero still paints its own column, so a stutter
 			// spike can never be silently dropped when the strip is narrower than the sample count.
+			int x1 = Math.min(columns, Math.max(x0 + 1, (i + 1) * columns / bars));
+			float ms = frameMs[i];
+			int h = Math.max(1, Math.min(innerH, Math.round(ms * scale)));
+			int color = UiTheme.frameTimeColor(ms, budgetMs);
+			for (int x = x0; x < x1; x++) {
+				if (h >= colH[x]) {
+					colH[x] = h;
+					colColor[x] = color;
+				}
+			}
+			if (x1 > painted) {
+				painted = x1;
+			}
+		}
+		return painted;
+	}
+
+	/** Legacy explicit-threshold sparkline overload retained for tests. */
+	static int aggregateSparkColumns(float[] frameMs, int n, int bars, int columns, int innerH, float scale,
+		float goodMs, float warnMs, int[] colH, int[] colColor) {
+		java.util.Arrays.fill(colH, 0, columns, 0);
+		java.util.Arrays.fill(colColor, 0, columns, 0);
+		int painted = 0;
+		for (int i = 0; i < n; i++) {
+			int x0 = i * columns / bars;
 			int x1 = Math.min(columns, Math.max(x0 + 1, (i + 1) * columns / bars));
 			float ms = frameMs[i];
 			int h = Math.max(1, Math.min(innerH, Math.round(ms * scale)));
@@ -280,17 +330,5 @@ public final class DiagnosticsHud {
 	private static void set(int line, int idx, String text, int color) {
 		SEGS[line][idx] = text;
 		SEG_COLORS[line][idx] = color;
-	}
-
-	private static int lowColor(double onePercentLow) {
-		if (onePercentLow <= 0.0) {
-			return UiTheme.TEXT;
-		}
-		return onePercentLow >= 60.0 ? UiTheme.GOOD : onePercentLow >= 30.0 ? UiTheme.WARN : UiTheme.BAD;
-	}
-
-	/** Frame-time health band shared with the sparkline: under 120 FPS good, under 60 FPS amber. */
-	private static int msColor(double ms) {
-		return ms < GOOD_MS ? UiTheme.GOOD : ms < WARN_MS ? UiTheme.WARN : UiTheme.BAD;
 	}
 }

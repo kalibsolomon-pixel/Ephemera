@@ -5,6 +5,7 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
 import net.fabricmc.loader.api.FabricLoader;
 import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.Mixins;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
@@ -15,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Fail-soft, stand-down-aware mixin plugin for common (client+server) optimizations.
@@ -94,8 +96,21 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		};
 	}
 
+	private static final AtomicBoolean ERROR_HANDLER_REGISTERED = new AtomicBoolean(false);
+
+	protected static void ensureErrorHandlerRegistered() {
+		if (ERROR_HANDLER_REGISTERED.compareAndSet(false, true)) {
+			try {
+				Mixins.registerErrorHandlerClass(EphemeraMixinErrorHandler.class.getName());
+			} catch (Throwable ignored) {
+				// Mixin environment unavailable (e.g. direct unit tests).
+			}
+		}
+	}
+
 	@Override
 	public void onLoad(String mixinPackage) {
+		ensureErrorHandlerRegistered();
 		registerYield("BlockStateCacheMixin", "ferritecore");
 		registerYield("BlockStateMixin", "ferritecore");
 		registerYield("StateHolderMixin", "ferritecore");
@@ -215,7 +230,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				}
 			}
 		}
-		MixinHealth.recordApplied(simple);
+		MixinHealth.recordEligible(simple);
 		return true;
 	}
 
@@ -231,5 +246,10 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 	public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {}
 
 	@Override
-	public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {}
+	public void postApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo mixinInfo) {
+		if (mixinClassName != null) {
+			String simple = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
+			MixinHealth.recordApplied(simple);
+		}
+	}
 }

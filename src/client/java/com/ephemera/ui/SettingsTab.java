@@ -4,9 +4,9 @@ import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.memory.MemoryPressurePolicy;
+import com.ephemera.core.visuals.StandDownPolicy;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
-import com.ephemera.render.culling.EphemeraVisibilityService;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.DynamicLightTracker;
@@ -197,8 +197,6 @@ enum SettingsTab {
 		if (VisualsRuntime.externalShadersActive()) {
 			r.add(new SettingRow.Stat("ephemera.stat.builtInVisuals",
 				() -> text("ephemera.status.visuals.shaderPack"), () -> UiTheme.WARN));
-		} else if (VisualsRuntime.heldWorldLightStandDownReason() != null) {
-			r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus, () -> UiTheme.WARN));
 		}
 		r.add(new SettingRow.Header("ephemera.section.atmosphere"));
 		toggles(r, c, "visualSmoothFog", "visualGradientDithering");
@@ -207,15 +205,39 @@ enum SettingsTab {
 		toggles(r, c, "visualAtmosphericHorizon", "visualUnderwaterClarity");
 		r.add(new SettingRow.Action("reloadShaders", SettingRow.Host::reloadShaders));
 		r.add(new SettingRow.Header("ephemera.section.lighting"));
-		toggles(r, c, "visualDynamicLights");
-		r.add(slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4, v -> text("ephemera.unit.milliseconds", v.intValue()))
-			.enabledWhen(() -> c.visualDynamicLights));
-		toggles(r, c, "visualHeldWorldLight");
-		r.add(slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5,
+		StandDownPolicy.Reason dynBlocker = VisualsRuntime.dynamicLightsBlocker();
+		SettingRow.Toggle dynToggle = toggle(c, "visualDynamicLights");
+		SettingRow dynInterval = slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4,
+			v -> text("ephemera.unit.milliseconds", v.intValue()))
+			.enabledWhen(() -> dynBlocker == null && c.visualDynamicLights);
+		if (dynBlocker != null) {
+			Component reason = standDownComponent(dynBlocker);
+			// Keep toggle interactive if currently On so the player can still switch it Off;
+			// lock once Off so a blocked feature cannot be switched On.
+			dynToggle.enabledWhen(() -> c.visualDynamicLights);
+			dynToggle.disable(reason);
+			((SettingRow.OptionRow<?>) dynInterval).disable(reason);
+		}
+		r.add(dynToggle);
+		r.add(dynInterval);
+		StandDownPolicy.Reason heldBlocker = VisualsRuntime.heldWorldLightBlocker();
+		SettingRow.Toggle heldToggle = toggle(c, "visualHeldWorldLight");
+		SettingRow heldRadius = slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5,
 			v -> text("ephemera.unit.blocks", String.format(Locale.ROOT, "%.1f", v)))
-			.enabledWhen(() -> c.visualHeldWorldLight));
-		r.add(slider(c, "visualHeldWorldLightStrength", 0.25, 1.0, 0.05, v -> String.format(Locale.ROOT, "%.0f%%", v.doubleValue() * 100.0))
-			.enabledWhen(() -> c.visualHeldWorldLight));
+			.enabledWhen(() -> heldBlocker == null && c.visualHeldWorldLight);
+		SettingRow heldStrength = slider(c, "visualHeldWorldLightStrength", 0.25, 1.0, 0.05,
+			v -> String.format(Locale.ROOT, "%.0f%%", v.doubleValue() * 100.0))
+			.enabledWhen(() -> heldBlocker == null && c.visualHeldWorldLight);
+		if (heldBlocker != null) {
+			Component reason = standDownComponent(heldBlocker);
+			heldToggle.enabledWhen(() -> c.visualHeldWorldLight);
+			heldToggle.disable(reason);
+			((SettingRow.OptionRow<?>) heldRadius).disable(reason);
+			((SettingRow.OptionRow<?>) heldStrength).disable(reason);
+		}
+		r.add(heldToggle);
+		r.add(heldRadius);
+		r.add(heldStrength);
 		toggles(r, c, "visualEnhancedAmbientOcclusion");
 		r.add(slider(c, "visualAoStrength", 0.5, 1.5, 0.02, v -> String.format(Locale.ROOT, "%.2f", v))
 			.enabledWhen(() -> c.visualEnhancedAmbientOcclusion));
@@ -239,7 +261,14 @@ enum SettingsTab {
 			() -> lowColor(VisualsDiagnostics.snapshot().onePercentLowFps())));
 		r.add(new SettingRow.Stat("ephemera.stat.pointOnePercentLow", () -> VisualsDiagnostics.frameText().pointOnePercentLow(),
 			() -> lowColor(VisualsDiagnostics.snapshot().pointOnePercentLowFps())));
-		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> VisualsDiagnostics.frameText().p99(), () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> VisualsDiagnostics.frameText().p99(), () -> {
+			var snap = VisualsDiagnostics.snapshot();
+			if (snap.samples() == 0) {
+				return UiTheme.TEXT_DIM;
+			}
+			int target = VisualsDiagnostics.targetFps(Minecraft.getInstance());
+			return UiTheme.frameTimeColor((float) snap.p99Ms(), target > 0 ? 1000f / target : 0f);
+		}));
 		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 			() -> UiTheme.TEXT));
@@ -257,7 +286,8 @@ enum SettingsTab {
 		// The built-in provider only collects rendered section counts while the HUD is enabled.
 		r.add(new SettingRow.Stat("ephemera.stat.visibleSections",
 			() -> visibilityCount("LevelExtractorCullingMixin", c.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount),
-			() -> UiTheme.TEXT));
+			() -> UiTheme.TEXT)
+			.hintWhen(() -> !c.diagnosticsHudOverlay ? Component.translatable("ephemera.stat.visibleSections.hint") : null));
 		r.add(new SettingRow.Stat("ephemera.stat.occludedEntities",
 			() -> visibilityCount("EntityOcclusionMixin", c.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount),
 			() -> UiTheme.TEXT));
@@ -273,11 +303,12 @@ enum SettingsTab {
 		r.add(new SettingRow.Stat("ephemera.stat.shaderPack",
 			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
 			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.TEXT_DIM));
-		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", () -> VisualsRuntime.dynamicLights()
-			? text("ephemera.status.lightEmitters", DynamicLightTracker.emitterCount()) : text("ephemera.ui.off"),
-			() -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", SettingsTab::dynamicLightsStatus,
+			() -> VisualsRuntime.dynamicLightsStandDown() != null ? UiTheme.WARN
+				: (VisualsRuntime.dynamicLights() ? UiTheme.TEXT : UiTheme.TEXT_DIM)));
 		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus,
-			() -> VisualsRuntime.heldWorldLightStandDownReason() != null ? UiTheme.WARN : (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
+			() -> VisualsRuntime.heldWorldLightStandDown() != null ? UiTheme.WARN
+				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
 		r.add(new SettingRow.Header("ephemera.section.overlay"));
 		toggles(r, c, "diagnosticsHudOverlay");
 		r.add(toggle(c, "diagnosticsHudGraph").enabledWhen(() -> c.diagnosticsHudOverlay));
@@ -348,14 +379,28 @@ enum SettingsTab {
 		return Component.translatable(key, args).getString();
 	}
 
-	private static String heldWorldLightStatus() {
-		String reason = VisualsRuntime.heldWorldLightStandDownReason();
+	private static Component standDownComponent(StandDownPolicy.Reason reason) {
+		return switch (reason.kind()) {
+			case SHADER_PACK -> Component.translatable("ephemera.status.visuals.shaderPack");
+			case HOOKS -> Component.translatable("ephemera.status.visuals.shaderHooks");
+			case MOD -> Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(reason.modId()));
+		};
+	}
+
+	private static String dynamicLightsStatus() {
+		StandDownPolicy.Reason reason = VisualsRuntime.dynamicLightsStandDown();
 		if (reason != null) {
-			return switch (reason) {
-				case "shader pack" -> text("ephemera.status.visuals.shaderPack");
-				case "shader hooks" -> text("ephemera.status.visuals.shaderHooks");
-				default -> text("ephemera.status.visuals.mod", reason);
-			};
+			return standDownComponent(reason).getString();
+		}
+		return VisualsRuntime.dynamicLights()
+			? text("ephemera.status.lightEmitters", DynamicLightTracker.emitterCount())
+			: text("ephemera.ui.off");
+	}
+
+	private static String heldWorldLightStatus() {
+		StandDownPolicy.Reason reason = VisualsRuntime.heldWorldLightStandDown();
+		if (reason != null) {
+			return standDownComponent(reason).getString();
 		}
 		if (!VisualsRuntime.heldWorldLight()) {
 			return text("ephemera.ui.off");
@@ -364,21 +409,8 @@ enum SettingsTab {
 	}
 
 	private static String visibilityCount(String mixin, boolean enabled, ToIntFunction<EphemeraVisibilityProvider> count) {
-		EphemeraVisibilityProvider provider = VisualsDiagnostics.visibility();
-		// The no-op provider publishes revision zero. Ephemera's tracked revisions start at one.
-		if (provider == null || provider.terrainRevisionStamp() == 0L) {
-			return text("ephemera.status.unavailable");
-		}
-		if (provider instanceof EphemeraVisibilityService && (!enabled || Minecraft.getInstance().level == null
-			|| !mixinActive("LevelExtractorCullingMixin") || !mixinActive(mixin))) {
-			return text("ephemera.status.unavailable");
-		}
-		int value = count.applyAsInt(provider);
+		int value = VisualsDiagnostics.cullingStat(mixin, enabled, count);
 		return value < 0 ? text("ephemera.status.unavailable") : String.format(Locale.ROOT, "%,d", value);
-	}
-
-	private static boolean mixinActive(String name) {
-		return MixinHealth.isApplied(name) && !MixinHealth.hasFailed(name);
 	}
 
 	private static String names(java.util.Collection<String> values) {
@@ -386,9 +418,6 @@ enum SettingsTab {
 	}
 
 	private static int lowColor(double fps) {
-		if (fps <= 0.0) {
-			return UiTheme.TEXT_DIM;
-		}
-		return fps >= 60.0 ? UiTheme.GOOD : fps >= 30.0 ? UiTheme.WARN : UiTheme.BAD;
+		return UiTheme.lowFpsColor(fps, VisualsDiagnostics.targetFps(Minecraft.getInstance()), UiTheme.TEXT_DIM);
 	}
 }

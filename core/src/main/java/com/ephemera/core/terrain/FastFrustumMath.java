@@ -59,6 +59,19 @@ public final class FastFrustumMath {
 	}
 
 	/**
+	 * Effective fog end distance matching vanilla {@code fog.glsl}'s {@code linear_fog_value}, which
+	 * checks {@code distance <= fogStart} before {@code distance >= fogEnd}. When {@code fogStart >= fogEnd}
+	 * or either bound is non-finite (e.g. custom datapack environment attributes), vanilla draws zero fog
+	 * up to {@code fogStart}, so section culling must disable that fog term by returning {@link Float#MAX_VALUE}.
+	 */
+	public static float effectiveFogEnd(float fogStart, float fogEnd) {
+		if (!Float.isFinite(fogStart) || !Float.isFinite(fogEnd) || fogStart >= fogEnd) {
+			return Float.MAX_VALUE;
+		}
+		return fogEnd;
+	}
+
+	/**
 	 * True when every point of the camera-relative box is fully fogged: its spherical
 	 * distance is at least {@code environmentalEnd} or its cylindrical distance is at
 	 * least {@code renderDistanceEnd}.
@@ -69,7 +82,7 @@ public final class FastFrustumMath {
 		double dy = minY > 0.0 ? minY : (maxY < 0.0 ? -maxY : 0.0);
 		double dz = minZ > 0.0 ? minZ : (maxZ < 0.0 ? -maxZ : 0.0);
 		double horizSq = dx * dx + dz * dz;
-		if (environmentalEnd < Float.MAX_VALUE) {
+		if (Float.isFinite(environmentalEnd) && environmentalEnd < Float.MAX_VALUE) {
 			if (environmentalEnd <= 0.0f) {
 				return true;
 			}
@@ -78,7 +91,7 @@ public final class FastFrustumMath {
 				return true;
 			}
 		}
-		if (renderDistanceEnd < Float.MAX_VALUE) {
+		if (Float.isFinite(renderDistanceEnd) && renderDistanceEnd < Float.MAX_VALUE) {
 			if (renderDistanceEnd <= 0.0f) {
 				return true;
 			}

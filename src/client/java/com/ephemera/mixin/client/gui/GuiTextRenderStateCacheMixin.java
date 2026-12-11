@@ -39,10 +39,10 @@ abstract class GuiTextRenderStateCacheMixin implements OriginNormalizedText {
 	private static boolean ephemera$isTextBatcherApplied() {
 		int state = ephemera$batcherReady;
 		if (state < 0) {
-			state = MixinHealth.applied().contains("GuiRendererTextBatchMixin") ? 1 : 0;
+			state = MixinHealth.isApplied("GuiRendererTextBatchMixin") ? 1 : 0;
 			ephemera$batcherReady = state;
 		}
-		return state == 1;
+		return state == 1 && !MixinHealth.hasFailed("GuiRendererTextBatchMixin");
 	}
 
 	@Override
