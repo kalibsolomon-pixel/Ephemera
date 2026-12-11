@@ -76,6 +76,7 @@
     "main/java/com/ephemera/mixin/common/worldgen/RandomOffsetPlacementAccessor.java",
     "main/java/com/ephemera/mixin/common/worldgen/RepeatingPlacementInvoker.java",
     "main/java/com/ephemera/mixin/common/worldgen/SplineCoordinateIdentityMixin.java",
+    "main/java/com/ephemera/mixin/common/worldgen/SurfaceColumnFastMixin.java",
     "main/java/com/ephemera/mixin/common/worldgen/SurfaceRulesSequenceFastMixin.java",
     "main/java/com/ephemera/mixin/common/worldgen/SurfaceSystemFastMixin.java"
   ]

@@ -88,11 +88,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int SEARCH_ICON_GAP = 4;
 	private static final int TOOLTIP_LINE_H = 12;
 	private static final long TOOLTIP_DELAY_MS = 350;
-	private static final int EMPTY_CARD_H = 52;
+	private static final int EMPTY_CARD_H = 74;
+	private static final int CHIP_H = 14;
+	private static final int CHIP_GAP = 4;
 	/** Reserved search filters listing modified, restart-pending, or shader-reload-pending options. */
 	static final String MODIFIED_QUERY = ":modified";
 	static final String RESTART_QUERY = ":restart";
 	static final String SHADERS_QUERY = ":shaders";
+	static final List<String> FILTER_TOKENS = List.of(MODIFIED_QUERY, RESTART_QUERY, SHADERS_QUERY);
 	private static final int MAX_UNDO_STEPS = 64;
 	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
 	/** Faint keyboard shortcut shown inside an empty, unfocused search bar. */
@@ -293,6 +296,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		box.setTextColor(UiTheme.TEXT);
 		box.setHint(SEARCH_LABEL.copy().withStyle(ChatFormatting.GRAY));
 		box.setResponder(this::onSearch);
+		box.setSuggestion(filterSuggestion(box.getValue()));
 		searchBox = addRenderableWidget(box);
 		if (focused) {
 			setFocused(searchBox);
@@ -768,6 +772,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void onSearch(String value) {
+		searchBox.setSuggestion(filterSuggestion(value));
 		String next = value.strip();
 		if (!next.equals(query)) {
 			query = next;
@@ -1176,7 +1181,88 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return new Rect(card.x() + (card.w() - w) / 2, card.y() + card.h() - TOOLBAR_H - 6, w, TOOLBAR_H);
 	}
 
-	/** No search results: a card with the message and a Clear Search button. */
+	static String emptyResultsKey(String q) {
+		SettingsTab.FilterKind filter = filterForQuery(q);
+		if (filter == null) {
+			return "ephemera.ui.noResults";
+		}
+		return switch (filter) {
+			case MODIFIED -> "ephemera.ui.noModified";
+			case RESTART -> "ephemera.ui.noRestart";
+			case SHADERS -> "ephemera.ui.noShaders";
+		};
+	}
+
+	static List<String> emptyStateChips(String q) {
+		List<String> chips = new ArrayList<>(FILTER_TOKENS.size());
+		for (String token : FILTER_TOKENS) {
+			if (q == null || !token.equalsIgnoreCase(q)) {
+				chips.add(token);
+			}
+		}
+		return chips;
+	}
+
+	/** Inline suggestion suffix when typing a {@code :} filter prefix (e.g. {@code ":r"} -> {@code "estart"}). */
+	static String filterSuggestion(String input) {
+		if (input == null || input.isEmpty() || input.charAt(0) != ':') {
+			return null;
+		}
+		String lower = input.toLowerCase(java.util.Locale.ROOT);
+		for (String token : FILTER_TOKENS) {
+			if (token.startsWith(lower) && token.length() > lower.length()) {
+				return token.substring(lower.length());
+			}
+		}
+		return null;
+	}
+
+	private record ChipRect(String token, Rect rect) {}
+
+	/** Number of leading chips whose combined width fits inside {@code maxWidth} without clipping. */
+	static int fitChipCount(int[] widths, int gap, int maxWidth) {
+		int total = 0;
+		int fit = 0;
+		for (int i = 0; i < widths.length; i++) {
+			int next = total + (i > 0 ? gap : 0) + widths[i];
+			if (next > maxWidth) {
+				break;
+			}
+			total = next;
+			fit++;
+		}
+		return fit;
+	}
+
+	private List<ChipRect> emptyChipRects(Rect card) {
+		List<String> chips = emptyStateChips(query);
+		int count = chips.size();
+		if (count == 0) {
+			return List.of();
+		}
+		int[] widths = new int[count];
+		for (int i = 0; i < count; i++) {
+			widths[i] = font.width(chips.get(i)) + 10;
+		}
+		int visible = fitChipCount(widths, CHIP_GAP, card.w() - 12);
+		if (visible == 0) {
+			return List.of();
+		}
+		int totalW = 0;
+		for (int i = 0; i < visible; i++) {
+			totalW += widths[i] + (i > 0 ? CHIP_GAP : 0);
+		}
+		int cx = card.x() + (card.w() - totalW) / 2;
+		int cy = card.y() + 25;
+		List<ChipRect> out = new ArrayList<>(visible);
+		for (int i = 0; i < visible; i++) {
+			out.add(new ChipRect(chips.get(i), new Rect(cx, cy, widths[i], CHIP_H)));
+			cx += widths[i] + CHIP_GAP;
+		}
+		return out;
+	}
+
+	/** No search results: a card with filter-aware copy, clickable filter chips, and a Clear Search button. */
 	private void renderEmptyState(GuiGraphicsExtractor g, int mouseX, int mouseY) {
 		if (!searching()) {
 			return;
@@ -1184,8 +1270,20 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		Rect card = emptyCard();
 		UiTheme.box(g, card.x(), card.y(), card.w(), card.h(), UiTheme.PANEL);
 		UiTheme.outline(g, card.x(), card.y(), card.w(), card.h(), UiTheme.BORDER);
-		String text = UiTheme.fit(font, Component.translatable("ephemera.ui.noResults", query).getString(), card.w() - 12);
+		String msgKey = emptyResultsKey(query);
+		Component msg = "ephemera.ui.noResults".equals(msgKey)
+			? Component.translatable(msgKey, query)
+			: Component.translatable(msgKey);
+		String text = UiTheme.fit(font, msg.getString(), card.w() - 12);
 		g.text(font, text, card.x() + (card.w() - font.width(text)) / 2, card.y() + 8, UiTheme.TEXT_DIM, false);
+		for (ChipRect chip : emptyChipRects(card)) {
+			Rect r = chip.rect();
+			boolean overChip = r.contains(mouseX, mouseY);
+			UiTheme.box(g, r.x(), r.y(), r.w(), r.h(), overChip ? UiTheme.SURFACE_HOVER : UiTheme.SURFACE_SUNKEN);
+			UiTheme.outline(g, r.x(), r.y(), r.w(), r.h(), overChip ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
+			g.text(font, chip.token(), r.x() + (r.w() - font.width(chip.token())) / 2,
+				UiTheme.centerY(font, r.y(), r.h()), overChip ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
+		}
 		Rect b = emptyClearButton();
 		boolean over = b.contains(mouseX, mouseY);
 		UiTheme.box(g, b.x(), b.y(), b.w(), b.h(), over ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT);
@@ -1907,10 +2005,20 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				click();
 				return true;
 			}
-			if (rows.isEmpty() && searching() && emptyClearButton().contains(mx, my)) {
-				clearSearch();
-				click();
-				return true;
+			if (rows.isEmpty() && searching()) {
+				for (ChipRect chip : emptyChipRects(emptyCard())) {
+					if (chip.rect().contains(mx, my)) {
+						searchBox.setValue(chip.token());
+						setFocused(null);
+						click();
+						return true;
+					}
+				}
+				if (emptyClearButton().contains(mx, my)) {
+					clearSearch();
+					click();
+					return true;
+				}
 			}
 			if (scrollable() && inside(mx, my, scrollbarX(), contentTop, SCROLLBAR_W, contentBottom - contentTop)) {
 				int thumbY = thumbY();
@@ -2051,6 +2159,18 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				selectTab(tabs[(base.ordinal() + step) % tabs.length]);
 			}
 			return true;
+		}
+		if (typing) {
+			String suggestion = filterSuggestion(searchBox.getValue());
+			if (suggestion != null && ((key == InputConstants.KEY_TAB && !event.hasShiftDown())
+				|| (key == InputConstants.KEY_RIGHT && searchBox.getCursorPosition() == searchBox.getValue().length()))) {
+				String completed = searchBox.getValue() + suggestion;
+				searchBox.setValue(completed);
+				searchBox.moveCursorToEnd(false);
+				searchBox.setHighlightPos(completed.length());
+				click();
+				return true;
+			}
 		}
 		if (searching() && key == InputConstants.KEY_TAB) {
 			moveRowFocus(event.hasShiftDown() ? -1 : 1);

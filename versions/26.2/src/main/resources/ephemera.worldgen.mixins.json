@@ -36,6 +36,7 @@
     "RandomOffsetPlacementAccessor",
     "RepeatingPlacementInvoker",
     "SplineCoordinateIdentityMixin",
+    "SurfaceColumnFastMixin",
     "SurfaceRulesSequenceFastMixin",
     "SurfaceSystemFastMixin",
     "VerticalGradientFastMixin",

@@ -152,7 +152,9 @@
     "visuals.CameraSmoothZoomMixin",
     "visuals.EntityRendererLightMixin",
     "visuals.EntitySmoothLightMixin",
+    "visuals.GameRendererSmoothLightmapMixin",
     "visuals.ItemDynamicLightCacheMixin",
+    "visuals.LightmapExtractorSmoothingMixin",
     "visuals.WaterFogEnvironmentMixin"
   ],
   "injectors": {

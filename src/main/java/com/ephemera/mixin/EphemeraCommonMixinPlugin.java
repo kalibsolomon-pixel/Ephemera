@@ -70,11 +70,12 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
 			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin",
 				 "PalettedContainerDataCowMixin" -> cfg.engineFastPalettedStorage;
-			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "CubicSplineFastMixin",
-				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin", "MaterialRuleContextPoolMixin",
-				 "MaterialSystemFastMixin", "OreFeatureFastMixin", "OreVeinifierFastMixin", "PerlinNoiseFastMixin",
-				 "RandomStatePoolMixin", "SmearedPerlinNoiseFastMixin",
-				 "SurfaceSystemFastMixin", "OreVeinRuleFastMixin",
+			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "BulkSectionAccessFastMixin", "CubicSplineFastMixin",
+				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin",
+				 "MaterialColumnFastMixin", "MaterialRuleContextPoolMixin", "MaterialSystemFastMixin",
+				 "OreFeatureFastMixin", "OreVeinifierFastMixin", "PerlinNoiseFastMixin",
+				 "PlacedFeatureFastMixin", "RandomStatePoolMixin", "SmearedPerlinNoiseFastMixin",
+				 "SurfaceColumnFastMixin", "SurfaceSystemFastMixin", "OreVeinRuleFastMixin",
 				 "VerticalGradientFastMixin", "XoroshiroPositionalFastMixin",
 				 "DensityShiftAIdentityMixin", "DensityShiftBIdentityMixin", "DensityShiftIdentityMixin",
 				 "DensityHolderHolderIdentityMixin", "DensityMappedIdentityMixin",
@@ -145,7 +146,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			"DensityShiftedNoiseIdentityMixin",
 			"DensityFindTopSurfaceIdentityMixin", "DensityIntervalSelectIdentityMixin",
 			"DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
-			"FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacementFilterShouldPlaceAccessor",
+			"FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacedFeatureFastMixin", "PlacementFilterShouldPlaceAccessor",
+			"MaterialColumnFastMixin", "SurfaceColumnFastMixin", "BulkSectionAccessFastMixin",
 			"HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker"
 		}) {
 			registerYield(m, "c2me", "noisium");

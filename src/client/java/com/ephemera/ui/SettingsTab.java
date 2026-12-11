@@ -254,6 +254,7 @@ enum SettingsTab {
 			smoothEntityToggle.disable(standDownComponent(dynBlocker));
 		}
 		r.add(smoothEntityToggle);
+		toggles(r, c, "visualSmoothLightmap");
 		r.add(new SettingRow.Header("ephemera.section.camera"));
 		SettingRow.Toggle smoothCameraToggle = toggle(c, "visualSmoothThirdPersonCamera");
 		String cameraStandDown = MixinHealth.stoodDown().get("CameraSmoothZoomMixin");

@@ -13,6 +13,7 @@
     "BlockStateCacheMixin",
     "BlockStateMixin",
     "BlocksInterningTrimMixin",
+    "BulkSectionAccessFastMixin",
     "ChatFormattingFastLookupMixin",
     "ChunkModuloMixin",
     "ClimateRTreeFastMixin",

@@ -122,6 +122,7 @@ public final class EphemeraConfig {
 	public boolean visualSmoothChunkFade = true;
 	public float visualChunkFadeDurationSeconds = 0.65f;
 	public boolean visualSmoothEntityLighting = true;
+	public boolean visualSmoothLightmap = true;
 	public boolean visualSmoothThirdPersonCamera = true;
 	public boolean visualDynamicLights = true;
 	public int visualDynamicLightsUpdateIntervalMs = 50;
