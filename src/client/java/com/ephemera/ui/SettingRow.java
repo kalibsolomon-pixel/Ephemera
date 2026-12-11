@@ -31,6 +31,9 @@ abstract class SettingRow {
 
 		void reloadShaders();
 
+		/** Copies a plain-text diagnostics summary to the system clipboard. */
+		default void copyDiagnosticsReport() {}
+
 		/** The user changed {@code binding}'s value. */
 		void changed(Binding<?> binding);
 
@@ -844,6 +847,9 @@ abstract class SettingRow {
 		private final Component label;
 		private final Component description;
 		private final Consumer<Host> action;
+		private Component feedbackLabel;
+		private long feedbackDurationMs;
+		private long feedbackUntilMs;
 
 		Action(String id, Consumer<Host> action) {
 			this.id = id;
@@ -851,6 +857,12 @@ abstract class SettingRow {
 			String tooltip = "ephemera.tooltip." + id;
 			this.description = Language.getInstance().has(tooltip) ? Component.translatable(tooltip) : null;
 			this.action = action;
+		}
+
+		Action withFeedback(String feedbackKey, long durationMs) {
+			this.feedbackLabel = Component.translatable(feedbackKey);
+			this.feedbackDurationMs = durationMs;
+			return this;
 		}
 
 		@Override
@@ -876,12 +888,14 @@ abstract class SettingRow {
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			boolean pending = "reloadShaders".equals(id) && host.shadersDirty();
+			boolean showingFeedback = feedbackLabel != null && System.currentTimeMillis() < feedbackUntilMs;
 			UiTheme.box(g, x, y, w, BOX_H, hovered ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-			UiTheme.outline(g, x, y, w, BOX_H, pending ? UiTheme.WARN : hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
+			UiTheme.outline(g, x, y, w, BOX_H, pending ? UiTheme.WARN : showingFeedback ? UiTheme.ACCENT_LINE : hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
 			Font font = host.font();
-			String text = UiTheme.fit(font, label.getString(), w - 12);
+			String raw = showingFeedback ? feedbackLabel.getString() : label.getString();
+			String text = UiTheme.fit(font, raw, w - 12);
 			drawHighlighted(font, g, text, x + (w - font.width(text)) / 2, UiTheme.centerY(font, y, BOX_H),
-				pending ? UiTheme.WARN : UiTheme.TEXT, host.highlight());
+				pending ? UiTheme.WARN : UiTheme.TEXT, showingFeedback ? "" : host.highlight());
 		}
 
 		@Override
@@ -892,6 +906,9 @@ abstract class SettingRow {
 		@Override
 		boolean activate(Host host) {
 			action.accept(host);
+			if (feedbackLabel != null && feedbackDurationMs > 0L) {
+				feedbackUntilMs = System.currentTimeMillis() + feedbackDurationMs;
+			}
 			return true;
 		}
 	}

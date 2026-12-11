@@ -149,8 +149,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		long now = System.nanoTime();
-		boolean gcDuringFrame = totalGcCount() != frameLastGcCount;
-		frameLastGcCount = totalGcCount();
+		long gcCount = totalGcCount();
+		boolean gcDuringFrame = gcCount != frameLastGcCount;
+		frameLastGcCount = gcCount;
 		if (currentRenderStartNs != 0L && renderCount < RENDER_DURATIONS.length) {
 			long renderDt = now - currentRenderStartNs;
 			if (renderDt > 0L) {
@@ -847,10 +848,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 		return 0L;
 	}
 
+	private static final List<GarbageCollectorMXBean> GC_BEANS = ManagementFactory.getGarbageCollectorMXBeans();
+
 	private static long totalGcCount() {
 		long sum = 0L;
-		for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
-			long c = gc.getCollectionCount();
+		for (int i = 0, n = GC_BEANS.size(); i < n; i++) {
+			long c = GC_BEANS.get(i).getCollectionCount();
 			if (c > 0) sum += c;
 		}
 		return sum;
@@ -858,8 +861,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 	private static long totalGcTimeMs() {
 		long sum = 0L;
-		for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
-			long t = gc.getCollectionTime();
+		for (int i = 0, n = GC_BEANS.size(); i < n; i++) {
+			long t = GC_BEANS.get(i).getCollectionTime();
 			if (t > 0) sum += t;
 		}
 		return sum;

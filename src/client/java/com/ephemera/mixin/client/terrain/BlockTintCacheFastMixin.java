@@ -10,7 +10,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockTintCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.world.level.ColorResolver;
+import net.minecraft.world.level.biome.Biome;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -80,19 +82,69 @@ abstract class BlockTintCacheFastMixin implements BlockTintCachePrefixHook {
 		int firstColor = 0;
 		boolean uniform = true;
 		int idx = 0;
-		for (int dz = 0; dz < side; dz++) {
-			int wz = minZ + dz;
-			for (int dx = 0; dx < side; dx++) {
-				int wx = minX + dx;
-				cursor.set(wx, y, wz);
-				int color = resolver.getColor(level.getBiome(cursor).value(), wx, wz);
-				raw[idx] = color;
-				if (idx == 0) {
-					firstColor = color;
-				} else if (color != firstColor) {
-					uniform = false;
+		// Uniform noise-biome fast path: every block in [minX..minX+side-1] x {y} x [minZ..minZ+side-1]
+		// only queries 3D Voronoi corner noise biomes in [(min-2)>>2, ((max-2)>>2)+1] and qy in {q, q+1}.
+		// When every corner returns the same biome, Voronoi is mathematically guaranteed to pick it,
+		// skipping all side*side 3D Voronoi evaluations while still running resolver.getColor per block.
+		Biome uniformBiome = null;
+		if (level.getClass() == ClientLevel.class) {
+			int qx0 = (minX - 2) >> 2;
+			int qx1 = ((minX + side - 3) >> 2) + 1;
+			int qz0 = (minZ - 2) >> 2;
+			int qz1 = ((minZ + side - 3) >> 2) + 1;
+			int qy0 = (y - 2) >> 2;
+			int qy1 = qy0 + 1;
+			Holder<Biome> firstHolder = null;
+			boolean allSame = true;
+			outer:
+			for (int qy = qy0; qy <= qy1; qy++) {
+				for (int qz = qz0; qz <= qz1; qz++) {
+					for (int qx = qx0; qx <= qx1; qx++) {
+						Holder<Biome> h = level.getNoiseBiome(qx, qy, qz);
+						if (firstHolder == null) {
+							firstHolder = h;
+						} else if (h != firstHolder && !h.equals(firstHolder)) {
+							allSame = false;
+							break outer;
+						}
+					}
 				}
-				idx++;
+			}
+			if (allSame && firstHolder != null) {
+				uniformBiome = firstHolder.value();
+			}
+		}
+
+		if (uniformBiome != null) {
+			for (int dz = 0; dz < side; dz++) {
+				int wz = minZ + dz;
+				for (int dx = 0; dx < side; dx++) {
+					int wx = minX + dx;
+					int color = resolver.getColor(uniformBiome, wx, wz);
+					raw[idx] = color;
+					if (idx == 0) {
+						firstColor = color;
+					} else if (color != firstColor) {
+						uniform = false;
+					}
+					idx++;
+				}
+			}
+		} else {
+			for (int dz = 0; dz < side; dz++) {
+				int wz = minZ + dz;
+				for (int dx = 0; dx < side; dx++) {
+					int wx = minX + dx;
+					cursor.set(wx, y, wz);
+					int color = resolver.getColor(level.getBiome(cursor).value(), wx, wz);
+					raw[idx] = color;
+					if (idx == 0) {
+						firstColor = color;
+					} else if (color != firstColor) {
+						uniform = false;
+					}
+					idx++;
+				}
 			}
 		}
 

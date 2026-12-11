@@ -1,5 +1,6 @@
 package com.ephemera.ui;
 
+import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
@@ -13,6 +14,7 @@ import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
@@ -252,6 +254,17 @@ enum SettingsTab {
 			smoothEntityToggle.disable(standDownComponent(dynBlocker));
 		}
 		r.add(smoothEntityToggle);
+		r.add(new SettingRow.Header("ephemera.section.camera"));
+		SettingRow.Toggle smoothCameraToggle = toggle(c, "visualSmoothThirdPersonCamera");
+		String cameraStandDown = MixinHealth.stoodDown().get("CameraSmoothZoomMixin");
+		if (cameraStandDown != null && !cameraStandDown.isBlank() && !"config".equals(cameraStandDown)) {
+			smoothCameraToggle.enabledWhen(() -> c.visualSmoothThirdPersonCamera);
+			Component reason = FabricLoader.getInstance().isModLoaded(cameraStandDown)
+				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(cameraStandDown))
+				: Component.translatable("ephemera.ui.off");
+			smoothCameraToggle.disable(reason);
+		}
+		r.add(smoothCameraToggle);
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
 		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
@@ -320,6 +333,8 @@ enum SettingsTab {
 		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus,
 			() -> VisualsRuntime.heldWorldLightStandDown() != null ? UiTheme.WARN
 				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
+		r.add(new SettingRow.Action("copyReport", SettingRow.Host::copyDiagnosticsReport)
+			.withFeedback("ephemera.action.copyReport.copied", 2000L));
 		r.add(new SettingRow.Header("ephemera.section.overlay"));
 		toggles(r, c, "diagnosticsHudOverlay");
 		r.add(toggle(c, "diagnosticsHudGraph").dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
@@ -369,21 +384,28 @@ enum SettingsTab {
 		return true;
 	}
 
+	enum FilterKind { MODIFIED, RESTART, SHADERS }
+
 	/**
-	 * Returns every modified or gate-pending option row across all pages, grouped under one header
-	 * per page (invoked by the {@code :modified} search filter and clickable toolbar status).
+	 * Returns every option row matching {@code filter} across all pages, grouped under one header
+	 * per page (invoked by {@code :modified}, {@code :restart}, {@code :shaders}, and clickable toolbar status).
 	 */
-	static List<SettingRow> searchModified(EphemeraConfig c, VanillaVideoOptions vanilla, Map<SettingsTab, Integer> matches,
-			Predicate<String> restartPending, Predicate<String> shaderPending) {
+	static List<SettingRow> searchFiltered(FilterKind filter, EphemeraConfig c, VanillaVideoOptions vanilla,
+			Map<SettingsTab, Integer> matches, Predicate<String> restartPending, Predicate<String> shaderPending) {
 		List<SettingRow> results = new ArrayList<>();
 		for (SettingsTab tab : values()) {
 			List<SettingRow> found = new ArrayList<>();
 			for (SettingRow row : tab.rows(c, vanilla)) {
 				if (row instanceof SettingRow.OptionRow<?> option && option.enabled()) {
 					String id = option.binding.id();
-					boolean pendingGate = (option.gate() == SettingRow.OptionRow.Gate.RESTART && restartPending.test(id))
-						|| (option.gate() == SettingRow.OptionRow.Gate.SHADER && shaderPending.test(id));
-					if (option.binding.modified() || pendingGate) {
+					boolean isRestart = option.gate() == SettingRow.OptionRow.Gate.RESTART && restartPending.test(id);
+					boolean isShader = option.gate() == SettingRow.OptionRow.Gate.SHADER && shaderPending.test(id);
+					boolean match = switch (filter) {
+						case MODIFIED -> option.binding.modified() || isRestart || isShader;
+						case RESTART -> isRestart;
+						case SHADERS -> isShader;
+					};
+					if (match) {
 						found.add(option);
 					}
 				}
@@ -395,6 +417,47 @@ enum SettingsTab {
 			}
 		}
 		return results;
+	}
+
+	/** Builds a concise, plain-text diagnostics report suitable for pasting into support channels. */
+	static String buildDiagnosticsReport(EphemeraConfig c) {
+		String ephemeraVersion = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("unknown");
+		String mcVersion = net.minecraft.SharedConstants.getCurrentVersion().name();
+		String os = System.getProperty("os.name", "unknown") + " (" + System.getProperty("os.arch", "?") + ")";
+		String javaVer = System.getProperty("java.version", "?");
+		int cpuThreads = Runtime.getRuntime().availableProcessors();
+		int modCount = FabricLoader.getInstance().getAllMods().size();
+		VisualsDiagnostics.FrameText ft = VisualsDiagnostics.frameText();
+		String shaderPack = VisualsRuntime.externalShadersActive() ? "Active" : "None";
+		String mixins = MixinHealth.applied().size() + " applied, "
+			+ MixinHealth.stoodDown().size() + " stood down, "
+			+ MixinHealth.failed().size() + " failed";
+		String failed = MixinHealth.hasAnyFailure() ? String.join(", ", MixinHealth.failed().keySet()) : "None";
+		return formatDiagnosticsReport(
+			ephemeraVersion, mcVersion, VisualsDiagnostics.backendName(),
+			os, javaVer, cpuThreads, modCount,
+			ft.fps(), ft.median(), ft.onePercentLow(), ft.pointOnePercentLow(), ft.p99(),
+			EphemeraPacerRuntime.statusLine(),
+			RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
+			CaptureOptimizationService.statusLabel(),
+			mixins, failed, shaderPack,
+			dynamicLightsStatus(), heldWorldLightStatus()
+		);
+	}
+
+	static String formatDiagnosticsReport(String ephemeraVersion, String mcVersion, String backend,
+			String os, String javaVer, int cpuThreads, int modCount,
+			String fps, String median, String onePercentLow, String pointOnePercentLow, String p99,
+			String pacer, String lowLatency, String capture, String mixins, String failedMixins,
+			String shaderPack, String dynamicLights, String heldWorldLight) {
+		return "Ephemera " + ephemeraVersion + " (MC " + mcVersion + ")\n"
+			+ "System: " + os + " | Java " + javaVer + " | " + cpuThreads + " CPU threads | " + modCount + " mods\n"
+			+ "Backend: " + backend + "\n"
+			+ "Performance: FPS " + fps + " | med " + median + " | 1% " + onePercentLow
+			+ " | 0.1% " + pointOnePercentLow + " | p99 " + p99 + "\n"
+			+ "Pacing: " + pacer + " | Low Latency: " + lowLatency + " | Capture: " + capture + "\n"
+			+ "Mixins: " + mixins + " (Failed: " + failedMixins + ")\n"
+			+ "Visuals: Shaders=" + shaderPack + " | DynamicLights=" + dynamicLights + " | HeldWorldLight=" + heldWorldLight;
 	}
 
 	/** Counts enabled modified options on this tab (matching Reset Page; cached on screen, never called per frame). */

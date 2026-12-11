@@ -36,6 +36,20 @@ abstract class BlenderFastMixin {
 	@Shadow @Final private Long2ObjectOpenHashMap<BlendingData> heightAndBiomeBlendingData;
 	@Shadow @Final private Long2ObjectOpenHashMap<BlendingData> densityBlendingData;
 
+	// Flat biome-column table built once lazily in exact fastIterator order (preserves strict-< tie-breaking).
+	@Unique private boolean ephemera$biomeColsReady;
+	@Unique private int ephemera$biomeColCount;
+	@Unique private int[] ephemera$colQX;
+	@Unique private int[] ephemera$colQZ;
+	@Unique private int[] ephemera$colMinQ;
+	@Unique private int[] ephemera$colMaxQ;
+	@Unique private List<Holder<Biome>>[] ephemera$colBiomes;
+	// 4x4 direct-mapped SHIFT_NOISE cache: one chunk has 16 unique (quartX, quartZ) columns vs ~1,536 calls.
+	@Unique private int[] ephemera$shiftX;
+	@Unique private int[] ephemera$shiftZ;
+	@Unique private double[] ephemera$shiftVal;
+	@Unique private int ephemera$shiftValidMask;
+
 	@Unique
 	private double ephemera$getDensityAtChunk(int chunkX, int chunkZ, int quartX, int cellY, int quartZ) {
 		BlendingData data = this.heightAndBiomeBlendingData.get(ChunkPos.pack(chunkX, chunkZ));
@@ -98,19 +112,16 @@ abstract class BlenderFastMixin {
 		return Mth.lerp(alpha, avgDensity, initialDensity);
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Zero-allocation fastIterator + squared-distance pruning for biome blending.
-	 */
-	@Overwrite
-	private @Nullable Holder<Biome> blendBiome(int quartX, int quartY, int quartZ) {
-		if (this.heightAndBiomeBlendingData.isEmpty()) {
-			return null;
-		}
-		int range = HEIGHT_BLENDING_RANGE_CELLS;
-		float rangeSq = (float) range * (float) range;
-		float bestDistSq = Float.POSITIVE_INFINITY;
-		Holder<Biome> closestBiome = null;
+	@Unique
+	@SuppressWarnings("unchecked")
+	private void ephemera$initBiomeColumns() {
+		int cap = Math.max(16, this.heightAndBiomeBlendingData.size() * 8);
+		int[] qx = new int[cap];
+		int[] qz = new int[cap];
+		int[] minQs = new int[cap];
+		int[] maxQs = new int[cap];
+		List<Holder<Biome>>[] biomes = new List[cap];
+		int count = 0;
 
 		ObjectIterator<Long2ObjectMap.Entry<BlendingData>> it =
 			Long2ObjectMaps.fastIterator(this.heightAndBiomeBlendingData);
@@ -123,32 +134,100 @@ abstract class BlenderFastMixin {
 			long chunkKey = entry.getLongKey();
 			int baseQX = QuartPos.fromSection(ChunkPos.getX(chunkKey));
 			int baseQZ = QuartPos.fromSection(ChunkPos.getZ(chunkKey));
-			// Coarse chunk AABB reject: all cell offsets lie in [0, 4].
-			if (quartX < baseQX - range || quartX > baseQX + 4 + range
-				|| quartZ < baseQZ - range || quartZ > baseQZ + 4 + range) {
-				continue;
-			}
 			BlendingDataFastAccess access = (BlendingDataFastAccess) (Object) data;
 			LevelHeightAccessor area = access.ephemera$areaWithOldGeneration();
 			int minQ = QuartPos.fromBlock(area.getMinY());
-			if (quartY < minQ || quartY > QuartPos.fromBlock(area.getMaxY())) {
-				continue;
-			}
-			int relY = quartY - minQ;
+			int maxQ = QuartPos.fromBlock(area.getMaxY());
 			List<List<Holder<Biome>>> columns = access.ephemera$biomes();
 			for (int i = 0, n = columns.size(); i < n; i++) {
 				List<Holder<Biome>> col = columns.get(i);
 				if (col == null) {
 					continue;
 				}
-				Holder<Biome> biome = col.get(relY);
-				if (biome == null) {
-					continue;
+				if (count == cap) {
+					cap <<= 1;
+					qx = java.util.Arrays.copyOf(qx, cap);
+					qz = java.util.Arrays.copyOf(qz, cap);
+					minQs = java.util.Arrays.copyOf(minQs, cap);
+					maxQs = java.util.Arrays.copyOf(maxQs, cap);
+					biomes = java.util.Arrays.copyOf(biomes, cap);
 				}
-				float dx = (float) (quartX - (baseQX + access.ephemera$cellX(i)));
-				float dz = (float) (quartZ - (baseQZ + access.ephemera$cellZ(i)));
-				float distSq = dx * dx + dz * dz;
-				if (distSq <= rangeSq && distSq < bestDistSq) {
+				qx[count] = baseQX + access.ephemera$cellX(i);
+				qz[count] = baseQZ + access.ephemera$cellZ(i);
+				minQs[count] = minQ;
+				maxQs[count] = maxQ;
+				biomes[count] = col;
+				count++;
+			}
+		}
+		this.ephemera$colQX = qx;
+		this.ephemera$colQZ = qz;
+		this.ephemera$colMinQ = minQs;
+		this.ephemera$colMaxQ = maxQs;
+		this.ephemera$colBiomes = biomes;
+		this.ephemera$biomeColCount = count;
+		this.ephemera$biomeColsReady = true;
+	}
+
+	@Unique
+	private double ephemera$shiftNoise(int quartX, int quartZ) {
+		int[] sx = this.ephemera$shiftX;
+		if (sx == null) {
+			sx = new int[16];
+			this.ephemera$shiftX = sx;
+			this.ephemera$shiftZ = new int[16];
+			this.ephemera$shiftVal = new double[16];
+		}
+		int slot = (quartX & 3) | ((quartZ & 3) << 2);
+		int bit = 1 << slot;
+		if ((this.ephemera$shiftValidMask & bit) != 0 && sx[slot] == quartX && this.ephemera$shiftZ[slot] == quartZ) {
+			return this.ephemera$shiftVal[slot];
+		}
+		double v = SHIFT_NOISE.getValue((double) quartX, 0.0, (double) quartZ) * 12.0;
+		sx[slot] = quartX;
+		this.ephemera$shiftZ[slot] = quartZ;
+		this.ephemera$shiftVal[slot] = v;
+		this.ephemera$shiftValidMask |= bit;
+		return v;
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Flat candidate column array (built lazily in fastIterator order) + 4x4 SHIFT_NOISE cache.
+	 */
+	@Overwrite
+	private @Nullable Holder<Biome> blendBiome(int quartX, int quartY, int quartZ) {
+		if (this.heightAndBiomeBlendingData.isEmpty()) {
+			return null;
+		}
+		if (!this.ephemera$biomeColsReady) {
+			ephemera$initBiomeColumns();
+		}
+		int n = this.ephemera$biomeColCount;
+		if (n == 0) {
+			return null;
+		}
+		int range = HEIGHT_BLENDING_RANGE_CELLS;
+		float rangeSq = (float) range * (float) range;
+		float bestDistSq = Float.POSITIVE_INFINITY;
+		Holder<Biome> closestBiome = null;
+
+		int[] qx = this.ephemera$colQX;
+		int[] qz = this.ephemera$colQZ;
+		int[] minQs = this.ephemera$colMinQ;
+		int[] maxQs = this.ephemera$colMaxQ;
+		List<Holder<Biome>>[] biomes = this.ephemera$colBiomes;
+		for (int i = 0; i < n; i++) {
+			int minQ = minQs[i];
+			if (quartY < minQ || quartY > maxQs[i]) {
+				continue;
+			}
+			float dx = (float) (quartX - qx[i]);
+			float dz = (float) (quartZ - qz[i]);
+			float distSq = dx * dx + dz * dz;
+			if (distSq <= rangeSq && distSq < bestDistSq) {
+				Holder<Biome> biome = biomes[i].get(quartY - minQ);
+				if (biome != null) {
 					bestDistSq = distSq;
 					closestBiome = biome;
 				}
@@ -159,7 +238,7 @@ abstract class BlenderFastMixin {
 			return null;
 		}
 		double closestDist = (double) (float) Math.sqrt(bestDistSq);
-		double shift = SHIFT_NOISE.getValue((double) quartX, 0.0, (double) quartZ) * 12.0;
+		double shift = ephemera$shiftNoise(quartX, quartZ);
 		double blended = Mth.clamp((closestDist + shift) / (double) (range + 1), 0.0, 1.0);
 		return blended > 0.5 ? null : closestBiome;
 	}

@@ -89,8 +89,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int TOOLTIP_LINE_H = 12;
 	private static final long TOOLTIP_DELAY_MS = 350;
 	private static final int EMPTY_CARD_H = 52;
-	/** Reserved search filter that lists all modified and pending-gate options across every page. */
+	/** Reserved search filters listing modified, restart-pending, or shader-reload-pending options. */
 	static final String MODIFIED_QUERY = ":modified";
+	static final String RESTART_QUERY = ":restart";
+	static final String SHADERS_QUERY = ":shaders";
 	private static final int MAX_UNDO_STEPS = 64;
 	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
 	/** Faint keyboard shortcut shown inside an empty, unfocused search bar. */
@@ -173,6 +175,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int toolbarStatusX;
 	private int toolbarStatusW;
 	private boolean toolbarStatusClickable;
+	private String toolbarStatusFilter = MODIFIED_QUERY;
 	private SettingRow cachedTipRow;
 	private int cachedTipWrapW = -1;
 	private Component cachedTipDesc;
@@ -665,6 +668,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	@Override
+	public void copyDiagnosticsReport() {
+		minecraft.keyboardHandler.setClipboard(SettingsTab.buildDiagnosticsReport(cfg));
+	}
+
+	@Override
 	public boolean shadersDirty() {
 		return shadersDirty;
 	}
@@ -776,8 +784,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		focusedToolbar = null;
 		jumpedTab = null;
 		matches.clear();
-		if (MODIFIED_QUERY.equalsIgnoreCase(query)) {
-			rows = SettingsTab.searchModified(cfg, vanilla, matches, this::restartPending, this::shaderPending);
+		SettingsTab.FilterKind filter = filterForQuery(query);
+		if (filter != null) {
+			rows = SettingsTab.searchFiltered(filter, cfg, vanilla, matches, this::restartPending, this::shaderPending);
 		} else {
 			rows = searching() ? SettingsTab.search(query, cfg, vanilla, matches) : tab.rows(cfg, vanilla);
 		}
@@ -1464,6 +1473,32 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return fallback;
 	}
 
+	static SettingsTab.FilterKind filterForQuery(String q) {
+		if (q == null || q.isEmpty()) {
+			return null;
+		}
+		if (MODIFIED_QUERY.equalsIgnoreCase(q)) {
+			return SettingsTab.FilterKind.MODIFIED;
+		}
+		if (RESTART_QUERY.equalsIgnoreCase(q)) {
+			return SettingsTab.FilterKind.RESTART;
+		}
+		if (SHADERS_QUERY.equalsIgnoreCase(q)) {
+			return SettingsTab.FilterKind.SHADERS;
+		}
+		return null;
+	}
+
+	static String filterForStatus(StatusKind kind, boolean hasEphemeraRestartPending) {
+		if (kind == StatusKind.RESTART) {
+			return hasEphemeraRestartPending ? RESTART_QUERY : MODIFIED_QUERY;
+		}
+		if (kind == StatusKind.SHADER) {
+			return SHADERS_QUERY;
+		}
+		return MODIFIED_QUERY;
+	}
+
 	private void renderToolbar(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int leftEnd = frameX;
 		int rightStart = frameX + frameW;
@@ -1504,10 +1539,12 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			String full = status.getString();
 			String text = UiTheme.fit(font, full, room);
 			int textW = room > 0 ? Math.min(room, font.width(text)) : 0;
-			boolean alreadyModified = MODIFIED_QUERY.equalsIgnoreCase(query);
+			String targetFilter = filterForStatus(kind, !pendingRestartFields.isEmpty());
+			boolean alreadyActive = targetFilter.equalsIgnoreCase(query);
 			toolbarStatusX = sx;
 			toolbarStatusW = textW;
-			toolbarStatusClickable = textW > 0 && !alreadyModified;
+			toolbarStatusFilter = targetFilter;
+			toolbarStatusClickable = textW > 0 && !alreadyActive;
 			boolean overStatus = textW > 0 && inside(mouseX, mouseY, sx, toolbarY, textW, TOOLBAR_H);
 			int color = statusColor(kind);
 			if (overStatus && toolbarStatusClickable && kind == StatusKind.UNSAVED) {
@@ -1865,7 +1902,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				}
 			}
 			if (toolbarStatusClickable && inside(mx, my, toolbarStatusX, toolbarY, toolbarStatusW, TOOLBAR_H)) {
-				searchBox.setValue(MODIFIED_QUERY);
+				searchBox.setValue(toolbarStatusFilter);
 				setFocused(null);
 				click();
 				return true;

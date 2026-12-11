@@ -258,13 +258,13 @@ final class Wave10UiPolishTest {
 			JsonObject obj = lang();
 			assertEquals(obj.size(), seen.size(), "every JSON member must parse as an ephemera.* key");
 			// Any tooltip for a single-segment config-style name must point at a real config field,
-			// except the shader-reload action row (an Action, not a config field).
+			// except action rows (which have a matching ephemera.action.<name> entry).
 			for (String key : obj.keySet()) {
 				if (!key.startsWith("ephemera.tooltip.")) {
 					continue;
 				}
 				String name = key.substring("ephemera.tooltip.".length());
-				if (name.indexOf('.') >= 0 || name.equals("reloadShaders")) {
+				if (name.indexOf('.') >= 0 || obj.has("ephemera.action." + name)) {
 					continue;
 				}
 				assertDoesNotThrow(() -> EphemeraConfig.class.getField(name), key + " points at a nonexistent config field");

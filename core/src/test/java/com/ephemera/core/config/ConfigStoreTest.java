@@ -89,6 +89,7 @@ final class ConfigStoreTest {
 		expected.visualDitherStrength = 0.75f;
 		expected.visualChunkFadeDurationSeconds = 1.15f;
 		expected.visualSmoothEntityLighting = false;
+		expected.visualSmoothThirdPersonCamera = false;
 		expected.visualHeldWorldLight = true;
 		expected.visualAnisotropicLevel = 16;
 		expected.extendedFpsLimit = 300;

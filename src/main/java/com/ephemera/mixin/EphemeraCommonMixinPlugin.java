@@ -82,7 +82,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensityShiftedNoiseIdentityMixin",
 				 "DensityFindTopSurfaceIdentityMixin", "DensityIntervalSelectIdentityMixin",
 				 "DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
-				 "FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor",
+				 "FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacementFilterShouldPlaceAccessor",
 				 "HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker",
 				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin",
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
@@ -145,7 +145,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			"DensityShiftedNoiseIdentityMixin",
 			"DensityFindTopSurfaceIdentityMixin", "DensityIntervalSelectIdentityMixin",
 			"DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
-			"FeaturePlacementFastMixin", "PlacementFilterShouldPlaceAccessor",
+			"FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacementFilterShouldPlaceAccessor",
 			"HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker"
 		}) {
 			registerYield(m, "c2me", "noisium");
