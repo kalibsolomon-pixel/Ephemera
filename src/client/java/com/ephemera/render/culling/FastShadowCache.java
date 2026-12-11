@@ -79,6 +79,12 @@ public final class FastShadowCache {
     private static final float[] SCRATCH_BRI = new float[MAX_GEOM_PIECES];
     private static final BlockPos.MutableBlockPos BELOW = new BlockPos.MutableBlockPos();
     private static final BlockPos.MutableBlockPos PROBE_POS = new BlockPos.MutableBlockPos();
+    private static final BlockPos.MutableBlockPos FALLBACK_POS = new BlockPos.MutableBlockPos();
+
+    /** Reused render-thread scratch position for the per-piece fallback loop in ShadowGroundCacheMixin. */
+    public static BlockPos.MutableBlockPos fallbackPos() {
+        return FALLBACK_POS;
+    }
 
     // 2-way set-associative per-column ground/brightness cache for MOVING entities: the whole-entity
     // geometry cache keys on exact position bit patterns, which churn every frame while a mob walks,

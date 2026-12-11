@@ -246,6 +246,12 @@ enum SettingsTab {
 		toggles(r, c, "visualEnhancedAmbientOcclusion");
 		r.add(slider(c, "visualAoStrength", 0.5, 1.5, 0.02, v -> String.format(Locale.ROOT, "%.2f", v))
 			.dependsOn("visualEnhancedAmbientOcclusion", () -> c.visualEnhancedAmbientOcclusion));
+		SettingRow.Toggle smoothEntityToggle = toggle(c, "visualSmoothEntityLighting");
+		if (dynBlocker != null) {
+			smoothEntityToggle.enabledWhen(() -> c.visualSmoothEntityLighting);
+			smoothEntityToggle.disable(standDownComponent(dynBlocker));
+		}
+		r.add(smoothEntityToggle);
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
 		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
@@ -319,6 +325,9 @@ enum SettingsTab {
 		r.add(toggle(c, "diagnosticsHudGraph").dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
 		r.add(choice(c, "diagnosticsHudCorner", List.of(EphemeraConfig.DiagnosticsHudCorner.values()),
 			corner -> text("ephemera.hud.corner." + corner.name().toLowerCase(Locale.ROOT)))
+			.dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
+		r.add(choice(c, "diagnosticsHudScale", List.of(EphemeraConfig.DiagnosticsHudScale.values()),
+			scale -> text("ephemera.hud.scale." + scale.name().toLowerCase(Locale.ROOT)))
 			.dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
 	}
 

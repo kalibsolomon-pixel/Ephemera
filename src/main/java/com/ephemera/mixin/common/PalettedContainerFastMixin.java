@@ -96,11 +96,25 @@ abstract class PalettedContainerFastMixin<T> {
 		return d;
 	}
 
-	@WrapMethod(method = "set(ILjava/lang/Object;)V")
-	private void ephemera$detachAndSet(int index, T value, Operation<Void> original) {
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates @WrapMethod Operation lambda, int boxing, and varargs allocation on every
+	 * single-block write while preserving CoW detach and devirtualizing SimpleBitStorage writes.
+	 */
+	@Overwrite
+	private void set(int index, T value) {
 		synchronized (this) {
-			ephemera$ensureUnshared();
-			original.call(index, value);
+			@SuppressWarnings("unchecked")
+			PalettedContainer<T> self = (PalettedContainer<T>) (Object) this;
+			PalettedContainer.Data<T> d = ephemera$ensureUnshared();
+			int id = d.palette().idFor(value, self);
+			// Re-read once after idFor in case onResize swapped this.data.
+			BitStorage stor = this.data.storage();
+			if (stor instanceof SimpleBitStorage sbs) {
+				sbs.set(index, id);
+			} else {
+				stor.set(index, id);
+			}
 		}
 	}
 

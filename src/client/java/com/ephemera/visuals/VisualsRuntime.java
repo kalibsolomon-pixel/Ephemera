@@ -39,6 +39,7 @@ public final class VisualsRuntime {
 		boolean dynamicLights,
 		boolean heldWorldLight,
 		boolean smoothChunkFade,
+		boolean smoothEntityLighting,
 		boolean enhancedAmbientOcclusion,
 		int anisotropy
 	) {}
@@ -207,6 +208,10 @@ public final class VisualsRuntime {
 		return gates().smoothChunkFade();
 	}
 
+	public static boolean smoothEntityLighting() {
+		return gates().smoothEntityLighting();
+	}
+
 	public static boolean enhancedAmbientOcclusion() {
 		return gates().enhancedAmbientOcclusion();
 	}
@@ -247,6 +252,7 @@ public final class VisualsRuntime {
 			!DYNAMIC_LIGHT_COMPETITOR && hooks.ownsDynamicLighting(),
 			heldWorld,
 			c.visualSmoothChunkFade && !external,
+			c.visualSmoothEntityLighting && !external && !DYNAMIC_LIGHT_COMPETITOR,
 			c.visualEnhancedAmbientOcclusion && !external,
 			c.visualCrispMipmaps && !external ? c.visualAnisotropicLevel : 0
 		);

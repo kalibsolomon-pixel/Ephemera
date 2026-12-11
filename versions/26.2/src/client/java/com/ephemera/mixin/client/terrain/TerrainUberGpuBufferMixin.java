@@ -1,13 +1,19 @@
 package com.ephemera.mixin.client.terrain;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.core.terrain.UberBufferPolicy;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
 import com.ephemera.render.terrain.UberGpuBufferBudgetControl;
 import com.ephemera.render.terrain.UberGpuBufferSlot;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.systems.GpuDevice;
+import com.mojang.blaze3d.vertex.StagingBuffer;
 import com.mojang.blaze3d.vertex.TlsfAllocator;
 import com.mojang.blaze3d.vertex.UberGpuBuffer;
+import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,6 +22,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Map;
 
@@ -28,6 +35,8 @@ import java.util.Map;
 public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, UberGpuBufferBudgetControl {
 	@Shadow @Final private Object2ObjectOpenHashMap<Object, Object> stagedAllocations;
 	@Shadow @Final private ObjectOpenHashSet<Object> skippedStagedAllocations;
+	@Shadow @Final private Map<Object, TlsfAllocator.Allocation> allocationMap;
+	@Shadow @Final private int alignSize;
 
 	@Unique private int ephemera$slot = -1;
 	@Unique private int ephemera$epoch;
@@ -136,6 +145,62 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 				}
 			}
 			def.clear();
+		}
+	}
+
+	/**
+	 * In-place GPU upload fast path (B1): when a staged key already owns a live TLSF allocation
+	 * with sufficient usable capacity (the exact case for translucent index re-sorts, which re-upload
+	 * the same mesh key at the same byte size), copy directly into its existing heap offset, run its
+	 * upload callback, close and remove the staged entry before vanilla's free-and-reallocate loop.
+	 * Eliminates TLSF churn, allocation-map updates, topology bumps, and full chunk draw-plan rebuilds.
+	 */
+	@Inject(
+		method = "uploadStagedAllocations",
+		at = @At(
+			value = "INVOKE",
+			shift = At.Shift.AFTER,
+			target = "Lcom/mojang/blaze3d/vertex/StagingBuffer$Uploader;checkValidFor(Lcom/mojang/blaze3d/vertex/StagingBuffer;)V"
+		)
+	)
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	private void ephemera$uploadInPlace(GpuDevice device, StagingBuffer.Uploader uploader, CallbackInfoReturnable<Boolean> cir) {
+		if (this.stagedAllocations.isEmpty() || !EphemeraCommon.config().terrainEngineEnabled) {
+			return;
+		}
+		ObjectIterator<Object2ObjectMap.Entry<Object, Object>> it = this.stagedAllocations.object2ObjectEntrySet().fastIterator();
+		while (it.hasNext()) {
+			Object2ObjectMap.Entry<Object, Object> mapEntry = it.next();
+			Object key = mapEntry.getKey();
+			if (this.skippedStagedAllocations.contains(key)) {
+				continue;
+			}
+			TlsfAllocator.Allocation existing = this.allocationMap.get(key);
+			if (existing == null || existing.isFreed()) {
+				continue;
+			}
+			Object rawEntry = mapEntry.getValue();
+			if (!(rawEntry instanceof UberGpuBuffer.StagedAllocationEntry<?> entry)) {
+				continue;
+			}
+			if (!(existing.getHeap() instanceof TerrainUberGpuBufferHeapAccessor heap)) {
+				continue;
+			}
+			long size = entry.buffer().size();
+			if (!UberBufferPolicy.canUploadInPlace(existing.getSize(), this.alignSize, size)) {
+				continue;
+			}
+			// Remove before copyTo so a throwing upload never leaves a closed entry behind in stagedAllocations.
+			it.remove();
+			try {
+				uploader.copyTo(entry.buffer(), heap.getEphemeraGpuBuffer(), existing.getOffsetFromHeap());
+				UberGpuBuffer.UploadCallback cb = entry.callback();
+				if (cb != null) {
+					cb.bufferHasBeenUploaded(key);
+				}
+			} finally {
+				entry.close();
+			}
 		}
 	}
 

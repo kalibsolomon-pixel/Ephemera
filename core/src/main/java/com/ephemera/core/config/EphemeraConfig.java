@@ -121,6 +121,7 @@ public final class EphemeraConfig {
 	public float visualAoStrength = 1.08f;
 	public boolean visualSmoothChunkFade = true;
 	public float visualChunkFadeDurationSeconds = 0.65f;
+	public boolean visualSmoothEntityLighting = true;
 	public boolean visualDynamicLights = true;
 	public int visualDynamicLightsUpdateIntervalMs = 50;
 	public boolean visualHeldWorldLight = false;
@@ -136,6 +137,7 @@ public final class EphemeraConfig {
 	/** Live color-coded frametime sparkline under the diagnostics HUD text. */
 	public boolean diagnosticsHudGraph = true;
 	public DiagnosticsHudCorner diagnosticsHudCorner = DiagnosticsHudCorner.TOP_LEFT;
+	public DiagnosticsHudScale diagnosticsHudScale = DiagnosticsHudScale.AUTO;
 	public boolean modStandDownEnabled = true;
 
 	public enum LeavesCullingMode {
@@ -171,5 +173,12 @@ public final class EphemeraConfig {
 		TOP_RIGHT,
 		BOTTOM_LEFT,
 		BOTTOM_RIGHT
+	}
+
+	public enum DiagnosticsHudScale {
+		AUTO,
+		X0_5,
+		X0_75,
+		X1
 	}
 }

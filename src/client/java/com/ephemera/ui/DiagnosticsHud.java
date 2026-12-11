@@ -75,6 +75,7 @@ public final class DiagnosticsHud {
 	private static int cachedTextW;
 	private static int cachedTextH;
 	private static int cachedLineH;
+	private static int cachedSegGap;
 
 	static {
 		for (int i = 0; i < LINES; i++) {
@@ -125,11 +126,30 @@ public final class DiagnosticsHud {
 		boolean top = corner == EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT
 			|| corner == EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT;
 		int yShift = cornerOffsetY(corner, mc);
-		int x = left ? MARGIN : Math.max(0, g.guiWidth() - MARGIN - boxW);
+		float scale = effectiveScale(cfg.diagnosticsHudScale, mc.getWindow().getGuiScale());
+		int drawW = Math.round(boxW * scale);
+		int drawH = Math.round(boxH * scale);
+		int x = left ? MARGIN : Math.max(0, g.guiWidth() - MARGIN - drawW);
 		int y = top
-			? Math.min(Math.max(0, g.guiHeight() - MARGIN - boxH), MARGIN + yShift)
-			: Math.max(MARGIN, g.guiHeight() - MARGIN - boxH - yShift);
+			? Math.min(Math.max(0, g.guiHeight() - MARGIN - drawH), MARGIN + yShift)
+			: Math.max(MARGIN, g.guiHeight() - MARGIN - drawH - yShift);
 
+		if (scale < 0.999f) {
+			g.pose().pushMatrix();
+			try {
+				g.pose().translate(x, y);
+				g.pose().scale(scale, scale);
+				drawCard(g, font, 0, 0, boxW, boxH, lineH, cachedSegGap, graph, dtSec);
+			} finally {
+				g.pose().popMatrix();
+			}
+		} else {
+			drawCard(g, font, x, y, boxW, boxH, lineH, cachedSegGap, graph, dtSec);
+		}
+	}
+
+	private static void drawCard(GuiGraphicsExtractor g, Font font, int x, int y, int boxW, int boxH,
+		int lineH, int segGap, boolean graph, double dtSec) {
 		UiTheme.box(g, x, y, boxW, boxH, UiTheme.HUD_BACK);
 		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.BORDER);
 		// The accent spine sits inside the border and every line of text clears it.
@@ -152,6 +172,9 @@ public final class DiagnosticsHud {
 				}
 			}
 			for (int j = 0; j < segs; j++) {
+				if (j > 0) {
+					textX += segGap;
+				}
 				g.text(font, SEGS[i][j], textX, ty, SEG_COLORS[i][j], true);
 				textX += SEG_W[i][j];
 			}
@@ -165,8 +188,26 @@ public final class DiagnosticsHud {
 		}
 	}
 
+	/**
+	 * Effective HUD scale snapped to an integer physical pixel ratio so bitmap font glyphs stay
+	 * crisp at every GUI scale. {@code AUTO} targets GUI-scale-2 physical size (clamped to 0.5..1.0).
+	 */
+	static float effectiveScale(EphemeraConfig.DiagnosticsHudScale mode, int guiScale) {
+		int gs = Math.max(1, guiScale);
+		EphemeraConfig.DiagnosticsHudScale m = mode != null ? mode : EphemeraConfig.DiagnosticsHudScale.AUTO;
+		float nominal = switch (m) {
+			case AUTO -> Math.max(0.5f, Math.min(1.0f, 2.0f / gs));
+			case X0_5 -> 0.5f;
+			case X0_75 -> 0.75f;
+			case X1 -> 1.0f;
+		};
+		int snapped = Math.max(1, Math.round(gs * nominal));
+		return Math.min(1.0f, (float) snapped / gs);
+	}
+
 	private static void measureLines(Font font) {
 		int lineH = font.lineHeight + 1;
+		int segGap = font.width("  ");
 		int width = 0;
 		int textH = 0;
 		for (int i = 0; i < LINES; i++) {
@@ -178,7 +219,7 @@ public final class DiagnosticsHud {
 			for (int j = 0; j < segs; j++) {
 				int sw = font.width(SEGS[i][j]);
 				SEG_W[i][j] = sw;
-				lineW += sw;
+				lineW += sw + (j > 0 ? segGap : 0);
 			}
 			if (i == 0) {
 				lineW += LOGO_SIZE + LOGO_GAP;
@@ -188,6 +229,7 @@ public final class DiagnosticsHud {
 		}
 		measuredFont = font;
 		cachedLineH = lineH;
+		cachedSegGap = segGap;
 		cachedTextW = width;
 		cachedTextH = textH;
 		cachedPeakLabelTenths = -1;

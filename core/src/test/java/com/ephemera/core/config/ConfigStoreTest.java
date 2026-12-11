@@ -72,9 +72,10 @@ final class ConfigStoreTest {
 		EphemeraConfig blank = store.load();
 		assertEquals(EphemeraConfig.LeavesCullingMode.DEPTH, blank.leavesCullingMode);
 
-		Files.writeString(cfgPath, "{\"leavesCullingMode\":\"UNKNOWN_MODE\",\"schemaVersion\":0}", StandardCharsets.UTF_8);
+		Files.writeString(cfgPath, "{\"leavesCullingMode\":\"UNKNOWN_MODE\",\"diagnosticsHudScale\":\"TINY\",\"schemaVersion\":0}", StandardCharsets.UTF_8);
 		EphemeraConfig unknownEnum = store.load();
 		assertEquals(EphemeraConfig.LeavesCullingMode.DEPTH, unknownEnum.leavesCullingMode);
+		assertEquals(EphemeraConfig.DiagnosticsHudScale.AUTO, unknownEnum.diagnosticsHudScale);
 		assertEquals(ConfigStore.CURRENT_SCHEMA_VERSION, unknownEnum.schemaVersion);
 	}
 
@@ -87,10 +88,12 @@ final class ConfigStoreTest {
 		expected.visualAoStrength = 1.24f;
 		expected.visualDitherStrength = 0.75f;
 		expected.visualChunkFadeDurationSeconds = 1.15f;
+		expected.visualSmoothEntityLighting = false;
 		expected.visualHeldWorldLight = true;
 		expected.visualAnisotropicLevel = 16;
 		expected.extendedFpsLimit = 300;
 		expected.diagnosticsHudCorner = EphemeraConfig.DiagnosticsHudCorner.BOTTOM_RIGHT;
+		expected.diagnosticsHudScale = EphemeraConfig.DiagnosticsHudScale.X0_75;
 
 		store.save(expected);
 		EphemeraConfig actual = store.load();

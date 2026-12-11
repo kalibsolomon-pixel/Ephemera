@@ -141,6 +141,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private Map<OptionInstance<?>, Object> vanillaBeforeVisit;
 	private SettingRow dragged;
 	private SettingRow focusedRow;
+	/** Keyboard-focused bottom toolbar button slot, or null when focus is on rows/search. */
+	private ToolbarSlot focusedToolbar;
 	/** Page whose results the rail jumped to during a search. */
 	private SettingsTab jumpedTab;
 	private SettingRow tooltipRow;
@@ -771,6 +773,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	private void rebuildRows() {
 		focusedRow = null;
+		focusedToolbar = null;
 		jumpedTab = null;
 		matches.clear();
 		if (MODIFIED_QUERY.equalsIgnoreCase(query)) {
@@ -1395,13 +1398,81 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return Math.max(BUTTON_MIN_W, font.width(label) + 16);
 	}
 
+	/** Resolves the keyboard-focused toolbar button with zero allocation, snapping to nearest enabled neighbor if disabled. */
+	private ToolbarButton resolveFocusedToolbar() {
+		if (focusedToolbar == null) {
+			return null;
+		}
+		ToolbarButton nearest = null;
+		int bestDist = Integer.MAX_VALUE;
+		int target = focusedToolbar.ordinal();
+		for (ToolbarButton b : toolbarButtons()) {
+			if (!b.enabled()) {
+				continue;
+			}
+			if (b.slot() == focusedToolbar) {
+				return b;
+			}
+			int dist = Math.abs(b.slot().ordinal() - target);
+			if (dist < bestDist) {
+				bestDist = dist;
+				nearest = b;
+			}
+		}
+		focusedToolbar = nearest != null ? nearest.slot() : null;
+		return nearest;
+	}
+
+	/** Steps toolbar focus left ({@code dir < 0}) or right ({@code dir > 0}) in visual slot order without allocating. */
+	private ToolbarSlot stepToolbarFocus(ToolbarSlot current, int dir) {
+		int curOrd = current.ordinal();
+		ToolbarSlot best = current;
+		int bestOrd = dir > 0 ? Integer.MAX_VALUE : Integer.MIN_VALUE;
+		for (ToolbarButton b : toolbarButtons()) {
+			if (!b.enabled()) {
+				continue;
+			}
+			int ord = b.slot().ordinal();
+			if (dir > 0 && ord > curOrd && ord < bestOrd) {
+				bestOrd = ord;
+				best = b.slot();
+			} else if (dir < 0 && ord < curOrd && ord > bestOrd) {
+				bestOrd = ord;
+				best = b.slot();
+			}
+		}
+		return best;
+	}
+
+	/** Picks the primary entry button when stepping Down into the toolbar (Done if enabled, else rightmost enabled). */
+	private ToolbarSlot defaultToolbarFocus() {
+		ToolbarSlot fallback = null;
+		int maxOrd = -1;
+		for (ToolbarButton b : toolbarButtons()) {
+			if (!b.enabled()) {
+				continue;
+			}
+			if (b.slot() == ToolbarSlot.DONE) {
+				return ToolbarSlot.DONE;
+			}
+			int ord = b.slot().ordinal();
+			if (ord > maxOrd) {
+				maxOrd = ord;
+				fallback = b.slot();
+			}
+		}
+		return fallback;
+	}
+
 	private void renderToolbar(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int leftEnd = frameX;
 		int rightStart = frameX + frameW;
+		ToolbarButton focusedBtn = resolveFocusedToolbar();
 		for (ToolbarButton b : toolbarButtons()) {
 			boolean hover = b.enabled() && inside(mouseX, mouseY, b.x(), toolbarY, b.w(), TOOLBAR_H);
+			boolean focused = focusedBtn != null && b.slot() == focusedBtn.slot();
 			int slot = b.slot().ordinal();
-			toolbarHover[slot] = UiTheme.approach(toolbarHover[slot], hover ? 1.0 : 0.0, frameDt, 0.005);
+			toolbarHover[slot] = UiTheme.approach(toolbarHover[slot], (hover || focused) ? 1.0 : 0.0, frameDt, 0.005);
 			double anim = toolbarHover[slot];
 			int fill = !b.enabled() ? UiTheme.ROW
 				: b.primary() ? UiTheme.lerpColor(UiTheme.ACCENT, UiTheme.ACCENT_HOVER, anim)
@@ -1409,6 +1480,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			UiTheme.box(g, b.x(), toolbarY, b.w(), TOOLBAR_H, fill);
 			if (b.warn()) {
 				UiTheme.outline(g, b.x(), toolbarY, b.w(), TOOLBAR_H, UiTheme.WARN);
+			}
+			if (focused) {
+				UiTheme.outline(g, b.x() - 1, toolbarY - 1, b.w() + 2, TOOLBAR_H + 2, UiTheme.ACCENT_LINE);
 			}
 			int color = !b.enabled() ? UiTheme.TEXT_FAINT : b.primary() ? UiTheme.ON_ACCENT : b.warn() ? UiTheme.WARN : UiTheme.TEXT;
 			g.text(font, b.label(), b.x() + (b.w() - font.width(b.label())) / 2, UiTheme.centerY(font, toolbarY, TOOLBAR_H), color, false);
@@ -1750,6 +1824,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private boolean handleClick(double mx, double my, int button, boolean shift) {
+		focusedToolbar = null;
 		int sw = searchW();
 		if (inside(mx, my, frameX, searchY, sw, TOP_ROW_H)) {
 			if (button == 0 && searching() && mx >= clearX()) {
@@ -1885,17 +1960,20 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	@Override
 	public boolean keyPressed(KeyEvent event) {
 		int key = event.key();
-		if (resetArmed) {
+		boolean confirmingReset = resetArmed && focusedToolbar == ToolbarSlot.RESET && event.isSelection();
+		if (resetArmed && !confirmingReset) {
 			resetArmed = false;
 			cachedToolbarButtons = null;
 		}
 		boolean typing = getFocused() == searchBox;
 		if (event.isEscape() && (typing || searching())) {
+			focusedToolbar = null;
 			clearSearch();
 			return true;
 		}
 		if (key == InputConstants.KEY_F && event.hasControlDown()) {
 			focusedRow = null;
+			focusedToolbar = null;
 			setFocused(searchBox);
 			searchBox.moveCursorToEnd(false);
 			searchBox.setHighlightPos(0);
@@ -1943,6 +2021,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		if (typing) {
 			focusedRow = null;
+			focusedToolbar = null;
 			if (searching() && (key == InputConstants.KEY_DOWN || key == InputConstants.KEY_RETURN || key == InputConstants.KEY_NUMPADENTER)) {
 				focusedRow = null;
 				moveRowFocus(1);
@@ -1958,10 +2037,34 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 		}
 		if (key == InputConstants.KEY_TAB) {
+			focusedToolbar = null;
 			SettingsTab[] tabs = SettingsTab.values();
 			int step = event.hasShiftDown() ? tabs.length - 1 : 1;
 			selectTab(tabs[(tab.ordinal() + step) % tabs.length]);
 			return true;
+		}
+		if (focusedToolbar != null && !typing) {
+			ToolbarButton active = resolveFocusedToolbar();
+			if (active != null) {
+				if (key == InputConstants.KEY_UP) {
+					focusedToolbar = null;
+					focusLastRow();
+					return true;
+				}
+				if (key == InputConstants.KEY_DOWN) {
+					return true;
+				}
+				if (key == InputConstants.KEY_LEFT || key == InputConstants.KEY_RIGHT) {
+					focusedToolbar = stepToolbarFocus(active.slot(), key == InputConstants.KEY_RIGHT ? 1 : -1);
+					return true;
+				}
+				if (event.isSelection()) {
+					click();
+					active.action().run();
+					resolveFocusedToolbar();
+					return true;
+				}
+			}
 		}
 		if (key == InputConstants.KEY_DOWN || key == InputConstants.KEY_UP) {
 			moveRowFocus(key == InputConstants.KEY_DOWN ? 1 : -1);
@@ -2007,9 +2110,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	/**
 	 * Moves keyboard focus to the next interactive row in {@code step}'s direction, starting from
 	 * the focused row or else the first row in view, and scrolls it into view. In search results,
-	 * stepping past either end returns focus to the search field.
+	 * stepping past either end returns focus to the search field; otherwise stepping past the last
+	 * row focuses the bottom toolbar (starting on Done).
 	 */
 	private void moveRowFocus(int step) {
+		focusedToolbar = null;
 		int start = focusedRow != null ? rows.indexOf(focusedRow) : -1;
 		int index = start >= 0 ? start + step : firstVisibleRow(step);
 		for (; index >= 0 && index < rows.size(); index += step) {
@@ -2024,6 +2129,24 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (searching()) {
 			focusedRow = null;
 			setFocused(searchBox);
+		} else if (step > 0) {
+			ToolbarSlot entry = defaultToolbarFocus();
+			if (entry != null) {
+				focusedRow = null;
+				focusedToolbar = entry;
+			}
+		}
+	}
+
+	private void focusLastRow() {
+		for (int i = rows.size() - 1; i >= 0; i--) {
+			SettingRow row = rows.get(i);
+			if (row.focusable()) {
+				setFocused(null);
+				focusedRow = row;
+				revealRow(i);
+				return;
+			}
 		}
 	}
 

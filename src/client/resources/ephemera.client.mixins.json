@@ -150,6 +150,7 @@
     "visuals.BlockEntityLightMixin",
     "visuals.BlockModelLighterAoMixin",
     "visuals.EntityRendererLightMixin",
+    "visuals.EntitySmoothLightMixin",
     "visuals.ItemDynamicLightCacheMixin",
     "visuals.WaterFogEnvironmentMixin"
   ],
