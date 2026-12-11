@@ -266,6 +266,16 @@ enum SettingsTab {
 			smoothCameraToggle.disable(reason);
 		}
 		r.add(smoothCameraToggle);
+		SettingRow.Toggle smoothEyeToggle = toggle(c, "visualSmoothEyeHeight");
+		String eyeStandDown = MixinHealth.stoodDown().get("CameraSmoothEyeHeightMixin");
+		if (eyeStandDown != null && !eyeStandDown.isBlank() && !"config".equals(eyeStandDown)) {
+			smoothEyeToggle.enabledWhen(() -> c.visualSmoothEyeHeight);
+			Component reason = FabricLoader.getInstance().isModLoaded(eyeStandDown)
+				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(eyeStandDown))
+				: Component.translatable("ephemera.ui.off");
+			smoothEyeToggle.disable(reason);
+		}
+		r.add(smoothEyeToggle);
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
 		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,

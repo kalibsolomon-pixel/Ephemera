@@ -149,6 +149,7 @@
     "ui.VideoSettingsScreenMixin",
     "visuals.BlockEntityLightMixin",
     "visuals.BlockModelLighterAoMixin",
+    "visuals.CameraSmoothEyeHeightMixin",
     "visuals.CameraSmoothZoomMixin",
     "visuals.EntityRendererLightMixin",
     "visuals.EntitySmoothLightMixin",

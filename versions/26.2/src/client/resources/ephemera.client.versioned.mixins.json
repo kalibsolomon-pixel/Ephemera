@@ -117,6 +117,7 @@
     "visuals.AbstractTextureAccessor",
     "visuals.GlobalSettingsUniformMixin",
     "visuals.LevelRendererAnisotropyMixin",
+    "visuals.LightmapExtractorZeroAllocRgbMixin",
     "visuals.RenderSectionFadeMixin",
     "visuals.ShaderSourceMixin",
     "visuals.TextureAtlasAnisotropyMixin"

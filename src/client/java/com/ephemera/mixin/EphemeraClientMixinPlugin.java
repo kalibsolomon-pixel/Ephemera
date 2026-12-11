@@ -193,6 +193,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		// Aurora Client (never yielding to Aurora; frame pacing coordinates via ephemera:frame_pacer).
 		registerYield("LightmapMixin", "badoptimizations");
 		registerYield("LightmapShaderReloadMixin", "badoptimizations");
+		registerYield("LightmapExtractorZeroAllocRgbMixin", "badoptimizations");
 		registerYield("DebugEntryMixin", "badoptimizations");
 		registerYield("SoundEngineTickMixin", "badoptimizations");
 		registerYield("SoundListenerMixin", "badoptimizations");
@@ -223,6 +224,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights", "optifabric");
 		registerYield("CameraSmoothZoomMixin",
 			"shouldersurfing", "freecam", "betterthirdperson", "cameraoverhaul", "camerautils");
+		registerYield("CameraSmoothEyeHeightMixin",
+			"shouldersurfing", "freecam", "betterthirdperson", "cameraoverhaul", "camerautils");
 		registerYield("GlobalSettingsUniformMixin",
 			"sodium", "vulkanmod", "canvas", "nvidium", "optifabric",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights");
@@ -239,6 +242,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		}
 		if ("ClientChunkCacheFastMixin".equals(simple) && disabledViaProp.contains("ClientChunkCacheStorageMixin")) {
 			MixinHealth.recordStoodDown(simple, "ClientChunkCacheStorageMixin disabled");
+			return false;
+		}
+		if ("RenderSetupFastMixin".equals(simple) && disabledViaProp.contains("RenderSetupTextureBindingAccess")) {
+			MixinHealth.recordStoodDown(simple, "RenderSetupTextureBindingAccess disabled");
 			return false;
 		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);

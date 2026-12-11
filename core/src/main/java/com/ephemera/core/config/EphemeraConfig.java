@@ -124,6 +124,7 @@ public final class EphemeraConfig {
 	public boolean visualSmoothEntityLighting = true;
 	public boolean visualSmoothLightmap = true;
 	public boolean visualSmoothThirdPersonCamera = true;
+	public boolean visualSmoothEyeHeight = true;
 	public boolean visualDynamicLights = true;
 	public int visualDynamicLightsUpdateIntervalMs = 50;
 	public boolean visualHeldWorldLight = false;

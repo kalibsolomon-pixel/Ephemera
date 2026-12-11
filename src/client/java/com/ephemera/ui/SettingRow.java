@@ -1027,6 +1027,11 @@ abstract class SettingRow {
 
 		private FrameMetrics.Snapshot summarized;
 		private String summary = "";
+		private String cachedTitle = "";
+		private int cachedCapFps = -1;
+		private String cachedCapLabel = "";
+		private int cachedHoverHundredths = -1;
+		private String cachedHoverLabel = "";
 		private float heldScaleMs;
 
 		@Override
@@ -1053,6 +1058,37 @@ abstract class SettingRow {
 		static int plotY(float ms, float scale, int yMin, int yMax) {
 			float clamped = Math.max(0f, Math.min(1f, ms / scale));
 			return yMax - Math.round(clamped * (yMax - yMin));
+		}
+
+		/**
+		 * Nearest plotted sample index for a cursor inside the graph trough, or {@code -1} when
+		 * no samples are plotted or the cursor lies outside the horizontal plot bounds.
+		 */
+		static int hoveredSampleIndex(int mouseX, int rightPx, int pointStep, int count, int plotLeft, int plotRight) {
+			if (count <= 0 || pointStep <= 0 || mouseX < plotLeft || mouseX >= plotRight) {
+				return -1;
+			}
+			int fromRight = Math.round((rightPx - mouseX) / (float) pointStep);
+			int idx = count - 1 - fromRight;
+			return Math.max(0, Math.min(count - 1, idx));
+		}
+
+		/** Compact monotone hover readout for a single inspected frame sample (e.g. {@code "1.42 ms · 704 FPS"}). */
+		static String formatHoveredSample(float ms) {
+			if (!Float.isFinite(ms) || ms <= 0.0f) {
+				return "0.00 ms";
+			}
+			int fps = Math.max(1, Math.round(1000.0f / ms));
+			return String.format(Locale.ROOT, "%.2f ms · %d FPS", ms, fps);
+		}
+
+		private String hoveredReadout(float ms) {
+			int hundredths = Float.isFinite(ms) && ms > 0.0f ? Math.round(ms * 100.0f) : 0;
+			if (hundredths != cachedHoverHundredths) {
+				cachedHoverHundredths = hundredths;
+				cachedHoverLabel = formatHoveredSample(hundredths / 100.0f);
+			}
+			return cachedHoverLabel;
 		}
 
 		private String summary(float peakMs) {
@@ -1091,11 +1127,24 @@ abstract class SettingRow {
 			for (int i = 0; i < n; i++) {
 				peak = Math.max(peak, SAMPLES[i]);
 			}
-			String name = title().getString();
-			g.text(font, name, x + 6, y + 3, UiTheme.TEXT, false);
-			int nameEnd = x + 6 + font.width(name) + 8;
-			String stats = UiTheme.fit(font, summary(peak), x + w - 6 - nameEnd);
-			g.text(font, stats, x + w - 6 - font.width(stats), y + 3, UiTheme.TEXT_DIM, false);
+			int plotLeft = gx + 1;
+			int plotRight = gx + gw - 1;
+			int plotTop = gy + 1;
+			int bottom = gy + gh - 1;
+			int rightPx = plotRight - 2;
+			boolean inPlot = hovered && n > 0 && mouseX >= plotLeft && mouseX < plotRight
+				&& mouseY >= plotTop && mouseY < bottom;
+			int inspectIdx = inPlot ? hoveredSampleIndex(mouseX, rightPx, POINT_STEP, n, plotLeft, plotRight) : -1;
+
+			if (cachedTitle.isEmpty()) {
+				cachedTitle = title().getString();
+			}
+			g.text(font, cachedTitle, x + 6, y + 3, UiTheme.TEXT, false);
+			int nameEnd = x + 6 + font.width(cachedTitle) + 8;
+			String headerRight = inspectIdx >= 0 ? hoveredReadout(SAMPLES[inspectIdx]) : summary(peak);
+			String stats = UiTheme.fit(font, headerRight, x + w - 6 - nameEnd);
+			g.text(font, stats, x + w - 6 - font.width(stats), y + 3,
+				inspectIdx >= 0 ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
 			if (innerW <= 2 || innerH <= 2) {
 				return;
 			}
@@ -1104,10 +1153,6 @@ abstract class SettingRow {
 			heldScaleMs = FrameBudget.heldPeakMs(heldScaleMs, targetScale, host.frameDtSeconds(), MIN_SCALE_MS, MAX_SCALE_MS);
 			float scale = heldScaleMs;
 			UiTheme.box(g, gx, gy, gw, gh, UiTheme.SURFACE_SUNKEN);
-			int plotLeft = gx + 1;
-			int plotRight = gx + gw - 1;
-			int plotTop = gy + 1;
-			int bottom = gy + gh - 1;
 			// Inset by 1 px so the 3x3 diamond point markers stay cleanly inside the outer border.
 			int yMin = plotTop + 1;
 			int yMax = bottom - 2;
@@ -1125,7 +1170,12 @@ abstract class SettingRow {
 				g.fill(plotLeft, y60, plotRight, y60 + 1, UiTheme.GRID);
 				g.fill(plotLeft, y120, plotRight, y120 + 1, UiTheme.GRID);
 			}
-			int rightPx = plotRight - 2;
+			if (inspectIdx >= 0) {
+				int hx = rightPx - (n - 1 - inspectIdx) * POINT_STEP;
+				if (hx >= plotLeft && hx < plotRight) {
+					g.fill(hx, plotTop, hx + 1, bottom, UiTheme.withAlpha(UiTheme.ACCENT_LINE, 0.45));
+				}
+			}
 			// Pass 1: unfilled connecting lines between consecutive samples.
 			if (n > 1) {
 				int prevX = rightPx - (n - 1) * POINT_STEP;
@@ -1146,13 +1196,19 @@ abstract class SettingRow {
 				int color = UiTheme.frameTimeColor(SAMPLES[i], budgetMs);
 				g.fill(px - 1, py, px + 2, py + 1, color);
 				g.fill(px, py - 1, px + 1, py + 2, color);
+				if (i == inspectIdx) {
+					g.fill(px, py, px + 1, py + 1, UiTheme.TEXT);
+				}
 			}
 			UiTheme.outline(g, gx, gy, gw, gh, UiTheme.BORDER);
 			int lx = x + w - 6;
 			if (capFps > 0) {
-				String capLabel = Integer.toString(capFps);
+				if (capFps != cachedCapFps) {
+					cachedCapFps = capFps;
+					cachedCapLabel = Integer.toString(capFps);
+				}
 				int labelY = yTarget >= 0 ? yTarget - font.lineHeight / 2 : yMin;
-				g.text(font, capLabel, lx - font.width(capLabel), labelY, UiTheme.TEXT_FAINT, false);
+				g.text(font, cachedCapLabel, lx - font.width(cachedCapLabel), labelY, UiTheme.TEXT_FAINT, false);
 			} else {
 				g.text(font, "60", lx - font.width("60"), y60 - font.lineHeight / 2, UiTheme.TEXT_FAINT, false);
 				if (y120 - y60 >= font.lineHeight) {
