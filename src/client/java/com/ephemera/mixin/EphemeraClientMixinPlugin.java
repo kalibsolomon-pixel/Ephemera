@@ -213,6 +213,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("WindowBorderlessFlipMixin", "borderless-mining", "cubes-without-borders", "fullscreen-windowed");
 
 		// Visuals
+		registerYield("BlockEntityLightMixin",
+			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights", "optifabric");
 		registerYield("EntityRendererLightMixin",
 			"lambdynlights", "lambdynlights_api", "dynamiclights", "ryoamiclights", "sodiumdynamiclights", "lucent", "shimmer", "tschipcraft_dynamiclights", "optifabric");
 		registerYield("EntityLightProbeFastMixin",

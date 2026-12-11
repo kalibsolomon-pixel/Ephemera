@@ -1,5 +1,6 @@
 package com.ephemera.ui;
 
+import com.ephemera.core.diagnostics.FrameBudget;
 import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.OptionInstance;
@@ -94,6 +95,11 @@ abstract class SettingRow {
 		return nudge(host, dir);
 	}
 
+	/** Ctrl+Arrow adjustment: jumps sliders to the nearest of min, default, or max. */
+	boolean jumpEndpoint(Host host, int dir) {
+		return false;
+	}
+
 	/** Title of the description panel, or null when the row has nothing to describe. */
 	Component title() {
 		return null;
@@ -124,6 +130,11 @@ abstract class SettingRow {
 
 	boolean interactive() {
 		return false;
+	}
+
+	/** Whether Up/Down keyboard navigation can land on this row (disabled option rows stay inspectable). */
+	boolean focusable() {
+		return interactive();
 	}
 
 	/** Width of the control column on the right of an option row. */
@@ -205,6 +216,9 @@ abstract class SettingRow {
 	// --- option rows ---
 
 	abstract static class OptionRow<T> extends SettingRow {
+		/** Indent for rows that depend on an earlier parent option, with a 1 px left guide line. */
+		private static final int DEPENDENT_INDENT = 8;
+
 		/** What a pending change on this row still waits for before it takes effect. */
 		enum Gate {
 			NONE, RESTART, SHADER
@@ -220,6 +234,7 @@ abstract class SettingRow {
 		/** Eased hover highlight, 0..1, so fast mouse sweeps glide instead of strobing. */
 		private double hoverAnim;
 		private Component disabledReason;
+		private Supplier<String> parentFieldId;
 
 		OptionRow(Binding<T> binding) {
 			this.binding = binding;
@@ -259,6 +274,38 @@ abstract class SettingRow {
 		@Override
 		boolean interactive() {
 			return enabled();
+		}
+
+		@Override
+		boolean focusable() {
+			return true;
+		}
+
+		OptionRow<T> dependsOn(String fieldId, BooleanSupplier condition) {
+			this.parentFieldId = () -> fieldId;
+			enabledWhen(condition);
+			return this;
+		}
+
+		OptionRow<T> dependsOn(Supplier<String> fieldId, BooleanSupplier condition) {
+			this.parentFieldId = fieldId;
+			enabledWhen(condition);
+			return this;
+		}
+
+		/** "Requires: <Parent>" tooltip note when disabled solely because a parent option is off. */
+		String requiresNote() {
+			if (enabled() || disabledReason != null || parentFieldId == null) {
+				return null;
+			}
+			String field = parentFieldId.get();
+			if (field == null || field.isEmpty()) {
+				return null;
+			}
+			Component parentLabel = Component.translatable("ephemera.option." + field);
+			return Language.getInstance().has("ephemera.ui.requires")
+				? Component.translatable("ephemera.ui.requires", parentLabel).getString()
+				: "Requires: " + parentLabel.getString();
 		}
 
 		@Override
@@ -307,21 +354,27 @@ abstract class SettingRow {
 			hoverAnim = UiTheme.approach(hoverAnim, hovered && on ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
 			UiTheme.box(g, x, y, w, BOX_H, UiTheme.lerpColor(UiTheme.ROW, UiTheme.PANEL_HOVER, hoverAnim));
 			g.fill(x, y + BOX_H - 1, x + w, y + BOX_H, UiTheme.DIVIDER);
-			if (binding.modified() || gatePending(host)) {
-				g.fill(x, y + BOX_H / 2 - 4, x + 2, y + BOX_H / 2 + 4, pillColor(on, host));
+			boolean pendingGate = on && gatePending(host);
+			if (binding.modified() || pendingGate) {
+				g.fill(x, y + BOX_H / 2 - 4, x + 2, y + BOX_H / 2 + 4, pillColor(on, pendingGate));
+			}
+			int labelX = x + 11;
+			if (parentFieldId != null) {
+				g.fill(x + 7, y, x + 8, y + BOX_H - 1, UiTheme.DIVIDER);
+				labelX += DEPENDENT_INDENT;
 			}
 			Font font = host.font();
-			String text = UiTheme.fit(font, binding.label().getString(), labelRight - (x + 11));
-			drawHighlighted(font, g, text, x + 11, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT,
+			String text = UiTheme.fit(font, binding.label().getString(), Math.max(0, labelRight - labelX));
+			drawHighlighted(font, g, text, labelX, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT,
 				on ? host.highlight() : "");
 		}
 
 		/** The 2 px pill marking a modified or pending-gate option; amber while a restart or shader reload is pending. */
-		private int pillColor(boolean on, Host host) {
+		private static int pillColor(boolean on, boolean pendingGate) {
 			if (!on) {
 				return UiTheme.TEXT_FAINT;
 			}
-			return gatePending(host) ? UiTheme.WARN : UiTheme.ACCENT_LINE;
+			return pendingGate ? UiTheme.WARN : UiTheme.ACCENT_LINE;
 		}
 
 		static int controlX(int x, int w) {
@@ -411,6 +464,11 @@ abstract class SettingRow {
 		/** Number of discrete stops, or 0 when there are too many to mark. */
 		int stops();
 
+		/** Total discrete stop count (for proportional Shift-arrow stepping), or 0 if continuous/unknown. */
+		default int totalStops() {
+			return stops();
+		}
+
 		T step(T value, int dir);
 
 		/** Ephemera config number field over a closed range with a fixed step. */
@@ -430,6 +488,12 @@ abstract class SettingRow {
 				public int stops() {
 					long stops = Math.round((max - min) / step) + 1;
 					return stops <= 17 ? (int) stops : 0;
+				}
+
+				@Override
+				public int totalStops() {
+					long stops = Math.round((max - min) / step) + 1;
+					return stops > 0 && stops <= Integer.MAX_VALUE ? (int) stops : 0;
 				}
 
 				@Override
@@ -462,6 +526,14 @@ abstract class SettingRow {
 					if (values instanceof OptionInstance.IntRangeBase range) {
 						int stops = range.maxInclusive() - range.minInclusive() + 1;
 						return stops <= 17 ? stops : 0;
+					}
+					return 0;
+				}
+
+				@Override
+				public int totalStops() {
+					if (values instanceof OptionInstance.IntRangeBase range) {
+						return Math.max(0, range.maxInclusive() - range.minInclusive() + 1);
 					}
 					return 0;
 				}
@@ -547,6 +619,14 @@ abstract class SettingRow {
 					}
 				}
 			}
+			// Mark the default value with a subtle 1 px notch whenever the slider differs from default.
+			if (binding.modified()) {
+				double defFrac = Math.max(0.0, Math.min(1.0, model.toFraction(binding.defaultValue())));
+				int defX = knobCenter(tx, tw, defFrac);
+				if (Math.abs(defX - center) > KNOB_W / 2) {
+					g.fill(defX, cy - 4, defX + 1, cy + 4, UiTheme.TEXT_FAINT);
+				}
+			}
 			UiTheme.box(g, center - KNOB_W / 2, cy - 5, KNOB_W, 10,
 				!active ? UiTheme.TEXT_FAINT : UiTheme.lerpColor(UiTheme.KNOB, 0xFFFFFFFF, knobGlow));
 		}
@@ -585,13 +665,19 @@ abstract class SettingRow {
 			return nudge(host, dir, false);
 		}
 
+		/** Proportional Shift+arrow step count: at least 5, or ~10% of the slider's total stops. */
+		static int coarseStepCount(int totalStops) {
+			return Math.max(COARSE_STEPS, (totalStops + 5) / 10);
+		}
+
 		@Override
 		boolean nudge(Host host, int dir, boolean coarse) {
 			if (!enabled()) {
 				return false;
 			}
 			T value = binding.get();
-			for (int i = coarse ? COARSE_STEPS : 1; i > 0; i--) {
+			int steps = coarse ? coarseStepCount(model.totalStops()) : 1;
+			for (int i = steps; i > 0; i--) {
 				T next = model.step(value, dir);
 				if (Objects.equals(next, value)) {
 					break;
@@ -599,6 +685,26 @@ abstract class SettingRow {
 				value = next;
 			}
 			set(host, value);
+			return true;
+		}
+
+		@Override
+		boolean jumpEndpoint(Host host, int dir) {
+			if (!enabled()) {
+				return false;
+			}
+			double curFrac = model.toFraction(binding.get());
+			double defFrac = Math.max(0.0, Math.min(1.0, model.toFraction(binding.defaultValue())));
+			T target;
+			if (dir < 0) {
+				target = curFrac > defFrac + 1e-4 ? binding.defaultValue() : model.fromFraction(0.0);
+			} else {
+				target = curFrac < defFrac - 1e-4 ? binding.defaultValue() : model.fromFraction(1.0);
+			}
+			if (Objects.equals(target, binding.get())) {
+				return false;
+			}
+			set(host, target);
 			return true;
 		}
 
@@ -792,11 +898,21 @@ abstract class SettingRow {
 
 	/** Live read-only line: label on the left, a colored value on the right. */
 	static final class Stat extends SettingRow {
+		private static final long REFRESH_INTERVAL_NS = 100_000_000L;
+
 		private final Component label;
 		private final Supplier<String> value;
 		private final Supplier<Integer> color;
 		private Supplier<Component> hint;
 		private String fullValue = "";
+		private int cachedColor = UiTheme.TEXT;
+		private long refreshedAtNs;
+		private String cachedLabelText = "";
+		private String cachedShownLabel = "";
+		private String cachedShownValue = "";
+		private int cachedShownValueW;
+		private int cachedWidth = -1;
+		private Font cachedFont;
 		private boolean truncated;
 
 		Stat(String key, Supplier<String> value, Supplier<Integer> color) {
@@ -849,18 +965,33 @@ abstract class SettingRow {
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
 			int ty = UiTheme.centerY(font, y, HEIGHT);
+			long now = System.nanoTime();
+			boolean valueChanged = false;
+			if (refreshedAtNs == 0L || now - refreshedAtNs >= REFRESH_INTERVAL_NS) {
+				String nextVal = value.get();
+				if (!Objects.equals(nextVal, fullValue)) {
+					fullValue = nextVal != null ? nextVal : "";
+					valueChanged = true;
+				}
+				cachedColor = color.get();
+				refreshedAtNs = now;
+			}
+			if (valueChanged || w != cachedWidth || font != cachedFont) {
+				cachedLabelText = label.getString();
+				int avail = w - 6 - 4 - 12;
+				int labelW = font.width(cachedLabelText);
+				cachedShownLabel = UiTheme.fit(font, cachedLabelText, labelRoom(labelW, font.width(fullValue), avail));
+				cachedShownValue = UiTheme.fit(font, fullValue, avail - font.width(cachedShownLabel));
+				cachedShownValueW = font.width(cachedShownValue);
+				truncated = !cachedShownLabel.equals(cachedLabelText) || !cachedShownValue.equals(fullValue);
+				cachedWidth = w;
+				cachedFont = font;
+			}
 			boolean interactiveTip = truncated || activeHint() != null;
 			UiTheme.box(g, x, y, w, HEIGHT, hovered && interactiveTip ? UiTheme.PANEL : UiTheme.ROW);
 			g.fill(x, y + HEIGHT - 1, x + w, y + HEIGHT, UiTheme.DIVIDER);
-			String labelText = label.getString();
-			fullValue = value.get();
-			int avail = w - 6 - 4 - 12;
-			int labelW = font.width(labelText);
-			String shownLabel = UiTheme.fit(font, labelText, labelRoom(labelW, font.width(fullValue), avail));
-			String shownValue = UiTheme.fit(font, fullValue, avail - font.width(shownLabel));
-			truncated = !shownLabel.equals(labelText) || !shownValue.equals(fullValue);
-			g.text(font, shownLabel, x + 6, ty, UiTheme.TEXT_DIM, false);
-			g.text(font, shownValue, x + w - 4 - font.width(shownValue), ty, color.get(), false);
+			g.text(font, cachedShownLabel, x + 6, ty, UiTheme.TEXT_DIM, false);
+			g.text(font, cachedShownValue, x + w - 4 - cachedShownValueW, ty, cachedColor, false);
 		}
 	}
 
@@ -879,6 +1010,7 @@ abstract class SettingRow {
 
 		private FrameMetrics.Snapshot summarized;
 		private String summary = "";
+		private float heldScaleMs;
 
 		@Override
 		int height() {
@@ -951,7 +1083,9 @@ abstract class SettingRow {
 				return;
 			}
 
-			float scale = scaleMs(peak);
+			float targetScale = scaleMs(peak);
+			heldScaleMs = FrameBudget.heldPeakMs(heldScaleMs, targetScale, host.frameDtSeconds(), MIN_SCALE_MS, MAX_SCALE_MS);
+			float scale = heldScaleMs;
 			UiTheme.box(g, gx, gy, gw, gh, UiTheme.SURFACE_SUNKEN);
 			int plotLeft = gx + 1;
 			int plotRight = gx + gw - 1;

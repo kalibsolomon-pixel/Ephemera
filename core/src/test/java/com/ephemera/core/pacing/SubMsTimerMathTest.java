@@ -3,6 +3,7 @@ package com.ephemera.core.pacing;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SubMsTimerMathTest {
@@ -180,5 +181,77 @@ final class SubMsTimerMathTest {
 		// Within float precision retains double precision
 		double kept = SubMsTimerMath.syncResidual(0.3333333333, 0.33333334f);
 		assertTrue(Math.abs(kept - 0.3333333333) < 1e-9);
+	}
+
+	@Test
+	void vsyncQuantizerEliminatesFixedRefreshWobbleWithBoundedError() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 1_000_000_000L;
+		long p60 = 16_666_667L;
+		// Warm up with 40 clean 60 Hz present intervals
+		for (int i = 0; i < 40; i++) {
+			q.observePresent(t, 60);
+			t += p60;
+		}
+		assertTrue(q.isFixedRefreshLocked(), "Steady 60 Hz present intervals must lock");
+
+		// Wobbling present returns (14.9 / 18.6 / 16.4 ms) snap cleanly to exact 16.67 ms periods
+		double[] wobbles = {14.9, 18.6, 16.4, 15.8, 17.5, 16.7, 15.2, 18.1};
+		double rawSum = 0.0;
+		double quantSum = 0.0;
+		for (double raw : wobbles) {
+			rawSum += raw;
+			double out = q.quantizeElapsedMs(raw, 60);
+			assertEquals(1000.0 / 60.0, out, 0.05, "Wobbling VSync delta " + raw + " should quantize to 1 display period");
+			quantSum += out;
+			assertTrue(Math.abs(q.errorNs()) <= 0.5 * p60 + 1.0, "Accumulated error must stay within +/-P/2");
+		}
+		assertTrue(Math.abs(quantSum - rawSum) <= 10.0, "Quantized time must not drift from wall time");
+	}
+
+	@Test
+	void vsyncQuantizerDisengagesUnderVrrAndPassesThroughSpikes() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 1_000_000_000L;
+		// Simulate G-Sync/FreeSync variable intervals on a 144 Hz display (varying 8.5..13.5 ms)
+		long[] vrrIntervals = {9_200_000L, 11_400_000L, 8_700_000L, 12_800_000L, 10_100_000L, 13_300_000L};
+		for (int i = 0; i < 60; i++) {
+			q.observePresent(t, 144);
+			t += vrrIntervals[i % vrrIntervals.length];
+		}
+		assertFalse(q.isFixedRefreshLocked(), "Irregular VRR intervals must not engage fixed-refresh quantization");
+		assertEquals(11.4, q.quantizeElapsedMs(11.4, 144), 1e-9);
+
+		// Even when locked at 60 Hz, a large spike (> 25% off or > 4 periods) passes through unchanged
+		SubMsTimerMath.VsyncDeltaQuantizer locked = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long tl = 5_000_000_000L;
+		for (int i = 0; i < 40; i++) {
+			locked.observePresent(tl, 60);
+			tl += 16_666_667L;
+		}
+		assertTrue(locked.isFixedRefreshLocked());
+		assertEquals(95.0, locked.quantizeElapsedMs(95.0, 60), 1e-9, ">4 periods must pass through");
+		assertEquals(0.0, locked.errorNs(), 1e-9, "Spike pass-through resets residual error");
+		assertEquals(24.5, locked.quantizeElapsedMs(24.5, 60), 1e-9, "Half-period off (>25%) must pass through");
+	}
+
+	@Test
+	void vsyncQuantizerNeverDriftsOnSubRefreshVrrCapLikeReflex225On240Hz() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 10_000_000_000L;
+		double rawMs = 1000.0 / 225.0; // 4.4444 ms (+6.7% above 240 Hz period of 4.1667 ms)
+		long stepNs = Math.round(rawMs * 1_000_000.0);
+		double rawSum = 0.0;
+		double outSum = 0.0;
+		for (int i = 0; i < 1_000; i++) {
+			q.observePresent(t, 240);
+			t += stepNs;
+			rawSum += rawMs;
+			outSum += q.quantizeElapsedMs(rawMs, 240);
+		}
+		assertFalse(q.isFixedRefreshLocked(),
+			"Steady 225 fps VRR cap on 240 Hz (+6.7% mean bias) must NOT lock as fixed-refresh VSync");
+		assertEquals(rawSum, outSum, 0.5 * (1000.0 / 240.0),
+			"Total quantized game time must never drift from raw wall time on sub-refresh VRR");
 	}
 }

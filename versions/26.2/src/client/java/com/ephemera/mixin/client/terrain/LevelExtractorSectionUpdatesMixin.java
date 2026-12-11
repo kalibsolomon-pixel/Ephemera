@@ -51,6 +51,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(LevelExtractor.class)
 abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private static final int EPHEMERA$NEAR_SECTION_RADIUS = 2;
+	@Unique private static final int EPHEMERA$FLIGHT_CONE_RADIUS = 4;
+	@Unique private static final double EPHEMERA$FAST_FLIGHT_SPEED_BPS = 12.0;
+	@Unique private static final double EPHEMERA$FLIGHT_CONE_COS = 0.6;
 	@Unique private static final int EPHEMERA$NEAR_FLOOR_CAPPED = 2;
 	@Unique private static final int EPHEMERA$NEAR_FLOOR_UNCAPPED = 4;
 	@Unique private static final RenderRegionCache EPHEMERA$EMPTY_CACHE = new RenderRegionCache();
@@ -82,6 +85,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private int ephemera$camSectionX;
 	@Unique private int ephemera$camSectionY;
 	@Unique private int ephemera$camSectionZ;
+	@Unique private double ephemera$prevCamX;
+	@Unique private double ephemera$prevCamY;
+	@Unique private double ephemera$prevCamZ;
+	@Unique private long ephemera$prevCamNs;
+	@Unique private boolean ephemera$fastFlightActive;
+	@Unique private double ephemera$flightDirX;
+	@Unique private double ephemera$flightDirY;
+	@Unique private double ephemera$flightDirZ;
 	// Lazily allocated real region cache: vanilla allocates one per extract call, but only the
 	// first dirty section's createRegion ever uses it, so clean frames (including rotation frames
 	// whose walk still runs) need no allocation at all. Lives exactly one extract call.
@@ -98,6 +109,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Inject(method = {"setLevel", "allChanged"}, at = @At("HEAD"))
 	private void ephemera$forgetCleanTrackerOnReset(CallbackInfo ci) {
 		this.ephemera$lastCleanTracker = null;
+		this.ephemera$prevCamNs = 0L;
+		this.ephemera$fastFlightActive = false;
 	}
 
 	@Unique private static volatile boolean ephemera$digestConfirmed;
@@ -192,6 +205,33 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$camSectionX = SectionPos.blockToSectionCoord(camPos.getX());
 		this.ephemera$camSectionY = SectionPos.blockToSectionCoord(camPos.getY());
 		this.ephemera$camSectionZ = SectionPos.blockToSectionCoord(camPos.getZ());
+		this.ephemera$fastFlightActive = false;
+		if (camera != null) {
+			var pos = camera.position();
+			long nowNs = System.nanoTime();
+			long prevNs = this.ephemera$prevCamNs;
+			if (prevNs != 0L) {
+				long dtNs = nowNs - prevNs;
+				if (dtNs > 100_000L && dtNs < 500_000_000L) {
+					double vx = pos.x - this.ephemera$prevCamX;
+					double vy = pos.y - this.ephemera$prevCamY;
+					double vz = pos.z - this.ephemera$prevCamZ;
+					double distSq = vx * vx + vy * vy + vz * vz;
+					double minDist = EPHEMERA$FAST_FLIGHT_SPEED_BPS * (dtNs * 1.0e-9);
+					if (distSq > minDist * minDist && distSq < 10_000.0) {
+						double invDist = 1.0 / Math.sqrt(distSq);
+						this.ephemera$flightDirX = vx * invDist;
+						this.ephemera$flightDirY = vy * invDist;
+						this.ephemera$flightDirZ = vz * invDist;
+						this.ephemera$fastFlightActive = true;
+					}
+				}
+			}
+			this.ephemera$prevCamX = pos.x;
+			this.ephemera$prevCamY = pos.y;
+			this.ephemera$prevCamZ = pos.z;
+			this.ephemera$prevCamNs = nowNs;
+		}
 
 		if (EphemeraPacerRuntime.beginFrameStreamingBudget()) {
 			FrameBudgetPacer pacer = EphemeraPacerRuntime.budget();
@@ -286,9 +326,22 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			return true;
 		}
 		long node = section.getSectionNode();
-		boolean nearby = Math.abs(SectionPos.x(node) - this.ephemera$camSectionX) <= EPHEMERA$NEAR_SECTION_RADIUS
-			&& Math.abs(SectionPos.y(node) - this.ephemera$camSectionY) <= EPHEMERA$NEAR_SECTION_RADIUS
-			&& Math.abs(SectionPos.z(node) - this.ephemera$camSectionZ) <= EPHEMERA$NEAR_SECTION_RADIUS;
+		int dx = SectionPos.x(node) - this.ephemera$camSectionX;
+		int dy = SectionPos.y(node) - this.ephemera$camSectionY;
+		int dz = SectionPos.z(node) - this.ephemera$camSectionZ;
+		boolean nearby = Math.abs(dx) <= EPHEMERA$NEAR_SECTION_RADIUS
+			&& Math.abs(dy) <= EPHEMERA$NEAR_SECTION_RADIUS
+			&& Math.abs(dz) <= EPHEMERA$NEAR_SECTION_RADIUS;
+		if (!nearby && this.ephemera$fastFlightActive
+			&& Math.abs(dx) <= EPHEMERA$FLIGHT_CONE_RADIUS
+			&& Math.abs(dy) <= EPHEMERA$FLIGHT_CONE_RADIUS
+			&& Math.abs(dz) <= EPHEMERA$FLIGHT_CONE_RADIUS) {
+			double dot = dx * this.ephemera$flightDirX + dy * this.ephemera$flightDirY + dz * this.ephemera$flightDirZ;
+			if (dot > 0.0) {
+				double distSq = (double) dx * dx + (double) dy * dy + (double) dz * dz;
+				nearby = dot * dot > (EPHEMERA$FLIGHT_CONE_COS * EPHEMERA$FLIGHT_CONE_COS) * distSq;
+			}
+		}
 		int floor = nearby ? this.ephemera$nearPriorityFloor : 1;
 		boolean allowed = pacer.allowSnapshotStreamingWork(floor, this.ephemera$reserveVulkanUploadSlice);
 		if (!allowed && pacer.isSnapshotBudgetExhausted(this.ephemera$nearPriorityFloor, this.ephemera$reserveVulkanUploadSlice)) {

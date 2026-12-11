@@ -38,6 +38,12 @@ public final class HeldWorldLightTracker {
 	private static double smoothedOffZ;
 	/** Damped third-person eye height; NaN when not yet seeded. */
 	private static float smoothedEyeHeight = Float.NaN;
+	/** Remembers which hand last held a light so fade-out stays in that hand after un-equipping. */
+	private static boolean lastEmittingFromMainHand = true;
+	private static double worldX;
+	private static double worldY;
+	private static double worldZ;
+	private static float radius;
 	private static float relX;
 	private static float relY;
 	private static float relZ;
@@ -66,7 +72,13 @@ public final class HeldWorldLightTracker {
 		int mainEmission = heldEmission(main, underwater);
 		int offEmission = heldEmission(off, underwater);
 		int targetEmission = Math.max(mainEmission, offEmission);
-		boolean fromMainHand = mainEmission >= offEmission;
+		boolean fromMainHand;
+		if (targetEmission > 0) {
+			fromMainHand = mainEmission >= offEmission;
+			lastEmittingFromMainHand = fromMainHand;
+		} else {
+			fromMainHand = lastEmittingFromMainHand;
+		}
 
 		long now = System.nanoTime();
 		float dtSec = lastSampleNs == 0L ? 1.0f : Math.max(0.0f, (now - lastSampleNs) / 1_000_000_000.0f);
@@ -127,26 +139,39 @@ public final class HeldWorldLightTracker {
 		}
 
 		EphemeraConfig cfg = VisualsRuntime.cfg();
-		float radius = HeldWorldLightMath.effectiveRadius(smoothedLevel, cfg.visualHeldWorldLightRadius);
+		float effRadius = HeldWorldLightMath.effectiveRadius(smoothedLevel, cfg.visualHeldWorldLightRadius);
 		float light240 = HeldWorldLightMath.blockLight240(smoothedLevel, cfg.visualHeldWorldLightStrength);
-		if (radius <= 0.001f || light240 <= 0.001f) {
+		if (effRadius <= 0.001f || light240 <= 0.001f) {
 			zeroOutput();
 			return;
 		}
 
-		relX = (float) (ex + smoothedOffX - cameraPos.x);
-		relY = (float) (ey + smoothedOffY - cameraPos.y);
-		relZ = (float) (ez + smoothedOffZ - cameraPos.z);
-		invRadius = 1.0f / radius;
+		double wx = ex + smoothedOffX;
+		double wy = ey + smoothedOffY;
+		double wz = ez + smoothedOffZ;
+		worldX = wx;
+		worldY = wy;
+		worldZ = wz;
+		radius = effRadius;
+		relX = (float) (wx - cameraPos.x);
+		relY = (float) (wy - cameraPos.y);
+		relZ = (float) (wz - cameraPos.z);
+		invRadius = 1.0f / effRadius;
 		blockLight240 = light240;
 	}
 
+	public static double worldX() { return worldX; }
+	public static double worldY() { return worldY; }
+	public static double worldZ() { return worldZ; }
+	public static float radius() { return radius; }
 	public static float relX() { return relX; }
 	public static float relY() { return relY; }
 	public static float relZ() { return relZ; }
 	public static float invRadius() { return invRadius; }
 	public static float blockLight240() { return blockLight240; }
 	public static boolean isEmitting() { return blockLight240 > 0.001f; }
+	/** True once {@link #sampleForFrame} has populated state for the active world. */
+	public static boolean hasSampled() { return lastSampleNs != 0L; }
 
 	/**
 	 * X component of the unit vector pointing toward the lit hand. Minecraft's player-right is
@@ -167,10 +192,15 @@ public final class HeldWorldLightTracker {
 		lastSampleNs = 0L;
 		smoothedOffX = Double.NaN;
 		smoothedEyeHeight = Float.NaN;
+		lastEmittingFromMainHand = true;
 		probeLevel = null;
 	}
 
 	private static void zeroOutput() {
+		worldX = 0.0;
+		worldY = 0.0;
+		worldZ = 0.0;
+		radius = 0.0f;
 		relX = 0.0f;
 		relY = 0.0f;
 		relZ = 0.0f;

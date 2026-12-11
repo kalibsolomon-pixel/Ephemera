@@ -33,6 +33,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -210,8 +213,17 @@ public final class RenderPlatform {
 		}
 	}
 
-	/** The renderer's culling box for {@code entity} at its current position. */
+	/** The renderer's culling box for {@code entity} at its current position (zero-alloc for standard/living renderers). */
 	public static AABB cullingBox(EntityRenderer<?, ?> renderer, Entity entity) {
+		byte kind = EntityCullingBoxClassifier.kindOf(renderer.getClass());
+		if (kind == EntityCullingBoxClassifier.BOX_STANDARD) {
+			return entity.getBoundingBox();
+		}
+		if (kind == EntityCullingBoxClassifier.BOX_LIVING
+				&& (!(entity instanceof LivingEntity living)
+					|| !living.getItemBySlot(EquipmentSlot.HEAD).is(Items.DRAGON_HEAD))) {
+			return entity.getBoundingBox();
+		}
 		// Partial tick 1 is the current box, matching 26.2 (callers add the xOld motion themselves).
 		return ((EntityRendererAccessor) renderer).ephemera$cullingBox(entity, 1.0f);
 	}

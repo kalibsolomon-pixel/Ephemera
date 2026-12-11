@@ -55,7 +55,7 @@ public final class SubMsTimerMath {
 		return initialized ? Math.max(lastSampleNs, candidateNs) : candidateNs;
 	}
 
-	private static boolean wallClockAgrees(long currentMs, long lastMs, long nowNs, long lastNs) {
+	public static boolean wallClockAgrees(long currentMs, long lastMs, long nowNs, long lastNs) {
 		long nsDelta = nowNs - lastNs;
 		if (nsDelta < 0L || nsDelta > MAX_WALL_STEP_NS) {
 			return false;
@@ -75,5 +75,175 @@ public final class SubMsTimerMath {
 			return vanillaResidual;
 		}
 		return preciseResidual;
+	}
+
+	/**
+	 * VRR-safe VBlank delta quantizer for locked hardware VSync frames.
+	 *
+	 * <p>Under hardware VSync, {@code present()} return times wobble slightly with driver wakeup and
+	 * GPU queue backpressure (e.g. 14.9 / 18.6 / 16.4 ms on a 60 Hz display) even though scanout
+	 * occurs on an exact display period {@code P}. Quantizing game-time deltas to integer multiples
+	 * {@code n * P} with a bounded residual accumulator {@code err in [-P/2, +P/2]} removes
+	 * camera/entity micro-judder while keeping game time within half a frame of wall time.
+	 *
+	 * <p>Automatically detects Variable Refresh Rate (G-Sync / FreeSync): requires at least
+	 * {@value #VRR_LOCK_MIN_SAMPLES} recent present intervals with at least 90% falling within
+	 * +/-12% of a whole multiple of {@code P} before engaging, and passes deltas through unchanged
+	 * whenever VRR or irregular cadence is detected.
+	 */
+	public static final class VsyncDeltaQuantizer {
+		private static final int WINDOW = 120;
+		private static final int VRR_LOCK_MIN_SAMPLES = 24;
+		private static final double VRR_TOLERANCE_FRAC = 0.12;
+		private static final double VRR_MAX_MEAN_BIAS_FRAC = 0.02;
+		private static final double VRR_LOCK_RATIO = 0.90;
+		private static final double SNAP_TOLERANCE_FRAC = 0.25;
+		private static final int MAX_QUANTIZED_PERIODS = 4;
+		private static final long MIN_VALID_PERIOD_NS = 1_000_000L; // 1000 Hz cap sanity
+		private static final long MAX_VALID_PERIOD_NS = 50_000_000L; // 20 Hz floor sanity
+
+		private final boolean[] alignedRing = new boolean[WINDOW];
+		private int ringHead;
+		private int ringCount;
+		private int alignedCount;
+		private long lastPresentNs;
+		private double ewmaPeriodNs;
+		private double ewmaSignedBias;
+		private double errorNs;
+		private int lastRefreshHz;
+
+		public void reset() {
+			ringHead = 0;
+			ringCount = 0;
+			alignedCount = 0;
+			lastPresentNs = 0L;
+			ewmaPeriodNs = 0.0;
+			ewmaSignedBias = 0.0;
+			errorNs = 0.0;
+			lastRefreshHz = 0;
+		}
+
+		/** Clears only the quantization residual (e.g. on synthetic clock fallback or mode exit). */
+		public void resetError() {
+			errorNs = 0.0;
+		}
+
+		/**
+		 * Records a post-{@code present()} timestamp under hardware VSync to measure the true
+		 * display refresh period and verify fixed-refresh VBlank lock (disengaging on VRR).
+		 */
+		public void observePresent(long presentNs, int refreshHz) {
+			if (refreshHz <= 0) {
+				reset();
+				return;
+			}
+			if (refreshHz != lastRefreshHz) {
+				reset();
+				lastRefreshHz = refreshHz;
+			}
+			long nominalNs = 1_000_000_000L / refreshHz;
+			if (nominalNs < MIN_VALID_PERIOD_NS || nominalNs > MAX_VALID_PERIOD_NS) {
+				reset();
+				return;
+			}
+			if (lastPresentNs != 0L) {
+				long dt = presentNs - lastPresentNs;
+				if (dt > 0L && dt <= nominalNs * 6L) {
+					double refP = ewmaPeriodNs > 0.0 ? ewmaPeriodNs : (double) nominalNs;
+					long n = Math.max(1L, Math.round(dt / refP));
+					double signedBias = (dt - n * refP) / refP;
+					double fracErr = Math.abs(signedBias);
+					boolean aligned = n <= MAX_QUANTIZED_PERIODS && fracErr <= VRR_TOLERANCE_FRAC;
+					recordAlignment(aligned);
+					if (n <= MAX_QUANTIZED_PERIODS) {
+						ewmaSignedBias = ringCount <= 1 ? signedBias : ewmaSignedBias * 0.88 + signedBias * 0.12;
+					}
+					if (n == 1L && Math.abs(dt - nominalNs) <= nominalNs * 0.05) {
+						ewmaPeriodNs = ewmaPeriodNs == 0.0 ? dt : ewmaPeriodNs * 0.95 + dt * 0.05;
+					}
+				} else if (dt > nominalNs * 6L) {
+					// Long stall (alt-tab, shader compile, loading): keep period history; residual
+					// drains naturally on the next pass-through frame so total time stays exact.
+				}
+			}
+			lastPresentNs = presentNs;
+		}
+
+		private void recordAlignment(boolean aligned) {
+			if (ringCount < WINDOW) {
+				alignedRing[ringHead] = aligned;
+				if (aligned) {
+					alignedCount++;
+				}
+				ringHead = (ringHead + 1) % WINDOW;
+				ringCount++;
+			} else {
+				boolean evicted = alignedRing[ringHead];
+				if (evicted != aligned) {
+					alignedCount += aligned ? 1 : -1;
+				}
+				alignedRing[ringHead] = aligned;
+				ringHead = (ringHead + 1) % WINDOW;
+			}
+		}
+
+		/**
+		 * True when recent present intervals match a fixed-refresh VBlank cadence (non-VRR):
+		 * at least 90% within +/-12% of an integer refresh multiple AND mean signed offset within
+		 * +/-2% so steady sub-refresh VRR caps (e.g. Reflex 225 fps on 240 Hz) never falsely lock.
+		 */
+		public boolean isFixedRefreshLocked() {
+			return ringCount >= VRR_LOCK_MIN_SAMPLES
+				&& (double) alignedCount / ringCount >= VRR_LOCK_RATIO
+				&& Math.abs(ewmaSignedBias) <= VRR_MAX_MEAN_BIAS_FRAC;
+		}
+
+		/** Measured display period in nanoseconds, or the nominal period for {@code refreshHz}. */
+		public double effectivePeriodNs(int refreshHz) {
+			if (ewmaPeriodNs > 0.0) {
+				return ewmaPeriodNs;
+			}
+			return refreshHz > 0 ? 1_000_000_000.0 / refreshHz : 0.0;
+		}
+
+		/**
+		 * Quantizes a raw frame delta in milliseconds to whole display periods when fixed-refresh
+		 * lock is confirmed. On any pass-through (unlocked/VRR, warmup, or spikes exceeding
+		 * {@code +/-25%} of a multiple or {@code > 4} periods), flushes any accumulated residual
+		 * error into the returned delta so cumulative game time never drifts from wall time.
+		 */
+		public double quantizeElapsedMs(double rawElapsedMs, int refreshHz) {
+			if (!Double.isFinite(rawElapsedMs) || rawElapsedMs <= 0.0) {
+				errorNs = 0.0;
+				return rawElapsedMs;
+			}
+			double dtNs = rawElapsedMs * 1_000_000.0;
+			if (!isFixedRefreshLocked()) {
+				return flushPassThroughMs(dtNs);
+			}
+			double p = effectivePeriodNs(refreshHz);
+			if (p < MIN_VALID_PERIOD_NS || p > MAX_VALID_PERIOD_NS) {
+				return flushPassThroughMs(dtNs);
+			}
+			long n = Math.max(1L, Math.round((dtNs + errorNs) / p));
+			double quantizedNs = n * p;
+			if (n > MAX_QUANTIZED_PERIODS || Math.abs(dtNs - quantizedNs) > SNAP_TOLERANCE_FRAC * p) {
+				return flushPassThroughMs(dtNs);
+			}
+			double halfP = 0.5 * p;
+			errorNs = Math.max(-halfP, Math.min(halfP, errorNs + dtNs - quantizedNs));
+			return quantizedNs * 1.0e-6;
+		}
+
+		private double flushPassThroughMs(double dtNs) {
+			double outNs = Math.max(0.0, dtNs + errorNs);
+			errorNs = 0.0;
+			return outNs * 1.0e-6;
+		}
+
+		/** Current bounded residual error in nanoseconds (package/test inspection). */
+		public double errorNs() {
+			return errorNs;
+		}
 	}
 }

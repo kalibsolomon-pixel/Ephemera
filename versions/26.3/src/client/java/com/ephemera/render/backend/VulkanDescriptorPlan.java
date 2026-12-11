@@ -200,10 +200,15 @@ public final class VulkanDescriptorPlan {
 
 	public void push(VkCommandBuffer commands, long pipelineLayout, VulkanDevice device, VulkanCommandEncoder encoder,
 			ReferenceList<Object> uniforms) {
+		push(commands, pipelineLayout, device, encoder, uniforms, true);
+	}
+
+	public void push(VkCommandBuffer commands, long pipelineLayout, VulkanDevice device, VulkanCommandEncoder encoder,
+			ReferenceList<Object> uniforms, boolean useFastNative) {
 		if (bindingCount == 0) {
 			return;
 		}
-		if (nativeBlock != 0L && RenderSystem.isOnRenderThread()) {
+		if (useFastNative && nativeBlock != 0L && RenderSystem.isOnRenderThread()) {
 			pushFast(commands, pipelineLayout, device, encoder, uniforms);
 			return;
 		}

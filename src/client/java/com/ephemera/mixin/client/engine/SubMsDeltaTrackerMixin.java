@@ -63,8 +63,14 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		long wallNs = System.nanoTime();
 		long sampleNs = SubMsTimerMath.monotonicSampleNs(
 			EphemeraPacerRuntime.gameTimeSampleNs(wallNs), ephemera$lastGameNs, ephemera$gameNsInit);
-		double elapsedMs = SubMsTimerMath.resolveSampledElapsedMs(
-			currentMs, this.lastMs, wallNs, ephemera$lastGameWallNs, sampleNs, ephemera$lastGameNs, ephemera$gameNsInit);
+		boolean wallAligned = ephemera$gameNsInit
+			&& SubMsTimerMath.wallClockAgrees(currentMs, this.lastMs, wallNs, ephemera$lastGameWallNs);
+		double elapsedMs = wallAligned
+			? EphemeraPacerRuntime.quantizeGameElapsedMs(Math.max(0L, sampleNs - ephemera$lastGameNs) * 1.0e-6)
+			: (double) (currentMs - this.lastMs);
+		if (!wallAligned) {
+			EphemeraPacerRuntime.resetVsyncQuantizerError();
+		}
 		ephemera$lastGameNs = sampleNs;
 		ephemera$lastGameWallNs = wallNs;
 		ephemera$gameNsInit = true;

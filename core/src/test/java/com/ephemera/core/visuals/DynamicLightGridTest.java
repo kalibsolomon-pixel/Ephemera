@@ -115,4 +115,27 @@ class DynamicLightGridTest {
 		assertEquals(0.0f, grid.lightAt(100.0, 0.0, 0.0), 1e-5f);
 		assertEquals(15.0f, grid.lightAt(40.0, 0.0, 0.0), 1e-5f);
 	}
+
+	@Test
+	void velocityInterpolationGlidesAcrossPartialTicksInBothLinearAndHashPaths() {
+		// Small count (linear scan path)
+		DynamicLightGrid small = new DynamicLightGrid(32);
+		assertTrue(small.addPrioritized(0.0, 64.0, 0.0, 2.0, 0.0, 0.0, 14, 1.0));
+		assertEquals(14.0f, small.lightAt(0.0, 64.0, 0.0, 0.0f), 1e-5f);
+		assertEquals(14.0f, small.lightAt(1.0, 64.0, 0.0, 0.5f), 1e-5f);
+		assertEquals(14.0f, small.lightAt(2.0, 64.0, 0.0, 1.0f), 1e-5f);
+		assertTrue(small.lightAt(1.0, 64.0, 0.0, 0.5f) > small.lightAt(1.0, 64.0, 0.0, 0.0f));
+
+		// Large count (spatial hash path > 16 emitters), moving across cell boundary 15 -> 17
+		DynamicLightGrid large = new DynamicLightGrid(64);
+		for (int i = 0; i < 20; i++) {
+			large.addPrioritized(100.0 + i * 20.0, 64.0, 0.0, 0.0, 0.0, 0.0, 10, 10_000.0 + i);
+		}
+		large.addPrioritized(15.0, 64.0, 0.0, 2.0, 0.0, 0.0, 14, 1.0);
+		assertEquals(14.0f, large.lightAt(15.0, 64.0, 0.0, 0.0f), 1e-5f);
+		assertEquals(14.0f, large.lightAt(16.0, 64.0, 0.0, 0.5f), 1e-5f);
+		assertEquals(14.0f, large.lightAt(17.0, 64.0, 0.0, 1.0f), 1e-5f);
+		// Outside AABB fast-reject returns 0
+		assertEquals(0.0f, large.lightAt(-50.0, 64.0, 0.0, 0.5f));
+	}
 }

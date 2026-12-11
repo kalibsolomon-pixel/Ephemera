@@ -88,4 +88,28 @@ public final class FrameBudget {
 		}
 		return lowFps >= LEGACY_LOW_GOOD_FPS ? Band.GOOD : lowFps >= LEGACY_LOW_WARN_FPS ? Band.WARN : Band.BAD;
 	}
+
+	/** Time constant (seconds) for frame-time graph peak decay: rises instantly, eases down smoothly. */
+	public static final double PEAK_DECAY_TAU_SECONDS = 0.65;
+
+	/**
+	 * Peak-hold vertical scale for live frame-time graphs: scales up immediately so spikes never
+	 * clip, clamps huge loading/pause hitches at {@code ceilingMs}, and decays smoothly toward
+	 * {@code max(floorMs, framePeak)} so the whole trace doesn't jump when a single spike scrolls off.
+	 */
+	public static float heldPeakMs(float prevPeak, float framePeak, double dtSeconds, float floorMs, float ceilingMs) {
+		float floor = Float.isFinite(floorMs) && floorMs > 0.0f ? floorMs : LEGACY_WARN_MS;
+		float ceil = Float.isFinite(ceilingMs) && ceilingMs >= floor ? ceilingMs : Math.max(floor, 100.0f);
+		float target = Float.isFinite(framePeak) ? Math.max(floor, Math.min(ceil, framePeak)) : floor;
+		if (!Float.isFinite(prevPeak) || prevPeak <= 0.0f || target >= prevPeak) {
+			return target;
+		}
+		float clampedPrev = Math.min(ceil, prevPeak);
+		if (!Double.isFinite(dtSeconds) || dtSeconds <= 0.0) {
+			return clampedPrev;
+		}
+		double alpha = 1.0 - Math.exp(-Math.min(1.0, dtSeconds) / PEAK_DECAY_TAU_SECONDS);
+		float next = (float) (clampedPrev + (target - clampedPrev) * alpha);
+		return Math.abs(next - target) < 0.05f ? target : next;
+	}
 }

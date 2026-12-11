@@ -10,7 +10,9 @@ import com.ephemera.visuals.VisualsRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.effect.MobEffectInstance;
 
 import java.util.Locale;
 
@@ -25,12 +27,16 @@ public final class DiagnosticsHud {
 	// Re-format the HUD text at 10 Hz instead of every frame: users enable this overlay to measure
 	// lows, and per-frame String.format + Optional chains would inject the jitter they measure.
 	private static final long TEXT_REFRESH_INTERVAL_NS = 100_000_000L;
-	// Sparkline: the 120 most recent frame times in a 16px strip, banded at the 120/60 FPS marks.
+	// Sparkline: the 120 most recent frame times in a 16px strip, banded at the target or 120/60 FPS marks.
 	private static final int GRAPH_BARS = 120;
 	private static final int GRAPH_H = 16;
 	private static final int GRAPH_GAP = 2;
 	private static final float GOOD_MS = 8.33f;
 	private static final float WARN_MS = 16.67f;
+	private static final float MAX_GRAPH_CEIL_MS = 150.0f;
+	private static final int PEAK_LABEL_MIN_W = 72;
+	private static final int EFFECT_ROW_H = 26;
+	private static final int CHAT_BAR_OFFSET = 20;
 	// The box width moves in 8 px buckets so right-anchored corners hold still while digit counts
 	// fluctuate; shrinking also waits for a full two-bucket drop (lazy-shrink hysteresis).
 	private static final int BOX_W_SNAP = 8;
@@ -42,6 +48,7 @@ public final class DiagnosticsHud {
 	private static final int[] MAX_SEGS = {1, 3, 2, 1};
 	private static final String[][] SEGS = new String[LINES][];
 	private static final int[][] SEG_COLORS = new int[LINES][];
+	private static final int[][] SEG_W = new int[LINES][];
 	private static final int[] SEG_COUNT = new int[LINES];
 	private static final float[] FRAME_MS = new float[GRAPH_BARS];
 	private static final int[] COL_H = new int[MAX_SPARK_COLS];
@@ -49,14 +56,31 @@ public final class DiagnosticsHud {
 
 	private static String version = "";
 	private static long cachedTextAtNs;
+	private static long lastRenderNs;
 	private static int boxWidth;
 	private static int cachedTargetFps;
 	private static float cachedBudgetMs;
+	private static float heldGraphPeakMs;
+	private static String cachedPeakLabel = "";
+	private static int cachedPeakLabelTenths = -1;
+	private static int cachedPeakLabelW;
+	private static FrameMetrics.Snapshot lastSnapshot;
+	private static int lastSnapshotFps = -1;
+	private static int lastTargetFps = -1;
+	private static int lastVisSections = Integer.MIN_VALUE;
+	private static int lastOccEntities = Integer.MIN_VALUE;
+	private static int lastOccBlockEntities = Integer.MIN_VALUE;
+	private static String lastBackend = "";
+	private static Font measuredFont;
+	private static int cachedTextW;
+	private static int cachedTextH;
+	private static int cachedLineH;
 
 	static {
 		for (int i = 0; i < LINES; i++) {
 			SEGS[i] = new String[MAX_SEGS[i]];
 			SEG_COLORS[i] = new int[MAX_SEGS[i]];
+			SEG_W[i] = new int[MAX_SEGS[i]];
 		}
 	}
 
@@ -74,44 +98,37 @@ public final class DiagnosticsHud {
 			return;
 		}
 		long now = System.nanoTime();
-		// The zero count covers startup before the interval has elapsed at least once.
-		if (SEG_COUNT[0] == 0 || now - cachedTextAtNs >= TEXT_REFRESH_INTERVAL_NS) {
-			refreshLines(mc);
-			// Stamp only after a successful refresh so a throwing refresh is retried next frame.
-			cachedTextAtNs = now;
-		}
+		double dtSec = lastRenderNs == 0L ? 0.0 : Math.max(0.0, Math.min(0.25, (now - lastRenderNs) * 1.0e-9));
+		lastRenderNs = now;
 
 		Font font = mc.font;
-		int lineH = font.lineHeight + 1;
-		int width = 0;
-		int textH = 0;
-		for (int i = 0; i < LINES; i++) {
-			int segs = SEG_COUNT[i];
-			if (segs == 0) {
-				continue;
+		// The zero count covers startup before the interval has elapsed at least once.
+		if (SEG_COUNT[0] == 0 || now - cachedTextAtNs >= TEXT_REFRESH_INTERVAL_NS) {
+			if (refreshLines(mc) || measuredFont != font) {
+				measureLines(font);
 			}
-			int lineW = 0;
-			for (int j = 0; j < segs; j++) {
-				lineW += font.width(SEGS[i][j]);
-			}
-			if (i == 0) {
-				lineW += LOGO_SIZE + LOGO_GAP;
-			}
-			width = Math.max(width, lineW);
-			textH += lineH;
+			// Stamp only after a successful refresh so a throwing refresh is retried next frame.
+			cachedTextAtNs = now;
+		} else if (measuredFont != font) {
+			measureLines(font);
 		}
+
+		int lineH = cachedLineH;
 		boolean graph = cfg.diagnosticsHudGraph;
-		boxWidth = snappedBoxWidth(width, boxWidth);
+		boxWidth = snappedBoxWidth(cachedTextW, boxWidth);
 		int boxW = boxWidth;
-		int boxH = textH + PAD * 2 - 1 + (graph ? GRAPH_GAP + GRAPH_H : 0);
+		int boxH = cachedTextH + PAD * 2 - 1 + (graph ? GRAPH_GAP + GRAPH_H : 0);
 
 		EphemeraConfig.DiagnosticsHudCorner corner = cfg.diagnosticsHudCorner;
 		boolean left = corner == EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT
 			|| corner == EphemeraConfig.DiagnosticsHudCorner.BOTTOM_LEFT;
 		boolean top = corner == EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT
 			|| corner == EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT;
+		int yShift = cornerOffsetY(corner, mc);
 		int x = left ? MARGIN : Math.max(0, g.guiWidth() - MARGIN - boxW);
-		int y = top ? MARGIN : Math.max(0, g.guiHeight() - MARGIN - boxH);
+		int y = top
+			? Math.min(Math.max(0, g.guiHeight() - MARGIN - boxH), MARGIN + yShift)
+			: Math.max(MARGIN, g.guiHeight() - MARGIN - boxH - yShift);
 
 		UiTheme.box(g, x, y, boxW, boxH, UiTheme.HUD_BACK);
 		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.BORDER);
@@ -135,9 +152,8 @@ public final class DiagnosticsHud {
 				}
 			}
 			for (int j = 0; j < segs; j++) {
-				String seg = SEGS[i][j];
-				g.text(font, seg, textX, ty, SEG_COLORS[i][j], true);
-				textX += font.width(seg);
+				g.text(font, SEGS[i][j], textX, ty, SEG_COLORS[i][j], true);
+				textX += SEG_W[i][j];
 			}
 			ty += lineH;
 		}
@@ -145,25 +161,123 @@ public final class DiagnosticsHud {
 			g.fill(x + 1 + ACCENT_W, dividerY, x + boxW - 1, dividerY + 1, UiTheme.DIVIDER);
 		}
 		if (graph) {
-			drawSparkline(g, x + padX, ty + GRAPH_GAP, boxW - padX - PAD);
+			drawSparkline(g, font, x + padX, ty + GRAPH_GAP, boxW - padX - PAD, dtSec);
 		}
 	}
 
-	private static void refreshLines(Minecraft mc) {
+	private static void measureLines(Font font) {
+		int lineH = font.lineHeight + 1;
+		int width = 0;
+		int textH = 0;
+		for (int i = 0; i < LINES; i++) {
+			int segs = SEG_COUNT[i];
+			if (segs == 0) {
+				continue;
+			}
+			int lineW = 0;
+			for (int j = 0; j < segs; j++) {
+				int sw = font.width(SEGS[i][j]);
+				SEG_W[i][j] = sw;
+				lineW += sw;
+			}
+			if (i == 0) {
+				lineW += LOGO_SIZE + LOGO_GAP;
+			}
+			width = Math.max(width, lineW);
+			textH += lineH;
+		}
+		measuredFont = font;
+		cachedLineH = lineH;
+		cachedTextW = width;
+		cachedTextH = textH;
+		cachedPeakLabelTenths = -1;
+	}
+
+	private static int cornerOffsetY(EphemeraConfig.DiagnosticsHudCorner corner, Minecraft mc) {
+		boolean hasBeneficial = false;
+		boolean hasHarmful = false;
+		if (corner == EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT && mc.player != null) {
+			for (MobEffectInstance effect : mc.player.getActiveEffects()) {
+				if (!effect.showIcon()) {
+					continue;
+				}
+				if (effect.getEffect().value().isBeneficial()) {
+					hasBeneficial = true;
+				} else {
+					hasHarmful = true;
+				}
+				if (hasBeneficial && hasHarmful) {
+					break;
+				}
+			}
+		}
+		boolean chatOpen = corner == EphemeraConfig.DiagnosticsHudCorner.BOTTOM_LEFT && mc.gui.screen() instanceof ChatScreen;
+		return cornerOffsetY(corner, hasBeneficial, hasHarmful, chatOpen);
+	}
+
+	/**
+	 * Vertical avoidance offset for HUD corners that can overlap vanilla UI: drops below active
+	 * status-effect icon rows in {@code TOP_RIGHT} and lifts above the open chat bar in
+	 * {@code BOTTOM_LEFT}.
+	 */
+	static int cornerOffsetY(EphemeraConfig.DiagnosticsHudCorner corner, boolean hasBeneficialEffect,
+		boolean hasHarmfulEffect, boolean chatOpen) {
+		if (corner == EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT) {
+			if (hasHarmfulEffect) {
+				return EFFECT_ROW_H * 2;
+			}
+			return hasBeneficialEffect ? EFFECT_ROW_H : 0;
+		}
+		if (corner == EphemeraConfig.DiagnosticsHudCorner.BOTTOM_LEFT && chatOpen) {
+			return CHAT_BAR_OFFSET;
+		}
+		return 0;
+	}
+
+	/** Refreshes formatted HUD lines only when any underlying metric actually changed; returns true if rebuilt. */
+	private static boolean refreshLines(Minecraft mc) {
 		EphemeraConfig cfg = VisualsRuntime.cfg();
 		FrameMetrics.Snapshot s = VisualsDiagnostics.snapshot();
-		cachedTargetFps = VisualsDiagnostics.targetFps(mc);
-		cachedBudgetMs = cachedTargetFps > 0 ? 1000.0f / cachedTargetFps : 0.0f;
+		int targetFps = VisualsDiagnostics.targetFps(mc);
+		cachedTargetFps = targetFps;
+		cachedBudgetMs = targetFps > 0 ? 1000.0f / targetFps : 0.0f;
+		boolean versionResolvedNow = false;
 		if (version.isEmpty()) {
 			// Resolved once; retrying until the API registers is free because an unresolved
 			// version stays empty and re-checks on the next 10 Hz refresh.
-			version = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("");
+			String v = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("");
+			if (!v.isEmpty()) {
+				version = v;
+				versionResolvedNow = true;
+			}
 		}
 		String backend = VisualsDiagnostics.backendName();
+		int visSections = VisualsDiagnostics.cullingStat(
+			"LevelExtractorCullingMixin", cfg.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount);
+		int occEntities = VisualsDiagnostics.cullingStat(
+			"EntityOcclusionMixin", cfg.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount);
+		int occBlockEntities = VisualsDiagnostics.cullingStat(
+			"BlockEntityOcclusionMixin", cfg.blockEntityOcclusionCulling, EphemeraVisibilityProvider::occludedBlockEntityCount);
+		int fallbackFps = s.samples() == 0 ? mc.getFps() : -1;
+
+		if (SEG_COUNT[0] != 0 && !versionResolvedNow && s == lastSnapshot && fallbackFps == lastSnapshotFps
+			&& targetFps == lastTargetFps && visSections == lastVisSections
+			&& occEntities == lastOccEntities && occBlockEntities == lastOccBlockEntities
+			&& backend.equals(lastBackend)) {
+			return false;
+		}
+		lastSnapshot = s;
+		lastSnapshotFps = fallbackFps;
+		lastTargetFps = targetFps;
+		lastVisSections = visSections;
+		lastOccEntities = occEntities;
+		lastOccBlockEntities = occBlockEntities;
+		lastBackend = backend;
+
 		// The version is empty until the API registers, so collapse the gap instead of printing one.
 		setSeg(0, version.isEmpty() ? "Ephemera  " + backend : "Ephemera " + version + "  " + backend, UiTheme.TEXT);
 		if (s.samples() == 0) {
-			setSeg(1, hudText("ephemera.hud.fps", mc.getFps()), UiTheme.TEXT);
+			setSeg(1, hudText("ephemera.hud.fps", fallbackFps), UiTheme.TEXT);
 			setSeg(2, "...", UiTheme.TEXT);
 		} else {
 			// FPS stays bright white; only the low-percentile and p99 tokens carry target-aware health colors.
@@ -178,18 +292,13 @@ public final class DiagnosticsHud {
 				UiTheme.frameTimeColor((float) s.p99Ms(), cachedBudgetMs));
 			SEG_COUNT[2] = 2;
 		}
-		int visSections = VisualsDiagnostics.cullingStat(
-			"LevelExtractorCullingMixin", cfg.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount);
-		int occEntities = VisualsDiagnostics.cullingStat(
-			"EntityOcclusionMixin", cfg.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount);
-		int occBlockEntities = VisualsDiagnostics.cullingStat(
-			"BlockEntityOcclusionMixin", cfg.blockEntityOcclusionCulling, EphemeraVisibilityProvider::occludedBlockEntityCount);
 		if (visSections >= 0 || occEntities >= 0 || occBlockEntities >= 0) {
 			setSeg(3, hudText("ephemera.hud.culling",
 				formatStat(visSections), formatStat(occEntities), formatStat(occBlockEntities)), UiTheme.TEXT_DIM);
 		} else {
 			SEG_COUNT[3] = 0;
 		}
+		return true;
 	}
 
 	private static String hudText(String key, Object... args) {
@@ -201,7 +310,7 @@ public final class DiagnosticsHud {
 	}
 
 	/** Live unfilled frametime point-line trace in a sunken trough, over target or 120/60 FPS hairlines. */
-	private static void drawSparkline(GuiGraphicsExtractor g, int gx, int gy, int gw) {
+	private static void drawSparkline(GuiGraphicsExtractor g, Font font, int gx, int gy, int gw, double dtSec) {
 		int n = VisualsDiagnostics.copyRecentFrameMs(FRAME_MS, GRAPH_BARS);
 		// The 1 px trough border leaves a 2 px-wider interior; nothing to plot inside a thinner strip.
 		int columns = Math.min(gw - 2, COL_H.length);
@@ -209,12 +318,15 @@ public final class DiagnosticsHud {
 			return;
 		}
 		float budgetMs = cachedBudgetMs;
-		float peak = budgetMs > 0f ? Math.max(WARN_MS, budgetMs * FrameBudget.WARN_MULTIPLIER) : WARN_MS;
+		float floorMs = budgetMs > 0f ? Math.max(WARN_MS, budgetMs * FrameBudget.WARN_MULTIPLIER) : WARN_MS;
+		float rawPeak = floorMs;
 		for (int i = 0; i < n; i++) {
-			if (FRAME_MS[i] > peak) {
-				peak = FRAME_MS[i];
+			if (FRAME_MS[i] > rawPeak) {
+				rawPeak = FRAME_MS[i];
 			}
 		}
+		heldGraphPeakMs = FrameBudget.heldPeakMs(heldGraphPeakMs, rawPeak, dtSec, floorMs, MAX_GRAPH_CEIL_MS);
+		float peak = heldGraphPeakMs;
 		int innerH = GRAPH_H - 2;
 		float scale = innerH / peak;
 		UiTheme.box(g, gx, gy, gw, GRAPH_H, UiTheme.SURFACE_SUNKEN);
@@ -230,24 +342,59 @@ public final class DiagnosticsHud {
 			g.fill(gx + 1, y60, gx + 1 + columns, y60 + 1, UiTheme.TEXT_FAINT);
 		}
 		int painted = aggregateSparkColumns(FRAME_MS, n, GRAPH_BARS, columns, innerH, scale, budgetMs, COL_H, COL_COLOR);
+		// Coalesce horizontal runs with identical y and color so steady frames draw ~10 quads instead of ~150.
 		int prevY = -1;
 		int prevColor = 0;
+		int runStart = -1;
+		int runY = -1;
+		int runColor = 0;
 		for (int x = 0; x < painted; x++) {
-			if (COL_H[x] <= 0) {
+			int h = COL_H[x];
+			if (h <= 0) {
+				if (runStart >= 0) {
+					g.fill(gx + 1 + runStart, runY, gx + 1 + x, runY + 1, runColor);
+					runStart = -1;
+				}
 				prevY = -1;
 				continue;
 			}
-			int y = bottom - COL_H[x];
+			int y = bottom - h;
 			int color = COL_COLOR[x];
 			if (prevY >= 0 && y != prevY) {
+				if (runStart >= 0) {
+					g.fill(gx + 1 + runStart, runY, gx + 1 + x, runY + 1, runColor);
+					runStart = -1;
+				}
 				int topY = Math.min(y, prevY);
 				int botY = Math.max(y, prevY);
 				int edgeColor = UiTheme.withAlpha(y < prevY ? color : prevColor, 0.72);
 				g.fill(gx + 1 + x, topY, gx + 2 + x, botY + 1, edgeColor);
 			}
-			g.fill(gx + 1 + x, y, gx + 2 + x, y + 1, color);
+			if (runStart >= 0 && y == runY && color == runColor) {
+				// Extend current horizontal run.
+			} else {
+				if (runStart >= 0) {
+					g.fill(gx + 1 + runStart, runY, gx + 1 + x, runY + 1, runColor);
+				}
+				runStart = x;
+				runY = y;
+				runColor = color;
+			}
 			prevY = y;
 			prevColor = color;
+		}
+		if (runStart >= 0) {
+			g.fill(gx + 1 + runStart, runY, gx + 1 + painted, runY + 1, runColor);
+		}
+		// Subtle top-right peak readout (ms) inside the graph when wide enough.
+		if (gw >= PEAK_LABEL_MIN_W && innerH >= font.lineHeight + 2) {
+			int tenths = Math.round(peak * 10.0f);
+			if (tenths != cachedPeakLabelTenths) {
+				cachedPeakLabelTenths = tenths;
+				cachedPeakLabel = (tenths / 10) + "." + (tenths % 10);
+				cachedPeakLabelW = font.width(cachedPeakLabel);
+			}
+			g.text(font, cachedPeakLabel, gx + gw - 2 - cachedPeakLabelW, gy + 2, UiTheme.TEXT_FAINT, false);
 		}
 	}
 

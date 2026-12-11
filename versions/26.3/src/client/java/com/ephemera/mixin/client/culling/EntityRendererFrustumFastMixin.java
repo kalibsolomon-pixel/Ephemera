@@ -1,12 +1,11 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.platform.EntityCullingBoxClassifier;
 import com.ephemera.render.terrain.FrustumFastCube;
-import java.lang.reflect.Method;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.entity.EntityRenderer;
-import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -18,7 +17,6 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
 
 /**
  * Eliminates the per-entity {@code Entity.getInterpolatedBoundingBox} ({@code AABB.move}),
@@ -28,36 +26,6 @@ import org.spongepowered.asm.mixin.Unique;
  */
 @Mixin(EntityRenderer.class)
 abstract class EntityRendererFrustumFastMixin<T extends Entity> {
-	@Unique private static final byte EPHEMERA$BOX_STANDARD = 0;
-	@Unique private static final byte EPHEMERA$BOX_LIVING = 1;
-	@Unique private static final byte EPHEMERA$BOX_CUSTOM = 2;
-
-	@Unique
-	private static final ClassValue<Byte> EPHEMERA$CULL_BOX_KIND = new ClassValue<>() {
-		@Override
-		protected Byte computeValue(Class<?> type) {
-			boolean sawLiving = false;
-			for (Class<?> c = type; c != null && c != EntityRenderer.class; c = c.getSuperclass()) {
-				for (Method m : c.getDeclaredMethods()) {
-					if (m.isSynthetic() || m.isBridge()) {
-						continue;
-					}
-					if ("getBoundingBoxForCulling".equals(m.getName()) && m.getParameterCount() == 2) {
-						Class<?>[] params = m.getParameterTypes();
-						if (params[1] == float.class) {
-							if (c == LivingEntityRenderer.class) {
-								sawLiving = true;
-							} else {
-								return EPHEMERA$BOX_CUSTOM;
-							}
-						}
-					}
-				}
-			}
-			return sawLiving ? EPHEMERA$BOX_LIVING : EPHEMERA$BOX_STANDARD;
-		}
-	};
-
 	@Shadow @Final protected EntityRenderDispatcher entityRenderDispatcher;
 
 	@Shadow protected abstract boolean affectedByCulling(T entity);
@@ -104,12 +72,12 @@ abstract class EntityRendererFrustumFastMixin<T extends Entity> {
 			return false;
 		}
 
-		byte kind = EPHEMERA$CULL_BOX_KIND.get(this.getClass());
+		byte kind = EntityCullingBoxClassifier.kindOf(this.getClass());
 		double minX, minY, minZ, maxX, maxY, maxZ;
-		if (kind != EPHEMERA$BOX_CUSTOM) {
+		if (kind != EntityCullingBoxClassifier.BOX_CUSTOM) {
 			AABB raw = entity.getBoundingBox();
 			double inflate = 0.5;
-			if (kind == EPHEMERA$BOX_LIVING && entity instanceof LivingEntity living
+			if (kind == EntityCullingBoxClassifier.BOX_LIVING && entity instanceof LivingEntity living
 				&& living.getItemBySlot(EquipmentSlot.HEAD).is(Items.DRAGON_HEAD)) {
 				inflate = 1.0;
 			}

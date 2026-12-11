@@ -1,6 +1,7 @@
 package com.ephemera.visuals;
 
 import com.ephemera.core.visuals.DynamicLightGrid;
+import com.ephemera.core.visuals.HeldWorldLightMath;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -44,6 +45,8 @@ public final class DynamicLightTracker {
 	private static final double TRACK_RADIUS = 128.0;
 	private static final double TRACK_RADIUS_SQ = TRACK_RADIUS * TRACK_RADIUS;
 	private static final double CAM_MOVE_REBUILD_SQ = 64.0;
+	/** Per-tick entity displacements larger than this (teleport/respawn) snap instead of interpolating. */
+	private static final double MAX_INTERP_STEP_SQ = 16.0;
 	/**
 	 * {@code getCarriedBlock()} on the enderman class, which is {@code EnderMan} on 26.2 and
 	 * {@code Enderman} on 26.3; resolved by name once per class (null when absent).
@@ -71,6 +74,8 @@ public final class DynamicLightTracker {
 	/** The local player while it emits this frame (kept out of the grid), else null. */
 	private static LocalPlayer localEmitter;
 	private static int localEmission;
+	/** Local player fire emission alone (12 if burning, else 0) so burning still lights even when held light is unified. */
+	private static int localFireEmission;
 
 	private DynamicLightTracker() {}
 
@@ -82,7 +87,7 @@ public final class DynamicLightTracker {
 			return;
 		}
 		refreshAt(level, nowNs);
-		frameActiveWithEmitters = !GRID.isEmpty() || localEmission > 0;
+		frameActiveWithEmitters = !GRID.isEmpty() || localEmission > 0 || HeldWorldLightTracker.isEmitting();
 	}
 
 	/**
@@ -90,40 +95,96 @@ public final class DynamicLightTracker {
 	 * for {@code partialTick}, if brighter.
 	 */
 	public static int apply(Entity entity, int packedLight, float partialTick) {
-		if (frameTicked) {
-			if (!frameActiveWithEmitters) {
-				return packedLight;
-			}
-		} else {
-			Minecraft mc = Minecraft.getInstance();
-			ClientLevel level = mc.level;
-			if (level == null || !VisualsRuntime.dynamicLights()) {
-				return packedLight;
-			}
-			refreshAt(level, System.nanoTime());
-			if (GRID.isEmpty() && localEmission <= 0) {
-				return packedLight;
-			}
+		if (!isReadyForSample()) {
+			return packedLight;
 		}
 		double x = Mth.lerp(partialTick, entity.xOld, entity.getX());
 		double y = Mth.lerp(partialTick, entity.yOld, entity.getY()) + entity.getBbHeight() * 0.5;
 		double z = Mth.lerp(partialTick, entity.zOld, entity.getZ());
-		float lit = GRID.isEmpty() ? 0.0f : GRID.lightAt(x, y, z);
-		LocalPlayer local = localEmitter;
-		if (local != null && localEmission > lit) {
-			double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
-			double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
-			double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
-			lit = Math.max(lit, DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localEmission));
-		}
-		if (lit <= 0.0f) {
+		return samplePackedLight(x, y, z, packedLight, partialTick);
+	}
+
+	/**
+	 * Returns {@code packedLight} raised to the dynamic/held light level at a world point
+	 * (such as a block entity center), if brighter. Allocation-free fast exit when no emitters are active.
+	 */
+	public static int applyAt(double x, double y, double z, int packedLight, float partialTick) {
+		if (!isReadyForSample()) {
 			return packedLight;
 		}
-		int dynamic = Math.min(240, Math.round(lit * 16.0f));
-		if (dynamic <= LightCoordsUtil.smoothBlock(packedLight)) {
+		return samplePackedLight(x, y, z, packedLight, partialTick);
+	}
+
+	/** Fast check whether any dynamic or held light emitter is active on the current frame. */
+	public static boolean hasActiveEmitters() {
+		return frameTicked ? frameActiveWithEmitters : VisualsRuntime.dynamicLights();
+	}
+
+	private static boolean isReadyForSample() {
+		if (frameTicked) {
+			return frameActiveWithEmitters;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		ClientLevel level = mc.level;
+		if (level == null || !VisualsRuntime.dynamicLights()) {
+			return false;
+		}
+		refreshAt(level, System.nanoTime());
+		return !GRID.isEmpty() || localEmission > 0 || HeldWorldLightTracker.isEmitting();
+	}
+
+	private static int samplePackedLight(double x, double y, double z, int packedLight, float partialTick) {
+		float lit = GRID.isEmpty() ? 0.0f : GRID.lightAt(x, y, z, partialTick);
+		int dynamic240 = lit > 0.0f ? Math.min(240, Math.round(lit * 16.0f)) : 0;
+
+		// Unify local player held light with terrain HeldWorldLightTracker when active and sampled
+		// so mobs, first-person hands, block entities, and terrain share one smooth radius, strength, and fade.
+		boolean unifiedHeld = VisualsRuntime.heldWorldLight() && HeldWorldLightTracker.hasSampled();
+		if (unifiedHeld) {
+			if (HeldWorldLightTracker.isEmitting()) {
+				float r = HeldWorldLightTracker.radius();
+				double dx = x - HeldWorldLightTracker.worldX();
+				double dy = y - HeldWorldLightTracker.worldY();
+				double dz = z - HeldWorldLightTracker.worldZ();
+				double d2 = dx * dx + dy * dy + dz * dz;
+				if (d2 < (double) r * r) {
+					float held240 = HeldWorldLightMath.evaluateLight240(
+						(float) Math.sqrt(d2), r, HeldWorldLightTracker.blockLight240());
+					int h = Math.min(240, Math.round(held240));
+					if (h > dynamic240) {
+						dynamic240 = h;
+					}
+				}
+			}
+			// If the local player is burning, fire still lights nearby entities/block entities.
+			LocalPlayer local = localEmitter;
+			if (local != null && localFireEmission > 0) {
+				double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
+				double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
+				double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
+				float fireLit = DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localFireEmission);
+				int f = Math.min(240, Math.round(fireLit * 16.0f));
+				if (f > dynamic240) {
+					dynamic240 = f;
+				}
+			}
+		} else {
+			LocalPlayer local = localEmitter;
+			if (local != null && localEmission > lit) {
+				double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
+				double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
+				double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
+				float localLit = DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localEmission);
+				int l = Math.min(240, Math.round(localLit * 16.0f));
+				if (l > dynamic240) {
+					dynamic240 = l;
+				}
+			}
+		}
+		if (dynamic240 <= LightCoordsUtil.smoothBlock(packedLight)) {
 			return packedLight;
 		}
-		return LightCoordsUtil.smoothPack(dynamic, LightCoordsUtil.smoothSky(packedLight));
+		return LightCoordsUtil.smoothPack(dynamic240, LightCoordsUtil.smoothSky(packedLight));
 	}
 
 	public static int emitterCount() {
@@ -143,6 +204,7 @@ public final class DynamicLightTracker {
 		frameActiveWithEmitters = false;
 		localEmitter = null;
 		localEmission = 0;
+		localFireEmission = 0;
 		GRID.clear();
 	}
 
@@ -164,7 +226,9 @@ public final class DynamicLightTracker {
 		// every frame in O(1) and kept out of the grid, so it never waits for a rebuild and follows
 		// the player at render rate instead of stepping with the cadence.
 		LocalPlayer player = mc.player;
-		localEmission = player != null && player.level() == level ? emission(player) : 0;
+		boolean validPlayer = player != null && player.level() == level;
+		localEmission = validPlayer ? emission(player) : 0;
+		localFireEmission = validPlayer && !player.isSpectator() && player.isOnFire() ? 12 : 0;
 		localEmitter = localEmission > 0 ? player : null;
 
 		boolean levelOrCameraChanged = level != lastLevel || useCutoff != lastUseCutoff;
@@ -209,7 +273,18 @@ public final class DynamicLightTracker {
 			}
 			int emission = emission(entity);
 			if (emission > 0) {
-				GRID.addPrioritized(entity.getX(), entity.getY() + entity.getBbHeight() * 0.5, entity.getZ(), emission, distSq);
+				double halfH = entity.getBbHeight() * 0.5;
+				double ex = entity.getX();
+				double ey = entity.getY() + halfH;
+				double ez = entity.getZ();
+				double vx = ex - entity.xOld;
+				double vy = entity.getY() - entity.yOld;
+				double vz = ez - entity.zOld;
+				if (vx * vx + vy * vy + vz * vz <= MAX_INTERP_STEP_SQ) {
+					GRID.addPrioritized(entity.xOld, entity.yOld + halfH, entity.zOld, vx, vy, vz, emission, distSq);
+				} else {
+					GRID.addPrioritized(ex, ey, ez, 0.0, 0.0, 0.0, emission, distSq);
+				}
 			}
 		}
 	}

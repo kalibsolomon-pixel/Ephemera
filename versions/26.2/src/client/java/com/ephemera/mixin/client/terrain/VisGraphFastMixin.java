@@ -3,12 +3,14 @@ package com.ephemera.mixin.client.terrain;
 import com.ephemera.EphemeraCommon;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import java.util.BitSet;
 import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.client.renderer.chunk.VisibilitySet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
@@ -16,7 +18,8 @@ import org.spongepowered.asm.mixin.Unique;
  * Replaces {@link VisGraph}'s {@code BitSet} ({@code expandTo} bounds checks), per-component
  * {@code IntArrayFIFOQueue} and {@code EnumSet<Direction>} allocations, and switch-based neighbor
  * lookups with a flat {@code long[64]} bitset, a thread-local {@code short[4096]} BFS queue, and
- * 6-bit face masks. Uses {@code @WrapMethod} so {@code setOpaque} allocates zero {@code CallbackInfo}.
+ * 6-bit face masks. Uses {@code @Overwrite} on {@code setOpaque} so chunk compile workers allocate
+ * zero {@code Operation} / {@code CallbackInfo} objects per opaque block (up to 4,096 per section).
  */
 @Mixin(VisGraph.class)
 abstract class VisGraphFastMixin {
@@ -30,19 +33,26 @@ abstract class VisGraphFastMixin {
 
 	@Shadow @Final private static Direction[] DIRECTIONS;
 	@Shadow @Final private static int[] INDEX_OF_EDGES;
+	@Shadow @Final private BitSet bitSet;
 	@Shadow private int empty;
 
 	@Unique private final long[] ephemera$bits = new long[64];
 	@Unique private boolean ephemera$usedFast;
 
-	@WrapMethod(method = "setOpaque")
-	private void ephemera$fastSetOpaque(BlockPos pos, Operation<Void> original) {
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates per-opaque-block {@code Operation} allocation during chunk compilation while
+	 *         preserving vanilla {@code BitSet} fallback when {@code terrainBitmaskMeshing} is disabled.
+	 */
+	@Overwrite
+	public void setOpaque(BlockPos pos) {
+		int idx = (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8);
 		if (!EphemeraCommon.config().terrainBitmaskMeshing) {
-			original.call(pos);
+			this.bitSet.set(idx, true);
+			this.empty--;
 			return;
 		}
 		this.ephemera$usedFast = true;
-		int idx = (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8);
 		this.ephemera$bits[idx >>> 6] |= 1L << idx;
 		this.empty--;
 	}

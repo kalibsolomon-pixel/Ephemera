@@ -147,6 +147,7 @@
     "ui.OptionsSubScreenAccessor",
     "ui.TooltipAccessor",
     "ui.VideoSettingsScreenMixin",
+    "visuals.BlockEntityLightMixin",
     "visuals.BlockModelLighterAoMixin",
     "visuals.EntityRendererLightMixin",
     "visuals.ItemDynamicLightCacheMixin",

@@ -33,6 +33,13 @@ public final class FrameBudgetPacer {
 	private double ewmaFrameNs;
 	private double ewmaWorkNs;
 	private double ewmaJitterNs;
+	// Non-streaming jitter attribution: separates chunk-streaming bursts from unrelated frame jitter
+	// so heavy chunk flight never triggers the 35% jitter self-throttle when backlog is highest.
+	private double ewmaNonStreamingFrameNs;
+	private double ewmaNonStreamingJitterNs;
+	// Running average of throttled streaming items per frame (backlog debt) so uncapped streaming
+	// gently widens when falling behind instead of letting holes accumulate during fast flight.
+	private double ewmaBacklogDebt;
 	private long throttledUploadCount;
 	private long completedFrames;
 	private long frameSequence;
@@ -43,6 +50,8 @@ public final class FrameBudgetPacer {
 	private static final long UNCAPPED_STREAMING_MIN_BUDGET_NS = 1_000_000L;    // 1.0 ms floor so bursts finish without breaking plan reuse
 	private static final long UNCAPPED_STREAMING_MAX_BUDGET_NS = 2_500_000L;    // 2.5 ms ceiling to bound giant avalanches
 	private static final long UNCAPPED_STREAMING_SLOW_CEIL_NS = 3_500_000L;     // slow-PC (<250 FPS) scaling ceiling
+	private static final long UNCAPPED_BACKLOG_EXTRA_CEIL_NS = 1_000_000L;      // up to +1.0 ms extra ceiling under sustained backlog
+	private static final double BACKLOG_DEBT_FULL_SCALE = 64.0;                 // 64 throttled sections/frame -> full +60% boost
 	private static final double UNCAPPED_SLOW_WORK_THRESHOLD_NS = 4_000_000.0;  // 4.0 ms typical frame work
 	private static final double UNCAPPED_JITTER_TIGHTEN_NS = 800_000.0;         // tighten above 0.8 ms MAD
 	private boolean frameStreamingDeadlineSet;
@@ -74,6 +83,9 @@ public final class FrameBudgetPacer {
 		ewmaFrameNs = 0.0;
 		ewmaWorkNs = 0.0;
 		ewmaJitterNs = 0.0;
+		ewmaNonStreamingFrameNs = 0.0;
+		ewmaNonStreamingJitterNs = 0.0;
+		ewmaBacklogDebt = 0.0;
 		throttledUploadCount = 0L;
 		completedFrames = 0L;
 		resetFrameStreaming();
@@ -116,9 +128,22 @@ public final class FrameBudgetPacer {
 					ewmaFrameNs = ewmaFrameNs * 0.90 + dt * 0.10;
 					ewmaJitterNs = ewmaJitterNs * 0.88 + diff * 0.12;
 				}
+				updateNonStreamingJitter(dt, frameStreamingSpentNs);
 			}
 		}
 		lastCadenceRefNs = presentNs;
+	}
+
+	private void updateNonStreamingJitter(long frameDtNs, long streamingSpentNs) {
+		long nonStream = Math.max(0L, frameDtNs - Math.max(0L, streamingSpentNs));
+		if (ewmaNonStreamingFrameNs == 0.0) {
+			ewmaNonStreamingFrameNs = nonStream;
+			ewmaNonStreamingJitterNs = 0.0;
+		} else {
+			double diff = Math.abs(nonStream - ewmaNonStreamingFrameNs);
+			ewmaNonStreamingFrameNs = ewmaNonStreamingFrameNs * 0.90 + nonStream * 0.10;
+			ewmaNonStreamingJitterNs = ewmaNonStreamingJitterNs * 0.88 + diff * 0.12;
+		}
 	}
 
 	/**
@@ -211,6 +236,9 @@ public final class FrameBudgetPacer {
 	 * Marks the beginning of active frame work (immediately after any frame-head pacer wait).
 	 */
 	public void beginFrameWork(long nowNs) {
+		// Fold the just-finished frame's streaming spend and throttled count before resetting.
+		long finishedStreamingSpentNs = frameStreamingSpentNs;
+		ewmaBacklogDebt = ewmaBacklogDebt * 0.80 + frameStreamingThrottled * 0.20;
 		// When present-anchored cadence timestamps are being supplied (two-stage pacing), let
 		// observeCadenceTimestamp() drive ewmaFrameNs / ewmaJitterNs so intentional Stage 1 early
 		// wakeups on 20 Hz tick frames never inflate jitter estimates.
@@ -225,6 +253,7 @@ public final class FrameBudgetPacer {
 					ewmaFrameNs = ewmaFrameNs * 0.90 + dt * 0.10;
 					ewmaJitterNs = ewmaJitterNs * 0.88 + diff * 0.12;
 				}
+				updateNonStreamingJitter(dt, finishedStreamingSpentNs);
 			}
 		}
 		lastFrameStartNs = nowNs;
@@ -279,9 +308,16 @@ public final class FrameBudgetPacer {
 			long safetyCushionNs = Math.min(1_500_000L, Math.max(400_000L, periodNs / 6L));
 			long headroomNs = Math.max(0L, periodNs - baselineWorkNs - safetyCushionNs);
 			long capByPeriod = Math.min(periodNs / 3L, headroomNs);
+			if (ewmaBacklogDebt > 0.5 && headroomNs > capByPeriod) {
+				// On capped frames, allow backlog boost ONLY from genuinely remaining period headroom
+				// (never pushing past safetyCushionNs or Stage 2 present deadlines).
+				double debtFrac = Math.min(1.0, ewmaBacklogDebt / BACKLOG_DEBT_FULL_SCALE);
+				long boostedCap = Math.min(headroomNs, Math.round(capByPeriod * (1.0 + 0.5 * debtFrac)));
+				capByPeriod = boostedCap;
+			}
 			budget = Math.min(budget, capByPeriod);
-			// 2. If recent jitter is high (> 1.5 ms MAD), gently tighten non-urgent streaming by 35%.
-			if (ewmaJitterNs > 1_500_000.0) {
+			// 2. If non-streaming jitter is high (> 1.5 ms MAD), gently tighten non-urgent streaming by 35%.
+			if (ewmaNonStreamingJitterNs > 1_500_000.0) {
 				budget = (budget * 65L) / 100L;
 			}
 			return Math.max(0L, budget);
@@ -291,8 +327,8 @@ public final class FrameBudgetPacer {
 			budget = Math.min(budget, smoothCap);
 		}
 
-		// 2. If recent jitter is high (> 1.5 ms MAD), gently tighten non-urgent uploads by 35%.
-		if (ewmaJitterNs > 1_500_000.0) {
+		// 2. If non-streaming jitter is high (> 1.5 ms MAD), gently tighten non-urgent uploads by 35%.
+		if (ewmaNonStreamingJitterNs > 1_500_000.0) {
 			budget = Math.max(MIN_UPLOAD_BUDGET_NS, (budget * 65L) / 100L);
 		}
 
@@ -329,17 +365,19 @@ public final class FrameBudgetPacer {
 				long configuredNs = Math.max(1, configuredMaxMs) * 1_000_000L;
 				// Scale smoothly with typical frame work (1.0 ms floor, 2.5 ms ceiling) so chunk bursts
 				// finish without breaking regional plan reuse. Slow PCs (> 4 ms typical work) get a gently
-				// wider ceiling up to 3.5 ms so chunk streaming keeps pace with lower frame rates.
+				// wider ceiling up to 3.5 ms, and sustained streaming backlog widens up to +60% / +1 ms.
+				double debtFrac = Math.min(1.0, ewmaBacklogDebt / BACKLOG_DEBT_FULL_SCALE);
 				long ceiling = UNCAPPED_STREAMING_MAX_BUDGET_NS;
 				if (ewmaWorkNs > UNCAPPED_SLOW_WORK_THRESHOLD_NS) {
 					ceiling = Math.max(ceiling, Math.min(UNCAPPED_STREAMING_SLOW_CEIL_NS, Math.round(ewmaWorkNs * 0.25)));
 				}
+				ceiling += Math.round(UNCAPPED_BACKLOG_EXTRA_CEIL_NS * debtFrac);
 				long scaled = ewmaWorkNs > 0.0
 					? Math.max(UNCAPPED_STREAMING_MIN_BUDGET_NS,
-						Math.min(ceiling, Math.round(ewmaWorkNs * 0.45)))
-					: Math.min(configuredNs, UNCAPPED_STREAMING_MAX_BUDGET_NS);
+						Math.min(ceiling, Math.round(ewmaWorkNs * 0.45 * (1.0 + 0.6 * debtFrac))))
+					: Math.min(configuredNs, ceiling);
 				computed = Math.min(configuredNs, scaled);
-				if (ewmaJitterNs > UNCAPPED_JITTER_TIGHTEN_NS) {
+				if (ewmaNonStreamingJitterNs > UNCAPPED_JITTER_TIGHTEN_NS) {
 					long tightened = Math.max(UNCAPPED_STREAMING_MIN_BUDGET_NS, (computed * 65L) / 100L);
 					computed = Math.min(computed, tightened);
 				}
@@ -602,6 +640,14 @@ public final class FrameBudgetPacer {
 
 	public double jitterMs() {
 		return ewmaJitterNs / 1_000_000.0;
+	}
+
+	public double nonStreamingJitterMs() {
+		return ewmaNonStreamingJitterNs / 1_000_000.0;
+	}
+
+	public double backlogDebt() {
+		return ewmaBacklogDebt;
 	}
 
 	public double meanFrameMs() {

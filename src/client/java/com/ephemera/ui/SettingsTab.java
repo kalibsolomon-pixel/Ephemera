@@ -88,11 +88,11 @@ enum SettingsTab {
 	private static void pacing(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
 		toggles(r, c, "framePacerEnabled");
-		r.add(toggle(c, "framePacerLowLatency").enabledWhen(() -> c.framePacerEnabled));
+		r.add(toggle(c, "framePacerLowLatency").dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
 		toggles(r, c, "framePacerSubMsTimer");
-		r.add(toggle(c, "framePacerAdaptiveUploadBudget").enabledWhen(() -> c.framePacerEnabled));
+		r.add(toggle(c, "framePacerAdaptiveUploadBudget").dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
 		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> text("ephemera.unit.microseconds", v.intValue()))
-			.enabledWhen(() -> c.framePacerEnabled));
+			.dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
 		r.add(new SettingRow.Header("ephemera.section.vulkanPresent"));
 		r.add(choice(c, "backendVulkanLowLatency", List.of(EphemeraConfig.VulkanLowLatencyMode.values()), m -> switch (m) {
 			case OFF -> text("ephemera.latency.off");
@@ -117,11 +117,13 @@ enum SettingsTab {
 			case OFF -> text("ephemera.ui.off");
 			case REFRESH_RATE -> text("ephemera.capture.refreshRate");
 			default -> text("ephemera.unit.fps", m.name().substring("FPS_".length()));
-		}).enabledWhen(() -> c.framePacerEnabled && c.captureOptimizationMode != EphemeraConfig.CaptureOptimizationMode.OFF));
+		}).dependsOn(
+			() -> !c.framePacerEnabled ? "framePacerEnabled" : "captureOptimizationMode",
+			() -> c.framePacerEnabled && c.captureOptimizationMode != EphemeraConfig.CaptureOptimizationMode.OFF));
 		r.add(new SettingRow.Header("ephemera.section.background"));
 		toggles(r, c, "unfocusedFpsLimitEnabled");
 		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
-			.enabledWhen(() -> c.unfocusedFpsLimitEnabled));
+			.dependsOn("unfocusedFpsLimitEnabled", () -> c.unfocusedFpsLimitEnabled));
 	}
 
 	private static void rendering(List<SettingRow> r, EphemeraConfig c) {
@@ -130,16 +132,18 @@ enum SettingsTab {
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
 		r.add(new SettingRow.Header("ephemera.section.terrainEngine"));
 		toggles(r, c, "terrainEngineEnabled");
-		r.add(toggle(c, "terrainMultiDraw").enabledWhen(() -> c.terrainEngineEnabled));
-		r.add(toggle(c, "terrainDirectionalFaceCulling").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainMultiDraw").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainDirectionalFaceCulling").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
 		toggles(r, c, "terrainBitmaskMeshing");
-		r.add(toggle(c, "terrainFogOcclusion").enabledWhen(() -> c.terrainEngineEnabled));
-		r.add(toggle(c, "terrainAsyncGraphUpdates").enabledWhen(() -> c.terrainEngineEnabled));
-		r.add(toggle(c, "terrainAnimateOnlyVisibleTextures").enabledWhen(() -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainFogOcclusion").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainAsyncGraphUpdates").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainAnimateOnlyVisibleTextures").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
 		toggles(r, c, "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend");
-		r.add(toggle(c, "terrainFastFrustumAndGrid").enabledWhen(() -> c.terrainEngineEnabled));
-		r.add(toggle(c, "terrainVulkanMeshShaders").enabledWhen(() -> c.terrainEngineEnabled));
-		r.add(toggle(c, "terrainVulkanGpuCulling").enabledWhen(() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
+		r.add(toggle(c, "terrainFastFrustumAndGrid").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainVulkanMeshShaders").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+		r.add(toggle(c, "terrainVulkanGpuCulling").dependsOn(
+			() -> !c.terrainEngineEnabled ? "terrainEngineEnabled" : "terrainVulkanMeshShaders",
+			() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
 		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
 		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> switch (v.intValue()) {
 			case 0 -> text("ephemera.ui.auto");
@@ -155,11 +159,11 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
 		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
-			.enabledWhen(() -> c.guiFontAtlasResizing));
+			.dependsOn("guiFontAtlasResizing", () -> c.guiFontAtlasResizing));
 		r.add(new SettingRow.Header("ephemera.section.items"));
 		toggles(r, c, "guiAnimatedItemBaking", "guiGlintRateLimit");
 		r.add(slider(c, "guiGlintFps", 10, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
-			.enabledWhen(() -> c.guiGlintRateLimit));
+			.dependsOn("guiGlintRateLimit", () -> c.guiGlintRateLimit));
 	}
 
 	private static void culling(List<SettingRow> r, EphemeraConfig c) {
@@ -170,7 +174,7 @@ enum SettingsTab {
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
 			m -> text("ephemera.leaves." + m.name().toLowerCase(Locale.ROOT))));
 		r.add(slider(c, "leavesCullingDepth", 1, 4, 1, v -> text(v.intValue() == 1 ? "ephemera.unit.block" : "ephemera.unit.blocks", v.intValue()))
-			.enabledWhen(() -> c.leavesCullingMode == EphemeraConfig.LeavesCullingMode.DEPTH));
+			.dependsOn("leavesCullingMode", () -> c.leavesCullingMode == EphemeraConfig.LeavesCullingMode.DEPTH));
 		r.add(new SettingRow.Header("ephemera.section.faces"));
 		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
 		r.add(new SettingRow.Header("ephemera.section.particles"));
@@ -201,54 +205,54 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.atmosphere"));
 		toggles(r, c, "visualSmoothFog", "visualGradientDithering");
 		r.add(slider(c, "visualDitherStrength", 0.0, 2.0, 0.05, v -> String.format(Locale.ROOT, "x%.2f", v))
-			.enabledWhen(() -> c.visualGradientDithering));
+			.dependsOn("visualGradientDithering", () -> c.visualGradientDithering));
 		toggles(r, c, "visualAtmosphericHorizon", "visualUnderwaterClarity");
 		r.add(new SettingRow.Action("reloadShaders", SettingRow.Host::reloadShaders));
 		r.add(new SettingRow.Header("ephemera.section.lighting"));
 		StandDownPolicy.Reason dynBlocker = VisualsRuntime.dynamicLightsBlocker();
 		SettingRow.Toggle dynToggle = toggle(c, "visualDynamicLights");
-		SettingRow dynInterval = slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4,
+		SettingRow.OptionRow<?> dynInterval = slider(c, "visualDynamicLightsUpdateIntervalMs", 0, 100, 4,
 			v -> text("ephemera.unit.milliseconds", v.intValue()))
-			.enabledWhen(() -> dynBlocker == null && c.visualDynamicLights);
+			.dependsOn("visualDynamicLights", () -> dynBlocker == null && c.visualDynamicLights);
 		if (dynBlocker != null) {
 			Component reason = standDownComponent(dynBlocker);
 			// Keep toggle interactive if currently On so the player can still switch it Off;
 			// lock once Off so a blocked feature cannot be switched On.
 			dynToggle.enabledWhen(() -> c.visualDynamicLights);
 			dynToggle.disable(reason);
-			((SettingRow.OptionRow<?>) dynInterval).disable(reason);
+			dynInterval.disable(reason);
 		}
 		r.add(dynToggle);
 		r.add(dynInterval);
 		StandDownPolicy.Reason heldBlocker = VisualsRuntime.heldWorldLightBlocker();
 		SettingRow.Toggle heldToggle = toggle(c, "visualHeldWorldLight");
-		SettingRow heldRadius = slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5,
+		SettingRow.OptionRow<?> heldRadius = slider(c, "visualHeldWorldLightRadius", 4.0, 12.0, 0.5,
 			v -> text("ephemera.unit.blocks", String.format(Locale.ROOT, "%.1f", v)))
-			.enabledWhen(() -> heldBlocker == null && c.visualHeldWorldLight);
-		SettingRow heldStrength = slider(c, "visualHeldWorldLightStrength", 0.25, 1.0, 0.05,
+			.dependsOn("visualHeldWorldLight", () -> heldBlocker == null && c.visualHeldWorldLight);
+		SettingRow.OptionRow<?> heldStrength = slider(c, "visualHeldWorldLightStrength", 0.25, 1.0, 0.05,
 			v -> String.format(Locale.ROOT, "%.0f%%", v.doubleValue() * 100.0))
-			.enabledWhen(() -> heldBlocker == null && c.visualHeldWorldLight);
+			.dependsOn("visualHeldWorldLight", () -> heldBlocker == null && c.visualHeldWorldLight);
 		if (heldBlocker != null) {
 			Component reason = standDownComponent(heldBlocker);
 			heldToggle.enabledWhen(() -> c.visualHeldWorldLight);
 			heldToggle.disable(reason);
-			((SettingRow.OptionRow<?>) heldRadius).disable(reason);
-			((SettingRow.OptionRow<?>) heldStrength).disable(reason);
+			heldRadius.disable(reason);
+			heldStrength.disable(reason);
 		}
 		r.add(heldToggle);
 		r.add(heldRadius);
 		r.add(heldStrength);
 		toggles(r, c, "visualEnhancedAmbientOcclusion");
 		r.add(slider(c, "visualAoStrength", 0.5, 1.5, 0.02, v -> String.format(Locale.ROOT, "%.2f", v))
-			.enabledWhen(() -> c.visualEnhancedAmbientOcclusion));
+			.dependsOn("visualEnhancedAmbientOcclusion", () -> c.visualEnhancedAmbientOcclusion));
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
 		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
 			v -> text("ephemera.unit.seconds", String.format(Locale.ROOT, "%.2f", v)))
-			.enabledWhen(() -> c.visualSmoothChunkFade));
+			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
 		toggles(r, c, "visualCrispMipmaps");
 		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? text("ephemera.ui.off") : v + "x")
-			.enabledWhen(() -> c.visualCrispMipmaps));
+			.dependsOn("visualCrispMipmaps", () -> c.visualCrispMipmaps));
 	}
 
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
@@ -311,10 +315,10 @@ enum SettingsTab {
 				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
 		r.add(new SettingRow.Header("ephemera.section.overlay"));
 		toggles(r, c, "diagnosticsHudOverlay");
-		r.add(toggle(c, "diagnosticsHudGraph").enabledWhen(() -> c.diagnosticsHudOverlay));
+		r.add(toggle(c, "diagnosticsHudGraph").dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
 		r.add(choice(c, "diagnosticsHudCorner", List.of(EphemeraConfig.DiagnosticsHudCorner.values()),
 			corner -> text("ephemera.hud.corner." + corner.name().toLowerCase(Locale.ROOT)))
-			.enabledWhen(() -> c.diagnosticsHudOverlay));
+			.dependsOn("diagnosticsHudOverlay", () -> c.diagnosticsHudOverlay));
 	}
 
 	/**
@@ -355,6 +359,17 @@ enum SettingsTab {
 		return true;
 	}
 
+	/** Counts enabled modified options on this tab (matching Reset Page; cached on screen, never called per frame). */
+	int modifiedCount(EphemeraConfig c, VanillaVideoOptions vanilla) {
+		int count = 0;
+		for (SettingRow row : rows(c, vanilla)) {
+			if (row instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()) {
+				count++;
+			}
+		}
+		return count;
+	}
+
 	private static void toggles(List<SettingRow> rows, EphemeraConfig c, String... fields) {
 		for (String f : fields) {
 			rows.add(toggle(c, f));
@@ -365,11 +380,11 @@ enum SettingsTab {
 		return new SettingRow.Toggle(new Binding.Config<>(c, field, v -> text(v ? "ephemera.ui.on" : "ephemera.ui.off")));
 	}
 
-	private static <T> SettingRow choice(EphemeraConfig c, String field, List<T> values, Function<T, String> format) {
+	private static <T> SettingRow.OptionRow<T> choice(EphemeraConfig c, String field, List<T> values, Function<T, String> format) {
 		return new SettingRow.Choice<>(new Binding.Config<>(c, field, format), values);
 	}
 
-	private static SettingRow slider(EphemeraConfig c, String field, double min, double max, double step, Function<Number, String> format) {
+	private static SettingRow.OptionRow<Number> slider(EphemeraConfig c, String field, double min, double max, double step, Function<Number, String> format) {
 		Binding.Config<Number> binding = new Binding.Config<>(c, field, format);
 		boolean integer = binding.get() instanceof Integer;
 		return new SettingRow.Slider<>(binding, SettingRow.SliderModel.range(min, max, step, integer), false);

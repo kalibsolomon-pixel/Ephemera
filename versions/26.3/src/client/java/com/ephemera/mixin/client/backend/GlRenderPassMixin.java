@@ -12,19 +12,18 @@ import it.unimi.dsi.fastutil.booleans.BooleanList;
 import it.unimi.dsi.fastutil.objects.ReferenceList;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * 26.3 OpenGL render-pass dirty-flag deduplication: avoids needlessly marking pipelines,
  * slot-indexed uniforms/samplers, index buffers, and scissor rectangles dirty when values are
- * unchanged.
+ * unchanged, using {@code @Overwrite} to eliminate per-call {@code CallbackInfo} allocations.
  */
 @Mixin(targets = "com.mojang.renderpearl.backend.opengl.GlRenderPass")
 abstract class GlRenderPassMixin {
 	@Shadow protected GlRenderPipeline pipeline;
+	@Shadow protected boolean vertexBufferDirty;
 	@Shadow protected GpuBuffer indexBuffer;
 	@Shadow protected IndexType indexType;
 	@Shadow protected boolean indexBufferDirty;
@@ -33,55 +32,95 @@ abstract class GlRenderPassMixin {
 	@Shadow protected boolean scissorStateDirty;
 	@Shadow @Final protected ReferenceList<Object> uniforms;
 	@Shadow @Final protected BooleanList dirtyUniforms;
+	@Shadow protected boolean anyUniformDirty;
 
-	@Inject(method = "setPipeline", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipSamePipeline(BackendRenderPipeline requested, CallbackInfo ci) {
-		if (DispatchSettings.glDispatch() && pipeline != null && pipeline == requested) {
-			ci.cancel();
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation pipeline deduplication without per-call {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void setPipeline(BackendRenderPipeline requested) {
+		if (!(requested instanceof GlRenderPipeline glPipeline)) {
+			throw new IllegalArgumentException("Pipeline must be instance of GlRenderPipeline");
 		}
+		if (DispatchSettings.glDispatch() && pipeline != null && pipeline == glPipeline) {
+			return;
+		}
+		if (pipeline == null || pipeline != glPipeline) {
+			int count = glPipeline.program().uniformCount();
+			uniforms.clear();
+			uniforms.size(count);
+			dirtyUniforms.clear();
+			dirtyUniforms.size(count);
+			for (int i = 0; i < count; i++) {
+				dirtyUniforms.set(i, true);
+			}
+			anyUniformDirty = true;
+		}
+		pipeline = glPipeline;
+		vertexBufferDirty = true;
+		indexBufferDirty = indexBuffer != null;
 	}
 
-	@Inject(method = "setUniform", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipUnchangedUniform(int slot, Object value, CallbackInfo ci) {
-		if (!DispatchSettings.glDispatch() || slot < 0 || slot >= uniforms.size()) {
-			return;
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation uniform deduplication without per-call {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void setUniform(int slot, Object value) {
+		if (DispatchSettings.glDispatch() && slot >= 0 && slot < uniforms.size() && !dirtyUniforms.getBoolean(slot)) {
+			Object prev = uniforms.get(slot);
+			if (prev == value) {
+				return;
+			}
+			if (prev instanceof GpuBufferSlice p && value instanceof GpuBufferSlice n && DispatchSettings.sameSlice(p, n)) {
+				return;
+			}
+			if (prev instanceof TextureViewAndSampler p && value instanceof TextureViewAndSampler n
+					&& p.view() == n.view() && p.sampler() == n.sampler()) {
+				return;
+			}
 		}
-		if (dirtyUniforms.getBoolean(slot)) {
-			return;
-		}
-		Object prev = uniforms.get(slot);
-		if (prev == value) {
-			ci.cancel();
-			return;
-		}
-		if (prev instanceof GpuBufferSlice p && value instanceof GpuBufferSlice n && DispatchSettings.sameSlice(p, n)) {
-			ci.cancel();
-			return;
-		}
-		if (prev instanceof TextureViewAndSampler p && value instanceof TextureViewAndSampler n
-				&& p.view() == n.view() && p.sampler() == n.sampler()) {
-			ci.cancel();
-		}
+		uniforms.set(slot, value);
+		dirtyUniforms.set(slot, true);
+		anyUniformDirty = true;
 	}
 
-	@Inject(method = "setIndexBuffer", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipSameIndexBuffer(GpuBuffer buffer, IndexType type, CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation index buffer deduplication without per-call {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void setIndexBuffer(GpuBuffer buffer, IndexType type) {
 		if (DispatchSettings.glDispatch() && !indexBufferDirty && indexBuffer == buffer && indexType == type) {
-			ci.cancel();
+			return;
 		}
+		indexBuffer = buffer;
+		indexType = type;
+		indexBufferDirty = true;
 	}
 
-	@Inject(method = "enableScissor", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipSameScissor(int x, int y, int width, int height, CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation scissor deduplication without per-call {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void enableScissor(int x, int y, int width, int height) {
 		if (DispatchSettings.glDispatch() && !scissorStateDirty && scissorState.enabled()
 				&& scissorState.x() == x && scissorState.y() == y
 				&& scissorState.width() == width && scissorState.height() == height) {
-			ci.cancel();
+			return;
 		}
+		scissorState.enable(x, y, width, height);
+		scissorStateDirty = true;
 	}
 
-	@Inject(method = "disableScissor", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipDefaultScissor(CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation scissor reset deduplication without per-call {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void disableScissor() {
 		if (DispatchSettings.glDispatch() && !scissorStateDirty
 				&& scissorState.enabled() == defaultScissorState.enabled()
 				&& (!scissorState.enabled()
@@ -89,7 +128,9 @@ abstract class GlRenderPassMixin {
 						&& scissorState.y() == defaultScissorState.y()
 						&& scissorState.width() == defaultScissorState.width()
 						&& scissorState.height() == defaultScissorState.height()))) {
-			ci.cancel();
+			return;
 		}
+		scissorState.setFrom(defaultScissorState);
+		scissorStateDirty = true;
 	}
 }

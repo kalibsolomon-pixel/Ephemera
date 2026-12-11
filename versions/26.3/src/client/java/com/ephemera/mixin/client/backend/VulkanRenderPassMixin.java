@@ -4,8 +4,6 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -88,112 +86,146 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		}
 	}
 
-	@WrapMethod(method = "setPipeline")
-	private void ephemera$bindPipeline(BackendRenderPipeline requested, Operation<Void> original) {
-		if (!ephemera$cacheEnabled) {
-			ephemera$boundPipeline = null;
-			original.call(requested);
-			return;
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates redundant {@code vkCmdBindPipeline} calls and MixinExtras {@code Operation}
+	 *         allocations on every pipeline bind while preserving exact vanilla semantics when disabled.
+	 */
+	@Overwrite
+	public void setPipeline(BackendRenderPipeline requested) {
+		if (!(requested instanceof VulkanRenderPipeline vkPipeline)) {
+			throw new IllegalArgumentException("Pipeline must be instance of VulkanRenderPipeline");
 		}
-		if (pipeline != null && pipeline == ephemera$boundPipeline && pipeline == requested) {
+		if (ephemera$cacheEnabled && pipeline != null && pipeline == ephemera$boundPipeline && pipeline == vkPipeline) {
 			return;
 		}
 		ephemera$boundPipeline = null;
-		original.call(requested);
-		ephemera$boundPipeline = pipeline;
-	}
-
-	@Inject(method = "setUniform", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipUnchangedUniform(int slot, Object value, CallbackInfo ci) {
-		if (!ephemera$cacheEnabled || slot < 0 || slot >= uniforms.size()) {
-			return;
-		}
-		Object prev = uniforms.get(slot);
-		if (prev == value) {
-			ci.cancel();
-			return;
-		}
-		if (prev instanceof GpuBufferSlice p && value instanceof GpuBufferSlice n && DispatchSettings.sameSlice(p, n)) {
-			ci.cancel();
-			return;
-		}
-		if (prev instanceof TextureViewAndSampler p && value instanceof TextureViewAndSampler n
-				&& p.view() == n.view() && p.sampler() == n.sampler()) {
-			ci.cancel();
+		this.pipeline = vkPipeline;
+		this.anyDescriptorDirty = true;
+		this.uniforms.clear();
+		this.uniforms.size(vkPipeline.uniforms().size());
+		VK12.vkCmdBindPipeline(this.commandBuffer, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
+			this.hasDepth ? vkPipeline.withDepthPipeline() : vkPipeline.withoutDepthPipeline());
+		if (ephemera$cacheEnabled) {
+			ephemera$boundPipeline = vkPipeline;
 		}
 	}
 
-	@Inject(method = "pushDescriptors", at = @At("HEAD"), cancellable = true)
-	private void ephemera$pushDescriptors(CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates per-uniform {@code CallbackInfo} allocations and redundant dirty flags
+	 *         when binding an identical buffer slice or texture/sampler pair.
+	 */
+	@Overwrite
+	public void setUniform(int slot, Object value) {
+		if (ephemera$cacheEnabled && slot >= 0 && slot < uniforms.size()) {
+			Object prev = uniforms.get(slot);
+			if (prev == value) {
+				return;
+			}
+			if (prev instanceof GpuBufferSlice p && value instanceof GpuBufferSlice n && DispatchSettings.sameSlice(p, n)) {
+				return;
+			}
+			if (prev instanceof TextureViewAndSampler p && value instanceof TextureViewAndSampler n
+					&& p.view() == n.view() && p.sampler() == n.sampler()) {
+				return;
+			}
+		}
+		uniforms.set(slot, value);
+		anyDescriptorDirty = true;
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates per-draw {@code CallbackInfo} allocations (called before every draw/indirect)
+	 *         and pushes descriptors via pre-compiled off-heap native templates when dispatch caching is on.
+	 */
+	@Overwrite
+	private void pushDescriptors() {
 		if (!anyDescriptorDirty) {
-			ci.cancel();
 			return;
 		}
-		if (!ephemera$cacheEnabled || pipeline == null) {
-			return;
+		VulkanRenderPipeline current = pipeline;
+		if (current == null) {
+			throw new AssertionError();
 		}
-		if (ephemera$planPipeline != pipeline) {
-			ephemera$descriptorPlan = VulkanDescriptorPlan.of(pipeline);
-			ephemera$planPipeline = pipeline;
+		if (ephemera$planPipeline != current) {
+			ephemera$descriptorPlan = VulkanDescriptorPlan.of(current);
+			ephemera$planPipeline = current;
 		}
-		ephemera$descriptorPlan.push(commandBuffer, pipeline.pipelineLayout(), device, encoder, uniforms);
+		ephemera$descriptorPlan.push(commandBuffer, current.pipelineLayout(), device, encoder, uniforms, ephemera$cacheEnabled);
 		anyDescriptorDirty = false;
-		ci.cancel();
 	}
 
-	@WrapMethod(method = "setVertexBuffer")
-	private void ephemera$bindVertexBuffer(int slot, GpuBufferSlice slice, Operation<Void> original) {
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates redundant {@code vkCmdBindVertexBuffers}, {@code MemoryStack.stackPush()},
+	 *         and MixinExtras {@code Operation} allocations on every vertex buffer bind.
+	 */
+	@Overwrite
+	public void setVertexBuffer(int slot, GpuBufferSlice slice) {
 		if (slice == null) {
+			return;
+		}
+		long handle = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
+		long offset = slice.offset();
+		if (ephemera$cacheEnabled && slot >= 0 && slot < EPHEMERA_TRACKED_VERTEX_SLOTS) {
+			int bit = 1 << slot;
+			int index = slot * 2;
+			if ((ephemera$knownVertexSlots & bit) != 0
+					&& ephemera$vertexBindings[index] == handle && ephemera$vertexBindings[index + 1] == offset) {
+				return;
+			}
+			ephemera$knownVertexSlots &= ~bit;
+			ephemera$emitBindVertexBuffer(slot, handle, offset);
+			if (ephemera$vertexBindings == null) {
+				ephemera$vertexBindings = new long[EPHEMERA_TRACKED_VERTEX_SLOTS * 2];
+			}
+			ephemera$vertexBindings[index] = handle;
+			ephemera$vertexBindings[index + 1] = offset;
+			ephemera$knownVertexSlots |= bit;
 			return;
 		}
 		if (!ephemera$cacheEnabled) {
 			ephemera$knownVertexSlots = 0;
-			original.call(slot, slice);
-			return;
 		}
-		if (slot < 0 || slot >= EPHEMERA_TRACKED_VERTEX_SLOTS || !(slice.buffer() instanceof VulkanGpuBuffer vkBuf)) {
-			original.call(slot, slice);
-			return;
-		}
-		long handle = vkBuf.vkBuffer();
-		long offset = slice.offset();
-		int bit = 1 << slot;
-		int index = slot * 2;
-		if ((ephemera$knownVertexSlots & bit) != 0
-				&& ephemera$vertexBindings[index] == handle && ephemera$vertexBindings[index + 1] == offset) {
-			return;
-		}
-		ephemera$knownVertexSlots &= ~bit;
+		ephemera$emitBindVertexBuffer(slot, handle, offset);
+	}
+
+	@Unique
+	private void ephemera$emitBindVertexBuffer(int slot, long handle, long offset) {
 		if (EPHEMERA$RT_SCRATCH != 0L && RenderSystem.isOnRenderThread()) {
 			MemoryUtil.memPutLong(EPHEMERA$RT_SCRATCH, handle);
 			MemoryUtil.memPutLong(EPHEMERA$RT_SCRATCH + 8L, offset);
 			VK12.nvkCmdBindVertexBuffers(commandBuffer, slot, 1, EPHEMERA$RT_SCRATCH, EPHEMERA$RT_SCRATCH + 8L);
-		} else {
-			original.call(slot, slice);
-		}
-		if (ephemera$vertexBindings == null) {
-			ephemera$vertexBindings = new long[EPHEMERA_TRACKED_VERTEX_SLOTS * 2];
-		}
-		ephemera$vertexBindings[index] = handle;
-		ephemera$vertexBindings[index + 1] = offset;
-		ephemera$knownVertexSlots |= bit;
-	}
-
-	@WrapMethod(method = "setIndexBuffer")
-	private void ephemera$bindIndexBuffer(GpuBuffer buffer, IndexType type, Operation<Void> original) {
-		if (!ephemera$cacheEnabled || !(buffer instanceof VulkanGpuBuffer vulkanBuffer) || type == null) {
-			ephemera$indexType = null;
-			original.call(buffer, type);
 			return;
 		}
-		long handle = vulkanBuffer.vkBuffer();
-		if (ephemera$indexType == type && ephemera$indexBuffer == handle) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VK12.vkCmdBindVertexBuffers(commandBuffer, slot, stack.longs(handle), stack.longs(offset));
+		}
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates redundant {@code vkCmdBindIndexBuffer} calls and MixinExtras {@code Operation}
+	 *         allocations on every index buffer bind.
+	 */
+	@Overwrite
+	public void setIndexBuffer(GpuBuffer buffer, IndexType type) {
+		long handle = ((VulkanGpuBuffer) buffer).vkBuffer();
+		if (ephemera$cacheEnabled && type != null && ephemera$indexType == type && ephemera$indexBuffer == handle) {
 			return;
 		}
 		ephemera$indexType = null;
-		original.call(buffer, type);
-		ephemera$indexBuffer = handle;
-		ephemera$indexType = type;
+		int vkType = switch (type) {
+			case SHORT -> VK12.VK_INDEX_TYPE_UINT16;
+			case INT -> VK12.VK_INDEX_TYPE_UINT32;
+		};
+		VK12.vkCmdBindIndexBuffer(commandBuffer, handle, 0L, vkType);
+		if (ephemera$cacheEnabled) {
+			ephemera$indexBuffer = handle;
+			ephemera$indexType = type;
+		}
 	}
 
 	@Redirect(method = "<init>", at = @At(value = "INVOKE",

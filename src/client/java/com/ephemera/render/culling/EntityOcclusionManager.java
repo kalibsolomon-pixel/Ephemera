@@ -45,6 +45,9 @@ import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.Scoreboard;
 import org.joml.Vector3fc;
 
 /** Render-thread owner of all occlusion proofs. Unknown or unavailable data always fails open. */
@@ -62,6 +65,8 @@ public final class EntityOcclusionManager {
     private static final IntOpenHashSet LEASH_HOLDERS = new IntOpenHashSet();
     private static final IntOpenHashSet PACKET_HOLDERS = new IntOpenHashSet();
     private static ClientLevel level;
+    private static Scoreboard belowNameScoreboard;
+    private static Objective belowNameObjective;
     private static boolean frameActive, cameraValid, entityShadowsEnabled, hasGlobalBlockEntities;
     private static long terrainStamp = 1, sectionResetStamp = 1, frame = 1, now;
     private static long lastBlockInvalidatedFrame = -1L, lastTerrainBumpFrame = -1L;
@@ -150,6 +155,13 @@ public final class EntityOcclusionManager {
         camCellX = lower(cameraX); camCellY = lower(cameraY); camCellZ = lower(cameraZ);
         entityShadowsEnabled = minecraft.options.entityShadows().get();
         hasGlobalBlockEntities = current != null && !current.getGloballyRenderedBlockEntities().isEmpty();
+        if (current != null) {
+            belowNameScoreboard = current.getScoreboard();
+            belowNameObjective = belowNameScoreboard.getDisplayObjective(DisplaySlot.BELOW_NAME);
+        } else {
+            belowNameScoreboard = null;
+            belowNameObjective = null;
+        }
         renderThread = Thread.currentThread();
         frustum = camera.getCullFrustum();
         frameActive = true; cameraValid = current != null;
@@ -221,7 +233,8 @@ public final class EntityOcclusionManager {
         ParticleCullingManager.invalidateLight();
     }
     public static void reset(ClientLevel current) {
-        level = current; cameraValid = false; frustum = null; frameActive = false; lastCamPos = null;
+        level = current; belowNameScoreboard = null; belowNameObjective = null;
+        cameraValid = false; frustum = null; frameActive = false; lastCamPos = null;
         hasGlobalBlockEntities = false;
         lastBlockInvalidatedFrame = -1L; lastTerrainBumpFrame = -1L;
         lastInvSx = lastInvSy = lastInvSz = Integer.MIN_VALUE;
@@ -263,7 +276,18 @@ public final class EntityOcclusionManager {
                 || (!LEASH_HOLDERS.isEmpty() && LEASH_HOLDERS.contains(entity.getId()))
                 || (entity instanceof Leashable leashable && leashable.getLeashData() != null)
                 || entity.shouldShowName() || entity.isCurrentlyGlowing()
-                || entity.getTeam() != null || entity.belowNameDisplay() != null;
+                || entity.getTeam() != null || hasBelowNameDisplay(entity);
+    }
+
+    /** Allocation-free equivalent of {@code entity.belowNameDisplay() != null}. */
+    private static boolean hasBelowNameDisplay(Entity entity) {
+        if (frameActive && entity.level() == level) {
+            Objective obj = belowNameObjective;
+            return obj != null && belowNameScoreboard.getPlayerScoreInfo(entity, obj) != null;
+        }
+        Scoreboard sb = entity.level().getScoreboard();
+        Objective obj = sb.getDisplayObjective(DisplaySlot.BELOW_NAME);
+        return obj != null && sb.getPlayerScoreInfo(entity, obj) != null;
     }
     public static boolean cullEntity(Entity entity, EntityRenderer<?, ?> renderer) {
         if (!EphemeraCommon.config().entityOcclusionCulling || !ready() || entity.level() != level) return false;

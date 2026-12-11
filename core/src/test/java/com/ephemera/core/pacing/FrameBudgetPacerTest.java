@@ -331,4 +331,74 @@ final class FrameBudgetPacerTest {
 			"Streaming deadline must leave headroom instead of expiring on entry; start=" + streamStart
 				+ " deadline=" + deadline + " target=" + targetPresent);
 	}
+
+	@Test
+	void streamingInducedJitterDoesNotSelfThrottleAndBacklogWidensUncappedBudget() {
+		// Frame work without streaming is rock-steady at 4.0 ms; alternating 0 ms / 3.0 ms streaming
+		// bursts create > 1.0 ms total jitter, but non-streaming jitter stays ~0 ms.
+		FrameBudgetPacer attributed = new FrameBudgetPacer();
+		attributed.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		long t = 50_000_000_000L;
+		for (int i = 0; i < 20; i++) {
+			attributed.beginFrameWork(t);
+			long streamSpend = (i & 1) == 0 ? 0L : 3_000_000L;
+			if (streamSpend > 0L) {
+				attributed.recordStreamingWork(streamSpend);
+			}
+			attributed.endFrameWork(t + 4_000_000L + streamSpend);
+			t += 4_000_000L + streamSpend;
+		}
+		assertTrue(attributed.jitterMs() > 0.8, "Total jitter reflects alternating streaming bursts");
+		assertTrue(attributed.nonStreamingJitterMs() < 0.05,
+			"Non-streaming jitter must stay near zero; got " + attributed.nonStreamingJitterMs() + " ms");
+
+		// Baseline budget with zero backlog debt vs sustained throttling backlog debt
+		FrameBudgetPacer calm = new FrameBudgetPacer();
+		FrameBudgetPacer behind = new FrameBudgetPacer();
+		calm.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		behind.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		long tc = 60_000_000_000L;
+		for (int i = 0; i < 15; i++) {
+			calm.beginFrameWork(tc);
+			calm.endFrameWork(tc + 4_000_000L);
+
+			behind.beginFrameWork(tc);
+			behind.resolveStreamingDeadlineNs(8, true, 8_000_000L, tc);
+			for (int k = 0; k < 64; k++) {
+				behind.recordSnapshotThrottled();
+			}
+			behind.endFrameWork(tc + 4_000_000L);
+			tc += 4_000_000L;
+		}
+		calm.beginFrameWork(tc);
+		calm.resolveStreamingDeadlineNs(8, true, 8_000_000L, tc);
+		behind.beginFrameWork(tc);
+		behind.resolveStreamingDeadlineNs(8, true, 8_000_000L, tc);
+		assertTrue(behind.backlogDebt() > 30.0);
+		assertTrue(behind.frameStreamingBudgetNs() > calm.frameStreamingBudgetNs(),
+			"Sustained backlog debt must widen uncapped streaming budget (" + behind.frameStreamingBudgetNs()
+				+ " vs " + calm.frameStreamingBudgetNs() + ")");
+	}
+
+	@Test
+	void twoStageCadenceSubtractsCurrentFrameStreamingSpend() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 120);
+		long t = 70_000_000_000L;
+		// Establish steady 8.33 ms non-streaming baseline
+		for (int i = 0; i < 10; i++) {
+			budget.beginFrameWork(t);
+			budget.observeCadenceTimestamp(t + 8_333_333L);
+			budget.endFrameWork(t + 2_000_000L);
+			t += 8_333_333L;
+		}
+		// Sudden 4.0 ms streaming burst on frame N that stretches present interval by +4.0 ms
+		budget.beginFrameWork(t);
+		budget.recordStreamingWork(4_000_000L);
+		budget.observeCadenceTimestamp(t + 12_333_333L);
+		budget.endFrameWork(t + 6_000_000L);
+		assertTrue(budget.nonStreamingJitterMs() < 0.05,
+			"Two-stage observeCadenceTimestamp must subtract frame N's streaming spend; got "
+				+ budget.nonStreamingJitterMs() + " ms");
+	}
 }

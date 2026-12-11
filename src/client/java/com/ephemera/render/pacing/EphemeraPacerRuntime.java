@@ -8,6 +8,7 @@ import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
+import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
@@ -65,6 +66,7 @@ public final class EphemeraPacerRuntime {
 	private static final FrameBudgetPacer BUDGET = new FrameBudgetPacer();
 	private static final FramePacketBudget PACKET_BUDGET = new FramePacketBudget();
 	private static final VsyncEffectivenessMonitor VSYNC_MONITOR = new VsyncEffectivenessMonitor();
+	private static final SubMsTimerMath.VsyncDeltaQuantizer VSYNC_QUANTIZER = new SubMsTimerMath.VsyncDeltaQuantizer();
 
 	private static volatile boolean externalBeforeWaitActive;
 	private static volatile AuroraLimits auroraLimits;
@@ -88,6 +90,8 @@ public final class EphemeraPacerRuntime {
 	private static boolean framePacingHooksConfirmed;
 	/** Hardware FIFO VSync is requested this frame, so present() blocking feeds the bypass detector. */
 	private static boolean vsyncMonitorActive;
+	/** Locked hardware VSync frame eligible for VRR-safe VBlank delta quantization. */
+	private static boolean vsyncQuantizeActive;
 	/**
 	 * Whether this frame's diagnostics timestamp was recorded. Starts {@code true} so frames whose
 	 * {@code runTick} HEAD hook never ran are left to {@code GuiFrameMetricsMixin}'s fallback.
@@ -209,6 +213,7 @@ public final class EphemeraPacerRuntime {
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
 		VSYNC_MONITOR.reset();
+		VSYNC_QUANTIZER.reset();
 		vsyncBypassLogged = false;
 		prePresentWallNs = 0L;
 		lastFrameSoftwarePaced = false;
@@ -300,11 +305,13 @@ public final class EphemeraPacerRuntime {
 		frameHadGameTick = false;
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
+		vsyncQuantizeActive = false;
 		diagnosticsSampledThisFrame = false;
 
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			// Aurora owns the blocking wait; Ephemera only updates frame work & budget state.
 			VSYNC_MONITOR.reset();
+			VSYNC_QUANTIZER.reset();
 			vsyncBypassLogged = false;
 			lastFrameSoftwarePaced = false;
 			int effective = BUDGET.effectiveTargetFps(now, activeLimit);
@@ -323,11 +330,15 @@ public final class EphemeraPacerRuntime {
 		if ((windowActive && !lastWindowActive) || (!windowMinimized && lastWindowMinimized)) {
 			// Clear any transient occlusion/alt-tab bypass latch when returning to an active visible window.
 			VSYNC_MONITOR.reset();
+			VSYNC_QUANTIZER.reset();
 			vsyncBypassLogged = false;
 		}
 		lastWindowActive = windowActive;
 		lastWindowMinimized = windowMinimized;
 		int refresh = safeRefreshRate(mc, now);
+		if (refresh != lastRefreshHz) {
+			VSYNC_QUANTIZER.reset();
+		}
 		lastRefreshHz = refresh;
 		boolean bypassed = false;
 		if (vsync && !fifoLatestReady) {
@@ -384,14 +395,23 @@ public final class EphemeraPacerRuntime {
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
 			BUDGET.clearCadence();
 			int effectiveBudgetFps = target > 0 ? Math.min(target, refresh) : refresh;
-			if (nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && target > 0 && target < refresh) {
+			boolean softwareSubRefresh = nativeLimit >= FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && target > 0 && target < refresh;
+			if (softwareSubRefresh) {
 				postSwapTargetWithoutNativeLimiter = target;
 				lastFrameSoftwarePaced = true;
+			}
+			// VBlank delta quantization applies only on genuine hardware VSync frames (including
+			// FIFO_LATEST_READY) when the window is visible and no software sub-refresh sleep runs.
+			if (!bypassed && !softwareSubRefresh && windowActive && !windowMinimized) {
+				vsyncQuantizeActive = true;
+			} else {
+				VSYNC_QUANTIZER.resetError();
 			}
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, effectiveBudgetFps);
 			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
+		VSYNC_QUANTIZER.reset();
 
 		if (VsyncEffectivenessMonitor.capsToRefresh(vsync, fifoLatestReady, effectiveVsync, target)) {
 			// VSync is On with Unlimited cap, but hardware VSync is bypassed: cap to display refresh.
@@ -456,6 +476,23 @@ public final class EphemeraPacerRuntime {
 		return prePresentTarget > 0 ? PACER.stableSampleNs(nowNs) : nowNs;
 	}
 
+	/**
+	 * Quantizes wall-clock elapsed milliseconds to whole display periods on locked (non-VRR)
+	 * hardware VSync frames, eliminating present-return micro-judder while keeping game time
+	 * within half a frame of wall time. Returns {@code rawElapsedMs} unchanged otherwise.
+	 */
+	public static double quantizeGameElapsedMs(double rawElapsedMs) {
+		if (!vsyncQuantizeActive || prePresentTarget > 0) {
+			return rawElapsedMs;
+		}
+		return VSYNC_QUANTIZER.quantizeElapsedMs(rawElapsedMs, lastRefreshHz);
+	}
+
+	/** Clears the VSync quantizer residual on synthetic-clock fallback (replay mods / tick warp). */
+	public static void resetVsyncQuantizerError() {
+		VSYNC_QUANTIZER.resetError();
+	}
+
 	/** Timestamp when the current frame's CPU work began (after pre-frame waits), for Reflex timing. */
 	public static long frameWorkStartNs() {
 		return frameWorkStartNs;
@@ -505,11 +542,15 @@ public final class EphemeraPacerRuntime {
 		long preWall = prePresentWallNs;
 		prePresentWallNs = 0L;
 		boolean timePresent = preWall > 0L && vsyncMonitorActive;
+		boolean feedQuantizer = vsyncQuantizeActive;
 		long afterPresentNs = 0L;
-		if (target > 0 || timePresent) {
+		if (target > 0 || timePresent || feedQuantizer) {
 			afterPresentNs = System.nanoTime();
 			if (timePresent) {
 				VSYNC_MONITOR.observePresentBlock(afterPresentNs - preWall, lastRefreshHz);
+			}
+			if (feedQuantizer) {
+				VSYNC_QUANTIZER.observePresent(afterPresentNs, lastRefreshHz);
 			}
 			if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
 				PACER.observePostPresent(afterPresentNs, target);
