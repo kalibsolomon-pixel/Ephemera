@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.visuals.CameraEyeHeightSmoothing;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -39,7 +40,7 @@ public abstract class CameraSmoothEyeHeightMixin {
 			this.ephemera$eyeHeightInit = false;
 			return;
 		}
-		long nowNs = System.nanoTime();
+		long nowNs = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
 		float target = this.entity.getEyeHeight();
 		int entityId = this.entity.getId();
 		int levelId = System.identityHashCode(this.level);

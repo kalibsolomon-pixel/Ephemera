@@ -86,6 +86,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 	@Unique private final LevelChunk[] ephemera$chunkGrid = new LevelChunk[25];
 	@Unique private final LevelChunk[] ephemera$prevGrid = new LevelChunk[25];
 	@Unique private final long[] ephemera$ambientSecMask = new long[25];
+	@Unique private final long[] ephemera$prevAmbientSecMask = new long[25];
 	@Unique private boolean ephemera$cachedAnyAmbient;
 	@Unique private boolean ephemera$biomeCacheValid;
 	@Unique private int ephemera$prevBaseCx;
@@ -190,33 +191,60 @@ abstract class ClientLevelAnimateTickFastMixin {
 			this.ephemera$biomeCacheTicks++;
 			anyAmbient = this.ephemera$cachedAnyAmbient;
 		} else {
+			long[] prevAmbMask = this.ephemera$prevAmbientSecMask;
+			int shiftX = baseCx - this.ephemera$prevBaseCx;
+			int shiftZ = baseCz - this.ephemera$prevBaseCz;
+			boolean canShiftReuse = this.ephemera$biomeCacheValid
+				&& !dimHasAmbient
+				&& !this.ephemera$prevDimHasAmbient
+				&& minAmbSec == this.ephemera$prevMinAmbSec
+				&& maxAmbSec == this.ephemera$prevMaxAmbSec
+				&& this.ephemera$biomeCacheTicks < EPHEMERA$BIOME_CACHE_TTL_TICKS
+				&& shiftX > -5 && shiftX < 5
+				&& shiftZ > -5 && shiftZ < 5;
 			anyAmbient = dimHasAmbient;
-			for (int cell = 0; cell < 25; cell++) {
-				LevelChunk chunk = grid[cell];
-				long mask = 0L;
-				if (dimHasAmbient) {
-					mask = -1L;
-				} else if (chunk != null) {
-					LevelChunkSection[] sections = chunk.getSections();
-					int hi = Math.min(maxAmbSec, Math.min(63, sections.length - 1));
-					for (int s = minAmbSec; s <= hi; s++) {
-						LevelChunkSection sec = sections[s];
-						if (sec != null && sec.getBiomes().maybeHas(EPHEMERA$BIOME_HAS_AMBIENT)) {
-							mask |= 1L << s;
-							anyAmbient = true;
+			for (int dz = 0; dz < 5; dz++) {
+				int row = dz * 5;
+				int oldDz = dz + shiftZ;
+				boolean oldRowValid = canShiftReuse && oldDz >= 0 && oldDz < 5;
+				int oldRow = oldDz * 5;
+				for (int dx = 0; dx < 5; dx++) {
+					int cell = row + dx;
+					LevelChunk chunk = grid[cell];
+					long mask = 0L;
+					if (dimHasAmbient) {
+						mask = -1L;
+					} else if (chunk != null) {
+						int oldDx = dx + shiftX;
+						if (oldRowValid && oldDx >= 0 && oldDx < 5 && prevGrid[oldRow + oldDx] == chunk) {
+							mask = prevAmbMask[oldRow + oldDx];
+							if (mask != 0L) {
+								anyAmbient = true;
+							}
+						} else {
+							LevelChunkSection[] sections = chunk.getSections();
+							int hi = Math.min(maxAmbSec, Math.min(63, sections.length - 1));
+							for (int s = minAmbSec; s <= hi; s++) {
+								LevelChunkSection sec = sections[s];
+								if (sec != null && sec.getBiomes().maybeHas(EPHEMERA$BIOME_HAS_AMBIENT)) {
+									mask |= 1L << s;
+									anyAmbient = true;
+								}
+							}
 						}
 					}
+					ambMask[cell] = mask;
 				}
-				ambMask[cell] = mask;
 			}
 			System.arraycopy(grid, 0, prevGrid, 0, 25);
+			System.arraycopy(ambMask, 0, prevAmbMask, 0, 25);
 			this.ephemera$cachedAnyAmbient = anyAmbient;
 			this.ephemera$prevBaseCx = baseCx;
 			this.ephemera$prevBaseCz = baseCz;
 			this.ephemera$prevMinAmbSec = minAmbSec;
 			this.ephemera$prevMaxAmbSec = maxAmbSec;
 			this.ephemera$prevDimHasAmbient = dimHasAmbient;
-			this.ephemera$biomeCacheTicks = 1;
+			this.ephemera$biomeCacheTicks = canShiftReuse ? (this.ephemera$biomeCacheTicks + 1) : 1;
 			this.ephemera$biomeCacheValid = true;
 		}
 

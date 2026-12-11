@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.visuals.CameraFovSmoothing;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -50,7 +51,7 @@ public abstract class CameraSmoothFovMixin {
 		} else {
 			target = 1.0f;
 		}
-		long nowNs = System.nanoTime();
+		long nowNs = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
 		int entityId = camEntity != null ? camEntity.getId() : Integer.MIN_VALUE;
 		int levelId = System.identityHashCode(this.level);
 

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.visuals.CameraZoomSmoothing;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.Camera;
@@ -57,7 +58,7 @@ public abstract class CameraSmoothZoomMixin {
 			this.ephemera$smoothedZoom = -1.0f;
 			return clipped;
 		}
-		long nowNs = System.nanoTime();
+		long nowNs = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
 		CameraType camType = this.minecraft != null ? this.minecraft.options.getCameraType() : null;
 		int entityId = this.entity != null ? this.entity.getId() : Integer.MIN_VALUE;
 		int levelId = System.identityHashCode(this.level);

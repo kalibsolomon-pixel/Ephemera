@@ -323,14 +323,31 @@ final class EphemeraFramePacerTest {
 		ops.nowNs += 400_000L;
 		pacer.paceTwoStagePrePresent(fps, 500, false);
 
-		// Case 2: Tick is 2.6 ms away (after tickWake ~1.8 ms, before normalWake ~3.4 ms) ->
-		// must wait until tickDue + 0.5 ms (~3.1 ms, less the park-only overshoot allowance), still
-		// after the tick boundary and NOT prematurely at tickWake (~1.8 ms).
+		// Case 2a (vanilla wall-clock fallback, subMsStableSample=false): tick is 2.6 ms away
+		// (after tickWake ~1.8 ms, before normalWake ~3.4 ms) -> must wait until tickDue + 0.5 ms
+		// (~3.1 ms, less the park-only overshoot allowance), NOT prematurely at tickWake (~1.8 ms).
 		long start2 = ops.nowNs;
-		pacer.paceTwoStageHead(fps, true, 2_600_000L, 500, false);
+		pacer.paceTwoStageHead(fps, true, 2_600_000L, 500, false, false);
 		long waited2 = ops.nowNs - start2;
 		assertTrue(waited2 > 2_600_000L && waited2 <= 3_100_000L,
-			"Should wake just after tick boundary (~3.1 ms), waited=" + (waited2 / 1000L) + " us");
+			"Wall-clock fallback should wake just after tick boundary (~3.1 ms), waited=" + (waited2 / 1000L) + " us");
+		ops.nowNs += 400_000L;
+		pacer.paceTwoStagePrePresent(fps, 500, false);
+
+		// Case 2b (sub-ms stable sampling, subMsStableSample=true): tick is 3.7 ms away (inside
+		// targetPresent ~4.17 ms, even AFTER normalWake ~3.4 ms!) -> advanceGameTime() samples at
+		// targetPresent so the tick WILL run on this frame; Stage 1 must wake immediately at
+		// tickWake (~1.8 ms, less overshoot allowance) so the 2.0 ms tick finishes before targetPresent.
+		long start2b = ops.nowNs;
+		pacer.paceTwoStageHead(fps, true, 3_700_000L, 500, false, true);
+		long waited2b = ops.nowNs - start2b;
+		long target2b = pacer.latchedTargetPresentNs();
+		assertTrue(waited2b < 2_000_000L,
+			"Sub-ms stable mode must wake early at tickWake (~1.5-1.8 ms), waited=" + (waited2b / 1000L) + " us");
+		ops.nowNs += 2_000_000L; // full 20 Hz tick + render work
+		assertTrue(ops.nowNs <= target2b,
+			"Full 2.0 ms tick work must still finish before targetPresent! over=" + ((ops.nowNs - target2b) / 1000L) + " us");
+		pacer.paceTwoStagePrePresent(fps, 500, false);
 
 		// Case 3: Single 20 ms GC outlier must not blow up predictedTickWorkMs or linger for seconds.
 		double beforeGc = pacer.predictedTickWorkMs();
@@ -406,24 +423,25 @@ final class EphemeraFramePacerTest {
 			pacer.observeCpuWork(2_500_000L, true);
 		}
 
-		// Tick frame: Stage 1 wakes early, but the stable sample stays at the non-tick wake.
+		// Tick frame: Stage 1 wakes early, and the stable sample anchors to canonical targetPresent.
 		pacer.paceTwoStageHead(fps, true, 0L, 500, false);
 		long stable = pacer.latchedStableSampleNs();
 		long target = pacer.latchedTargetPresentNs();
-		assertTrue(stable > ops.nowNs + 1_000_000L, "Tick frame woke ~2 ms before the stable sample");
-		assertTrue(stable < target, "Stable sample leads the present target");
+		assertEquals(target, stable, "Stable sample must anchor to canonical targetPresent");
+		assertTrue(stable > ops.nowNs + 1_500_000L, "Tick frame woke early ahead of targetPresent");
 		assertEquals(stable, pacer.stableSampleNs(ops.nowNs));
-		// Outside the sanity window (more than a period ahead, or well behind) falls back to now.
-		assertEquals(stable - periodNs - 1L, pacer.stableSampleNs(stable - periodNs - 1L));
+		// Outside the sanity window (> 1.25 periods ahead, or well behind) falls back to now.
+		long maxLead = periodNs + (periodNs >> 2);
+		assertEquals(stable - maxLead - 1L, pacer.stableSampleNs(stable - maxLead - 1L));
 		assertEquals(stable + 400_000L, pacer.stableSampleNs(stable + 400_000L));
 		// Stage 2 consumes it.
 		ops.nowNs += 2_500_000L;
 		pacer.paceTwoStagePrePresent(fps, 500, false);
 		assertEquals(0L, pacer.latchedStableSampleNs());
 
-		// Non-tick frame latches normalWake ~= the wake time.
+		// Non-tick frame also latches canonical targetPresent (immune to EWMA work fluctuations).
 		pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
-		assertTrue(Math.abs(pacer.latchedStableSampleNs() - ops.nowNs) <= 400_000L);
+		assertEquals(pacer.latchedTargetPresentNs(), pacer.latchedStableSampleNs());
 		ops.nowNs += 400_000L;
 		pacer.paceTwoStagePrePresent(fps, 500, false);
 
@@ -513,5 +531,56 @@ final class EphemeraFramePacerTest {
 		ops.nowNs += 500_000L;
 		pacer.pacePostSwap(fps, 500, false);
 		assertEquals(1, ops.spinTailDeadlines.size(), "pacePostSwap must not pre-wake present worker");
+	}
+
+	@Test
+	void twoStageStableSampleStaysFlatUnderSuddenCpuWorkSpikesAt240And360Fps() {
+		for (int fps : new int[] {240, 360}) {
+			FakeWaitOps ops = new FakeWaitOps(20_000_000_000L);
+			ops.parkOvershootNs = 0L;
+			EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+			double periodNs = 1_000_000_000.0 / fps;
+			long baseWorkNs = Math.round(periodNs * 0.14);
+			long spikeWorkNs = Math.round(periodNs * 0.65);
+
+			// Arm and warm up at low CPU work
+			pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true);
+			pacer.paceTwoStagePrePresent(fps, 500, false);
+
+			long prevSample = 0L;
+			long prevTarget = 0L;
+			long maxOnTimeSampleDevNs = 0L;
+			int onTimeChecked = 0;
+			for (int f = 0; f < 120; f++) {
+				pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true);
+				long target = pacer.latchedTargetPresentNs();
+				long sample = pacer.stableSampleNs(ops.nowNs);
+				if (f >= 2) {
+					assertTrue(sample >= prevSample, "Stable sample must never move backwards");
+					// Whenever Stage 2 cadence stayed on-time (target advanced by 1 period), the
+					// game-time sample must also advance by exact 1 period even while nonTickWorkHighNs
+					// swings 4.5x up during bursts and decays back down over the next ~40 frames.
+					if (Math.abs((target - prevTarget) - Math.round(periodNs)) <= 2L) {
+						long dt = sample - prevSample;
+						maxOnTimeSampleDevNs = Math.max(maxOnTimeSampleDevNs, Math.abs(dt - Math.round(periodNs)));
+						onTimeChecked++;
+					}
+				}
+				prevSample = sample;
+				prevTarget = target;
+
+				// Simulate sudden combat/lunge CPU work bursts (4.5x spikes) and slow EWMA decay
+				boolean burst = (f >= 40 && f < 55) || (f >= 80 && f < 90);
+				long work = burst ? Math.min(spikeWorkNs, Math.max(baseWorkNs, target - ops.nowNs - 50_000L)) : baseWorkNs;
+				ops.nowNs += work;
+				// Feed full 4.5x spike into EWMA to stress-test rapid attack + slow decay
+				pacer.observeCpuWork(burst ? spikeWorkNs : baseWorkNs, false);
+				assertTrue(pacer.paceTwoStagePrePresent(fps, 500, false));
+			}
+			assertTrue(onTimeChecked >= 110, "Expected >=110 on-time frames, got " + onTimeChecked);
+			// Canonical targetPresent sample must stay within 2 ns of exact period across 4.5x EWMA swings!
+			assertTrue(maxOnTimeSampleDevNs <= 2L,
+				"fps=" + fps + " stableSample must not wobble on CPU EWMA swings, maxDevNs=" + maxOnTimeSampleDevNs);
+		}
 	}
 }

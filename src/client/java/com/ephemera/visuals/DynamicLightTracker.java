@@ -50,7 +50,9 @@ public final class DynamicLightTracker {
 	private static final long MIN_REBUILD_NS = 1_000_000L;
 	private static final double TRACK_RADIUS = 128.0;
 	private static final double TRACK_RADIUS_SQ = TRACK_RADIUS * TRACK_RADIUS;
-	private static final double CAM_MOVE_REBUILD_SQ = 64.0;
+	// 32-block camera-shift trigger (still 4x inside TRACK_RADIUS = 128) prevents rapid lunges
+	// from triggering off-cadence full entity scans every few frames.
+	private static final double CAM_MOVE_REBUILD_SQ = 1024.0;
 	/** Per-tick entity displacements larger than this (teleport/respawn) snap instead of interpolating. */
 	private static final double MAX_INTERP_STEP_SQ = 16.0;
 	/**

@@ -92,6 +92,10 @@ public final class EphemeraPacerRuntime {
 	private static boolean vsyncMonitorActive;
 	/** Locked hardware VSync frame eligible for VRR-safe VBlank delta quantization. */
 	private static boolean vsyncQuantizeActive;
+	/** Stabilized monotonic render-frame clock synced to DeltaTracker's smoothed frame delta. */
+	private static long visualClockNs;
+	private static long visualClockWallNs;
+	private static boolean visualClockValid;
 	/**
 	 * Whether this frame's diagnostics timestamp was recorded. Starts {@code true} so frames whose
 	 * {@code runTick} HEAD hook never ran are left to {@code GuiFrameMetricsMixin}'s fallback.
@@ -322,9 +326,10 @@ public final class EphemeraPacerRuntime {
 		}
 
 		boolean vsync = usesVsync(mc, managedAurora);
+		boolean activeFifoLatestReady = RenderPlatform.isVulkanFifoLatestReadyActive();
 		// FIFO_LATEST_READY never blocks in present(), so the fast-frame bypass detector would
 		// always trip there and lock in a software refresh cap that drifts against VBlank.
-		boolean fifoLatestReady = vsync && RenderPlatform.isVulkanFifoLatestReadyActive();
+		boolean fifoLatestReady = vsync && activeFifoLatestReady;
 		boolean windowActive = mc.isWindowActive();
 		boolean windowMinimized = RenderPlatform.isWindowMinimized(mc);
 		if ((windowActive && !lastWindowActive) || (!windowMinimized && lastWindowMinimized)) {
@@ -402,7 +407,8 @@ public final class EphemeraPacerRuntime {
 			}
 			// VBlank delta quantization applies only on genuine hardware VSync frames (including
 			// FIFO_LATEST_READY) when the window is visible and no software sub-refresh sleep runs.
-			if (!bypassed && !softwareSubRefresh && windowActive && !windowMinimized) {
+			if (VsyncEffectivenessMonitor.shouldQuantizeVsync(
+				true, activeFifoLatestReady, bypassed, softwareSubRefresh, target, windowActive, windowMinimized)) {
 				vsyncQuantizeActive = true;
 			} else {
 				VSYNC_QUANTIZER.resetError();
@@ -411,7 +417,16 @@ public final class EphemeraPacerRuntime {
 			beginCpuWorkAfterLowLatencySync(now);
 			return;
 		}
-		VSYNC_QUANTIZER.reset();
+		if (VsyncEffectivenessMonitor.shouldQuantizeVsync(
+			false, activeFifoLatestReady, bypassed, false, target, windowActive, windowMinimized)) {
+			// Uncapped FIFO_LATEST_READY with VSync Off (e.g. AMD Windows Vulkan Mailbox Uncapped):
+			// let the VRR-safe quantizer smooth VBlank wakeup jitter when fixed-refresh locked.
+			vsyncQuantizeActive = true;
+		} else if (activeFifoLatestReady && target <= 0 && (!windowActive || windowMinimized)) {
+			VSYNC_QUANTIZER.resetError();
+		} else {
+			VSYNC_QUANTIZER.reset();
+		}
 
 		if (VsyncEffectivenessMonitor.capsToRefresh(vsync, fifoLatestReady, effectiveVsync, target)) {
 			// VSync is On with Unlimited cap, but hardware VSync is bypassed: cap to display refresh.
@@ -426,8 +441,9 @@ public final class EphemeraPacerRuntime {
 		}
 		if (twoStage) {
 			long nsUntilTick = nsUntilNextGameTick(mc);
+			boolean subMsStable = cfg.framePacerSubMsTimer && mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge;
 			long beforeStage1 = now;
-			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive);
+			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive, subMsStable);
 			now = System.nanoTime();
 			stage1Slept = (now - beforeStage1) > 50_000L;
 			prePresentTarget = target;
@@ -491,6 +507,37 @@ public final class EphemeraPacerRuntime {
 	/** Clears the VSync quantizer residual on synthetic-clock fallback (replay mods / tick warp). */
 	public static void resetVsyncQuantizerError() {
 		VSYNC_QUANTIZER.resetError();
+	}
+
+	/**
+	 * Advances the stabilized visual clock in lockstep with {@code DeltaTracker.Timer}'s smoothed
+	 * frame delta so continuous camera/FOV/eye-height smoothers stay free of 20 Hz tick-wake and
+	 * VSync wakeup jitter and never double-step when sampled multiple times in one frame.
+	 */
+	public static void advanceVisualClock(long wallNs, double elapsedMs, boolean wallAligned) {
+		if (!visualClockValid || !wallAligned || !Double.isFinite(elapsedMs) || elapsedMs < 0.0 || elapsedMs > 5_000.0) {
+			visualClockNs = wallNs;
+		} else {
+			visualClockNs += Math.round(elapsedMs * 1_000_000.0);
+		}
+		visualClockWallNs = wallNs;
+		visualClockValid = true;
+	}
+
+	/** Clears the stabilized visual clock when the sub-ms timer is disabled. */
+	public static void clearVisualClock() {
+		visualClockValid = false;
+	}
+
+	/**
+	 * Monotonic render-frame timestamp aligned to the stabilized game clock when active, falling
+	 * back to {@code wallNs} when the sub-ms timer is disabled or hasn't advanced recently.
+	 */
+	public static long visualClockNs(long wallNs) {
+		if (!visualClockValid || Math.abs(wallNs - visualClockWallNs) > 250_000_000L) {
+			return wallNs;
+		}
+		return visualClockNs;
 	}
 
 	/** Timestamp when the current frame's CPU work began (after pre-frame waits), for Reflex timing. */
@@ -669,20 +716,27 @@ public final class EphemeraPacerRuntime {
 			return Long.MAX_VALUE;
 		}
 		float mspt;
-		double elapsedMs;
 		if (mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge subMs) {
 			mspt = subMs.ephemera$effectiveMspt();
+			if (mspt <= 0.0f) {
+				return Long.MAX_VALUE;
+			}
 			long lastNs = subMs.ephemera$lastGameNs();
-			elapsedMs = lastNs != 0L
-				? Math.max(0L, System.nanoTime() - lastNs) * 1.0e-6
-				: Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
+			if (lastNs != 0L) {
+				// Compute exact tick-due timestamp in game-sample coordinates without clamping
+				// (now - lastNs) at 0, so a sample anchored slightly ahead at targetPresent never
+				// over-predicts time until the next 20 Hz tick.
+				long tickDueNs = lastNs + Math.round((1.0 - timer.ephemera$deltaTickResidual()) * (double) mspt * 1_000_000.0);
+				long remaining = tickDueNs - System.nanoTime();
+				return remaining > 0L ? remaining : 0L;
+			}
 		} else {
 			mspt = timer.ephemera$msPerTick();
-			elapsedMs = Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
 		}
 		if (mspt <= 0.0f) {
 			return Long.MAX_VALUE;
 		}
+		double elapsedMs = Math.max(0L, Util.getMillis() - timer.ephemera$lastMs());
 		double msUntilTick = (1.0 - timer.ephemera$deltaTickResidual()) * mspt - elapsedMs;
 		if (msUntilTick <= 0.0) {
 			return 0L;

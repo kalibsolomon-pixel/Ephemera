@@ -254,4 +254,33 @@ final class SubMsTimerMathTest {
 		assertEquals(rawSum, outSum, 0.5 * (1000.0 / 240.0),
 			"Total quantized game time must never drift from raw wall time on sub-refresh VRR");
 	}
+
+	@Test
+	void vsyncQuantizerLocksAndSmoothsHighRefresh240And360HzWddmJitter() {
+		// 240 Hz (4.167 ms period) with +/-0.55 ms zero-mean WDDM present wakeup jitter (~13.2% of period)
+		SubMsTimerMath.VsyncDeltaQuantizer q240 = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 10_000_000_000L;
+		long[] jitter240 = {550_000L, -550_000L, 480_000L, -480_000L, -520_000L, 520_000L};
+		double p240 = 1_000_000_000.0 / 240.0;
+		for (int i = 0; i < 60; i++) {
+			long dt = Math.round(p240) + jitter240[i % jitter240.length];
+			t += dt;
+			q240.observePresent(t, 240);
+		}
+		assertTrue(q240.isFixedRefreshLocked(), "240 Hz with +/-0.55 ms zero-mean WDDM jitter must stay locked");
+		assertEquals(1000.0 / 240.0, q240.quantizeElapsedMs((p240 + 550_000.0) * 1.0e-6, 240), 0.05);
+
+		// 360 Hz (2.778 ms period) with +/-0.45 ms zero-mean WDDM present wakeup jitter (~16.2% of period)
+		SubMsTimerMath.VsyncDeltaQuantizer q360 = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t360 = 20_000_000_000L;
+		long[] jitter360 = {450_000L, -450_000L, 400_000L, -400_000L, -420_000L, 420_000L};
+		double p360 = 1_000_000_000.0 / 360.0;
+		for (int i = 0; i < 60; i++) {
+			long dt = Math.round(p360) + jitter360[i % jitter360.length];
+			t360 += dt;
+			q360.observePresent(t360, 360);
+		}
+		assertTrue(q360.isFixedRefreshLocked(), "360 Hz with +/-0.45 ms zero-mean WDDM jitter must stay locked");
+		assertEquals(1000.0 / 360.0, q360.quantizeElapsedMs((p360 - 450_000.0) * 1.0e-6, 360), 0.05);
+	}
 }

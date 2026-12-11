@@ -5,8 +5,6 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
 import com.ephemera.render.terrain.SectionMeshSwapHook;
 import com.ephemera.render.terrain.TerrainTopology;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
@@ -19,6 +17,9 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Eliminates per-frame {@link BlockPos}, {@link TranslucencyPointOfView}, and
@@ -42,6 +43,7 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 	@Shadow private int translucencyResortIterationIndex;
 
 	@Unique private final TranslucencyPointOfView ephemera$pov = new TranslucencyPointOfView();
+	@Unique private final BlockPos.MutableBlockPos ephemera$lastSortPos = new BlockPos.MutableBlockPos();
 	@Unique private long ephemera$lastResortTopology = Long.MIN_VALUE;
 	@Unique private long ephemera$lastResortVisGen = Long.MIN_VALUE;
 	@Unique private int ephemera$sweptCount;
@@ -60,13 +62,13 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
 	}
 
-	@WrapMethod(method = "scheduleTranslucentSectionResort")
-	private void ephemera$fastScheduleTranslucentSectionResort(Vec3 cameraPos, Operation<Void> original) {
+	@Inject(method = "scheduleTranslucentSectionResort", at = @At("HEAD"), cancellable = true)
+	private void ephemera$fastScheduleTranslucentSectionResort(Vec3 cameraPos, CallbackInfo ci) {
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
 			this.ephemera$resortSwept = false;
-			original.call(cameraPos);
 			return;
 		}
+		ci.cancel();
 		int visSize = this.visibleSections.size();
 		if (visSize == 0) {
 			return;
@@ -126,7 +128,8 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 		this.translucencyResortIterationIndex = idx;
 
 		if (changedBlockPos) {
-			this.lastTranslucentSortBlockPos = new BlockPos(bx, by, bz);
+			this.ephemera$lastSortPos.set(bx, by, bz);
+			this.lastTranslucentSortBlockPos = this.ephemera$lastSortPos;
 			this.ephemera$sweptCount = 0;
 		} else {
 			int swept = this.ephemera$sweptCount + steps;

@@ -95,6 +95,11 @@ public final class SubMsTimerMath {
 		private static final int WINDOW = 120;
 		private static final int VRR_LOCK_MIN_SAMPLES = 24;
 		private static final double VRR_TOLERANCE_FRAC = 0.12;
+		// High-refresh (240–360 Hz) displays have 2.78–4.17 ms periods where normal ±0.5–0.7 ms
+		// WDDM present wakeup jitter exceeds 12%; allow up to min(22%, 0.75 ms) per-sample while
+		// still requiring zero-mean signed bias (<= 2%) so VRR caps never falsely lock.
+		private static final double HIGH_REFRESH_VRR_MAX_FRAC = 0.22;
+		private static final double HIGH_REFRESH_VRR_JITTER_NS = 750_000.0;
 		private static final double VRR_MAX_MEAN_BIAS_FRAC = 0.02;
 		private static final double VRR_LOCK_RATIO = 0.90;
 		private static final double SNAP_TOLERANCE_FRAC = 0.25;
@@ -153,7 +158,8 @@ public final class SubMsTimerMath {
 					long n = Math.max(1L, Math.round(dt / refP));
 					double signedBias = (dt - n * refP) / refP;
 					double fracErr = Math.abs(signedBias);
-					boolean aligned = n <= MAX_QUANTIZED_PERIODS && fracErr <= VRR_TOLERANCE_FRAC;
+					double tolFrac = Math.max(VRR_TOLERANCE_FRAC, Math.min(HIGH_REFRESH_VRR_MAX_FRAC, HIGH_REFRESH_VRR_JITTER_NS / refP));
+					boolean aligned = n <= MAX_QUANTIZED_PERIODS && fracErr <= tolFrac;
 					recordAlignment(aligned);
 					if (n <= MAX_QUANTIZED_PERIODS) {
 						ewmaSignedBias = ringCount <= 1 ? signedBias : ewmaSignedBias * 0.88 + signedBias * 0.12;

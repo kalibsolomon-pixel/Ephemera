@@ -58,6 +58,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	private void ephemera$advanceGameTimeSubMs(long currentMs, CallbackInfoReturnable<Integer> cir) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
 			ephemera$gameNsInit = false;
+			EphemeraPacerRuntime.clearVisualClock();
 			return;
 		}
 		long wallNs = System.nanoTime();
@@ -71,6 +72,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		if (!wallAligned) {
 			EphemeraPacerRuntime.resetVsyncQuantizerError();
 		}
+		EphemeraPacerRuntime.advanceVisualClock(wallNs, elapsedMs, wallAligned);
 		ephemera$lastGameNs = sampleNs;
 		ephemera$lastGameWallNs = wallNs;
 		ephemera$gameNsInit = true;

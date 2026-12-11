@@ -170,4 +170,26 @@ public final class VsyncEffectivenessMonitor {
 	public static boolean capsToRefresh(boolean vsync, boolean fifoLatestReady, boolean effectiveVsync, int targetFps) {
 		return vsync && !fifoLatestReady && !effectiveVsync && targetFps <= 0;
 	}
+
+	/**
+	 * Whether the VRR-safe VBlank delta quantizer should observe presents and quantize fixed-refresh
+	 * wakeup wobble on this frame.
+	 *
+	 * <p>Covers genuine hardware VSync frames (when not bypassed or software-sub-refresh capped) AND
+	 * uncapped {@code VK_PRESENT_MODE_FIFO_LATEST_READY_KHR} frames (e.g. AMD Windows Vulkan with
+	 * VSync Off + Mailbox Uncapped, where the swapchain still scans out on VBlank once queued images
+	 * fill). Under VRR or true uncapped presentation, the quantizer auto-disengages via its
+	 * fixed-refresh lock detector.
+	 */
+	public static boolean shouldQuantizeVsync(boolean effectiveVsync, boolean activeFifoLatestReady,
+											  boolean bypassed, boolean softwareSubRefresh,
+											  int targetFps, boolean windowActive, boolean windowMinimized) {
+		if (!windowActive || windowMinimized || softwareSubRefresh) {
+			return false;
+		}
+		if (effectiveVsync) {
+			return !bypassed;
+		}
+		return activeFifoLatestReady && targetFps <= 0;
+	}
 }

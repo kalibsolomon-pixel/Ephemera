@@ -71,6 +71,9 @@ public final class EphemeraFramePacer {
 	// A Stage 1 wake may trail the stable sample point by this much (park overshoot the Stage 2
 	// slack absorbs) and still sample at it; later wakes are real lateness and sample wall time.
 	private static final long STABLE_SAMPLE_LATE_TOLERANCE_NS = 250_000L;
+	// Sub-ms tick-boundary rounding guard: if the next 20 Hz tick falls within 50 us past
+	// targetPresent, wake early at tickWake so floating-point rounding never causes a missed tick.
+	private static final long STABLE_TICK_TRIGGER_GUARD_NS = 50_000L;
 
 	private final WaitOps ops;
 
@@ -118,21 +121,22 @@ public final class EphemeraFramePacer {
 	}
 
 	/**
-	 * Stable game-time sample point for the active two-stage capped frame:
-	 * {@code targetPresent - normalPredicted}, i.e. the non-tick Stage 1 wake, which sits a fixed
-	 * lead ahead of the present cadence. 0 when uncapped, arming, re-anchoring after a hitch,
-	 * without low-latency Stage 1, or once Stage 2 has run.
+	 * Stable game-time sample point for the active two-stage capped frame: anchored directly to
+	 * canonical {@code targetPresent} so {@code partialTick} advances by exact {@code 1/targetFps}
+	 * every frame regardless of EWMA CPU-work fluctuations or 20 Hz tick early-wakes. 0 when
+	 * uncapped, arming, re-anchoring after a hitch, without low-latency Stage 1 or sub-ms timer,
+	 * or once Stage 2 has run.
 	 */
 	public long latchedStableSampleNs() {
 		return stage1StableSampleNs;
 	}
 
 	/**
-	 * Timestamp to sample interpolated game time at for this frame. On 20 Hz tick frames Stage 1
-	 * wakes {@code tickPredicted - normalPredicted} early while Stage 2 still presents on the
-	 * fixed cadence, so sampling wall time there makes {@code partialTick} lag the presented frame
-	 * by that lead and judder at 20 Hz. Returns the latched stable sample when it lies within
-	 * one period ahead of {@code nowNs} (or a few hundred microseconds behind it), else {@code nowNs}.
+	 * Timestamp to sample interpolated game time at for this frame. Anchoring to the latched
+	 * Stage 2 {@code targetPresent} makes {@code partialTick} immune to both 20 Hz early wakes and
+	 * sudden CPU-work EWMA jumps during high-speed combat/lunges, while evaluating interpolation
+	 * at the exact display presentation time. Returns the latched stable sample when it lies within
+	 * 1.25 periods ahead of {@code nowNs} (or a few hundred microseconds behind it), else {@code nowNs}.
 	 */
 	public long stableSampleNs(long nowNs) {
 		long stable = stage1StableSampleNs;
@@ -141,8 +145,9 @@ public final class EphemeraFramePacer {
 			return nowNs;
 		}
 		long periodNs = 1_000_000_000L / fps;
+		long maxLead = periodNs + (periodNs >> 2);
 		long lead = stable - nowNs;
-		if (lead > periodNs || lead < -Math.min(STABLE_SAMPLE_LATE_TOLERANCE_NS, periodNs / 8L)) {
+		if (lead > maxLead || lead < -Math.min(STABLE_SAMPLE_LATE_TOLERANCE_NS, periodNs / 8L)) {
 			return nowNs;
 		}
 		return stable;
@@ -226,15 +231,26 @@ public final class EphemeraFramePacer {
 
 	/**
 	 * Two-stage predictive low-latency Stage 1 at {@code Minecraft.runTick} HEAD using exact time
-	 * until the next 20 Hz game tick.
-	 *
-	 * <p>Anchors canonical cadence to {@code GpuSurface.present()} (Stage 2). On non-tick frames,
-	 * sleeps until {@code targetPresent - nonTickPredicted}. On frames where a 20 Hz tick will
-	 * actually become due before {@code normalWake}, wakes early enough for the tick + render to
-	 * finish before {@code targetPresent} while never waking prematurely before the tick boundary.
+	 * until the next 20 Hz game tick (assumes sub-ms stable sampling is active).
 	 */
 	public long paceTwoStageHead(int targetFps, boolean lowLatency, long nsUntilNextTick,
 								 int configuredSpinTailMicros, boolean captureMode) {
+		return paceTwoStageHead(targetFps, lowLatency, nsUntilNextTick, configuredSpinTailMicros, captureMode, true);
+	}
+
+	/**
+	 * Two-stage predictive low-latency Stage 1 at {@code Minecraft.runTick} HEAD using exact time
+	 * until the next 20 Hz game tick.
+	 *
+	 * <p>Anchors canonical cadence to {@code GpuSurface.present()} (Stage 2). When
+	 * {@code subMsStableSample} is true, latches {@code stage1StableSampleNs = targetPresent} so
+	 * {@code advanceGameTime()} samples exact flat present cadence immune to EWMA CPU-work spikes,
+	 * and wakes immediately at {@code tickWake} whenever a 20 Hz tick is due on or before
+	 * {@code targetPresent}. When false (vanilla millisecond wall clock), keeps the wall-clock
+	 * tick-boundary guard so {@code advanceGameTime()} does not wake prematurely before the tick.
+	 */
+	public long paceTwoStageHead(int targetFps, boolean lowLatency, long nsUntilNextTick,
+								 int configuredSpinTailMicros, boolean captureMode, boolean subMsStableSample) {
 		headWaitedThisFrame = false;
 		stage1StableSampleNs = 0L;
 		if (targetFps <= 0) {
@@ -284,16 +300,24 @@ public final class EphemeraFramePacer {
 
 		long normalWake = targetPresent - normalPredictedNs;
 		long tickWake = targetPresent - tickPredictedNs;
-		stage1StableSampleNs = normalWake;
+		stage1StableSampleNs = subMsStableSample ? targetPresent : 0L;
 		long stage1Deadline = normalWake;
 		if (nsUntilNextTick <= 0L) {
 			stage1Deadline = tickWake;
 		} else if (nsUntilNextTick != Long.MAX_VALUE) {
 			long tickDueNs = nowNs + nsUntilNextTick;
-			// Only wake early if the 20 Hz tick will actually become due by normalWake (+1 ms for Util.getMillis() quantization),
-			// and never wake earlier than tickDueNs + 0.5 ms so advanceGameTime() actually executes the tick on this frame.
-			if (tickDueNs <= normalWake + 1_000_000L) {
-				stage1Deadline = Math.min(normalWake, Math.max(tickDueNs + 500_000L, tickWake));
+			if (subMsStableSample) {
+				// advanceGameTime() evaluates at targetPresent (not wall time), so any tick due on
+				// or before targetPresent runs on this frame and Stage 1 wakes cleanly at tickWake.
+				if (tickDueNs <= targetPresent + STABLE_TICK_TRIGGER_GUARD_NS) {
+					stage1Deadline = tickWake;
+				}
+			} else {
+				// Vanilla wall-clock fallback: only wake early if due by normalWake (+1 ms for
+				// Util.getMillis() quantization), and never before tickDueNs + 0.5 ms.
+				if (tickDueNs <= normalWake + 1_000_000L) {
+					stage1Deadline = Math.min(normalWake, Math.max(tickDueNs + 500_000L, tickWake));
+				}
 			}
 		}
 		if (stage1Deadline <= nowNs) {
