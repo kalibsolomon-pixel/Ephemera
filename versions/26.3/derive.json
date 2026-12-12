@@ -9,6 +9,7 @@
     "client/java/com/ephemera/mixin/client/backend/MinecraftGlDebugOptionsMixin.java",
     "client/java/com/ephemera/mixin/client/backend/RenderPassDescriptorFastMixin.java",
     "client/java/com/ephemera/mixin/client/backend/SeparateVertexArrayCacheMixin.java",
+    "client/java/com/ephemera/mixin/client/backend/VulkanBufferViewMixin.java",
     "client/java/com/ephemera/mixin/client/backend/VulkanDevicePipelineCacheFastMixin.java",
     "client/java/com/ephemera/mixin/client/backend/VulkanDevicePipelineInvoker.java",
     "client/java/com/ephemera/mixin/client/backend/VulkanTextureBindingAccess.java",

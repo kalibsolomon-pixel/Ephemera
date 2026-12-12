@@ -27,7 +27,6 @@
     "backend.TransientBlockAllocatorMixin",
     "backend.VertexArrayIdAccess",
     "backend.VulkanBackendMixin",
-    "backend.VulkanBufferViewMixin",
     "backend.VulkanCommandEncoderMixin",
     "backend.VulkanDevicePipelineCacheSaveMixin",
     "backend.VulkanDirectBufferMixin",

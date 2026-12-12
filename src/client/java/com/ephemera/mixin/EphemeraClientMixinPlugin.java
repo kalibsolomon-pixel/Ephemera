@@ -273,7 +273,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "GlDeviceNoErrorMixin", "MinecraftGlDebugOptionsMixin", "WindowGlNoErrorMixin" -> cfg.backendGlNoErrorContext;
 			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess", "VulkanDevicePipelineInvoker" ->
-				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
+				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || cfg.backendVulkanBufferViewCache;
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
 				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",
