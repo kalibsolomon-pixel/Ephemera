@@ -47,7 +47,6 @@
     "engine.DebugEntryMixin",
     "engine.DebugRendererIdleMixin",
     "engine.DeltaTrackerTimerAccessor",
-    "engine.FogRendererFastMixin",
     "engine.FovIdleMixin",
     "engine.FramerateLimiterPacingMixin",
     "engine.LevelLoadDelayMixin",

@@ -93,15 +93,17 @@ public final class BiomeGenBufferScope {
 		return DensityBuffer.createUnpooled(size);
 	}
 
-	public static void exitAndRelease(DensityBufferPool expectedPool) {
+	/**
+	 * Pops and releases the innermost frame. {@code doCreateBiomes} pairs this with {@link #enter}
+	 * through its {@code finally}, so the top frame always belongs to the exiting call; popping it
+	 * unconditionally (rather than only when the released pool matches) keeps a frame from leaking
+	 * its buffers onto the worker thread if another mod swaps the pool local.
+	 */
+	public static void exitAndRelease() {
 		ThreadScope ts = THREAD_SCOPE.get();
 		if (ts.depth <= 0) {
 			return;
 		}
-		Frame f = ts.stack[ts.depth - 1];
-		if (f.pool == expectedPool) {
-			ts.depth--;
-			f.reset();
-		}
+		ts.stack[--ts.depth].reset();
 	}
 }

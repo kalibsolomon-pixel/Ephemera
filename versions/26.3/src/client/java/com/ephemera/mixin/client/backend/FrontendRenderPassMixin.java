@@ -270,6 +270,7 @@ abstract class FrontendRenderPassMixin {
 			return;
 		}
 		ephemera$pooledArrays = false;
+		ephemera$cacheEnabled = false;
 		String[] names = ephemera$uNames;
 		Object[] vals = ephemera$uVals;
 		int count = ephemera$uCount;

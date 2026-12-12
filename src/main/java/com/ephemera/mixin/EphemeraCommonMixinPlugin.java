@@ -29,7 +29,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 	private static final Set<String> MC_26_2_ONLY = Set.of(
 		"EntityFluidTrackerMixin"
 	);
-	private static final boolean IS_MC_26_2 = FabricLoader.getInstance()
+	protected static final boolean IS_MC_26_2 = FabricLoader.getInstance()
 		.getModContainer("minecraft")
 		.map(c -> c.getMetadata().getVersion().getFriendlyString().startsWith("26.2"))
 		.orElse(true);

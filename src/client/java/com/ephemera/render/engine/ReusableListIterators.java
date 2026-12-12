@@ -9,14 +9,14 @@ import java.util.RandomAccess;
 
 /**
  * Render-thread 8-slot re-entrant {@link Iterator} pool for hot read-only {@link RandomAccess}
- * {@code for-each} loops ({@code LivingEntityRenderer.submit}, {@code FogRenderer},
+ * {@code for-each} loops ({@code LivingEntityRenderer.submit},
  * {@code RenderTypeFeatureRenderer.prepareGroup}, {@code PreparedRenderType.draw}).
  *
  * <p>Slots self-release as soon as {@link Iterator#hasNext()} observes completion; {@link #resetFrame()}
- * reclaims any slot abandoned by an early {@code break} (e.g. {@code FogRenderer.setupFog}) or
- * thrown exception so no list reference can ever leak across frames. Empty lists return
- * {@link Collections#emptyIterator()} on any thread, and off-thread, non-{@link RandomAccess}, or
- * depth &gt; 8 callers fall back seamlessly to {@link List#iterator()}.
+ * reclaims any slot abandoned by an early {@code break} or thrown exception so no list reference
+ * can ever leak across frames. Empty lists return {@link Collections#emptyIterator()} on any
+ * thread, and off-thread, non-{@link RandomAccess}, or depth &gt; 8 callers fall back seamlessly
+ * to {@link List#iterator()}.
  */
 public final class ReusableListIterators {
 	private static final int POOL_SIZE = 8;

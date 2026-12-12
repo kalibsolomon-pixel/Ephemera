@@ -3,9 +3,7 @@ package com.ephemera.mixin.client.backend;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.backend.common.BaseGpuBuffer;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
@@ -17,15 +15,13 @@ import org.spongepowered.asm.mixin.Unique;
  */
 @Mixin(BaseGpuBuffer.class)
 abstract class BaseGpuBufferSliceMixin implements GpuBuffer {
-	@Shadow @Final private long size;
-
 	@Unique private GpuBufferSlice ephemera$wholeSlice;
 
 	@Override
 	public GpuBufferSlice slice() {
 		GpuBufferSlice cached = this.ephemera$wholeSlice;
 		if (cached == null) {
-			cached = new GpuBufferSlice(this, 0L, this.size);
+			cached = new GpuBufferSlice(this, 0L, this.size());
 			this.ephemera$wholeSlice = cached;
 		}
 		return cached;
@@ -33,7 +29,7 @@ abstract class BaseGpuBufferSliceMixin implements GpuBuffer {
 
 	@Override
 	public GpuBufferSlice slice(long offset, long length) {
-		if (offset == 0L && length == this.size && length >= 0L) {
+		if (offset == 0L && length == this.size() && length >= 0L) {
 			return this.slice();
 		}
 		return GpuBuffer.super.slice(offset, length);

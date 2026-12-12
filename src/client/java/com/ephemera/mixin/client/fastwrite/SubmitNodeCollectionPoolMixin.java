@@ -28,7 +28,7 @@ abstract class SubmitNodeCollectionPoolMixin {
 	@Redirect(
 		method = {"submitShadow", "submitNameTag", "submitLeash", "submitMovingBlock"},
 		at = @At(value = "NEW", target = "(Lorg/joml/Matrix4fc;)Lorg/joml/Matrix4f;"),
-		require = 4
+		require = 5
 	)
 	private Matrix4f ephemera$poolMatrixCopy(Matrix4fc matrix) {
 		return FrameSubmitMatrixPool.copyMatrix4f(matrix);

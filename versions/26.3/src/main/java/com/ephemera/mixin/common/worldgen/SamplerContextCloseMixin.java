@@ -19,23 +19,6 @@ abstract class SamplerContextCloseMixin implements SamplerContextBufferReleaser 
 
 	@Override
 	public void ephemera$releaseCachedBuffers() {
-		SamplerContext.CacheCell[] cells = this.cacheCells;
-		if (cells == null) {
-			return;
-		}
-		for (int i = 0; i < cells.length; i++) {
-			SamplerContext.CacheCell cell = cells[i];
-			if (cell == null) {
-				continue;
-			}
-			if (cell instanceof SamplerContextCacheCellAccessor acc) {
-				ScopedDensityBuffer buf = acc.ephemera$getBuffer();
-				if (buf != null) {
-					acc.ephemera$setBuffer(null);
-					acc.ephemera$setVolume(null);
-					buf.close();
-				}
-			}
-		}
+		SamplerContextBufferReleaser.releaseCells(this.cacheCells);
 	}
 }

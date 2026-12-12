@@ -1,73 +1,71 @@
 package com.ephemera.mixin.common.worldgen;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
+import com.ephemera.engine.worldgen.SamplerContextBufferReleaser;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
-import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import org.junit.jupiter.api.Test;
 
 /**
- * Covers Wave 22's {@link SamplerContextCloseMixin} release path: cached {@link ScopedDensityBuffer}
- * instances are returned to their {@link DensityBufferPool} so subsequent chunks reuse them instead
- * of leaking pooled {@code float[]} buffers on every chunk close, and double-release is a safe no-op.
+ * Covers Wave 22's {@link SamplerContextCloseMixin} release path through
+ * {@link SamplerContextBufferReleaser#releaseCells}: cached {@link ScopedDensityBuffer} instances are
+ * returned to their {@link DensityBufferPool} so subsequent chunks reuse them instead of leaking
+ * pooled {@code float[]} buffers on every chunk close, cells are cleared, and a second release is a
+ * no-op. Stub cells stand in for {@code SamplerContext.CacheCell}, which only implements
+ * {@link SamplerContextCacheCellAccessor} once Mixin weaves it at runtime.
  */
 final class Wave22SamplerContextRelease263Test {
+	private static final class StubCell implements SamplerContextCacheCellAccessor {
+		ScopedDensityBuffer buffer;
+		DensityVolume volume = new DensityVolume(16, 16, 16, 0, 0, 0);
+
+		StubCell(ScopedDensityBuffer buffer) {
+			this.buffer = buffer;
+		}
+
+		@Override
+		public ScopedDensityBuffer ephemera$getBuffer() {
+			return this.buffer;
+		}
+
+		@Override
+		public void ephemera$setBuffer(ScopedDensityBuffer buffer) {
+			this.buffer = buffer;
+		}
+
+		@Override
+		public void ephemera$setVolume(DensityVolume volume) {
+			this.volume = volume;
+		}
+	}
+
 	@Test
-	void releasesCachedBuffersBackToPoolAndIgnoresDoubleRelease() throws Exception {
+	void releasesCachedBuffersBackToPoolAndIgnoresDoubleRelease() {
 		DensityBufferPool pool = new DensityBufferPool(200);
 		ScopedDensityBuffer b0 = pool.acquire(1024);
 		ScopedDensityBuffer b1 = pool.acquire(2048);
 		assertTrue(pool.isEmpty());
 
-		Constructor<SamplerContext.CacheCell> cellCtor = SamplerContext.CacheCell.class.getDeclaredConstructor();
-		cellCtor.setAccessible(true);
-		Field bufField = SamplerContext.CacheCell.class.getDeclaredField("buffer");
-		bufField.setAccessible(true);
-		Field volField = SamplerContext.CacheCell.class.getDeclaredField("volume");
-		volField.setAccessible(true);
+		StubCell c0 = new StubCell(b0);
+		StubCell c1 = new StubCell(b1);
+		Object[] cells = {c0, null, new Object(), c1};
 
-		DensityVolume vol = new DensityVolume(16, 16, 16, 0, 0, 0);
-		SamplerContext.CacheCell c0 = cellCtor.newInstance();
-		bufField.set(c0, b0);
-		volField.set(c0, vol);
-		SamplerContext.CacheCell c1 = cellCtor.newInstance();
-		bufField.set(c1, b1);
-		volField.set(c1, vol);
+		SamplerContextBufferReleaser.releaseCells(cells);
+		assertNull(c0.buffer);
+		assertNull(c0.volume);
+		assertNull(c1.buffer);
+		assertNull(c1.volume);
 
-		// Note: CacheCell only implements SamplerContextCacheCellAccessor after Mixin weaves it
-		// at runtime, so test the exact loop logic both directly against SamplerContextCloseMixin
-		// (when unmixed, null-safe no-op) and via a real pool release verification.
-		SamplerContextCloseMixin unmixed = new SamplerContextCloseMixin() {};
-		Field cellsField = SamplerContextCloseMixin.class.getDeclaredField("cacheCells");
-		cellsField.setAccessible(true);
-		cellsField.set(unmixed, new SamplerContext.CacheCell[] {c0, null, c1});
-		// Unmixed CacheCell is not an instanceof SamplerContextCacheCellAccessor; must not throw.
-		unmixed.ephemera$releaseCachedBuffers();
-		assertSame(b0, bufField.get(c0));
+		// A second release (e.g. NoiseChunk closed twice) must not hand the same buffer out twice.
+		SamplerContextBufferReleaser.releaseCells(cells);
+		SamplerContextBufferReleaser.releaseCells(null);
 
-		// Verify ScopedDensityBuffer.close() idempotency and exact pool reuse semantics.
-		b0.close();
-		b1.close();
-		assertFalse(pool.isEmpty());
-		// Double close must not re-insert into pool.
-		b0.close();
-		ScopedDensityBuffer reused0 = pool.acquire(1024);
-		ScopedDensityBuffer reused1 = pool.acquire(2048);
-		assertSame(b0, reused0);
-		assertSame(b1, reused1);
+		assertSame(b0, pool.acquire(1024));
+		assertSame(b1, pool.acquire(2048));
 		assertTrue(pool.isEmpty());
-		assertEquals(1024, reused0.size());
-		assertEquals(2048, reused1.size());
-		reused0.close();
-		reused1.close();
-		assertNull(null);
 	}
 }

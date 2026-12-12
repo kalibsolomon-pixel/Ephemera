@@ -517,19 +517,6 @@ public final class ParticleCullingManager {
         return -1; // Unknown sheets beyond the fixed table retain vanilla behavior.
     }
 
-    private static boolean admit(SingleQuadParticle.Layer layer, int limit) {
-        if (limit <= 0) return true;
-        if (layer == lastSheetLayer && lastSheetIdx >= 0) {
-            return SHEET_COUNTS[lastSheetIdx]++ < limit;
-        }
-        int idx = resolveSheetIndex(layer);
-        if (idx >= 0) {
-            lastSheetLayer = layer;
-            lastSheetIdx = idx;
-            return SHEET_COUNTS[idx]++ < limit;
-        }
-        return true;
-    }
     /**
      * Redirect target for {@code BlockPos.containing(DDD)} inside {@code Particle.getLightCoords}.
      * On a per-particle cache hit (when no foreign mixins hook {@code Particle}), reuses
@@ -764,10 +751,14 @@ public final class ParticleCullingManager {
         if (particles.isEmpty()) {
             return true;
         }
-        prepareGroupContext(frustum, camera);
         groupDepth = 1;
         lastExtractedParticle = null;
         try {
+            try {
+                prepareGroupContext(frustum, camera);
+            } catch (Throwable t) {
+                throw particleCrash(t, particles.peek(), particleType);
+            }
             extractQuadGroupLoop(particles, state, particleType, frustum, camera, tick);
             return true;
         } finally {

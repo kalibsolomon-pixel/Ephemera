@@ -32,7 +32,7 @@ final class Wave22BiomeGenBufferScope263Test {
 			assertTrue(firstPass[i] instanceof ScopedDensityBuffer);
 		}
 		assertTrue(pool.isEmpty());
-		BiomeGenBufferScope.exitAndRelease(pool);
+		BiomeGenBufferScope.exitAndRelease();
 		assertFalse(pool.isEmpty());
 
 		// Second chunk using the same pool must reuse all 6 buffers with zero new allocations.
@@ -49,7 +49,7 @@ final class Wave22BiomeGenBufferScope263Test {
 			assertTrue(matched, "Expected buffer " + i + " to be reused from pool");
 		}
 		assertTrue(pool.isEmpty());
-		BiomeGenBufferScope.exitAndRelease(pool);
+		BiomeGenBufferScope.exitAndRelease();
 		assertFalse(pool.isEmpty());
 
 		// After exit, outer callers again receive unpooled buffers.
@@ -66,11 +66,11 @@ final class Wave22BiomeGenBufferScope263Test {
 		DensityBuffer outerBuf = BiomeGenBufferScope.acquireOrUnpooled(1024);
 		BiomeGenBufferScope.enter(inner);
 		DensityBuffer innerBuf = BiomeGenBufferScope.acquireOrUnpooled(2048);
-		BiomeGenBufferScope.exitAndRelease(inner);
+		BiomeGenBufferScope.exitAndRelease();
 		assertSame(innerBuf, inner.acquire(2048));
 
 		assertTrue(outer.isEmpty());
-		BiomeGenBufferScope.exitAndRelease(outer);
+		BiomeGenBufferScope.exitAndRelease();
 		assertSame(outerBuf, outer.acquire(1024));
 	}
 }

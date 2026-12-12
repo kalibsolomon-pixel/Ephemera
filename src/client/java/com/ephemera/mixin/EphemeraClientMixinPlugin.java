@@ -139,6 +139,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 
 		// Culling, shadows, particles & MoreCulling block states
 		registerYield("EntityRendererCacheMixin", "badoptimizations");
+		registerYield("LivingEntityRendererLayersFastMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "figura");
 		registerYield("ModelPartFastChildrenMixin", "entity_model_features", "entity_texture_features", "optifabric");
 		registerYield("ModelPartTransformScratchMixin", "sodium", "entity_model_features", "optifabric");
 		registerYield("RenderTypesEntityCacheMixin", "iris", "oculus");
@@ -289,7 +291,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "GlDeviceNoErrorMixin", "MinecraftGlDebugOptionsMixin", "WindowGlNoErrorMixin" -> cfg.backendGlNoErrorContext;
 			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess", "VulkanDevicePipelineInvoker" ->
-				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || cfg.backendVulkanBufferViewCache;
+				// 26.3 drops VulkanBufferViewMixin and caches buffer views inside this mixin instead;
+				// on 26.2 the buffer-view cache must not drag in pass coalescing when dispatch caching is off.
+				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || (!IS_MC_26_2 && cfg.backendVulkanBufferViewCache);
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
 				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",
@@ -297,7 +301,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
-				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin",
+				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "LivingEntityRendererLayersFastMixin",
+				 "ModelFeatureRendererScopeMixin",
 				 "ModelFeatureRendererSpriteExpanderMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
 				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 				 "BakedSheetGlyphAccess", "GlyphEffectAccess", "BakedSheetGlyphFastWriteMixin",
