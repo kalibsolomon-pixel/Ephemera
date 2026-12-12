@@ -68,10 +68,13 @@ final class Wave9GuiSlotViewCacheTest {
 	}
 
 	private GuiItemAtlas.SlotView lookup(Object view, float u0, float v0, float u1, float v1, DynamicAtlasAllocator.Slot slot) throws Exception {
+		Field lastSlot = GuiItemAtlasMixin.class.getDeclaredField("ephemera$lastSlot");
+		lastSlot.setAccessible(true);
+		lastSlot.set(atlas, slot);
 		Method m = GuiItemAtlasMixin.class.getDeclaredMethod("ephemera$reuseSlotView",
-			Object.class, float.class, float.class, float.class, float.class, DynamicAtlasAllocator.Slot.class);
+			Object.class, float.class, float.class, float.class, float.class);
 		m.setAccessible(true);
-		return (GuiItemAtlas.SlotView) m.invoke(atlas, view, u0, v0, u1, v1, slot);
+		return (GuiItemAtlas.SlotView) m.invoke(atlas, view, u0, v0, u1, v1);
 	}
 
 	private void close() throws Exception {
@@ -147,5 +150,14 @@ final class Wave9GuiSlotViewCacheTest {
 		Object view = newTextureView();
 		DynamicAtlasAllocator.Slot slot = allocator.getOrAllocate("stone", false);
 		assertNotSame(lookup(view, slot), lookup(view, slot));
+	}
+
+	@Test
+	void missingStashedSlotFallsBackToFreshRecord() throws Exception {
+		Object view = newTextureView();
+		GuiItemAtlas.SlotView first = lookup(view, 0.0f, 1.0f, 0.25f, 0.75f, null);
+		GuiItemAtlas.SlotView second = lookup(view, 0.0f, 1.0f, 0.25f, 0.75f, null);
+		assertNotSame(first, second);
+		assertEquals(first, second);
 	}
 }

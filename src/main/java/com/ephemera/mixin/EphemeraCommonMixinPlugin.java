@@ -85,7 +85,9 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
 				 "FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacementFilterShouldPlaceAccessor",
 				 "HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker",
-				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin",
+				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseChunkCloseMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin",
+				 "AnyOfRuleTestFastMixin", "ChunkGeneratorBiomePoolMixin", "MultiNoiseBiomeSourcePoolMixin",
+				 "SamplerContextCacheCellAccessor", "SamplerContextCloseMixin",
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;

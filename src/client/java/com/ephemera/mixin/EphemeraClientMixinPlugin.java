@@ -76,6 +76,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		// Blaze3D backend dispatch & fast native vertex writers
 		registerYield("FrontendRenderPassMixin", "sodium", "vulkanmod");
 		registerYield("FrontendRenderPipelineMixin", "sodium", "vulkanmod");
+		registerYield("DynamicGpuDataFastMixin", "vulkanmod");
+		registerYield("DynamicGpuDataStorageMappedFastMixin", "vulkanmod");
+		registerYield("RenderTypePrepareFastMixin", "vulkanmod");
 		registerYield("GlCommandEncoderMixin", "sodium", "vulkanmod");
 		registerYield("GlDirectBufferFlushMixin", "sodium", "vulkanmod");
 		registerYield("GlRenderPassMixin", "sodium", "vulkanmod");
@@ -257,7 +260,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	protected boolean isConfigEnabled(String simpleName, EphemeraConfig cfg) {
 		return switch (simpleName) {
 			// Backend
-			case "FrontendRenderPassMixin", "FrontendRenderPipelineMixin" ->
+			case "FrontendRenderPassMixin", "FrontendRenderPipelineMixin",
+				 "DynamicGpuDataFastMixin", "DynamicGpuDataStorageMappedFastMixin", "RenderTypePrepareFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
 			case "GlCommandEncoderMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
 				 "GlStateManagerCacheMixin", "GlTextureBindingAccess",

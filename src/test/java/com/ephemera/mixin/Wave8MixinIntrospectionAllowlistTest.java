@@ -58,6 +58,18 @@ final class Wave8MixinIntrospectionAllowlistTest {
 	}
 
 	@Test
+	void allowsFabricRenderSectionRegionBlockViewHelpersOnly() {
+		String target = net.minecraft.client.renderer.chunk.RenderSectionRegion.class.getName();
+		String mixin = "net.fabricmc.fabric.mixin.blockgetter.client.RenderSectionRegionMixin";
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "getBlockEntityRenderData"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "fabric_acceptRenderDataMap"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "hasBiomes"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "getBiomeFabric"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "getBlockState"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, "com.example.OtherMixin", "hasBiomes"));
+	}
+
+	@Test
 	void failsClosedForOtherMixinsAndTargets() {
 		// Same method name from a third-party mixin, or from Fabric on another target.
 		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(

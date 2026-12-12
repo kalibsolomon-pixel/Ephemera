@@ -38,6 +38,7 @@ abstract class GuiItemAtlasMixin {
 	// and so are the atlas texture view and sizes, so a slot's view never changes while the atlas
 	// lives; the identity and UV checks on every hit only guard against that ever changing.
 	@Unique private GuiItemAtlas.SlotView[] ephemera$slotViews;
+	@Unique private DynamicAtlasAllocator.Slot ephemera$lastSlot;
 
 	@Unique
 	private static MethodHandle ephemera$resolveSlotViewConstructor() {
@@ -79,6 +80,7 @@ abstract class GuiItemAtlasMixin {
 			}
 		}
 		GuiItemBakingManager.afterLookup(plan, slot);
+		this.ephemera$lastSlot = slot;
 		return slot;
 	}
 
@@ -89,9 +91,13 @@ abstract class GuiItemAtlasMixin {
 		require = 1
 	)
 	private GuiItemAtlas.SlotView ephemera$reuseSlotView(
-		@Coerce Object textureView, float u0, float v0, float u1, float v1,
-		@Local DynamicAtlasAllocator.Slot slot
+		@Coerce Object textureView, float u0, float v0, float u1, float v1
 	) {
+		DynamicAtlasAllocator.Slot slot = this.ephemera$lastSlot;
+		this.ephemera$lastSlot = null;
+		if (slot == null) {
+			return ephemera$newSlotView(textureView, u0, v0, u1, v1);
+		}
 		int perRow = this.slotTextureSize > 0 ? this.textureSize / this.slotTextureSize : 0;
 		int index = slot.y() * perRow + slot.x();
 		GuiItemAtlas.SlotView[] views = ephemera$slotViews;
@@ -124,6 +130,7 @@ abstract class GuiItemAtlasMixin {
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$dropSlotViews(CallbackInfo ci) {
+		this.ephemera$lastSlot = null;
 		GuiItemAtlas.SlotView[] views = ephemera$slotViews;
 		if (views != null) {
 			Arrays.fill(views, null);

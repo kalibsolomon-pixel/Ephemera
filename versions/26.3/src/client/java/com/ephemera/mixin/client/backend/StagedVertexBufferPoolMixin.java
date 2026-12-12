@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
 import java.util.List;
@@ -12,7 +13,6 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 26.3 warm idle retention for {@code StagedVertexBuffer$GpuBufferPool}: retains up to 4 warm
@@ -41,12 +41,12 @@ abstract class StagedVertexBufferPoolMixin {
 		return map;
 	}
 
-	@Inject(method = "takeBestAvailable", at = @At("RETURN"))
-	private void ephemera$clearAgeOnTake(int minSize, int maxSize, CallbackInfoReturnable<GpuBuffer> cir) {
-		GpuBuffer taken = cir.getReturnValue();
+	@ModifyReturnValue(method = "takeBestAvailable", at = @At("RETURN"))
+	private GpuBuffer ephemera$clearAgeOnTake(GpuBuffer taken) {
 		if (taken != null && this.ephemera$idleSince != null) {
 			this.ephemera$idleSince.removeLong(taken);
 		}
+		return taken;
 	}
 
 	@Redirect(

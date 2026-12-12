@@ -76,6 +76,17 @@ public final class ClientMixinIntrospection {
 			// StagedVertexBufferDrawAccessor (fabric-rendering-v1) only declares @Accessor("indexCount").
 			return "fabric$indexCount".equals(methodName);
 		}
+		if ("net.minecraft.client.renderer.chunk.RenderSectionRegion".equals(targetName)
+				&& ("net.fabricmc.fabric.mixin.blockgetter.client.RenderSectionRegionMixin".equals(mixinName)
+					|| "net.fabricmc.fabric.mixin.blockview.client.RenderSectionRegionMixin".equals(mixinName))) {
+			// RenderSectionRegionMixin (fabric-block-getter-api-v2 / legacy fabric-block-view-api-v2)
+			// only implements FabricBlockView render-data and biome helpers; it never hooks
+			// getBlockState, getFluidState, getLightEngine, or retains BlockPos arguments.
+			return "getBlockEntityRenderData".equals(methodName)
+				|| "fabric_acceptRenderDataMap".equals(methodName)
+				|| "hasBiomes".equals(methodName)
+				|| "getBiomeFabric".equals(methodName);
+		}
 		return false;
 	}
 }

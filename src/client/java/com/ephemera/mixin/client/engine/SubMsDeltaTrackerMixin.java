@@ -8,12 +8,9 @@ import it.unimi.dsi.fastutil.floats.FloatUnaryOperator;
 import net.minecraft.client.DeltaTracker;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Upgrades {@code DeltaTracker.Timer} from integer milliseconds ({@code Util.getMillis()}) to
@@ -54,12 +51,22 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		return this.targetMsptProvider.apply(this.msPerTick);
 	}
 
-	@Inject(method = "advanceGameTime", at = @At("HEAD"), cancellable = true)
-	private void ephemera$advanceGameTimeSubMs(long currentMs, CallbackInfoReturnable<Integer> cir) {
+	/**
+	 * @author Ephemera
+	 * @reason Replaces cancellable {@code @Inject} to eliminate per-frame {@code CallbackInfoReturnable}
+	 *         and boxed {@code Integer} allocations while preserving exact vanilla fallback.
+	 */
+	@Overwrite
+	public int advanceGameTime(long currentMs) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
 			ephemera$gameNsInit = false;
 			EphemeraPacerRuntime.clearVisualClock();
-			return;
+			this.deltaTicks = (float) (currentMs - this.lastMs) / this.targetMsptProvider.apply(this.msPerTick);
+			this.lastMs = currentMs;
+			this.deltaTickResidual += this.deltaTicks;
+			int ticks = (int) this.deltaTickResidual;
+			this.deltaTickResidual -= (float) ticks;
+			return ticks;
 		}
 		long wallNs = System.nanoTime();
 		long sampleNs = SubMsTimerMath.monotonicSampleNs(
@@ -91,14 +98,20 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			fResidual = Math.nextDown(1.0f);
 		}
 		this.deltaTickResidual = fResidual;
-
-		cir.setReturnValue(ticks);
+		return ticks;
 	}
 
-	@Inject(method = "advanceRealTime", at = @At("HEAD"), cancellable = true)
-	private void ephemera$advanceRealTimeSubMs(long currentMs, CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Replaces cancellable {@code @Inject} to eliminate per-frame {@code CallbackInfo}
+	 *         allocations while preserving exact vanilla fallback.
+	 */
+	@Overwrite
+	public void advanceRealTime(long currentMs) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
 			ephemera$uiNsInit = false;
+			this.realtimeDeltaTicks = (float) (currentMs - this.lastUiMs) / this.msPerTick;
+			this.lastUiMs = currentMs;
 			return;
 		}
 		long nowNs = System.nanoTime();
@@ -108,6 +121,5 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		ephemera$uiNsInit = true;
 		this.lastUiMs = currentMs;
 		this.realtimeDeltaTicks = (float) (elapsedMs / (double) this.msPerTick);
-		ci.cancel();
 	}
 }

@@ -1,21 +1,21 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.VulkanModernCapabilities;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.util.TransientBlockAllocator;
+import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanTransientMemory;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
+import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.Unique;
 
 /**
  * Optimizes {@code VulkanTransientMemory}:
@@ -26,48 +26,78 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *   <li>On non-ReBAR GPUs, narrows the trailing staging-copy barrier from
  *       {@code ALL_COMMANDS | MEMORY_READ | MEMORY_WRITE} to a scoped {@code TRANSFER_WRITE}
  *       Synchronization2 barrier.</li>
+ *   <li>Uses {@code @Overwrite} instead of cancellable {@code @Inject} hooks to eliminate per-submit
+ *       {@code CallbackInfo} allocations.</li>
  * </ul>
  */
 @Mixin(VulkanTransientMemory.class)
 abstract class VulkanTransientMemoryMixin {
+	@Shadow @Final private VulkanCommandEncoder encoder;
 	@Shadow @Final private boolean useDeviceMemoryForMappedGpuStaging;
+	@Shadow @Final private TransientBlockAllocator<?> cpuBlockAllocator;
+	@Shadow @Final private TransientBlockAllocator<?> stagingBlockAllocator;
+	@Shadow @Final private TransientBlockAllocator<?> gpuBlockAllocator;
+	@Shadow @Final private TransientBlockAllocator<?> gpuMappedBlockAllocator;
 	@Shadow private long submitIndex;
 	@Shadow private boolean anyCommandRecorded;
 	@Shadow private VkCommandBuffer commandBuffer;
 
-	@Inject(method = "beginSubmit", at = @At("HEAD"), cancellable = true)
-	private void ephemera$skipEmptyTransientCmdBufOnRebar(CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Skips empty transient command-buffer begin/execute on ReBAR GPUs without allocating a
+	 *         per-submit {@code CallbackInfo}.
+	 */
+	@Overwrite
+	public void beginSubmit() {
 		if (useDeviceMemoryForMappedGpuStaging && VulkanModernCapabilities.modernSyncActive()) {
 			anyCommandRecorded = false;
 			commandBuffer = null;
-			ci.cancel();
+			return;
 		}
+		assert this.commandBuffer == null;
+		this.commandBuffer = this.encoder.allocateAndBeginTransientCommandBuffer();
+		this.encoder.execute(this.commandBuffer);
+		this.anyCommandRecorded = false;
 	}
 
-	@Inject(
-		method = "endSubmit",
-		at = @At(
-			value = "INVOKE",
-			target = "Lcom/mojang/blaze3d/util/TransientBlockAllocator;rotate()Ljava/lang/Runnable;",
-			ordinal = 4,
-			shift = At.Shift.AFTER
-		),
-		cancellable = true
-	)
-	private void ephemera$skipNullTransientCmdBufOnEndSubmit(CallbackInfo ci) {
-		if (commandBuffer == null) {
-			submitIndex++;
-			ci.cancel();
+	/**
+	 * @author Ephemera
+	 * @reason Skips ending a null transient command buffer on ReBAR GPUs and narrows non-ReBAR
+	 *         staging barriers to Synchronization2 without per-submit {@code CallbackInfo}
+	 *         allocations.
+	 */
+	@Overwrite
+	public void endSubmit() {
+		this.cpuBlockAllocator.rotate().run();
+		Runnable stagingRetire = this.stagingBlockAllocator.rotate();
+		this.encoder.queueForDestroy(stagingRetire::run);
+		if (this.useDeviceMemoryForMappedGpuStaging) {
+			Runnable gpuRetire = this.gpuBlockAllocator.rotate();
+			this.encoder.queueForDestroy(gpuRetire::run);
+		} else {
+			this.gpuBlockAllocator.rotate().run();
 		}
+		this.gpuMappedBlockAllocator.rotate();
+
+		VkCommandBuffer cmd = this.commandBuffer;
+		if (cmd == null) {
+			this.submitIndex++;
+			return;
+		}
+		if (this.anyCommandRecorded) {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				ephemera$recordTransientBarrier(cmd, stack);
+			}
+		}
+		VK12.vkEndCommandBuffer(cmd);
+		this.commandBuffer = null;
+		this.submitIndex++;
 	}
 
-	@WrapOperation(
-		method = "endSubmit",
-		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/vulkan/VkCommandBuffer;Lorg/lwjgl/system/MemoryStack;)V")
-	)
-	private void ephemera$narrowTransientBarrier(VkCommandBuffer cmd, MemoryStack stack, Operation<Void> original) {
+	@Unique
+	private static void ephemera$recordTransientBarrier(VkCommandBuffer cmd, MemoryStack stack) {
 		if (!VulkanModernCapabilities.modernSyncActive()) {
-			original.call(cmd, stack);
+			VulkanCommandEncoder.memoryBarrier(cmd, stack);
 			return;
 		}
 		long dstStage = KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT_KHR

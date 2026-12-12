@@ -1,15 +1,19 @@
 package com.ephemera.mixin.client.fastwrite;
 
+import com.ephemera.render.backend.DynamicGpuDataFastMarker;
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.feature.FeatureFrameContext;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
+import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.lang.invoke.MethodHandle;
@@ -30,6 +34,7 @@ abstract class QuadParticleFeatureRendererFastMixin {
 
 	@Unique private static final Object EPHEMERA$EMPTY_SOLID;
 	@Unique private static final Object EPHEMERA$EMPTY_TRANSLUCENT;
+	@Unique private static final Matrix4f EPHEMERA$SCRATCH_MODEL_VIEW = new Matrix4f();
 
 	static {
 		Object emptySolid = null;
@@ -73,5 +78,21 @@ abstract class QuadParticleFeatureRendererFastMixin {
 		boolean firstTranslucent = submits.getFirst().translucent();
 		this.groups.add(firstTranslucent ? EPHEMERA$EMPTY_TRANSLUCENT : EPHEMERA$EMPTY_SOLID);
 		ci.cancel();
+	}
+
+	@Redirect(
+		method = "finishPrepare",
+		at = @At(
+			value = "INVOKE",
+			target = "Lcom/mojang/blaze3d/systems/RenderSystem;getModelViewMatrixCopy()Lorg/joml/Matrix4f;"
+		)
+	)
+	private Matrix4f ephemera$reuseParticleModelViewScratch() {
+		if (RenderSystem.isOnRenderThread()
+				&& RenderSystem.getDynamicUniforms() instanceof DynamicGpuDataFastMarker marker
+				&& marker.ephemera$snapshotsByValue()) {
+			return EPHEMERA$SCRATCH_MODEL_VIEW.set(RenderSystem.getModelViewStack());
+		}
+		return RenderSystem.getModelViewMatrixCopy();
 	}
 }
