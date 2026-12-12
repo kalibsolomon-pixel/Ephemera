@@ -67,6 +67,7 @@
     "fastwrite.QuadParticleFeatureRendererFastMixin",
     "fastwrite.SheetedDecalFastWriteMixin",
     "fastwrite.SpriteCoordinateExpanderFastWriteMixin",
+    "fastwrite.SubmitNodeStorageFastMixin",
     "fastwrite.VertexFormatFastMixin",
     "gui.GuiRendererDrawAccessMixin",
     "gui.GuiRendererRetainedFrameMixin",

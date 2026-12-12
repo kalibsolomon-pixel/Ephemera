@@ -773,6 +773,48 @@ final class Wave8FrontendRenderPass263Test {
 		assertEquals(2, backend.indexTypes.size());
 	}
 
+	@Test
+	void uniformScratchArraysRecycleOnCloseAndIgnoreDoubleClose() throws Exception {
+		Method recycle = FrontendRenderPassMixin.class.getDeclaredMethod(
+			"ephemera$recycleCacheArrays", org.spongepowered.asm.mixin.injection.callback.CallbackInfo.class);
+		recycle.setAccessible(true);
+		Field poolSizeField = FrontendRenderPassMixin.class.getDeclaredField("ephemera$poolSize");
+		poolSizeField.setAccessible(true);
+		Field namePoolField = FrontendRenderPassMixin.class.getDeclaredField("EPHEMERA$NAME_POOL");
+		namePoolField.setAccessible(true);
+		Field valPoolField = FrontendRenderPassMixin.class.getDeclaredField("EPHEMERA$VAL_POOL");
+		valPoolField.setAccessible(true);
+
+		// Reset static pool state for deterministic assertions.
+		poolSizeField.setInt(null, 0);
+		Arrays.fill((String[][]) namePoolField.get(null), null);
+		Arrays.fill((Object[][]) valPoolField.get(null), null);
+
+		String[] originalNames = cachedNames();
+		Object[] originalVals = cachedValues();
+		setField("ephemera$pooledArrays", true);
+		pass.setUniform("u", new TestBuffer(512, GpuBuffer.USAGE_UNIFORM));
+		assertEquals(1, cachedCount());
+
+		recycle.invoke(pass, new Object[] {null});
+		assertEquals(1, poolSizeField.getInt(null));
+		assertNull(getField("ephemera$uNames"));
+		assertNull(getField("ephemera$uVals"));
+		assertNull(originalNames[0], "recycled name array must be scrubbed");
+		assertNull(originalVals[0], "recycled value array must be scrubbed");
+		assertSame(originalNames, ((String[][]) namePoolField.get(null))[0]);
+		assertSame(originalVals, ((Object[][]) valPoolField.get(null))[0]);
+
+		// Second close must be a no-op and never duplicate pool entries.
+		recycle.invoke(pass, new Object[] {null});
+		assertEquals(1, poolSizeField.getInt(null));
+
+		// Clean up static pool before returning.
+		poolSizeField.setInt(null, 0);
+		Arrays.fill((String[][]) namePoolField.get(null), null);
+		Arrays.fill((Object[][]) valPoolField.get(null), null);
+	}
+
 	private static void assertInstanceOf(Class<?> type, Object value) {
 		assertNotNull(value);
 		assertTrue(type.isInstance(value), value.getClass().getName() + " is not a " + type.getName());

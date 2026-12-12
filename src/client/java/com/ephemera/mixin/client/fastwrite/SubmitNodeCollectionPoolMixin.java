@@ -10,26 +10,27 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
- * Routes per-submit {@link PoseStack.Pose#copy()} in {@link SubmitNodeCollection#submitModel}
- * and {@code new Matrix4f(Matrix4fc)} in {@link SubmitNodeCollection#submitShadow} through
- * {@link FrameSubmitMatrixPool}, eliminating ~170 MB / 6s of render-thread matrix churn in
- * entity/block-entity-heavy scenes on both MC 26.2 and MC 26.3.
+ * Routes per-submit {@link PoseStack.Pose#copy()} and {@code new Matrix4f(Matrix4fc)} across
+ * {@link SubmitNodeCollection} through {@link FrameSubmitMatrixPool}, eliminating per-frame
+ * render-thread matrix churn in entity, item, and block-entity scenes on both MC 26.2 and MC 26.3.
  */
 @Mixin(SubmitNodeCollection.class)
 abstract class SubmitNodeCollectionPoolMixin {
 	@Redirect(
-		method = "submitModel",
-		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/PoseStack$Pose;copy()Lcom/mojang/blaze3d/vertex/PoseStack$Pose;")
+		method = {"submitModel", "submitItem", "submitFlame", "submitBlockModel", "submitCustomGeometry"},
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/PoseStack$Pose;copy()Lcom/mojang/blaze3d/vertex/PoseStack$Pose;"),
+		require = 5
 	)
-	private PoseStack.Pose ephemera$poolModelPoseCopy(PoseStack.Pose pose) {
+	private PoseStack.Pose ephemera$poolPoseCopy(PoseStack.Pose pose) {
 		return FrameSubmitMatrixPool.copyPose(pose);
 	}
 
 	@Redirect(
-		method = "submitShadow",
-		at = @At(value = "NEW", target = "(Lorg/joml/Matrix4fc;)Lorg/joml/Matrix4f;")
+		method = {"submitShadow", "submitNameTag", "submitLeash", "submitMovingBlock"},
+		at = @At(value = "NEW", target = "(Lorg/joml/Matrix4fc;)Lorg/joml/Matrix4f;"),
+		require = 4
 	)
-	private Matrix4f ephemera$poolShadowMatrixCopy(Matrix4fc matrix) {
+	private Matrix4f ephemera$poolMatrixCopy(Matrix4fc matrix) {
 		return FrameSubmitMatrixPool.copyMatrix4f(matrix);
 	}
 }

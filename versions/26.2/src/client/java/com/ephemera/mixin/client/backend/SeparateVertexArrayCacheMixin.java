@@ -2,9 +2,11 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlStateCache;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.llamalad7.mixinextras.sugar.Local;
+import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.VertexArrayCache.VertexArray;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import java.util.List;
@@ -12,8 +14,7 @@ import java.util.Map;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Direct-mapped VAO lookup cache for MC 26.2 OpenGL {@code VertexArrayCache$Separate}.
@@ -105,20 +106,20 @@ abstract class SeparateVertexArrayCacheMixin {
 
 	// The hit path re-binds vao.id on every draw — even when that exact VAO is already bound
 	// from the previous draw. GlStateCache tracks the true bound VAO (all binds route through
-	// GlStateManager._glBindVertexArray), so skip the redundant driver call. The creation path's
-	// freshly generated id never matches the tracked bound id, so it always binds.
-	@WrapOperation(method = "bindVertexArray", at = @At(value = "INVOKE",
+	// GlStateManager._glBindVertexArray), so skip the redundant driver call. Plain @Redirect
+	// avoids @WrapOperation's per-draw Object[]{Integer} varargs boxing (~9.4 MB / 6s).
+	@Redirect(method = "bindVertexArray", at = @At(value = "INVOKE",
 		target = "Lcom/mojang/blaze3d/opengl/GlStateManager;_glBindVertexArray(I)V"))
-	private void ephemera$skipRedundantVaoBind(int vaoId, Operation<Void> original) {
+	private void ephemera$skipRedundantVaoBind(int vaoId) {
 		if (DispatchSettings.glDispatch() && GlStateCache.isVertexArrayBound(vaoId)) {
 			return;
 		}
-		original.call(vaoId);
+		GlStateManager._glBindVertexArray(vaoId);
 	}
 
-	@Inject(method = "bindVertexArray", at = @At("RETURN"))
-	private void ephemera$rememberVertexArray(VertexFormat[] formats, GpuBufferSlice[] buffers, VertexArray previous,
-			CallbackInfoReturnable<VertexArray> ci) {
+	@ModifyReturnValue(method = "bindVertexArray", at = @At("RETURN"))
+	private VertexArray ephemera$rememberVertexArray(VertexArray result,
+			@Local(argsOnly = true) VertexFormat[] formats) {
 		int slot = this.ephemera$pendingSlot;
 		boolean hit = this.ephemera$pendingHit;
 		boolean single = this.ephemera$pendingSingle;
@@ -127,12 +128,8 @@ abstract class SeparateVertexArrayCacheMixin {
 		this.ephemera$pendingSingle = false;
 		this.ephemera$pendingHit = false;
 		this.ephemera$pendingSingleFormat = null;
-		if (hit || slot < 0) {
-			return;
-		}
-		VertexArray result = ci.getReturnValue();
-		if (result == null) {
-			return;
+		if (hit || slot < 0 || result == null) {
+			return result;
 		}
 		if (single) {
 			if (singleFmt != null) {
@@ -143,5 +140,6 @@ abstract class SeparateVertexArrayCacheMixin {
 			this.ephemera$multiSnapshots[slot] = formats.clone();
 			this.ephemera$multiArrays[slot] = result;
 		}
+		return result;
 	}
 }

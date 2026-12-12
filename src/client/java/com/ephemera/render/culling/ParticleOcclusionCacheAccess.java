@@ -24,4 +24,33 @@ public interface ParticleOcclusionCacheAccess {
 	int ephemera$lightValue();
 
 	void ephemera$setLightCache(long state, int x, int y, int z, int value);
+
+	/** Single-call light cache lookup; returns the cached packed light or {@code -1} on miss. */
+	default int ephemera$cachedLight(long epoch, int bx, int by, int bz) {
+		long st = ephemera$lightState();
+		if (st != 0L
+				&& (st >>> 1) == epoch
+				&& ephemera$lightX() == bx
+				&& ephemera$lightY() == by
+				&& ephemera$lightZ() == bz) {
+			return ephemera$lightValue();
+		}
+		return -1;
+	}
+
+	/** Per-particle cached {@code ParticleCullingManager} quad flags ({@code < 0} when resolved). */
+	default short ephemera$quadFlags() {
+		return 0;
+	}
+
+	default void ephemera$setQuadFlags(short flags) {
+	}
+
+	/** Per-particle cached constant {@code SingleQuadParticle.Layer}, or {@code null} if dynamic/unset. */
+	default Object ephemera$constLayer() {
+		return null;
+	}
+
+	default void ephemera$setConstLayer(Object layer) {
+	}
 }

@@ -7,15 +7,17 @@ import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix3x2fc;
 
 /**
- * Render-thread L1-resident direct-mapped cache of immutable {@link ScreenRectangle} instances
- * keyed by a single packed 64-bit {@code (x, y, width, height)} key (zero object dereference on
- * lookup) plus allocation-free transform+scissor bounds computation.
+ * Render-thread L1-resident 2-way set-associative cache of immutable {@link ScreenRectangle}
+ * instances keyed by a single packed 64-bit {@code (x, y, width, height)} key (zero object
+ * dereference on lookup, eliminating grid-slot conflict misses in inventory/HUD screens) plus
+ * allocation-free transform+scissor bounds computation.
  */
 public final class GuiBoundsCache {
-	private static final int SLOTS = 512;
-	private static final int MASK = SLOTS - 1;
+	private static final int SETS = 512;
+	private static final int SLOTS = SETS * 2;
 	private static final long[] KEYS = new long[SLOTS];
 	private static final ScreenRectangle[] VALS = new ScreenRectangle[SLOTS];
+	private static final byte[] VICTIM = new byte[SETS];
 
 	private GuiBoundsCache() {}
 
@@ -30,16 +32,29 @@ public final class GuiBoundsCache {
 		}
 		long key = ((long) bx << 48) | ((long) by << 32) | ((long) width << 16) | (long) height;
 		int h = (int) (key ^ (key >>> 32));
-		int idx = ((h ^ (h >>> 16)) * 0x9E3779B9) >>> (32 - 9);
-		if (KEYS[idx] == key) {
-			ScreenRectangle hit = VALS[idx];
+		int set = ((h ^ (h >>> 16)) * 0x9E3779B9) >>> (32 - 9);
+		int s0 = set << 1;
+		if (KEYS[s0] == key) {
+			ScreenRectangle hit = VALS[s0];
 			if (hit != null) {
+				VICTIM[set] = 1;
 				return hit;
 			}
 		}
+		int s1 = s0 + 1;
+		if (KEYS[s1] == key) {
+			ScreenRectangle hit = VALS[s1];
+			if (hit != null) {
+				VICTIM[set] = 0;
+				return hit;
+			}
+		}
+		int victim = VICTIM[set] & 1;
+		int slot = s0 + victim;
+		VICTIM[set] = (byte) (victim ^ 1);
 		ScreenRectangle created = new ScreenRectangle(x, y, width, height);
-		KEYS[idx] = key;
-		VALS[idx] = created;
+		KEYS[slot] = key;
+		VALS[slot] = created;
 		return created;
 	}
 

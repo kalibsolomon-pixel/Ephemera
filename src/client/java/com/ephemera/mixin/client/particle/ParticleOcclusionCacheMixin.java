@@ -14,6 +14,8 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 	@Unique private int ephemera$lightY;
 	@Unique private int ephemera$lightZ;
 	@Unique private int ephemera$lightValue;
+	@Unique private short ephemera$quadFlags;
+	@Unique private Object ephemera$constLayer;
 
 	@Override
 	public long ephemera$occKey() {
@@ -63,5 +65,38 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 		this.ephemera$lightY = y;
 		this.ephemera$lightZ = z;
 		this.ephemera$lightValue = value;
+	}
+
+	@Override
+	public int ephemera$cachedLight(long epoch, int bx, int by, int bz) {
+		long st = this.ephemera$lightState;
+		if (st != 0L
+				&& (st >>> 1) == epoch
+				&& this.ephemera$lightX == bx
+				&& this.ephemera$lightY == by
+				&& this.ephemera$lightZ == bz) {
+			return this.ephemera$lightValue;
+		}
+		return -1;
+	}
+
+	@Override
+	public short ephemera$quadFlags() {
+		return this.ephemera$quadFlags;
+	}
+
+	@Override
+	public void ephemera$setQuadFlags(short flags) {
+		this.ephemera$quadFlags = flags;
+	}
+
+	@Override
+	public Object ephemera$constLayer() {
+		return this.ephemera$constLayer;
+	}
+
+	@Override
+	public void ephemera$setConstLayer(Object layer) {
+		this.ephemera$constLayer = layer;
 	}
 }

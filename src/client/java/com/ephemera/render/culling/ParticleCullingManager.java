@@ -86,6 +86,27 @@ public final class ParticleCullingManager {
     private static Class<?> lastSafeRotClass;
     private static SingleQuadParticle.Layer lastSheetLayer;
     private static int lastSheetIdx;
+    // Per-group hoisted context (render-thread only, non-reentrant via groupDepth guard).
+    private static double grpCamX, grpCamY, grpCamZ;
+    private static float grpCamQx, grpCamQy, grpCamQz, grpCamQw;
+    private static float grpFwdX, grpFwdY, grpFwdZ;
+    private static boolean grpDepthCheck;
+    private static float grpDepthFar;
+    private static boolean grpPlanesLoaded;
+    private static double grpFCamX, grpFCamY, grpFCamZ;
+    private static FrustumFastCube grpFastCube;
+    private static boolean grpOccReady;
+    private static boolean grpOccSnapshotValid;
+    private static long grpOccEpoch;
+    private static long grpOccTerrainStamp;
+    private static double grpOccCamX, grpOccCamY, grpOccCamZ;
+    private static double grpOccAnchorX, grpOccAnchorY, grpOccAnchorZ;
+    private static boolean grpInlineExtract;
+    private static boolean grpDirectLight;
+    private static boolean grpDynamicLights;
+    private static ClientLevel grpCachedLevel;
+    // Sign bit marks per-particle cached quad flags as resolved (0 = uninitialized).
+    private static final short FLAG_RESOLVED = (short) 0x8000;
     private static final short FLAG_STANDARD = 1;
     private static final short FLAG_VANILLA_LIGHT = 2;
     private static final short FLAG_VANILLA_FACING = 4;
@@ -177,7 +198,7 @@ public final class ParticleCullingManager {
     // Low byte: FLAG_* bits; high byte: inline light transform code (XFORM_*).
     private static final ClassValue<Short> QUAD_FLAGS = new ClassValue<>() {
         @Override protected Short computeValue(Class<?> type) {
-            if (!type.getName().startsWith("net.minecraft.client.particle.")) return (short) 0;
+            if (!type.getName().startsWith("net.minecraft.client.particle.")) return FLAG_RESOLVED;
             try {
                 boolean std = true;
                 boolean vanillaLight = true;
@@ -213,7 +234,7 @@ public final class ParticleCullingManager {
                         Camera.class, float.class).getDeclaringClass() != SingleQuadParticle.class) {
                     std = false;
                 }
-                if (!std) return (short) 0;
+                if (!std) return FLAG_RESOLVED;
                 // Also inspect SingleQuadParticle -> Particle superclass chain for protected getLightCoords overrides.
                 if (vanillaLight) {
                     for (Class<?> c = SingleQuadParticle.class; c != null && c != Particle.class; c = c.getSuperclass()) {
@@ -246,8 +267,8 @@ public final class ParticleCullingManager {
                     xform = lightXformFor(lightDeclarer.getSimpleName());
                 }
                 if (xform != XFORM_NONE) flags |= FLAG_INLINE_LIGHT;
-                return (short) (flags | ((xform & 0xFF) << 8));
-            } catch (ReflectiveOperationException e) { return (short) 0; }
+                return (short) (flags | ((xform & 0x7F) << 8) | FLAG_RESOLVED);
+            } catch (ReflectiveOperationException e) { return FLAG_RESOLVED; }
         }
     };
 
@@ -401,6 +422,8 @@ public final class ParticleCullingManager {
         frameLevel = null;
         frameFrustum = null;
         frameFastFrustum = null;
+        grpFastCube = null;
+        grpCachedLevel = null;
         frameOcclusionReady = false;
         Arrays.fill(SHEETS, null);
     }
@@ -480,20 +503,32 @@ public final class ParticleCullingManager {
         }
         return Float.NaN;
     }
+    private static int resolveSheetIndex(SingleQuadParticle.Layer layer) {
+        for (int i = 0; i < SHEETS.length; i++) {
+            SingleQuadParticle.Layer slot = SHEETS[i];
+            if (slot == null) {
+                SHEETS[i] = layer;
+                return i;
+            }
+            if (slot == layer) {
+                return i;
+            }
+        }
+        return -1; // Unknown sheets beyond the fixed table retain vanilla behavior.
+    }
+
     private static boolean admit(SingleQuadParticle.Layer layer, int limit) {
         if (limit <= 0) return true;
         if (layer == lastSheetLayer && lastSheetIdx >= 0) {
             return SHEET_COUNTS[lastSheetIdx]++ < limit;
         }
-        for (int i = 0; i < SHEETS.length; i++) {
-            if (SHEETS[i] == null) SHEETS[i] = layer;
-            if (SHEETS[i] == layer) {
-                lastSheetLayer = layer;
-                lastSheetIdx = i;
-                return SHEET_COUNTS[i]++ < limit;
-            }
+        int idx = resolveSheetIndex(layer);
+        if (idx >= 0) {
+            lastSheetLayer = layer;
+            lastSheetIdx = idx;
+            return SHEET_COUNTS[idx]++ < limit;
         }
-        return true; // Unknown sheets beyond the fixed table retain vanilla behavior.
+        return true;
     }
     /**
      * Redirect target for {@code BlockPos.containing(DDD)} inside {@code Particle.getLightCoords}.
@@ -649,9 +684,12 @@ public final class ParticleCullingManager {
      */
     private static int lightDirectRenderThread(ParticleOcclusionCacheAccess cache, ClientLevel level,
                                                long epoch, double px, double py, double pz) {
-        int bx = Mth.floor(px), by = Mth.floor(py), bz = Mth.floor(pz);
-        if (cachedLightState(cache, epoch, bx, by, bz) != 0L) {
-            return cache.ephemera$lightValue();
+        int bx = fastFloor(px), by = fastFloor(py), bz = fastFloor(pz);
+        if (cache != null) {
+            int hit = cache.ephemera$cachedLight(epoch, bx, by, bz);
+            if (hit >= 0) {
+                return hit;
+            }
         }
         if (lastLightMruEpoch == epoch && lastLightMruBx == bx && lastLightMruBy == by && lastLightMruBz == bz) {
             int val = lastLightMruValue;
@@ -723,323 +761,422 @@ public final class ParticleCullingManager {
         if (Thread.currentThread() != renderThread || !extracting || !frameCulling || camera == null || groupDepth != 0) {
             return false;
         }
-        boolean sameCamera = camera == frameCamera;
-        double camX = sameCamera ? frameCamX : 0.0;
-        double camY = sameCamera ? frameCamY : 0.0;
-        double camZ = sameCamera ? frameCamZ : 0.0;
-        float camQx = 0.0f, camQy = 0.0f, camQz = 0.0f, camQw = 1.0f;
-        float fwdX = sameCamera ? frameFwdX : 0.0f;
-        float fwdY = sameCamera ? frameFwdY : 0.0f;
-        float fwdZ = sameCamera ? frameFwdZ : 0.0f;
-        boolean depthCheck = sameCamera && frameDepthCheck;
-        float depthFar = sameCamera ? frameDepthFar : 0.0f;
-        boolean occlusionReady = sameCamera && frameOcclusionReady;
-        FrustumFastCube fastCube = (sameCamera && frustum == frameFrustum)
-            ? frameFastFrustum
-            : (frustum instanceof FrustumFastCube fc ? fc : null);
-        boolean canSnapshotPlanes = fastCube != null && frustum != null
-            && frustum.getClass() == Frustum.class && isFrustumSnapshotAllowed();
-        // Lazy camera + frustum + occlusion snapshot inside the first standard particle's try/catch
-        // so any throwing hook stays inside vanilla's ReportedException boundary and any live camera
-        // move or !sameCamera prepareFrame updates occEpoch/occCamX/occCamZ before first use.
-        boolean camResolved = false;
-        boolean rotResolved = false;
-        boolean planesLoaded = false;
-        double fCamX = 0.0, fCamY = 0.0, fCamZ = 0.0;
-        float nzX = 0f, nzY = 0f, nzZ = 0f, nzW = 0f, nzAbs = 0f;
-        float nxX = 0f, nxY = 0f, nxZ = 0f, nxW = 0f, nxAbs = 0f;
-        float pxX = 0f, pxY = 0f, pxZ = 0f, pxW = 0f, pxAbs = 0f;
-        float nyX = 0f, nyY = 0f, nyZ = 0f, nyW = 0f, nyAbs = 0f;
-        float pyX = 0f, pyY = 0f, pyZ = 0f, pyW = 0f, pyAbs = 0f;
-        float pzX = 0f, pzY = 0f, pzZ = 0f, pzW = 0f, pzAbs = 0f;
-        long occEpoch = Long.MIN_VALUE;
-        long occTerrainStamp = Long.MIN_VALUE;
-        double occCamX = 0.0, occCamY = 0.0, occCamZ = 0.0;
-        double occAnchorX = 0.0, occAnchorY = 0.0, occAnchorZ = 0.0;
-        boolean occSnapshotValid = false;
-        int maxPerSheet = frameMaxPerSheet;
-        boolean inlineExtract = isInlineExtractAllowed();
-        boolean directLight = inlineExtract && frameLightmapCache && frameLevel != null && isDirectLightAllowed();
-        ClientLevel cachedLevel = frameLevel;
-        // 2-entry local class MRU in registers: handles alternating particle pairs (e.g. Flame + Smoke)
-        // with zero static writes or Thread.currentThread() calls. Active class is always in slot 0 so
-        // constant-layer hits read layer0 directly without a megamorphic getLayer() virtual dispatch.
-        Class<?> cls0 = lastQuadClass0, cls1 = lastQuadClass1;
-        short flags0 = lastQuadFlags0, flags1 = lastQuadFlags1;
-        SingleQuadParticle.Layer layer0 = null, layer1 = null;
+        if (particles.isEmpty()) {
+            return true;
+        }
+        prepareGroupContext(frustum, camera);
         groupDepth = 1;
         lastExtractedParticle = null;
         try {
-            for (SingleQuadParticle particle : particles) {
-                Class<?> cls = particle.getClass();
-                short flags;
-                if (cls == cls0) {
-                    flags = flags0;
-                } else if (cls == cls1) {
-                    Class<?> tmpC = cls0; cls0 = cls1; cls1 = tmpC;
-                    short tmpF = flags0; flags0 = flags1; flags1 = tmpF;
-                    SingleQuadParticle.Layer tmpL = layer0; layer0 = layer1; layer1 = tmpL;
-                    flags = flags0;
-                } else {
-                    flags = QUAD_FLAGS.get(cls);
-                    cls1 = cls0; flags1 = flags0; layer1 = layer0;
-                    cls0 = cls; flags0 = flags; layer0 = null;
-                }
-                ParticleAccessor p = (ParticleAccessor) particle;
-                if ((flags & FLAG_STANDARD) == 0) {
-                    lastExtractedParticle = null;
-                    if (!frustum.pointInFrustum(p.ephemera$x(), p.ephemera$y(), p.ephemera$z())) {
-                        continue;
-                    }
-                    try {
-                        particle.extract(state, camera, tick);
-                        occSnapshotValid = false;
-                    } catch (Throwable t) {
-                        CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
-                        CrashReportCategory cat = report.addCategory("Particle being rendered");
-                        cat.setDetail("Particle", particle::toString);
-                        cat.setDetail("Particle Type", particleType::toString);
-                        throw new ReportedException(report);
-                    }
-                    occSnapshotValid = false;
-                    lastExtractedParticle = null;
-                } else {
-                    try {
-                        if (!camResolved) {
-                            var camPos = camera.position();
-                            if (!sameCamera) {
-                                camX = camPos.x; camY = camPos.y; camZ = camPos.z;
-                                var fwd = camera.forwardVector();
-                                fwdX = fwd.x(); fwdY = fwd.y(); fwdZ = fwd.z();
-                                depthCheck = camera.getCapturedFrustum() == null && !camera.isPanoramicMode();
-                                depthFar = depthCheck ? ((CameraDepthAccessor) camera).ephemera$depthFar() : 0f;
-                                occlusionReady = frameOcclusion && EntityOcclusionManager.isReadyForParticles(camera);
-                            } else if (camPos.x != camX || camPos.y != camY || camPos.z != camZ) {
-                                camX = camPos.x; camY = camPos.y; camZ = camPos.z;
-                                var fwd = camera.forwardVector();
-                                fwdX = fwd.x(); fwdY = fwd.y(); fwdZ = fwd.z();
-                                occlusionReady = frameOcclusion && EntityOcclusionManager.isReadyForParticles(camera);
-                            }
-                            if (occlusionReady) {
-                                occEpoch = EntityOcclusionManager.particleOccEpoch();
-                                occTerrainStamp = EntityOcclusionManager.terrainStamp();
-                                occCamX = EntityOcclusionManager.particleOccCamX();
-                                occCamY = EntityOcclusionManager.particleOccCamY();
-                                occCamZ = EntityOcclusionManager.particleOccCamZ();
-                                occAnchorX = EntityOcclusionManager.particleOccAnchorX();
-                                occAnchorY = EntityOcclusionManager.particleOccAnchorY();
-                                occAnchorZ = EntityOcclusionManager.particleOccAnchorZ();
-                                occSnapshotValid = EntityOcclusionManager.isParticleOccSnapshotValid(occEpoch, occCamX, occCamZ);
-                            }
-                            if (canSnapshotPlanes) {
-                                fastCube.ephemera$copyPlanes(GROUP_FRUSTUM_CAM, GROUP_FRUSTUM_PLANES);
-                                fCamX = GROUP_FRUSTUM_CAM[0]; fCamY = GROUP_FRUSTUM_CAM[1]; fCamZ = GROUP_FRUSTUM_CAM[2];
-                                nzX = GROUP_FRUSTUM_PLANES[0];  nzY = GROUP_FRUSTUM_PLANES[1];  nzZ = GROUP_FRUSTUM_PLANES[2];  nzW = GROUP_FRUSTUM_PLANES[3];  nzAbs = GROUP_FRUSTUM_PLANES[4];
-                                nxX = GROUP_FRUSTUM_PLANES[5];  nxY = GROUP_FRUSTUM_PLANES[6];  nxZ = GROUP_FRUSTUM_PLANES[7];  nxW = GROUP_FRUSTUM_PLANES[8];  nxAbs = GROUP_FRUSTUM_PLANES[9];
-                                pxX = GROUP_FRUSTUM_PLANES[10]; pxY = GROUP_FRUSTUM_PLANES[11]; pxZ = GROUP_FRUSTUM_PLANES[12]; pxW = GROUP_FRUSTUM_PLANES[13]; pxAbs = GROUP_FRUSTUM_PLANES[14];
-                                nyX = GROUP_FRUSTUM_PLANES[15]; nyY = GROUP_FRUSTUM_PLANES[16]; nyZ = GROUP_FRUSTUM_PLANES[17]; nyW = GROUP_FRUSTUM_PLANES[18]; nyAbs = GROUP_FRUSTUM_PLANES[19];
-                                pyX = GROUP_FRUSTUM_PLANES[20]; pyY = GROUP_FRUSTUM_PLANES[21]; pyZ = GROUP_FRUSTUM_PLANES[22]; pyW = GROUP_FRUSTUM_PLANES[23]; pyAbs = GROUP_FRUSTUM_PLANES[24];
-                                pzX = GROUP_FRUSTUM_PLANES[25]; pzY = GROUP_FRUSTUM_PLANES[26]; pzZ = GROUP_FRUSTUM_PLANES[27]; pzW = GROUP_FRUSTUM_PLANES[28]; pzAbs = GROUP_FRUSTUM_PLANES[29];
-                                planesLoaded = true;
-                            }
-                            camResolved = true;
-                        }
-                        double xo = p.ephemera$xo();
-                        double yo = p.ephemera$yo();
-                        double zo = p.ephemera$zo();
-                        double px = p.ephemera$x();
-                        double py = p.ephemera$y();
-                        double pz = p.ephemera$z();
-                        double x = xo + (px - xo) * tick;
-                        double y = yo + (py - yo) * tick;
-                        double z = zo + (pz - zo) * tick;
-                        SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
-                        float quadSize = (inlineExtract && (flags & FLAG_VANILLA_QUAD_SIZE) != 0)
-                            ? sqp.ephemera$quadSize()
-                            : particle.getQuadSize(tick);
-                        double radius = Math.abs(quadSize) * 1.415 + 0.125;
-                        if (Double.isFinite(x + y + z + radius)) {
-                            double depthForOcc = Double.NaN;
-                            if (depthCheck) {
-                                double depth = (x - camX) * fwdX + (y - camY) * fwdY + (z - camZ) * fwdZ;
-                                if (depth < -radius || depth > depthFar + radius * 3.0 + 16.0) {
-                                    continue;
-                                }
-                                depthForOcc = depth;
-                            }
-                            if (planesLoaded) {
-                                float fx = (float) (x - fCamX);
-                                float fy = (float) (y - fCamY);
-                                float fz = (float) (z - fCamZ);
-                                float fr = (float) radius;
-                                if (!(fma(nzX, fx, fma(nzY, fy, fma(nzZ, fz, fma(nzAbs, fr, nzW)))) >= 0f
-                                        && fma(nxX, fx, fma(nxY, fy, fma(nxZ, fz, fma(nxAbs, fr, nxW)))) >= 0f
-                                        && fma(pxX, fx, fma(pxY, fy, fma(pxZ, fz, fma(pxAbs, fr, pxW)))) >= 0f
-                                        && fma(nyX, fx, fma(nyY, fy, fma(nyZ, fz, fma(nyAbs, fr, nyW)))) >= 0f
-                                        && fma(pyX, fx, fma(pyY, fy, fma(pyZ, fz, fma(pyAbs, fr, pyW)))) >= 0f
-                                        && fma(pzX, fx, fma(pzY, fy, fma(pzZ, fz, fma(pzAbs, fr, pzW)))) >= 0f)) {
-                                    continue;
-                                }
-                            } else if (fastCube != null) {
-                                if (!fastCube.ephemera$intersectsCube(x, y, z, radius)) {
-                                    continue;
-                                }
-                            } else if (!frustum.pointInFrustum(x, y, z)) {
-                                int res = ((FrustumAccessor) frustum).ephemera$cube(
-                                    x - radius, y - radius, z - radius, x + radius, y + radius, z + radius);
-                                if (res != -1 && res != -2) {
-                                    continue;
-                                }
-                            }
-                            ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
-                            if (occlusionReady && radius >= 0.0 && radius <= 0.5
-                                    && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0) {
-                                if (!occSnapshotValid) {
-                                    occEpoch = EntityOcclusionManager.particleOccEpoch();
-                                    occTerrainStamp = EntityOcclusionManager.terrainStamp();
-                                    occCamX = EntityOcclusionManager.particleOccCamX();
-                                    occCamY = EntityOcclusionManager.particleOccCamY();
-                                    occCamZ = EntityOcclusionManager.particleOccCamZ();
-                                    occAnchorX = EntityOcclusionManager.particleOccAnchorX();
-                                    occAnchorY = EntityOcclusionManager.particleOccAnchorY();
-                                    occAnchorZ = EntityOcclusionManager.particleOccAnchorZ();
-                                    occSnapshotValid = EntityOcclusionManager.isParticleOccSnapshotValid(occEpoch, occCamX, occCamZ);
-                                }
-                                if (occSnapshotValid && EntityOcclusionManager.terrainStamp() == occTerrainStamp) {
-                                    double odx = x - occCamX, odz = z - occCamZ;
-                                    if (odx * odx + odz * odz <= EntityOcclusionManager.PARTICLE_OCCLUSION_MAX_HORIZ_SQ) {
-                                        boolean farEnough;
-                                        if (depthForOcc >= ParticleCellOcclusion.SAFE_DEPTH_SKIP_THRESHOLD) {
-                                            farEnough = true;
-                                        } else {
-                                            double ody = y - occCamY;
-                                            if (odx * odx + ody * ody + odz * odz < 9.0) {
-                                                farEnough = false;
-                                            } else {
-                                                double adx = x - occAnchorX, ady = y - occAnchorY, adz = z - occAnchorZ;
-                                                farEnough = adx * adx + ady * ady + adz * adz >= ParticleCellOcclusion.NEAR_ANCHOR_DIST_SQ;
-                                            }
-                                        }
-                                        if (farEnough) {
-                                            if (cache != null) {
-                                                long cellKey = ParticleCellOcclusion.packCellKey(fastFloor(x), fastFloor(y), fastFloor(z));
-                                                long st = cache.ephemera$occState();
-                                                if ((st >>> 1) == occEpoch && cache.ephemera$occKey() == cellKey) {
-                                                    if ((st & 1L) != 0L) {
-                                                        continue;
-                                                    }
-                                                } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
-                                                    continue;
-                                                }
-                                            } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                } else if (EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc)) {
-                                    continue;
-                                }
-                            }
-                            SingleQuadParticle.Layer layer;
-                            if (inlineExtract && (flags & FLAG_CONST_LAYER) != 0) {
-                                layer = layer0;
-                                if (layer == null) {
-                                    layer = sqp.ephemera$layer();
-                                    layer0 = layer;
-                                }
-                            } else {
-                                layer = sqp.ephemera$layer();
-                            }
-                            if (!admit(layer, maxPerSheet)) {
-                                continue;
-                            }
-                            if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {
-                                lastExtractedParticle = null;
-                                if (!rotResolved) {
-                                    Quaternionfc camRot = camera.rotation();
-                                    camQx = camRot.x(); camQy = camRot.y(); camQz = camRot.z(); camQw = camRot.w();
-                                    rotResolved = true;
-                                }
-                                float qx, qy, qz, qw;
-                                float roll = sqp.ephemera$roll();
-                                if ((flags & FLAG_VANILLA_FACING) != 0 && roll == 0.0f) {
-                                    qx = camQx; qy = camQy; qz = camQz; qw = camQw;
-                                } else {
-                                    Quaternionf rot = RENDER_ROTATION;
-                                    if ((flags & FLAG_VANILLA_FACING) != 0) {
-                                        rot.set(camQx, camQy, camQz, camQw);
-                                    } else {
-                                        rot.identity();
-                                        particle.getFacingCameraMode().setRotation(rot, camera, tick);
-                                    }
-                                    if (roll != 0.0f) {
-                                        rot.rotateZ(Mth.lerp(tick, sqp.ephemera$oRoll(), roll));
-                                    }
-                                    qx = rot.x; qy = rot.y; qz = rot.z; qw = rot.w;
-                                }
-                                int light;
-                                byte xform = (byte) (flags >>> 8);
-                                if (xform == XFORM_FULLBRIGHT) {
-                                    light = FULLBRIGHT_LIGHT;
-                                } else if (directLight && (flags & (FLAG_VANILLA_LIGHT | FLAG_INLINE_LIGHT)) != 0
-                                        && p.ephemera$level() == cachedLevel) {
-                                    // A preceding particle callback can invalidate light during this group.
-                                    long epoch = lightEpoch;
-                                    int base = lightDirectRenderThread(cache, cachedLevel, epoch, px, py, pz);
-                                    if (xform != XFORM_WITH_BLOCK_15 && DynamicLightTracker.hasActiveEmitters()) {
-                                        base = DynamicLightTracker.applyAt(x, y, z, base, tick);
-                                    }
-                                    light = xform == XFORM_NONE ? base : inlineLight(p, xform, tick, base);
-                                } else {
-                                    light = p.ephemera$lightCoords(tick);
-                                }
-                                int color = ARGB.colorFromFloat(
-                                    sqp.ephemera$alpha(), sqp.ephemera$rCol(), sqp.ephemera$gCol(), sqp.ephemera$bCol());
-                                float u0, u1, v0, v1;
-                                TextureAtlasSprite spr;
-                                if ((flags & FLAG_VANILLA_UV) != 0
-                                        && (spr = sqp.ephemera$sprite()) != null
-                                        && spr.getClass() == TextureAtlasSprite.class) {
-                                    u0 = spr.getU0(); u1 = spr.getU1(); v0 = spr.getV0(); v1 = spr.getV1();
-                                } else {
-                                    u0 = sqp.ephemera$u0(); u1 = sqp.ephemera$u1(); v0 = sqp.ephemera$v0(); v1 = sqp.ephemera$v1();
-                                }
-                                state.add(
-                                    layer,
-                                    (float) (x - camX), (float) (y - camY), (float) (z - camZ),
-                                    qx, qy, qz, qw,
-                                    quadSize,
-                                    u0, u1, v0, v1,
-                                    color,
-                                    light
-                                );
-                                continue;
-                            }
-                            lastExtractedParticle = particle;
-                            lastExtractedTick = tick;
-                            lastExtractedQuadSize = quadSize;
-                        } else {
-                            lastExtractedParticle = null;
-                        }
-                        particle.extract(state, camera, tick);
-                        occSnapshotValid = false;
-                    } catch (Throwable t) {
-                        CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
-                        CrashReportCategory cat = report.addCategory("Particle being rendered");
-                        cat.setDetail("Particle", particle::toString);
-                        cat.setDetail("Particle Type", particleType::toString);
-                        throw new ReportedException(report);
-                    }
-                    lastExtractedParticle = null;
-                }
-            }
+            extractQuadGroupLoop(particles, state, particleType, frustum, camera, tick);
             return true;
         } finally {
-            lastQuadClass0 = cls0; lastQuadFlags0 = flags0;
-            lastQuadClass1 = cls1; lastQuadFlags1 = flags1;
             lastExtractedParticle = null;
+            grpFastCube = null;
+            grpCachedLevel = null;
             groupDepth = 0;
         }
+    }
+
+    /** Hoists per-group camera, frustum planes, occlusion snapshot, and rotation once before the particle loop. */
+    private static void prepareGroupContext(Frustum frustum, Camera camera) {
+        boolean sameCamera = camera == frameCamera;
+        var camPos = camera.position();
+        if (sameCamera && camPos.x == frameCamX && camPos.y == frameCamY && camPos.z == frameCamZ) {
+            grpCamX = frameCamX; grpCamY = frameCamY; grpCamZ = frameCamZ;
+            grpFwdX = frameFwdX; grpFwdY = frameFwdY; grpFwdZ = frameFwdZ;
+            grpDepthCheck = frameDepthCheck;
+            grpDepthFar = frameDepthFar;
+            grpOccReady = frameOcclusionReady;
+        } else {
+            grpCamX = camPos.x; grpCamY = camPos.y; grpCamZ = camPos.z;
+            var fwd = camera.forwardVector();
+            grpFwdX = fwd.x(); grpFwdY = fwd.y(); grpFwdZ = fwd.z();
+            boolean depth = camera.getCapturedFrustum() == null && !camera.isPanoramicMode();
+            grpDepthCheck = depth;
+            grpDepthFar = depth ? ((CameraDepthAccessor) camera).ephemera$depthFar() : 0f;
+            grpOccReady = frameOcclusion && EntityOcclusionManager.isReadyForParticles(camera);
+        }
+        FrustumFastCube fastCube = (sameCamera && frustum == frameFrustum)
+            ? frameFastFrustum
+            : (frustum instanceof FrustumFastCube fc ? fc : null);
+        grpFastCube = fastCube;
+        if (fastCube != null && frustum != null && frustum.getClass() == Frustum.class && isFrustumSnapshotAllowed()) {
+            fastCube.ephemera$copyPlanes(GROUP_FRUSTUM_CAM, GROUP_FRUSTUM_PLANES);
+            grpFCamX = GROUP_FRUSTUM_CAM[0];
+            grpFCamY = GROUP_FRUSTUM_CAM[1];
+            grpFCamZ = GROUP_FRUSTUM_CAM[2];
+            grpPlanesLoaded = true;
+        } else {
+            grpPlanesLoaded = false;
+        }
+        if (grpOccReady) {
+            refreshOccSnapshot();
+        } else {
+            grpOccSnapshotValid = false;
+        }
+        boolean inline = isInlineExtractAllowed();
+        grpInlineExtract = inline;
+        grpDirectLight = inline && frameLightmapCache && frameLevel != null && isDirectLightAllowed();
+        grpDynamicLights = DynamicLightTracker.hasActiveEmitters();
+        grpCachedLevel = frameLevel;
+        if (inline) {
+            Quaternionfc camRot = camera.rotation();
+            grpCamQx = camRot.x(); grpCamQy = camRot.y(); grpCamQz = camRot.z(); grpCamQw = camRot.w();
+        }
+    }
+
+    private static void refreshOccSnapshot() {
+        long epoch = EntityOcclusionManager.particleOccEpoch();
+        double cx = EntityOcclusionManager.particleOccCamX();
+        double cz = EntityOcclusionManager.particleOccCamZ();
+        grpOccEpoch = epoch;
+        grpOccTerrainStamp = EntityOcclusionManager.terrainStamp();
+        grpOccCamX = cx;
+        grpOccCamY = EntityOcclusionManager.particleOccCamY();
+        grpOccCamZ = cz;
+        grpOccAnchorX = EntityOcclusionManager.particleOccAnchorX();
+        grpOccAnchorY = EntityOcclusionManager.particleOccAnchorY();
+        grpOccAnchorZ = EntityOcclusionManager.particleOccAnchorZ();
+        grpOccSnapshotValid = EntityOcclusionManager.isParticleOccSnapshotValid(epoch, cx, cz);
+    }
+
+    /**
+     * Compact, low-register-pressure hot loop for standard particles so HotSpot C2 compiles it once
+     * at Tier 4 without register spilling or uncommon-trap deoptimization storms. Every cold path
+     * (first-time class flag resolution, non-standard particles, custom rotations, virtual fallback,
+     * crash reporting) lives in a dedicated out-of-line helper.
+     */
+    private static void extractQuadGroupLoop(
+        Queue<SingleQuadParticle> particles,
+        QuadParticleRenderState state,
+        ParticleRenderType particleType,
+        Frustum frustum,
+        Camera camera,
+        float tick
+    ) {
+        final double camX = grpCamX, camY = grpCamY, camZ = grpCamZ;
+        final float fwdX = grpFwdX, fwdY = grpFwdY, fwdZ = grpFwdZ;
+        final boolean depthCheck = grpDepthCheck;
+        final float depthFar = grpDepthFar;
+        final boolean planesLoaded = grpPlanesLoaded;
+        final float[] planes = GROUP_FRUSTUM_PLANES;
+        final double fCamX = grpFCamX, fCamY = grpFCamY, fCamZ = grpFCamZ;
+        final boolean occReady = grpOccReady;
+        final boolean inlineExtract = grpInlineExtract;
+        final int maxPerSheet = frameMaxPerSheet;
+        final int[] sheetCounts = SHEET_COUNTS;
+        SingleQuadParticle.Layer lastLayer = lastSheetLayer;
+        int lastIdx = lastSheetIdx;
+
+        try {
+            for (SingleQuadParticle particle : particles) {
+                ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
+                short flags = cache != null ? cache.ephemera$quadFlags() : 0;
+                if (flags >= 0) {
+                    flags = resolveParticleFlags(particle, cache);
+                }
+                if ((flags & FLAG_STANDARD) == 0) {
+                    extractNonStandard(particle, state, particleType, frustum, camera, tick);
+                    continue;
+                }
+                try {
+                    ParticleAccessor p = (ParticleAccessor) particle;
+                    double xo = p.ephemera$xo();
+                    double yo = p.ephemera$yo();
+                    double zo = p.ephemera$zo();
+                    double px = p.ephemera$x();
+                    double py = p.ephemera$y();
+                    double pz = p.ephemera$z();
+                    double x = xo + (px - xo) * tick;
+                    double y = yo + (py - yo) * tick;
+                    double z = zo + (pz - zo) * tick;
+                    SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
+                    float quadSize = (inlineExtract && (flags & FLAG_VANILLA_QUAD_SIZE) != 0)
+                        ? sqp.ephemera$quadSize()
+                        : particle.getQuadSize(tick);
+                    double radius = Math.abs(quadSize) * 1.415 + 0.125;
+                    if (!Double.isFinite(x + y + z + radius)) {
+                        extractVirtual(particle, state, camera, tick, Float.NaN);
+                        continue;
+                    }
+                    double depthForOcc = Double.NaN;
+                    if (depthCheck) {
+                        double depth = (x - camX) * fwdX + (y - camY) * fwdY + (z - camZ) * fwdZ;
+                        if (depth < -radius || depth > depthFar + radius * 3.0 + 16.0) {
+                            continue;
+                        }
+                        depthForOcc = depth;
+                    }
+                    if (planesLoaded) {
+                        if (!intersectsPlanes(planes, (float) (x - fCamX), (float) (y - fCamY), (float) (z - fCamZ), (float) radius)) {
+                            continue;
+                        }
+                    } else if (!intersectsFrustumSlow(frustum, x, y, z, radius)) {
+                        continue;
+                    }
+                    if (occReady && isParticleOccluded(particle, cache, x, y, z, radius, depthForOcc)) {
+                        continue;
+                    }
+                    SingleQuadParticle.Layer layer = cache != null ? (SingleQuadParticle.Layer) cache.ephemera$constLayer() : null;
+                    if (layer == null) {
+                        layer = resolveLayer(sqp, cache, flags, inlineExtract);
+                    }
+                    if (maxPerSheet > 0) {
+                        if (layer == lastLayer && lastIdx >= 0) {
+                            if (sheetCounts[lastIdx]++ >= maxPerSheet) {
+                                continue;
+                            }
+                        } else {
+                            int idx = resolveSheetIndex(layer);
+                            if (idx >= 0) {
+                                lastLayer = layer;
+                                lastIdx = idx;
+                                if (sheetCounts[idx]++ >= maxPerSheet) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {
+                        emitInline(particle, state, camera, tick, flags, layer, quadSize, x, y, z);
+                    } else {
+                        extractVirtual(particle, state, camera, tick, quadSize);
+                    }
+                } catch (Throwable t) {
+                    throw particleCrash(t, particle, particleType);
+                }
+            }
+        } finally {
+            lastSheetLayer = lastLayer;
+            lastSheetIdx = lastIdx;
+        }
+    }
+
+    /** Cold per-particle one-time class flag resolution (cached on the particle instance for its lifetime). */
+    private static short resolveParticleFlags(SingleQuadParticle particle, ParticleOcclusionCacheAccess cache) {
+        Class<?> cls = particle.getClass();
+        short flags;
+        if (cls == lastQuadClass0) {
+            flags = lastQuadFlags0;
+        } else if (cls == lastQuadClass1) {
+            Class<?> tmpC = lastQuadClass0; lastQuadClass0 = lastQuadClass1; lastQuadClass1 = tmpC;
+            short tmpF = lastQuadFlags0; lastQuadFlags0 = lastQuadFlags1; lastQuadFlags1 = tmpF;
+            flags = lastQuadFlags0;
+        } else {
+            flags = QUAD_FLAGS.get(cls);
+            lastQuadClass1 = lastQuadClass0; lastQuadFlags1 = lastQuadFlags0;
+            lastQuadClass0 = cls; lastQuadFlags0 = flags;
+        }
+        if (cache != null) {
+            cache.ephemera$setQuadFlags(flags);
+        }
+        return flags;
+    }
+
+    private static SingleQuadParticle.Layer resolveLayer(
+        SingleQuadParticleAccessor sqp,
+        ParticleOcclusionCacheAccess cache,
+        short flags,
+        boolean inlineExtract
+    ) {
+        SingleQuadParticle.Layer layer = sqp.ephemera$layer();
+        if (inlineExtract && cache != null && (flags & FLAG_CONST_LAYER) != 0) {
+            cache.ephemera$setConstLayer(layer);
+        }
+        return layer;
+    }
+
+    /** Short-circuiting 6-plane frustum cube test reading the L1-resident group plane snapshot. */
+    static boolean intersectsPlanes(float[] p, float fx, float fy, float fz, float fr) {
+        return fma(p[0], fx, fma(p[1], fy, fma(p[2], fz, fma(p[4], fr, p[3])))) >= 0f
+            && fma(p[5], fx, fma(p[6], fy, fma(p[7], fz, fma(p[9], fr, p[8])))) >= 0f
+            && fma(p[10], fx, fma(p[11], fy, fma(p[12], fz, fma(p[14], fr, p[13])))) >= 0f
+            && fma(p[15], fx, fma(p[16], fy, fma(p[17], fz, fma(p[19], fr, p[18])))) >= 0f
+            && fma(p[20], fx, fma(p[21], fy, fma(p[22], fz, fma(p[24], fr, p[23])))) >= 0f
+            && fma(p[25], fx, fma(p[26], fy, fma(p[27], fz, fma(p[29], fr, p[28])))) >= 0f;
+    }
+
+    /** Cold fallback when frustum planes could not be snapshotted (foreign frustum mixin or subclass). */
+    private static boolean intersectsFrustumSlow(Frustum frustum, double x, double y, double z, double radius) {
+        FrustumFastCube fastCube = grpFastCube;
+        if (fastCube != null) {
+            return fastCube.ephemera$intersectsCube(x, y, z, radius);
+        }
+        if (frustum.pointInFrustum(x, y, z)) {
+            return true;
+        }
+        int res = ((FrustumAccessor) frustum).ephemera$cube(
+            x - radius, y - radius, z - radius, x + radius, y + radius, z + radius);
+        return res == -1 || res == -2;
+    }
+
+    /** Per-particle cached occlusion check with out-of-line slow sweep on cache miss. */
+    private static boolean isParticleOccluded(
+        SingleQuadParticle particle,
+        ParticleOcclusionCacheAccess cache,
+        double x, double y, double z, double radius, double depthForOcc
+    ) {
+        if (!(radius >= 0.0 && radius <= 0.5
+                && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0)) {
+            return false;
+        }
+        if (!grpOccSnapshotValid) {
+            refreshOccSnapshot();
+        }
+        if (grpOccSnapshotValid && EntityOcclusionManager.terrainStamp() == grpOccTerrainStamp) {
+            double odx = x - grpOccCamX, odz = z - grpOccCamZ;
+            if (odx * odx + odz * odz > EntityOcclusionManager.PARTICLE_OCCLUSION_MAX_HORIZ_SQ) {
+                return false;
+            }
+            if (!(depthForOcc >= ParticleCellOcclusion.SAFE_DEPTH_SKIP_THRESHOLD)) {
+                double ody = y - grpOccCamY;
+                if (odx * odx + ody * ody + odz * odz < 9.0) {
+                    return false;
+                }
+                double adx = x - grpOccAnchorX, ady = y - grpOccAnchorY, adz = z - grpOccAnchorZ;
+                if (adx * adx + ady * ady + adz * adz < ParticleCellOcclusion.NEAR_ANCHOR_DIST_SQ) {
+                    return false;
+                }
+            }
+            if (cache != null) {
+                long cellKey = ParticleCellOcclusion.packCellKey(fastFloor(x), fastFloor(y), fastFloor(z));
+                long st = cache.ephemera$occState();
+                if ((st >>> 1) == grpOccEpoch && cache.ephemera$occKey() == cellKey) {
+                    return (st & 1L) != 0L;
+                }
+            }
+        }
+        return EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc);
+    }
+
+    /** Fast inline quad emission with lean argument list, single-call light cache, and out-of-line cold helpers. */
+    private static void emitInline(
+        SingleQuadParticle particle,
+        QuadParticleRenderState state,
+        Camera camera,
+        float tick,
+        short flags,
+        SingleQuadParticle.Layer layer,
+        float quadSize,
+        double x, double y, double z
+    ) {
+        SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
+        float qx, qy, qz, qw;
+        float roll = sqp.ephemera$roll();
+        if ((flags & FLAG_VANILLA_FACING) != 0 && roll == 0.0f) {
+            qx = grpCamQx; qy = grpCamQy; qz = grpCamQz; qw = grpCamQw;
+        } else {
+            Quaternionf rot = computeNonDefaultRotation(particle, sqp, camera, tick, flags, roll);
+            qx = rot.x; qy = rot.y; qz = rot.z; qw = rot.w;
+        }
+        int light;
+        byte xform = (byte) ((flags >>> 8) & 0x7F);
+        if (xform == XFORM_FULLBRIGHT) {
+            light = FULLBRIGHT_LIGHT;
+        } else {
+            ParticleAccessor p = (ParticleAccessor) particle;
+            if (grpDirectLight && (flags & (FLAG_VANILLA_LIGHT | FLAG_INLINE_LIGHT)) != 0
+                    && p.ephemera$level() == grpCachedLevel) {
+                ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
+                int base = lightDirectRenderThread(
+                    cache, grpCachedLevel, lightEpoch, p.ephemera$x(), p.ephemera$y(), p.ephemera$z());
+                if (xform == XFORM_NONE && !grpDynamicLights) {
+                    light = base;
+                } else {
+                    light = applyLightModifiers(p, xform, tick, base, x, y, z);
+                }
+            } else {
+                light = p.ephemera$lightCoords(tick);
+            }
+        }
+        int color = ARGB.colorFromFloat(
+            sqp.ephemera$alpha(), sqp.ephemera$rCol(), sqp.ephemera$gCol(), sqp.ephemera$bCol());
+        float u0, u1, v0, v1;
+        TextureAtlasSprite spr;
+        if ((flags & FLAG_VANILLA_UV) != 0
+                && (spr = sqp.ephemera$sprite()) != null
+                && spr.getClass() == TextureAtlasSprite.class) {
+            u0 = spr.getU0(); u1 = spr.getU1(); v0 = spr.getV0(); v1 = spr.getV1();
+        } else {
+            u0 = sqp.ephemera$u0(); u1 = sqp.ephemera$u1(); v0 = sqp.ephemera$v0(); v1 = sqp.ephemera$v1();
+        }
+        state.add(
+            layer,
+            (float) (x - grpCamX), (float) (y - grpCamY), (float) (z - grpCamZ),
+            qx, qy, qz, qw,
+            quadSize,
+            u0, u1, v0, v1,
+            color,
+            light
+        );
+    }
+
+    private static Quaternionf computeNonDefaultRotation(
+        SingleQuadParticle particle, SingleQuadParticleAccessor sqp,
+        Camera camera, float tick, short flags, float roll
+    ) {
+        Quaternionf rot = RENDER_ROTATION;
+        if ((flags & FLAG_VANILLA_FACING) != 0) {
+            rot.set(grpCamQx, grpCamQy, grpCamQz, grpCamQw);
+        } else {
+            rot.identity();
+            particle.getFacingCameraMode().setRotation(rot, camera, tick);
+        }
+        if (roll != 0.0f) {
+            rot.rotateZ(Mth.lerp(tick, sqp.ephemera$oRoll(), roll));
+        }
+        return rot;
+    }
+
+    private static int applyLightModifiers(
+        ParticleAccessor p, byte xform, float tick, int base, double x, double y, double z
+    ) {
+        if (xform != XFORM_WITH_BLOCK_15 && grpDynamicLights) {
+            base = DynamicLightTracker.applyAt(x, y, z, base, tick);
+        }
+        return xform == XFORM_NONE ? base : inlineLight(p, xform, tick, base);
+    }
+
+    private static void extractNonStandard(
+        SingleQuadParticle particle, QuadParticleRenderState state, ParticleRenderType particleType,
+        Frustum frustum, Camera camera, float tick
+    ) {
+        lastExtractedParticle = null;
+        ParticleAccessor p = (ParticleAccessor) particle;
+        if (!frustum.pointInFrustum(p.ephemera$x(), p.ephemera$y(), p.ephemera$z())) {
+            return;
+        }
+        try {
+            particle.extract(state, camera, tick);
+        } catch (Throwable t) {
+            throw particleCrash(t, particle, particleType);
+        }
+        grpOccSnapshotValid = false;
+        lastExtractedParticle = null;
+    }
+
+    private static void extractVirtual(
+        SingleQuadParticle particle, QuadParticleRenderState state, Camera camera, float tick, float quadSize
+    ) {
+        if (Float.isNaN(quadSize)) {
+            lastExtractedParticle = null;
+        } else {
+            lastExtractedParticle = particle;
+            lastExtractedTick = tick;
+            lastExtractedQuadSize = quadSize;
+        }
+        particle.extract(state, camera, tick);
+        grpOccSnapshotValid = false;
+        lastExtractedParticle = null;
+    }
+
+    private static ReportedException particleCrash(Throwable t, SingleQuadParticle particle, ParticleRenderType particleType) {
+        CrashReport report = CrashReport.forThrowable(t, "Rendering Particle");
+        CrashReportCategory cat = report.addCategory("Particle being rendered");
+        cat.setDetail("Particle", particle::toString);
+        cat.setDetail("Particle Type", particleType::toString);
+        return new ReportedException(report);
     }
 
     /**

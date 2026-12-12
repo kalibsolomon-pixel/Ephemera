@@ -65,6 +65,8 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Unique private VulkanRenderPipeline ephemera$boundPipeline;
 	@Unique private VulkanRenderPipeline ephemera$planPipeline;
 	@Unique private VulkanDescriptorPlan ephemera$descriptorPlan;
+	@Unique private long ephemera$vb0Handle;
+	@Unique private long ephemera$vb0Offset;
 	@Unique private long[] ephemera$vertexBindings;
 	@Unique private int ephemera$knownVertexSlots;
 	@Unique private long ephemera$indexBuffer;
@@ -170,6 +172,18 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		long handle = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
 		long offset = slice.offset();
 		if (ephemera$cacheEnabled && slot >= 0 && slot < EPHEMERA_TRACKED_VERTEX_SLOTS) {
+			if (slot == 0) {
+				if ((ephemera$knownVertexSlots & 1) != 0
+						&& ephemera$vb0Handle == handle && ephemera$vb0Offset == offset) {
+					return;
+				}
+				ephemera$knownVertexSlots &= ~1;
+				ephemera$emitBindVertexBuffer(slot, handle, offset);
+				ephemera$vb0Handle = handle;
+				ephemera$vb0Offset = offset;
+				ephemera$knownVertexSlots |= 1;
+				return;
+			}
 			int bit = 1 << slot;
 			int index = slot * 2;
 			if ((ephemera$knownVertexSlots & bit) != 0

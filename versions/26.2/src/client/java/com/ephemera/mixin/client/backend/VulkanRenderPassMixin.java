@@ -56,6 +56,8 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Shadow public abstract void disableScissor();
 
 	@Unique private static final int EPHEMERA_TRACKED_VERTEX_SLOTS = 16;
+	// Render-thread persistent 16-byte off-heap scratch for zero-MemoryStack vkCmdBindVertexBuffers.
+	@Unique private static final long EPHEMERA$RT_VB_SCRATCH = MemoryUtil.nmemCalloc(1L, 16L);
 	@Unique private static VkViewport.Buffer ephemera$rtViewport;
 	@Unique private static VkRect2D.Buffer ephemera$rtScissor;
 	@Unique private static long ephemera$rtScissorAddr;
@@ -245,6 +247,12 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 
 	@Unique
 	private void ephemera$bindVkVertexBuffer(int slot, long handle, long offset) {
+		if (EPHEMERA$RT_VB_SCRATCH != 0L && RenderSystem.isOnRenderThread()) {
+			MemoryUtil.memPutLong(EPHEMERA$RT_VB_SCRATCH, handle);
+			MemoryUtil.memPutLong(EPHEMERA$RT_VB_SCRATCH + 8L, offset);
+			VK12.nvkCmdBindVertexBuffers(commandBuffer(), slot, 1, EPHEMERA$RT_VB_SCRATCH, EPHEMERA$RT_VB_SCRATCH + 8L);
+			return;
+		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VK12.vkCmdBindVertexBuffers(commandBuffer(), slot, stack.longs(handle), stack.longs(offset));
 		}

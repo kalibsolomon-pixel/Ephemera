@@ -88,7 +88,15 @@ abstract class FrontendRenderPassMixin {
 		}
 	}
 
+	// Render-thread 2-deep pool for sequential FrontendRenderPass uniform scratch arrays,
+	// eliminating ~10-14 MB/6s of String[16] + Object[16] allocations per pass on MC 26.3.
+	@Unique private static final int EPHEMERA$POOL_CAP = 2;
+	@Unique private static final String[][] EPHEMERA$NAME_POOL = new String[EPHEMERA$POOL_CAP][];
+	@Unique private static final Object[][] EPHEMERA$VAL_POOL = new Object[EPHEMERA$POOL_CAP][];
+	@Unique private static int ephemera$poolSize;
+
 	@Unique private boolean ephemera$cacheEnabled;
+	@Unique private boolean ephemera$pooledArrays;
 	@Unique private int ephemera$minUniformAlign;
 	@Unique private IndexType ephemera$indexType;
 	@Unique private int ephemera$seenExternalDrawSeq;
@@ -235,8 +243,47 @@ abstract class FrontendRenderPassMixin {
 		}
 		if (ephemera$cacheEnabled) {
 			ephemera$minUniformAlign = deviceLimits != null ? deviceLimits.minUniformOffsetAlignment() : 1;
-			ephemera$uNames = new String[16];
-			ephemera$uVals = new Object[16];
+			if (RenderSystem.isOnRenderThread()) {
+				int top = ephemera$poolSize;
+				if (top > 0) {
+					top--;
+					ephemera$poolSize = top;
+					ephemera$uNames = EPHEMERA$NAME_POOL[top];
+					ephemera$uVals = EPHEMERA$VAL_POOL[top];
+					EPHEMERA$NAME_POOL[top] = null;
+					EPHEMERA$VAL_POOL[top] = null;
+				} else {
+					ephemera$uNames = new String[16];
+					ephemera$uVals = new Object[16];
+				}
+				ephemera$pooledArrays = true;
+			} else {
+				ephemera$uNames = new String[16];
+				ephemera$uVals = new Object[16];
+			}
+		}
+	}
+
+	@Inject(method = "close", at = @At("RETURN"))
+	private void ephemera$recycleCacheArrays(CallbackInfo ci) {
+		if (!ephemera$pooledArrays) {
+			return;
+		}
+		ephemera$pooledArrays = false;
+		String[] names = ephemera$uNames;
+		Object[] vals = ephemera$uVals;
+		int count = ephemera$uCount;
+		ephemera$uCount = 0;
+		ephemera$uNames = null;
+		ephemera$uVals = null;
+		if (names != null && vals != null) {
+			Arrays.fill(names, 0, Math.min(count, names.length), null);
+			Arrays.fill(vals, 0, Math.min(count, vals.length), null);
+			if (RenderSystem.isOnRenderThread() && names.length <= 64 && ephemera$poolSize < EPHEMERA$POOL_CAP) {
+				int idx = ephemera$poolSize++;
+				EPHEMERA$NAME_POOL[idx] = names;
+				EPHEMERA$VAL_POOL[idx] = vals;
+			}
 		}
 	}
 

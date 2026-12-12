@@ -115,41 +115,54 @@ abstract class GlCommandEncoderMixin {
 		ephemera$passOpen = false;
 	}
 
-	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)
-	private void ephemera$coalesceFencePolls(long submitIndex, long timeoutNs, CallbackInfoReturnable<Boolean> cir) {
-		if (timeoutNs != 0L || !DispatchSettings.glDispatch()) {
-			return;
-		}
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates per-poll {@code CallbackInfoReturnable} allocations (~5 MB / 6s during
+	 *         chunk streaming) while preserving exact vanilla fence semantics and coalescing
+	 *         zero-timeout polls within {@link #EPHEMERA$ZERO_POLL_COALESCE_NS}.
+	 */
+	@org.spongepowered.asm.mixin.Overwrite
+	public boolean awaitSubmit(long submitIndex, long timeoutNs) {
 		if (currentSubmitIndex > submitIndex + 2L) {
-			cir.setReturnValue(true);
-			return;
+			return true;
 		}
-		if (submitIndex >= currentSubmitIndex) {
-			cir.setReturnValue(false);
-			return;
+		if (submitIndex == currentSubmitIndex) {
+			if (timeoutNs == 0L) {
+				return false;
+			}
+			throw new IllegalStateException("Cannot wait on a fence for the current submit");
+		}
+		if (submitIndex > currentSubmitIndex && timeoutNs == 0L && DispatchSettings.glDispatch()) {
+			return false;
 		}
 		int slot = (int) (submitIndex % 2L);
 		long fence = fences[slot];
 		if (fence == 0L) {
-			cir.setReturnValue(true);
-			return;
+			return true;
 		}
-		long now = System.nanoTime();
-		if (ephemera$zeroPollChecked[slot] == currentSubmitIndex
-				&& now - ephemera$zeroPollNs[slot] < EPHEMERA$ZERO_POLL_COALESCE_NS) {
-			cir.setReturnValue(false);
-			return;
+		boolean coalesceZero = timeoutNs == 0L && DispatchSettings.glDispatch();
+		long now = 0L;
+		if (coalesceZero) {
+			now = System.nanoTime();
+			if (ephemera$zeroPollChecked[slot] == currentSubmitIndex
+					&& now - ephemera$zeroPollNs[slot] < EPHEMERA$ZERO_POLL_COALESCE_NS) {
+				return false;
+			}
 		}
-		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0L);
+		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
 		if (status == GL_TIMEOUT_EXPIRED) {
-			ephemera$zeroPollChecked[slot] = currentSubmitIndex;
-			ephemera$zeroPollNs[slot] = now;
-			cir.setReturnValue(false);
-		} else if (status != GL_WAIT_FAILED) {
-			GL33C.glDeleteSync(fence);
-			fences[slot] = 0L;
-			cir.setReturnValue(true);
+			if (coalesceZero) {
+				ephemera$zeroPollChecked[slot] = currentSubmitIndex;
+				ephemera$zeroPollNs[slot] = now;
+			}
+			return false;
 		}
+		if (status == GL_WAIT_FAILED) {
+			throw new IllegalStateException("Failed to wait for frame completion: " + GlStateManager._getError());
+		}
+		GL33C.glDeleteSync(fences[slot]);
+		fences[slot] = 0L;
+		return true;
 	}
 
 	/**

@@ -17,15 +17,16 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Batches contiguous {@link RenderType} quad runs in 26.3's unified
  * {@link ItemFeatureRenderer#prepareMainSubmit} (covering {@code NONE}, {@code STANDARD}, and
  * {@code SPECIAL} foil types) so held, dropped, and GUI items resolve their
  * {@code VertexConsumer} ONCE per material run instead of once per quad, while writing standard
- * runs in a single {@link FastQuadWriter#writeItemRun} reservation.
+ * runs in a single {@link FastQuadWriter#writeItemRun} reservation. Redirected from
+ * {@code prepareSubmit} to avoid per-submit {@code CallbackInfo} allocations while keeping
+ * {@code prepareMainSubmit} intact for {@code TerrainItemFeatureSpriteUseMixin}.
  */
 @Mixin(ItemFeatureRenderer.class)
 public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRenderer<ItemFeatureRenderer.Submit> {
@@ -42,12 +43,14 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		};
 	}
 
-	@Inject(method = "prepareMainSubmit", at = @At("HEAD"), cancellable = true)
-	private void ephemera$batchMainSubmit(ItemFeatureRenderer.Submit submit, CallbackInfo ci) {
+	@Redirect(
+		method = "prepareSubmit",
+		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer;prepareMainSubmit(Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer$Submit;)V")
+	)
+	private void ephemera$batchMainSubmit(ItemFeatureRenderer self, ItemFeatureRenderer.Submit submit) {
 		List<BakedQuad> quads = submit.quads();
 		int size = quads.size();
 		if (size == 0) {
-			ci.cancel();
 			return;
 		}
 		int lightCoords = submit.lightCoords();
@@ -92,6 +95,5 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 			i = runEnd;
 		}
 		this.quadInstance.setColor(getLayerColorSafe(tintLayers, quads.get(size - 1).materialInfo()));
-		ci.cancel();
 	}
 }
