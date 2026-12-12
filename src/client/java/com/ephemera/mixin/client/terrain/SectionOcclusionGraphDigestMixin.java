@@ -3,7 +3,9 @@ package com.ephemera.mixin.client.terrain;
 import com.ephemera.render.terrain.TerrainTopology;
 import net.minecraft.client.renderer.SectionOcclusionGraph;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.culling.Frustum;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
@@ -27,6 +29,33 @@ import java.util.List;
  */
 @Mixin(SectionOcclusionGraph.class)
 public abstract class SectionOcclusionGraphDigestMixin {
+	@Unique
+	private static final ThreadLocal<Frustum> EPHEMERA$OFFSET_FRUSTUM = new ThreadLocal<>();
+
+	/**
+	 * Reuses a per-thread {@link Frustum} inside {@code offsetFrustum} (called synchronously by
+	 * {@code addSectionsInFrustum} on the render thread and {@code runPartialUpdate} on the graph
+	 * worker), eliminating ~17 MB / 8 s of {@code Frustum}/{@code FrustumIntersection}/{@code Matrix4f}
+	 * allocations while {@link FrustumFastMixin}'s {@code set} hook keeps cached planes in sync.
+	 */
+	@Redirect(
+		method = "offsetFrustum",
+		at = @At(
+			value = "NEW",
+			target = "(Lnet/minecraft/client/renderer/culling/Frustum;)Lnet/minecraft/client/renderer/culling/Frustum;"
+		)
+	)
+	private static Frustum ephemera$reuseOffsetFrustum(Frustum source) {
+		Frustum reused = EPHEMERA$OFFSET_FRUSTUM.get();
+		if (reused == null) {
+			reused = new Frustum(source);
+			EPHEMERA$OFFSET_FRUSTUM.set(reused);
+		} else {
+			reused.set(source);
+		}
+		return reused;
+	}
+
 	@Redirect(
 		method = "lambda$addSectionsInFrustum$0",
 		at = @At(

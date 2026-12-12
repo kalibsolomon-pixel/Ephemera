@@ -74,11 +74,17 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		}
 
 		// Blaze3D backend dispatch & fast native vertex writers
+		registerYield("BaseGpuBufferSliceMixin", "vulkanmod");
 		registerYield("FrontendRenderPassMixin", "sodium", "vulkanmod");
 		registerYield("FrontendRenderPipelineMixin", "sodium", "vulkanmod");
 		registerYield("DynamicGpuDataFastMixin", "vulkanmod");
 		registerYield("DynamicGpuDataStorageMappedFastMixin", "vulkanmod");
+		registerYield("PreparedRenderTypeDrawFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("RenderTypeFeatureRendererPoolMixin", "vulkanmod", "immediatelyfast");
+		registerYield("RenderTypeFeatureRendererPrepareIterMixin", "vulkanmod", "immediatelyfast");
 		registerYield("RenderTypePrepareFastMixin", "vulkanmod");
+		registerYield("SimpleFeatureRenderPhaseSortFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("SimpleFeatureRenderPhaseSubmitsFastMixin", "vulkanmod", "immediatelyfast");
 		registerYield("GlCommandEncoderMixin", "sodium", "vulkanmod");
 		registerYield("GlDirectBufferFlushMixin", "sodium", "vulkanmod");
 		registerYield("GlRenderPassMixin", "sodium", "vulkanmod");
@@ -153,6 +159,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("WeatherCullingMixin", "moreculling");
 		registerYield("CloudFaceCullingMixin", "moreculling");
 		registerYield("ModelFeatureRendererScopeMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "polytone",
+			"sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		registerYield("ModelFeatureRendererSpriteExpanderMixin",
 			"entity_model_features", "entity_texture_features", "optifabric", "polytone",
 			"sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
 		registerYield("ParticleOcclusionCacheMixin", "particle_core", "badoptimizations");
@@ -260,8 +269,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	protected boolean isConfigEnabled(String simpleName, EphemeraConfig cfg) {
 		return switch (simpleName) {
 			// Backend
-			case "FrontendRenderPassMixin", "FrontendRenderPipelineMixin",
-				 "DynamicGpuDataFastMixin", "DynamicGpuDataStorageMappedFastMixin", "RenderTypePrepareFastMixin" ->
+			case "BaseGpuBufferSliceMixin", "FrontendRenderPassMixin", "FrontendRenderPipelineMixin",
+				 "DynamicGpuDataFastMixin", "DynamicGpuDataStorageMappedFastMixin",
+				 "PreparedRenderTypeDrawFastMixin", "RenderTypeFeatureRendererPoolMixin",
+				 "RenderTypeFeatureRendererPrepareIterMixin", "RenderTypePrepareFastMixin",
+				 "SimpleFeatureRenderPhaseSortFastMixin", "SimpleFeatureRenderPhaseSubmitsFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
 			case "GlCommandEncoderMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
 				 "GlStateManagerCacheMixin", "GlTextureBindingAccess",
@@ -285,7 +297,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
-				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
+				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelFeatureRendererScopeMixin",
+				 "ModelFeatureRendererSpriteExpanderMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
 				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 				 "BakedSheetGlyphAccess", "GlyphEffectAccess", "BakedSheetGlyphFastWriteMixin",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->

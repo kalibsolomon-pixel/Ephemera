@@ -199,6 +199,28 @@ public final class FastCuboidWriter {
 
 		if (layout == FastVertexLayout.ENTITY && !remapUv && FastVertexBuffer.LITTLE_ENDIAN) {
 			long colorHi = ((long) packedColor) << 32;
+			long overlayAndLight = (packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32);
+			byte kind = c.canonicalKind;
+			if (kind == CompiledCuboid.CANONICAL_UNMIRRORED_6) {
+				emitCanonicalUnmirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+					exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+					colorHi, overlayAndLight,
+					normals[CompiledCuboid.POS_X] & 0x00FFFFFF, normals[CompiledCuboid.NEG_X] & 0x00FFFFFF,
+					normals[CompiledCuboid.POS_Y] & 0x00FFFFFF, normals[CompiledCuboid.NEG_Y] & 0x00FFFFFF,
+					normals[CompiledCuboid.POS_Z] & 0x00FFFFFF, normals[CompiledCuboid.NEG_Z] & 0x00FFFFFF);
+				FastVertexBuffer.finish(builder, address + 23 * 36L, 24);
+				return true;
+			}
+			if (kind == CompiledCuboid.CANONICAL_MIRRORED_6) {
+				emitCanonicalMirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+					exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+					colorHi, overlayAndLight,
+					normals[CompiledCuboid.POS_X] & 0x00FFFFFF, normals[CompiledCuboid.NEG_X] & 0x00FFFFFF,
+					normals[CompiledCuboid.POS_Y] & 0x00FFFFFF, normals[CompiledCuboid.NEG_Y] & 0x00FFFFFF,
+					normals[CompiledCuboid.POS_Z] & 0x00FFFFFF, normals[CompiledCuboid.NEG_Z] & 0x00FFFFFF);
+				FastVertexBuffer.finish(builder, address + 23 * 36L, 24);
+				return true;
+			}
 			long[] pxy = sc.pxy, pzc = sc.pzc;
 			pxy[0] = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
 			pzc[0] = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
@@ -217,7 +239,6 @@ public final class FastCuboidWriter {
 			pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
 			pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
 
-			long overlayAndLight = (packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32);
 			long[] packedUvs = c.packedUvs;
 			for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
 				int normal = normals[normalCodes[f]] & 0x00FFFFFF;
@@ -360,29 +381,124 @@ public final class FastCuboidWriter {
 		if (layout.normal >= 0 && !((Object) pose instanceof PoseAccess)) {
 			return false;
 		}
-		CuboidScratch sc = scratch();
-		long frameId = sc == RENDER_SCRATCH ? activeVanillaModelFrameId : 0L;
-		CompiledCuboid singleCube = null;
-		CompiledCuboid[] partBuf = null;
-		int totalVertices;
-		int combinedAxisMask;
 		if (cubeCount == 1) {
 			ModelPart.Cube cube = cubes.get(0);
 			if (cube == null || cube.getClass() != ModelPart.Cube.class
 					|| !(cube instanceof CompiledCubeAccess access)) {
 				return false;
 			}
+			long frameId = isOnRenderThread() ? activeVanillaModelFrameId : 0L;
 			CompiledCuboid c = access.ephemera$compiledCuboid();
 			if (c == null || !c.matchesFast(access.ephemera$polygons(), frameId)) {
 				return false;
 			}
-			int verts = c.faceCount * 4;
+			if (c.canonicalKind != CompiledCuboid.CANONICAL_NONE
+					&& layout == FastVertexLayout.ENTITY && !remapUv && FastVertexBuffer.LITTLE_ENDIAN) {
+				return writeSingleCanonicalEntity(builder, pose, c, hasOffset, offX, offY, offZ, light, overlay, color);
+			}
+			return writeCompiledPartGeneral(builder, layout, pose, cubes, cubeCount, c,
+				hasOffset, offX, offY, offZ, remapUv, u0, du, v0, dv, light, overlay, color);
+		}
+		return writeCompiledPartGeneral(builder, layout, pose, cubes, cubeCount, null,
+			hasOffset, offX, offY, offZ, remapUv, u0, du, v0, dv, light, overlay, color);
+	}
+
+	/**
+	 * Lean zero-scratch register-only emitter for the dominant single-cube canonical 6-face entity
+	 * {@link ModelPart} case (limbs, heads, torsos, chest parts). Avoids {@link CuboidScratch}
+	 * array writes/reads, bounds checks, and per-face indexing loops completely.
+	 */
+	private static boolean writeSingleCanonicalEntity(FastBufferState builder, PoseStack.Pose pose,
+			CompiledCuboid c, boolean hasOffset, float offX, float offY, float offZ,
+			int light, int overlay, int color) {
+		long address = FastVertexBuffer.reserve(builder, FastVertexLayout.ENTITY, 24);
+		if (address == 0) {
+			return false;
+		}
+		boolean trusted = ((PoseAccess) (Object) pose).ephemera$trustedNormals();
+		Matrix3f nm = pose.normal();
+		int nPosX = packAxisNormal(nm.m00(), nm.m01(), nm.m02(), trusted);
+		int nNegX = FastVertexTransforms.negatePackedNormal(nPosX);
+		int nPosY = packAxisNormal(nm.m10(), nm.m11(), nm.m12(), trusted);
+		int nNegY = FastVertexTransforms.negatePackedNormal(nPosY);
+		int nPosZ = packAxisNormal(nm.m20(), nm.m21(), nm.m22(), trusted);
+		int nNegZ = FastVertexTransforms.negatePackedNormal(nPosZ);
+
+		Matrix4f m = pose.pose();
+		int props = m.properties();
+		float cx0, cy0, cz0, exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ;
+		if ((props & Matrix4fc.PROPERTY_IDENTITY) != 0) {
+			if (hasOffset) {
+				cx0 = c.x0 + offX; cy0 = c.y0 + offY; cz0 = c.z0 + offZ;
+			} else {
+				cx0 = c.x0; cy0 = c.y0; cz0 = c.z0;
+			}
+			exX = c.dx; exY = 0; exZ = 0;
+			eyX = 0; eyY = c.dy; eyZ = 0;
+			ezX = 0; ezY = 0; ezZ = c.dz;
+		} else if ((props & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+			float m30 = m.m30(), m31 = m.m31(), m32 = m.m32();
+			if (hasOffset) {
+				m30 = fma(m.m00(), offX, fma(m.m10(), offY, fma(m.m20(), offZ, m30)));
+				m31 = fma(m.m01(), offX, fma(m.m11(), offY, fma(m.m21(), offZ, m31)));
+				m32 = fma(m.m02(), offX, fma(m.m12(), offY, fma(m.m22(), offZ, m32)));
+			}
+			cx0 = c.x0 + m30; cy0 = c.y0 + m31; cz0 = c.z0 + m32;
+			exX = c.dx; exY = 0; exZ = 0;
+			eyX = 0; eyY = c.dy; eyZ = 0;
+			ezX = 0; ezY = 0; ezZ = c.dz;
+		} else {
+			float m00 = m.m00(), m01 = m.m01(), m02 = m.m02();
+			float m10 = m.m10(), m11 = m.m11(), m12 = m.m12();
+			float m20 = m.m20(), m21 = m.m21(), m22 = m.m22();
+			float m30 = m.m30(), m31 = m.m31(), m32 = m.m32();
+			if (hasOffset) {
+				m30 = fma(m00, offX, fma(m10, offY, fma(m20, offZ, m30)));
+				m31 = fma(m01, offX, fma(m11, offY, fma(m21, offZ, m31)));
+				m32 = fma(m02, offX, fma(m12, offY, fma(m22, offZ, m32)));
+			}
+			cx0 = fma(m00, c.x0, fma(m10, c.y0, fma(m20, c.z0, m30)));
+			cy0 = fma(m01, c.x0, fma(m11, c.y0, fma(m21, c.z0, m31)));
+			cz0 = fma(m02, c.x0, fma(m12, c.y0, fma(m22, c.z0, m32)));
+			exX = m00 * c.dx; exY = m01 * c.dx; exZ = m02 * c.dx;
+			eyX = m10 * c.dy; eyY = m11 * c.dy; eyZ = m12 * c.dy;
+			ezX = m20 * c.dz; ezY = m21 * c.dz; ezZ = m22 * c.dz;
+		}
+
+		long colorHi = ((long) FastVertexBuffer.packColor(color)) << 32;
+		long overlayAndLight = (FastVertexBuffer.packUv(overlay) & 0xFFFFFFFFL)
+			| ((long) FastVertexBuffer.packUv(light) << 32);
+		if (c.canonicalKind == CompiledCuboid.CANONICAL_UNMIRRORED_6) {
+			emitCanonicalUnmirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+				exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+				colorHi, overlayAndLight, nPosX, nNegX, nPosY, nNegY, nPosZ, nNegZ);
+		} else {
+			emitCanonicalMirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+				exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+				colorHi, overlayAndLight, nPosX, nNegX, nPosY, nNegY, nPosZ, nNegZ);
+		}
+		FastVertexBuffer.finish(builder, address + 23 * 36L, 24);
+		return true;
+	}
+
+	/** General batched emitter handling multi-cube parts, non-canonical cubes, non-entity layouts, and UV remapping. */
+	private static boolean writeCompiledPartGeneral(FastBufferState builder, FastVertexLayout layout,
+			PoseStack.Pose pose, List<ModelPart.Cube> cubes, int cubeCount, CompiledCuboid singleCube,
+			boolean hasOffset, float offX, float offY, float offZ,
+			boolean remapUv, float u0, float du, float v0, float dv,
+			int light, int overlay, int color) {
+		CuboidScratch sc = scratch();
+		long frameId = sc == RENDER_SCRATCH ? activeVanillaModelFrameId : 0L;
+		CompiledCuboid[] partBuf = null;
+		int totalVertices;
+		int combinedAxisMask;
+		if (singleCube != null) {
+			int verts = singleCube.faceCount * 4;
 			if (verts <= 0 || verts > FastVertexBuffer.MAX_VERTICES) {
 				return false;
 			}
-			singleCube = c;
 			totalVertices = verts;
-			combinedAxisMask = c.axisMask;
+			combinedAxisMask = singleCube.axisMask;
 		} else {
 			partBuf = sc.partBuf;
 			if (partBuf.length < cubeCount) {
@@ -517,48 +633,74 @@ public final class FastCuboidWriter {
 				eyX = m10 * c.dy; eyY = m11 * c.dy; eyZ = m12 * c.dy;
 				ezX = m20 * c.dz; ezY = m21 * c.dz; ezZ = m22 * c.dz;
 			}
-			float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
-			float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
-			float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
-
-			int faceCount = c.faceCount;
-			int[] cornerPacks = c.cornerPacks;
-			byte[] normalCodes = c.normalCodes;
 
 			if (packedEntity) {
-				pxy[0] = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
-				pzc[0] = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
-				pxy[1] = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
-				pzc[1] = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
-				pxy[2] = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
-				pzc[2] = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
-				pxy[3] = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
-				pzc[3] = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
-				pxy[4] = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
-				pzc[4] = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
-				pxy[5] = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
-				pzc[5] = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
-				pxy[6] = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
-				pzc[6] = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
-				pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
-				pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
+				byte kind = c.canonicalKind;
+				if (kind == CompiledCuboid.CANONICAL_UNMIRRORED_6) {
+					emitCanonicalUnmirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+						exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+						colorHi, overlayAndLight,
+						normals[CompiledCuboid.POS_X], normals[CompiledCuboid.NEG_X],
+						normals[CompiledCuboid.POS_Y], normals[CompiledCuboid.NEG_Y],
+						normals[CompiledCuboid.POS_Z], normals[CompiledCuboid.NEG_Z]);
+					address += 24 * 36L;
+				} else if (kind == CompiledCuboid.CANONICAL_MIRRORED_6) {
+					emitCanonicalMirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+						exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
+						colorHi, overlayAndLight,
+						normals[CompiledCuboid.POS_X], normals[CompiledCuboid.NEG_X],
+						normals[CompiledCuboid.POS_Y], normals[CompiledCuboid.NEG_Y],
+						normals[CompiledCuboid.POS_Z], normals[CompiledCuboid.NEG_Z]);
+					address += 24 * 36L;
+				} else {
+					float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
+					float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
+					float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
+					int faceCount = c.faceCount;
+					int[] cornerPacks = c.cornerPacks;
+					byte[] normalCodes = c.normalCodes;
 
-				long[] packedUvs = c.packedUvs;
-				for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4, address += faceStride) {
-					// The axis-normal packers already produce exactly 24 bits.
-					int normal = normals[normalCodes[f]];
-					int pack = cornerPacks[f];
+					pxy[0] = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
+					pzc[0] = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
+					pxy[1] = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
+					pzc[1] = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
+					pxy[2] = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
+					pzc[2] = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
+					pxy[3] = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
+					pzc[3] = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
+					pxy[4] = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
+					pzc[4] = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
+					pxy[5] = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
+					pzc[5] = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
+					pxy[6] = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
+					pzc[6] = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
+					pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
+					pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
 
-					int i0 = pack & 7;
-					FastVertexBuffer.vertexEntityPacked(address, pxy[i0], pzc[i0], packedUvs[puvOff], overlayAndLight, normal);
-					int i1 = (pack >>> 4) & 7;
-					FastVertexBuffer.vertexEntityPacked(address + stride, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
-					int i2 = (pack >>> 8) & 7;
-					FastVertexBuffer.vertexEntityPacked(address + stride2, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
-					int i3 = (pack >>> 12) & 7;
-					FastVertexBuffer.vertexEntityPacked(address + stride3, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
+					long[] packedUvs = c.packedUvs;
+					for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4, address += faceStride) {
+						// The axis-normal packers already produce exactly 24 bits.
+						int normal = normals[normalCodes[f]];
+						int pack = cornerPacks[f];
+
+						int i0 = pack & 7;
+						FastVertexBuffer.vertexEntityPacked(address, pxy[i0], pzc[i0], packedUvs[puvOff], overlayAndLight, normal);
+						int i1 = (pack >>> 4) & 7;
+						FastVertexBuffer.vertexEntityPacked(address + stride, pxy[i1], pzc[i1], packedUvs[puvOff + 1], overlayAndLight, normal);
+						int i2 = (pack >>> 8) & 7;
+						FastVertexBuffer.vertexEntityPacked(address + stride2, pxy[i2], pzc[i2], packedUvs[puvOff + 2], overlayAndLight, normal);
+						int i3 = (pack >>> 12) & 7;
+						FastVertexBuffer.vertexEntityPacked(address + stride3, pxy[i3], pzc[i3], packedUvs[puvOff + 3], overlayAndLight, normal);
+					}
 				}
 			} else {
+				float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
+				float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
+				float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
+				int faceCount = c.faceCount;
+				int[] cornerPacks = c.cornerPacks;
+				byte[] normalCodes = c.normalCodes;
+
 				px[0] = cx0;        py[0] = cy0;        pz[0] = cz0;
 				px[1] = p1x;        py[1] = p1y;        pz[1] = p1z;
 				px[2] = p2x;        py[2] = p2y;        pz[2] = p2z;
@@ -596,6 +738,135 @@ public final class FastCuboidWriter {
 		}
 		FastVertexBuffer.finish(builder, address - stride, totalVertices);
 		return true;
+	}
+
+	/**
+	 * Straight-line register-only 24-vertex emission for canonical unmirrored 6-face
+	 * {@link ModelPart.Cube}s ({@code DOWN, UP, WEST, NORTH, EAST, SOUTH}) into packed little-endian
+	 * {@link FastVertexLayout#ENTITY} (stride 36) without any scratch array loads/stores.
+	 */
+	static void emitCanonicalUnmirrored6Entity(long address, long[] puv,
+			float cx0, float cy0, float cz0,
+			float exX, float exY, float exZ,
+			float eyX, float eyY, float eyZ,
+			float ezX, float ezY, float ezZ,
+			long colorHi, long overlayAndLight,
+			int nPosX, int nNegX, int nPosY, int nNegY, int nPosZ, int nNegZ) {
+		float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
+		float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
+		float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
+
+		long xy0 = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
+		long zc0 = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
+		long xy1 = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
+		long zc1 = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
+		long xy2 = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
+		long zc2 = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
+		long xy3 = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
+		long zc3 = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
+		long xy4 = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
+		long zc4 = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy5 = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
+		long zc5 = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy6 = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
+		long zc6 = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy7 = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
+		long zc7 = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
+
+		// Face 0: DOWN (NEG_Y), corners 5, 4, 0, 1
+		FastVertexBuffer.vertexEntityPacked(address,            xy5, zc5, puv[0],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 36L,      xy4, zc4, puv[1],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 72L,      xy0, zc0, puv[2],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 108L,     xy1, zc1, puv[3],  overlayAndLight, nNegY);
+		// Face 1: UP (POS_Y), corners 3, 2, 6, 7
+		FastVertexBuffer.vertexEntityPacked(address + 144L,     xy3, zc3, puv[4],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 180L,     xy2, zc2, puv[5],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 216L,     xy6, zc6, puv[6],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 252L,     xy7, zc7, puv[7],  overlayAndLight, nPosY);
+		// Face 2: WEST (NEG_X), corners 0, 4, 6, 2
+		FastVertexBuffer.vertexEntityPacked(address + 288L,     xy0, zc0, puv[8],  overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 324L,     xy4, zc4, puv[9],  overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 360L,     xy6, zc6, puv[10], overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 396L,     xy2, zc2, puv[11], overlayAndLight, nNegX);
+		// Face 3: NORTH (NEG_Z), corners 1, 0, 2, 3
+		FastVertexBuffer.vertexEntityPacked(address + 432L,     xy1, zc1, puv[12], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 468L,     xy0, zc0, puv[13], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 504L,     xy2, zc2, puv[14], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 540L,     xy3, zc3, puv[15], overlayAndLight, nNegZ);
+		// Face 4: EAST (POS_X), corners 5, 1, 3, 7
+		FastVertexBuffer.vertexEntityPacked(address + 576L,     xy5, zc5, puv[16], overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 612L,     xy1, zc1, puv[17], overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 648L,     xy3, zc3, puv[18], overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 684L,     xy7, zc7, puv[19], overlayAndLight, nPosX);
+		// Face 5: SOUTH (POS_Z), corners 4, 5, 7, 6
+		FastVertexBuffer.vertexEntityPacked(address + 720L,     xy4, zc4, puv[20], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 756L,     xy5, zc5, puv[21], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 792L,     xy7, zc7, puv[22], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 828L,     xy6, zc6, puv[23], overlayAndLight, nPosZ);
+	}
+
+	/**
+	 * Straight-line register-only 24-vertex emission for canonical mirrored 6-face
+	 * {@link ModelPart.Cube}s into packed little-endian {@link FastVertexLayout#ENTITY} (stride 36).
+	 */
+	static void emitCanonicalMirrored6Entity(long address, long[] puv,
+			float cx0, float cy0, float cz0,
+			float exX, float exY, float exZ,
+			float eyX, float eyY, float eyZ,
+			float ezX, float ezY, float ezZ,
+			long colorHi, long overlayAndLight,
+			int nPosX, int nNegX, int nPosY, int nNegY, int nPosZ, int nNegZ) {
+		float p1x = cx0 + exX, p1y = cy0 + exY, p1z = cz0 + exZ;
+		float p2x = cx0 + eyX, p2y = cy0 + eyY, p2z = cz0 + eyZ;
+		float p3x = p1x + eyX, p3y = p1y + eyY, p3z = p1z + eyZ;
+
+		long xy0 = (floatToRawIntBits(cx0) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0)) << 32);
+		long zc0 = (floatToRawIntBits(cz0) & 0xFFFFFFFFL) | colorHi;
+		long xy1 = (floatToRawIntBits(p1x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y)) << 32);
+		long zc1 = (floatToRawIntBits(p1z) & 0xFFFFFFFFL) | colorHi;
+		long xy2 = (floatToRawIntBits(p2x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y)) << 32);
+		long zc2 = (floatToRawIntBits(p2z) & 0xFFFFFFFFL) | colorHi;
+		long xy3 = (floatToRawIntBits(p3x) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y)) << 32);
+		long zc3 = (floatToRawIntBits(p3z) & 0xFFFFFFFFL) | colorHi;
+		long xy4 = (floatToRawIntBits(cx0 + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(cy0 + ezY)) << 32);
+		long zc4 = (floatToRawIntBits(cz0 + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy5 = (floatToRawIntBits(p1x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p1y + ezY)) << 32);
+		long zc5 = (floatToRawIntBits(p1z + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy6 = (floatToRawIntBits(p2x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p2y + ezY)) << 32);
+		long zc6 = (floatToRawIntBits(p2z + ezZ) & 0xFFFFFFFFL) | colorHi;
+		long xy7 = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
+		long zc7 = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
+
+		// Face 0: DOWN (NEG_Y), corners 0, 1, 5, 4
+		FastVertexBuffer.vertexEntityPacked(address,            xy0, zc0, puv[0],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 36L,      xy1, zc1, puv[1],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 72L,      xy5, zc5, puv[2],  overlayAndLight, nNegY);
+		FastVertexBuffer.vertexEntityPacked(address + 108L,     xy4, zc4, puv[3],  overlayAndLight, nNegY);
+		// Face 1: UP (POS_Y), corners 6, 7, 3, 2
+		FastVertexBuffer.vertexEntityPacked(address + 144L,     xy6, zc6, puv[4],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 180L,     xy7, zc7, puv[5],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 216L,     xy3, zc3, puv[6],  overlayAndLight, nPosY);
+		FastVertexBuffer.vertexEntityPacked(address + 252L,     xy2, zc2, puv[7],  overlayAndLight, nPosY);
+		// Face 2: WEST mirrored -> EAST (POS_X), corners 3, 7, 5, 1
+		FastVertexBuffer.vertexEntityPacked(address + 288L,     xy3, zc3, puv[8],  overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 324L,     xy7, zc7, puv[9],  overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 360L,     xy5, zc5, puv[10], overlayAndLight, nPosX);
+		FastVertexBuffer.vertexEntityPacked(address + 396L,     xy1, zc1, puv[11], overlayAndLight, nPosX);
+		// Face 3: NORTH (NEG_Z), corners 2, 3, 1, 0
+		FastVertexBuffer.vertexEntityPacked(address + 432L,     xy2, zc2, puv[12], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 468L,     xy3, zc3, puv[13], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 504L,     xy1, zc1, puv[14], overlayAndLight, nNegZ);
+		FastVertexBuffer.vertexEntityPacked(address + 540L,     xy0, zc0, puv[15], overlayAndLight, nNegZ);
+		// Face 4: EAST mirrored -> WEST (NEG_X), corners 6, 2, 0, 4
+		FastVertexBuffer.vertexEntityPacked(address + 576L,     xy6, zc6, puv[16], overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 612L,     xy2, zc2, puv[17], overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 648L,     xy0, zc0, puv[18], overlayAndLight, nNegX);
+		FastVertexBuffer.vertexEntityPacked(address + 684L,     xy4, zc4, puv[19], overlayAndLight, nNegX);
+		// Face 5: SOUTH (POS_Z), corners 7, 6, 4, 5
+		FastVertexBuffer.vertexEntityPacked(address + 720L,     xy7, zc7, puv[20], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 756L,     xy6, zc6, puv[21], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 792L,     xy4, zc4, puv[22], overlayAndLight, nPosZ);
+		FastVertexBuffer.vertexEntityPacked(address + 828L,     xy5, zc5, puv[23], overlayAndLight, nPosZ);
 	}
 
 	private static void clearPartBuf(CompiledCuboid[] buf, int count) {

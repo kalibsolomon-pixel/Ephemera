@@ -13,13 +13,34 @@ import net.minecraft.client.renderer.state.level.LevelRenderState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(LevelExtractor.class)
 public abstract class LevelExtractorCullingMixin {
     @Shadow @Final private LevelRenderer levelRenderer;
+    @Unique private Frustum ephemera$particleFrustum;
+
+    @Redirect(
+        method = "extract",
+        at = @At(
+            value = "NEW",
+            target = "(Lnet/minecraft/client/renderer/culling/Frustum;)Lnet/minecraft/client/renderer/culling/Frustum;"
+        )
+    )
+    private Frustum ephemera$reuseParticleFrustum(Frustum source) {
+        Frustum reused = this.ephemera$particleFrustum;
+        if (reused == null) {
+            reused = new Frustum(source);
+            this.ephemera$particleFrustum = reused;
+        } else {
+            reused.set(source);
+        }
+        return reused;
+    }
 
     @Inject(method = "extract", at = @At("HEAD"))
     private void ephemera$begin(DeltaTracker tracker, Camera camera, float partialTick, CallbackInfo ci) { EntityOcclusionManager.beginFrame(camera); }

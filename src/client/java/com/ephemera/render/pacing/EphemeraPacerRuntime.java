@@ -13,6 +13,7 @@ import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.engine.ReusableListIterators;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
@@ -295,6 +296,7 @@ public final class EphemeraPacerRuntime {
 		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
 		FrameSubmitMatrixPool.resetFrame();
+		ReusableListIterators.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();

@@ -13,12 +13,18 @@ import static java.lang.Float.floatToRawIntBits;
 public final class CompiledCuboid {
 	// Normal axis codes matching the 6 signed axes.
 	static final int POS_X = 0, NEG_X = 1, POS_Y = 2, NEG_Y = 3, POS_Z = 4, NEG_Z = 5;
+	// Canonical 6-face ModelPart.Cube topology tags verified bit-for-bit at compile time.
+	static final byte CANONICAL_NONE = 0;
+	static final byte CANONICAL_UNMIRRORED_6 = 1;
+	static final byte CANONICAL_MIRRORED_6 = 2;
 
 	final float x0, y0, z0;
 	final float dx, dy, dz;
 	final int faceCount;
 	/** Bitmask of axes used by present faces: bit0=X, bit1=Y, bit2=Z. */
 	final int axisMask;
+	/** Canonical 6-face layout tag ({@link #CANONICAL_NONE}, {@link #CANONICAL_UNMIRRORED_6}, {@link #CANONICAL_MIRRORED_6}). */
+	final byte canonicalKind;
 	/** Packed 4 corner indices (4 bits each, 0..7 = bit0:x1, bit1:y1, bit2:z1) per face. */
 	final int[] cornerPacks;
 	/** Normal code (0..5) per face. */
@@ -39,7 +45,7 @@ public final class CompiledCuboid {
 	private long validatedFrame;
 
 	private CompiledCuboid(float x0, float y0, float z0, float dx, float dy, float dz,
-			int faceCount, int axisMask, int[] cornerPacks, byte[] normalCodes, float[] uvs, long[] packedUvs,
+			int faceCount, int axisMask, byte canonicalKind, int[] cornerPacks, byte[] normalCodes, float[] uvs, long[] packedUvs,
 			ModelPart.Polygon[] sourcePolygons, ModelPart.Polygon[] snapPolygons, ModelPart.Vertex[][] snapVertices,
 			ModelPart.Vertex[] snapVertsFlat, float[] snapNormX, float[] snapNormY, float[] snapNormZ) {
 		this.x0 = x0;
@@ -50,6 +56,7 @@ public final class CompiledCuboid {
 		this.dz = dz;
 		this.faceCount = faceCount;
 		this.axisMask = axisMask;
+		this.canonicalKind = canonicalKind;
 		this.cornerPacks = cornerPacks;
 		this.normalCodes = normalCodes;
 		this.uvs = uvs;
@@ -165,8 +172,29 @@ public final class CompiledCuboid {
 			}
 			cornerPacks[f] = pack;
 		}
-		return new CompiledCuboid(minX, minY, minZ, dx, dy, dz, n, axisMask, cornerPacks, normalCodes, uvs, packedUvs,
+		byte canonicalKind = detectCanonicalKind(n, cornerPacks, normalCodes);
+		return new CompiledCuboid(minX, minY, minZ, dx, dy, dz, n, axisMask, canonicalKind, cornerPacks, normalCodes, uvs, packedUvs,
 			polygons, polygons.clone(), snapVertices, snapVertsFlat, snapNormX, snapNormY, snapNormZ);
+	}
+
+	private static byte detectCanonicalKind(int n, int[] cornerPacks, byte[] normalCodes) {
+		if (n != 6) {
+			return CANONICAL_NONE;
+		}
+		// Standard vanilla ModelPart.Cube face order: DOWN, UP, WEST, NORTH, EAST, SOUTH.
+		if (cornerPacks[0] == 0x1045 && cornerPacks[1] == 0x7623 && cornerPacks[2] == 0x2640
+				&& cornerPacks[3] == 0x3201 && cornerPacks[4] == 0x7315 && cornerPacks[5] == 0x6754
+				&& normalCodes[0] == NEG_Y && normalCodes[1] == POS_Y && normalCodes[2] == NEG_X
+				&& normalCodes[3] == NEG_Z && normalCodes[4] == POS_X && normalCodes[5] == POS_Z) {
+			return CANONICAL_UNMIRRORED_6;
+		}
+		if (cornerPacks[0] == 0x4510 && cornerPacks[1] == 0x2376 && cornerPacks[2] == 0x1573
+				&& cornerPacks[3] == 0x0132 && cornerPacks[4] == 0x4026 && cornerPacks[5] == 0x5467
+				&& normalCodes[0] == NEG_Y && normalCodes[1] == POS_Y && normalCodes[2] == POS_X
+				&& normalCodes[3] == NEG_Z && normalCodes[4] == NEG_X && normalCodes[5] == POS_Z) {
+			return CANONICAL_MIRRORED_6;
+		}
+		return CANONICAL_NONE;
 	}
 
 	/**

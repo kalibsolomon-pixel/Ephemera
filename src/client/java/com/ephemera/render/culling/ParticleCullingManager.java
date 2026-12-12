@@ -987,13 +987,18 @@ public final class ParticleCullingManager {
         return layer;
     }
 
-    /** Short-circuiting 6-plane frustum cube test reading the L1-resident group plane snapshot. */
+    /**
+     * Short-circuiting 6-plane frustum cube test reading the L1-resident group plane snapshot.
+     * Tests LEFT (5..9), RIGHT (10..14), BOTTOM (15..19), TOP (20..24) before NEAR (0..4) and
+     * FAR (25..29) because the preceding {@code depthCheck} already rejected behind-camera and
+     * beyond-far particles.
+     */
     static boolean intersectsPlanes(float[] p, float fx, float fy, float fz, float fr) {
-        return fma(p[0], fx, fma(p[1], fy, fma(p[2], fz, fma(p[4], fr, p[3])))) >= 0f
-            && fma(p[5], fx, fma(p[6], fy, fma(p[7], fz, fma(p[9], fr, p[8])))) >= 0f
+        return fma(p[5], fx, fma(p[6], fy, fma(p[7], fz, fma(p[9], fr, p[8])))) >= 0f
             && fma(p[10], fx, fma(p[11], fy, fma(p[12], fz, fma(p[14], fr, p[13])))) >= 0f
             && fma(p[15], fx, fma(p[16], fy, fma(p[17], fz, fma(p[19], fr, p[18])))) >= 0f
             && fma(p[20], fx, fma(p[21], fy, fma(p[22], fz, fma(p[24], fr, p[23])))) >= 0f
+            && fma(p[0], fx, fma(p[1], fy, fma(p[2], fz, fma(p[4], fr, p[3])))) >= 0f
             && fma(p[25], fx, fma(p[26], fy, fma(p[27], fz, fma(p[29], fr, p[28])))) >= 0f;
     }
 

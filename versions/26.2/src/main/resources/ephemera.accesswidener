@@ -16,3 +16,5 @@ accessible	field	net/minecraft/world/level/levelgen/OreVeinifier$VeinType	minY	I
 accessible	field	net/minecraft/world/level/levelgen/OreVeinifier$VeinType	maxY	I
 accessible	field	net/minecraft/client/renderer/DynamicUniforms	chunkSections	Lnet/minecraft/client/renderer/DynamicUniformStorage;
 accessible	class	com/mojang/blaze3d/vertex/UberGpuBuffer$StagedAllocationEntry
+accessible	class	net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group
+accessible	method	net/minecraft/client/renderer/feature/RenderTypeFeatureRenderer$Group	<init>	(Lnet/minecraft/client/renderer/StagedVertexBuffer;Z)V
