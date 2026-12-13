@@ -273,6 +273,81 @@ public final class ShaderSourcePatcher {
 	}
 
 	/**
+	 * Limit pixel snapping to magnified axes. With a wider footprint the offset would jump by
+	 * 1 - 1/width texels whenever round() changes center, even for a tiny camera movement.
+	 * Keep the original gradients for mip and anisotropy selection, including on grazing faces.
+	 */
+	public static String patchTerrainSampling(String source) {
+		String signature = "vec4 sampleNearest(sampler2D source, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {";
+		String offset = "texelOffset = (texelOffset - 0.5f) * pixelSize / texelScreenSize + 0.5f;";
+		if (source == null || count(source, signature) != 1) {
+			return source;
+		}
+		int open = source.indexOf(signature) + signature.length() - 1;
+		int close = matchingBrace(source, open);
+		if (close < 0) {
+			return source;
+		}
+		String body = source.substring(open, close);
+		if (!body.contains("vec2 uvTexelCoords = uv / pixelSize;")
+			|| !body.contains("vec2 texelCenter = round(uvTexelCoords) - 0.5f;")
+			|| !body.contains("vec2 texelOffset = uvTexelCoords - texelCenter;")
+			|| !body.contains("return textureGrad(source, uv, du, dv);") || count(body, offset) != 1) {
+			return source;
+		}
+		int at = open + body.indexOf(offset);
+		return patchRgss(source.substring(0, at) + offset.replace("texelScreenSize",
+			"clamp(texelScreenSize, pixelSize * 0.00001, pixelSize)") + source.substring(at + offset.length()));
+	}
+
+	// Compare both axes in texels. A square footprint on a 2048 x 1024 atlas otherwise
+	// enters RGSS a full level early on V. The geometric mean of derivative lengths in
+	// log space is 1/4 log2 of the product of their squares, without three square roots.
+	public static final String RGSS_FOOTPRINT = """
+		    vec2 footprint = texelScreenSize / pixelSize;
+		    float blendFactor = smoothstep(1.0, 2.0, max(footprint.x, footprint.y));
+		    if (blendFactor <= 0.0) {
+		        return sampleNearest(source, uv, pixelSize, du, dv, texelScreenSize);
+		    }
+		    vec2 dx = du / pixelSize;
+		    vec2 dy = dv / pixelSize;
+		    float mipLevelExact = 0.25 * log2(max(1.0, dot(dx, dx) * dot(dy, dy)));
+		""";
+
+	private static String patchRgss(String source) {
+		String signature = "vec4 sampleRGSS(sampler2D source, vec2 uv, vec2 pixelSize) {";
+		if (count(source, signature) != 1) return source;
+		int open = source.indexOf(signature) + signature.length() - 1;
+		int close = matchingBrace(source, open);
+		if (close < 0) return source;
+		String body = source.substring(open, close).replace("\r\n", "\n");
+		String original = """
+			    float maxTexelSize = max(texelScreenSize.x, texelScreenSize.y);
+
+			    float minPixelSize = min(pixelSize.x, pixelSize.y);
+
+			    float transitionStart = minPixelSize * 1.0;
+			    float transitionEnd = minPixelSize * 2.0;
+			    float blendFactor = smoothstep(transitionStart, transitionEnd, maxTexelSize);
+
+			    float duLength = length(du);
+			    float dvLength = length(dv);
+			    float minDerivative = min(duLength, dvLength);
+			    float maxDerivative = max(duLength, dvLength);
+
+			    float effectiveDerivative = sqrt(minDerivative * maxDerivative);
+
+			    float mipLevelExact = max(0.0, log2(effectiveDerivative / minPixelSize));
+			""";
+		String nearest = "    vec4 nearestColor = sampleNearest(source, uv, pixelSize, du, dv, texelScreenSize);";
+		if (count(body, original) != 1 || count(body, nearest) != 1
+			|| !body.contains("vec4 rgssColor = mix(rgssColorLow, rgssColorHigh, mipBlend);")
+			|| !body.endsWith("return mix(nearestColor, rgssColor, blendFactor);\n")) return source;
+		return source.substring(0, open) + body.replace(original, RGSS_FOOTPRINT)
+			.replace(nearest, "    if (blendFactor >= 1.0) return rgssColor;\n" + nearest) + source.substring(close);
+	}
+
+	/**
 	 * 26.2 {@code core/terrain.fsh}: keeps chunks within 16 blocks fully opaque and ramps the fade
 	 * in between 16 and 32 blocks, matching 26.3's vertex-stage ramp and the Vulkan mesh path, so a
 	 * section rebuilt right next to the camera never flashes fog-colored. The vanilla visibility

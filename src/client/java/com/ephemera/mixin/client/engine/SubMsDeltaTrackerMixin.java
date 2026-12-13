@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.SubMsDeltaTrackerBridge;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import it.unimi.dsi.fastutil.floats.FloatUnaryOperator;
 import net.minecraft.client.DeltaTracker;
 import org.spongepowered.asm.mixin.Final;
@@ -11,6 +12,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
 
 /**
  * Upgrades {@code DeltaTracker.Timer} from integer milliseconds ({@code Util.getMillis()}) to
@@ -29,6 +31,8 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	@Shadow private float deltaTicks;
 	@Shadow private float deltaTickResidual;
 	@Shadow private float realtimeDeltaTicks;
+	@Shadow private boolean paused;
+	@Shadow private boolean frozen;
 	@Shadow private long lastMs;
 	@Shadow private long lastUiMs;
 	@Shadow @Final private float msPerTick;
@@ -40,6 +44,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	@Unique private double ephemera$preciseResidual;
 	@Unique private long ephemera$lastUiNs;
 	@Unique private boolean ephemera$uiNsInit;
+	@Unique private boolean ephemera$sampleTick;
 
 	@Override
 	public long ephemera$lastGameNs() {
@@ -58,6 +63,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	 */
 	@Overwrite
 	public int advanceGameTime(long currentMs) {
+		ephemera$sampleTick = false;
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
 			ephemera$gameNsInit = false;
 			EphemeraPacerRuntime.clearVisualClock();
@@ -98,7 +104,16 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			fResidual = Math.nextDown(1.0f);
 		}
 		this.deltaTickResidual = fResidual;
+		ephemera$sampleTick = ticks == 1 && wallAligned && sampleNs == wallNs && targetMspt == 50.0f;
 		return ticks;
+	}
+
+	// Only the normal, unpaused getter reads this field. Tick prediction, pause
+	// snapshots and simulation all continue to read the unmodified residual.
+	@ModifyExpressionValue(method = "getGameTimeDeltaPartialTick",
+		at = @At(value = "FIELD", target = "Lnet/minecraft/client/DeltaTracker$Timer;deltaTickResidual:F"))
+	private float ephemera$renderPartialTick(float residual) {
+		return EphemeraPacerRuntime.renderPartialTick(this, residual);
 	}
 
 	/**
@@ -115,6 +130,12 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			return;
 		}
 		long nowNs = System.nanoTime();
+		if (ephemera$sampleTick) {
+			ephemera$sampleTick = false;
+			if (!paused && !frozen) {
+				EphemeraPacerRuntime.sampleAfterTick(this, deltaTickResidual, nowNs - ephemera$lastGameWallNs);
+			}
+		}
 		double elapsedMs = SubMsTimerMath.resolveElapsedMs(
 			currentMs, this.lastUiMs, nowNs, ephemera$lastUiNs, ephemera$uiNsInit);
 		ephemera$lastUiNs = nowNs;

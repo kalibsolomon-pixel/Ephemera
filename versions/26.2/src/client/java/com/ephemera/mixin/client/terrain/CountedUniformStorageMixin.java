@@ -1,13 +1,16 @@
 package com.ephemera.mixin.client.terrain;
 
+import com.ephemera.render.backend.UniformTransformSnapshot;
 import com.ephemera.render.terrain.CountedUniformStorage;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import net.minecraft.client.renderer.DynamicUniformStorage;
+import net.minecraft.client.renderer.DynamicUniforms;
 import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.util.Mth;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -36,6 +39,27 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 	@Unique private final GpuBuffer[] ephemera$sliceBuffers = new GpuBuffer[EPHEMERA$RING_SLOTS];
 	@Unique private final GpuBufferSlice[][] ephemera$sliceTables = new GpuBufferSlice[EPHEMERA$RING_SLOTS][];
 	@Unique private int ephemera$sliceCursor;
+	@Unique private UniformTransformSnapshot ephemera$transformKey;
+
+	// Only the last uploaded value participates in vanilla's equality check. Borrowed matrices
+	// can change in place before the next call, including after a bulk write. Snapshot on a
+	// successful upload, leaving cache hits, failed writes and non-transform uniforms alone.
+	@Redirect(method = {"writeUniform", "writeUniforms"}, at = @At(value = "FIELD",
+		target = "Lnet/minecraft/client/renderer/DynamicUniformStorage;lastUniform:Lnet/minecraft/client/renderer/DynamicUniformStorage$DynamicUniform;",
+		opcode = Opcodes.PUTFIELD), require = 2)
+	private void ephemera$rememberUpload(DynamicUniformStorage<?> storage, DynamicUniformStorage.DynamicUniform value) {
+		ephemera$cacheUploadedValue(value);
+	}
+
+	@Unique
+	private void ephemera$cacheUploadedValue(DynamicUniformStorage.DynamicUniform value) {
+		if (value instanceof DynamicUniforms.Transform transform) {
+			if (ephemera$transformKey == null) ephemera$transformKey = new UniformTransformSnapshot();
+			lastUniform = ephemera$transformKey.capture(transform);
+		} else {
+			lastUniform = value;
+		}
+	}
 
 	@Unique
 	private GpuBufferSlice ephemera$cachedBlockSlice(GpuBuffer buffer, long offset, long length) {
@@ -112,7 +136,7 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 			}
 		}
 		nextBlock += count;
-		lastUniform = uniforms[count - 1];
+		ephemera$cacheUploadedValue(uniforms[count - 1]);
 		return slices;
 	}
 }

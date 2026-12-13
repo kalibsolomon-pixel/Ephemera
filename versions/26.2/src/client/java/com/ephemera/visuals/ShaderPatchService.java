@@ -67,6 +67,7 @@ public final class ShaderPatchService {
 					// (the near-fade rewrite keeps the visibility argument last either way).
 					if (nearFadePatchEnabled(VisualsRuntime.externalShadersActive())) {
 						patched = ShaderSourcePatcher.patchNearChunkFadeFragment(patched);
+						patched = ShaderSourcePatcher.patchTerrainSampling(patched);
 					}
 					source = patched;
 				}

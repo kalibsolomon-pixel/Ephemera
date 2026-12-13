@@ -1,11 +1,11 @@
 package com.ephemera.render.gui;
 
 import com.ephemera.mixin.client.gui.ItemStackRenderStateAccessor;
-import com.ephemera.mixin.client.gui.LayerRenderStateAccessor;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.render.DynamicAtlasAllocator;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
 
 /**
  * Decides when an animated GUI item must be redrawn into {@code GuiItemAtlas}.
@@ -19,6 +19,7 @@ import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
 public final class GuiItemBakingManager {
 	private static final int MAX_ANIMATED_REBAKES_PER_FRAME = 8;
 	private static long textureTicks;
+	private static long frameGlintNs;
 	private static int animatedRebakesThisFrame;
 
 	private GuiItemBakingManager() {}
@@ -26,6 +27,7 @@ public final class GuiItemBakingManager {
 	/** Resets the per-frame animated/foil atlas rebake budget at frame head. */
 	public static void beginFrame() {
 		animatedRebakesThisFrame = 0;
+		frameGlintNs = 0;
 	}
 
 	public static void onTextureTick() {
@@ -63,16 +65,21 @@ public final class GuiItemBakingManager {
 	}
 
 	/** Marks a kept slot stale when the content version it was drawn at is out of date. */
-	public static void afterLookup(int plan, DynamicAtlasAllocator.Slot slot) {
+	public static void afterLookup(int plan, DynamicAtlasAllocator.Slot slot, TrackingItemStackRenderState state) {
 		if ((plan != PLAN_KEEP && plan != PLAN_KEEP_FOIL) || !(slot instanceof GuiAtlasSlotState slotState)) {
 			return;
 		}
-		long version = contentVersion(plan == PLAN_KEEP_FOIL, GuiFeatures.get());
+		boolean ready = slot.state() == DynamicAtlasAllocator.SlotState.READY;
+		boolean foil = plan == PLAN_KEEP_FOIL;
+		// Inspect materials on allocation only. The slot belongs to this model identity
+		// until reassigned, and resource reloads rebuild the whole item atlas.
+		if (foil && !ready) {
+			slotState.ephemera$setStaticFoil(hasOnlyStaticQuads((ItemStackRenderStateAccessor) state));
+		}
+		long version = foil ? glintVersion(!slotState.ephemera$staticFoil()) : textureTicks;
 		if (slotState.ephemera$contentVersion() != version) {
-			if (slot.state() == DynamicAtlasAllocator.SlotState.READY) {
-				// Spread periodic animated/foil slot refreshes across frames (2 per frame) so a
-				// full enchanted hotbar + armor set never rebakes all 8+ slots on the exact same
-				// frame. New slots (state != READY) always bake immediately.
+			if (ready) {
+				// Limit periodic refreshes. Newly allocated slots always bake immediately.
 				if (animatedRebakesThisFrame >= MAX_ANIMATED_REBAKES_PER_FRAME) {
 					return;
 				}
@@ -83,16 +90,35 @@ public final class GuiItemBakingManager {
 		}
 	}
 
-	private static long contentVersion(boolean foil, GuiFeatures features) {
-		if (!foil) {
-			return textureTicks;
+	private static boolean hasOnlyStaticQuads(ItemStackRenderStateAccessor state) {
+		var layers = state.ephemera$layers();
+		int count = state.ephemera$activeLayerCount();
+		for (int i = 0; i < count; i++) {
+			GuiItemLayer layer = (GuiItemLayer) layers[i];
+			if (layer.ephemera$hasSpecialRenderer()) return false;
+			var quads = layer.ephemera$guiQuads();
+			if (quads.isEmpty()) return false;
+			for (int j = 0; j < quads.size(); j++) {
+				if ((quads.get(j).materialInfo().flags() & BakedQuad.FLAG_ANIMATED) != 0) return false;
+			}
 		}
+		return count > 0;
+	}
+
+	private static long glintVersion(boolean spriteAnimated) {
+		// One glint instant for the whole hotbar. Crossing a period boundary halfway
+		// through the slots would otherwise split one update across two frames.
+		if (frameGlintNs == 0) frameGlintNs = System.nanoTime();
 		var options = Minecraft.getInstance().options;
 		double strength = options.glintStrength().get();
 		double speed = options.glintSpeed().get();
-		long glintStep = strength > 0.0 && speed > 0.0 ? System.nanoTime() / features.glintPeriodNanos : 0;
+		return foilVersion(frameGlintNs, GuiFeatures.get().glintPeriodNanos, strength, speed, textureTicks, spriteAnimated);
+	}
+
+	static long foilVersion(long nowNs, long periodNs, double strength, double speed, long tick, boolean spriteAnimated) {
+		long glintStep = strength > 0.0 && speed > 0.0 ? nowNs / periodNs : 0;
 		// Sprite animations on foil items still follow texture ticks, even with glint turned off.
-		return glintStep * 0x9E3779B97F4A7C15L + textureTicks
+		return glintStep * 0x9E3779B97F4A7C15L + (spriteAnimated ? tick : 0)
 			^ Double.doubleToLongBits(strength) ^ Long.rotateLeft(Double.doubleToLongBits(speed), 23);
 	}
 
@@ -101,7 +127,7 @@ public final class GuiItemBakingManager {
 		ItemStackRenderState.LayerRenderState[] layers = accessor.ephemera$layers();
 		int active = accessor.ephemera$activeLayerCount();
 		for (int i = 0; i < active; i++) {
-			if (((LayerRenderStateAccessor) layers[i]).ephemera$foilType() != ItemStackRenderState.FoilType.NONE) {
+			if (((GuiItemLayer) layers[i]).ephemera$foilType() != ItemStackRenderState.FoilType.NONE) {
 				return true;
 			}
 		}

@@ -2,12 +2,14 @@ package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.render.terrain.FastVertexSorting;
+import com.ephemera.render.terrain.SectionBuildOrder;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
 import com.ephemera.render.terrain.SectionMeshSwapHook;
 import com.ephemera.render.terrain.TerrainFeatures;
 import com.ephemera.render.terrain.TerrainTopology;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.vertex.VertexSorting;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.client.renderer.chunk.SectionMesh;
@@ -20,6 +22,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 26.3 {@code RenderSection} hooks: swaps translucent sorting for the stable radix sorter,
@@ -33,6 +36,15 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 
 	@Unique private volatile @Nullable SectionMeshRenderCache ephemera$compiledCache;
 	@Unique private volatile boolean ephemera$hasBlockEntities;
+	@Unique private long ephemera$publishedThrough; // guarded by sectionMesh
+
+	/** Returning the incoming mesh means the swap was rejected. Skip graph and fade updates too. */
+	@Inject(method = "setSectionMesh", cancellable = true,
+		at = @At(value = "INVOKE", target = "Ljava/util/function/Consumer;accept(Ljava/lang/Object;)V"))
+	private void ephemera$skipRejectedUpdate(SectionMesh incoming, CallbackInfoReturnable<SectionMesh> cir,
+			@Local(ordinal = 1) SectionMesh retired) {
+		if (incoming == retired) cir.setReturnValue(retired);
+	}
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initMirror(CallbackInfo ci) {
@@ -72,7 +84,14 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 		try {
 			SectionMesh prev;
 			synchronized (this.sectionMesh) {
+				long id = newMesh instanceof SectionBuildOrder.Tagged tagged ? tagged.ephemera$buildId() : 0;
+				if (SectionBuildOrder.stale(ephemera$publishedThrough, id)) {
+					// The caller releases the returned mesh. Retire the late upload
+					// without disturbing the live draw list or its block entities.
+					return newMesh;
+				}
 				prev = (SectionMesh) original.call(ref, newMeshObj);
+				ephemera$publishedThrough = id != 0 ? id : SectionBuildOrder.resetThrough();
 				this.ephemera$compiledCache = newCache;
 				this.ephemera$hasBlockEntities = newHasBe;
 			}

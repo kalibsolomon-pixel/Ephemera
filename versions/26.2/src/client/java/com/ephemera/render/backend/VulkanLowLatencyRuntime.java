@@ -20,6 +20,10 @@ public final class VulkanLowLatencyRuntime {
 		return CONTROLLER;
 	}
 
+	public static boolean hasEncoder() {
+		return activeEncoder != null;
+	}
+
 	public static void registerEncoder(VulkanEncoderBridge encoder) {
 		if (activeEncoder != encoder) {
 			activeEncoder = encoder;

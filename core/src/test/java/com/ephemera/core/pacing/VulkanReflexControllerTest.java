@@ -52,6 +52,32 @@ final class VulkanReflexControllerTest {
 	}
 
 	@Test
+	void pendingWorkerSubmissionDoesNotPushWakePastGpuCompletion() {
+		VulkanReflexController ctrl = new VulkanReflexController();
+		long now = 1_000_000_000L;
+		long gpuEnd = now;
+		boolean waited = false;
+		for (int i = 1; i <= 160; i++) {
+			long enqueue = now + 315_000L;
+			long arrival = enqueue + 20_000L;
+			long idle = Math.max(0L, arrival - gpuEnd);
+			gpuEnd = Math.max(arrival, gpuEnd) + 450_000L;
+			ctrl.observeHardwareGpuSample(450_000L, idle, waited, enqueue);
+			// The next input poll runs before the worker publishes the actual timestamp.
+			ctrl.observeSubmitArrival(i, ctrl.provisionalArrivalNs(enqueue), true, now, false, 0L, false);
+			long poll = enqueue + 5_000L;
+			long wait = ctrl.computePreInputWaitNs(poll, false, false);
+			ctrl.observeSubmitArrival(i, arrival, false, now, false, 0L, false);
+			now = poll + wait;
+			waited = wait > 0L;
+			if (i > 10) {
+				assertTrue(idle <= 15_000L, "Late submission at frame " + i);
+				assertTrue(gpuEnd - arrival <= 600_000L, "Excessive queued work at frame " + i);
+			}
+		}
+	}
+
+	@Test
 	void estimateFollowedByRealArrivalMatchesSingleRealObservation() {
 		// Both cases: worker arrives later than estimate (real > est) and earlier than estimate (real < est).
 		for (long realOffsetNs : new long[] { +40_000L, -35_000L }) {

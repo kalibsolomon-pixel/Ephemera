@@ -17,6 +17,7 @@ Names are relative to `com.ephemera.mixin.common`. Use the same combined config 
 | `ChunkModuloMixin` | `engineFastChunkLookup` | `lithium` | Masks positive power-of-two divisors in integer `Mth.positiveModulo`. Other divisors retain Java floor-mod semantics. |
 | `LevelChunkIndexMixin` | `engineFastChunkLookup` | `lithium` | Caches the minimum section of concrete vanilla level chunks for block/fluid reads and block writes. Subclasses use their virtual index method. |
 | `PaletteIndexAccessor` | `engineFastChunkLookup` | `lithium` | Invokes the protected linear-index getter on `PalettedContainer`. |
+| `ChunkSectionSaveMixin` | `engineFastPalettedStorage` | `lithium`, `radium`, `canary`, `c2me`, `noisium`, `moonrise` | During one chunk write, copies the last encoded uniform block or biome tag when the codec and single value are identical. Mixed palettes and custom containers use the regular encoder. |
 | `SectionStateMixin` | `engineFastChunkLookup` | `lithium` | Packs local block coordinates before reading the section's block-state palette for state and fluid queries. |
 | `LightChunkCacheMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Expands both arrays and the lookup window in `LightEngine.getChunk` to eight slots. |
 | `LightSectionCacheMixin` | `engineFastLighting` | `scalablelux`, `lithium` | Expands both arrays, lookup and invalidation in `DataLayerStorageMap`, the map owned by `LayerLightSectionStorage`. |

@@ -195,7 +195,23 @@ def ps(*args: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render_distance: int = 20, fps_cap: int = 0, vsync: bool = False) -> None:
+def native_fps_setting(fps_cap: int) -> int:
+    """Minecraft rounds slider values down to tens and uses 260 for Unlimited."""
+    return fps_cap if 10 <= fps_cap <= 250 and fps_cap % 10 == 0 else 260
+
+
+def configure_ephemera_cap(run_dir: Path, fps_cap: int) -> None:
+    config = run_dir / "config" / "ephemera.json"
+    cap = fps_cap if native_fps_setting(fps_cap) == 260 else 0
+    if not cap and not config.exists():
+        return
+    config.parent.mkdir(exist_ok=True)
+    settings = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+    settings["extendedFpsLimit"] = cap
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+
+def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render_distance: int = 20, fps_cap: int = 0, vsync: bool = False, borderless: bool = False) -> None:
     if run_dir.exists():
         shutil.rmtree(run_dir, ignore_errors=True)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +223,7 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
         src = find_mod(pat)
         shutil.copy2(src, mods_dst / src.name)
     # Clean standardized options.txt
-    effective_fps = max(10, min(260, fps_cap)) if fps_cap > 0 else 260
+    effective_fps = native_fps_setting(fps_cap)
     opts = [
         "version:4792",
         f"renderDistance:{render_distance}",
@@ -215,7 +231,8 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
         f"enableVsync:{'true' if vsync else 'false'}",
         f"maxFps:{effective_fps}",
         "inactivityFpsLimit:\"minimized\"",
-        "fullscreen:false",
+        f"fullscreen:{'true' if borderless else 'false'}",
+        "exclusiveFullscreen:false",
         "guiScale:3",
         "ao:true",
         "biomeBlendRadius:2",
@@ -233,14 +250,18 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
     (run_dir / "options.txt").write_text("\n".join(opts) + "\n", encoding="utf-8")
 
 
-def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "") -> dict | None:
+def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0) -> dict | None:
     spec = MOD_SETS[target]
+    if fps_cap != 0 and not 10 <= fps_cap <= (259 if spec["disable_ephemera"] else 1000):
+        raise ValueError(f"{target} cannot apply a {fps_cap} FPS cap")
     minecraft = minecraft or default_minecraft()
     # Non-default Minecraft versions get their own run dir and a label suffix.
     mc_suffix = "" if minecraft == default_minecraft() else f"-mc{minecraft}"
     label = f"{target}{mc_suffix}"
     run_dir = REPO / "build" / "bench" / f"game-{label}-{backend.lower()}"
-    prepare_run_dir(run_dir, spec["mods"], backend, render_distance, fps_cap=fps_cap, vsync=vsync)
+    prepare_run_dir(run_dir, spec["mods"], backend, render_distance, fps_cap=fps_cap, vsync=vsync, borderless=borderless)
+    if not spec["disable_ephemera"]:
+        configure_ephemera_cap(run_dir, fps_cap)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     result_file = out_dir / f"bench-{label}-{backend.lower()}.json"
@@ -278,6 +299,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
     gradle_log = out_dir / f"gradle-{label}-{backend.lower()}.log"
     print(f"\n=== BENCHMARK: {label} [{backend}] (suite={suite}, spark={spark}, cap={fps_cap}, vsync={vsync}) ===", flush=True)
     pm_proc: subprocess.Popen | None = None
+    flush_trace = os.name == "nt" and fps_cap == 0
     with open(gradle_log, "w", encoding="utf-8") as lf:
         proc = subprocess.Popen(cmd, cwd=REPO, stdout=lf, stderr=subprocess.STDOUT)
         started = time.time()
@@ -288,10 +310,11 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
             if proc.poll() is not None:
                 break
             if not moved:
-                rc, res = ps("-File", str(WIN_PS1), "-Action", "move", "-ParentPid", str(proc.pid), "-RunId", run_id)
-                if rc == 0 and "MOVED" in res:
+                action = "locate" if borderless else "move"
+                rc, res = ps("-File", str(WIN_PS1), "-Action", action, "-ParentPid", str(proc.pid), "-RunId", run_id)
+                if rc == 0 and ("MOVED" in res or "LOCATED" in res):
                     moved = True
-                    print(f"  Window placed on secondary portrait monitor ({res}).", flush=True)
+                    print(f"  Benchmark window ({res}).", flush=True)
                     if pm_exe is not None and pm_proc is None:
                         m_pid = re.search(r"pid=(\d+)", res)
                         if m_pid:
@@ -314,7 +337,20 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
                         break
                 except OSError:
                     pass
-            time.sleep(1)
+            if flush_trace and pm_proc is not None and pm_proc.poll() is None:
+                # At >1000 FPS the default one-second ETW delivery interval can lose
+                # hundreds of presents per second even with GPU tracking disabled.
+                for _ in range(6):
+                    time.sleep(0.15)
+                    if pm_proc.poll() is not None:
+                        break
+                    error = present_trace.flush_presentmon(game_pid)
+                    if error not in (0, 4201):  # Session may not have started yet.
+                        print(f"  Warning: Windows could not flush PresentMon ({error}).", flush=True)
+                        flush_trace = False
+                        break
+            else:
+                time.sleep(1)
         try:
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
@@ -326,11 +362,15 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
             except subprocess.TimeoutExpired:
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
                 proc.wait(timeout=10)
-        if pm_proc is not None:
+        if pm_proc is not None and pm_proc.poll() is None:
             try:
-                pm_proc.terminate()
+                # Let PresentMon close its CSV and ETW session. Killing the process can
+                # leave the trace running and the final seconds of the CSV unwritten.
+                subprocess.run([str(pm_exe), "--session_name", f"EphemeraBench_{game_pid}",
+                                "--terminate_existing_session"], capture_output=True, timeout=10)
                 pm_proc.wait(timeout=10)
-            except Exception:
+            except (OSError, subprocess.TimeoutExpired):
+                print(f"  Warning: could not flush PresentMon session EphemeraBench_{game_pid}.", flush=True)
                 try:
                     pm_proc.kill()
                 except Exception:
@@ -365,16 +405,29 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
             )
         if pm_csv.exists():
             pres_out = out_dir / f"presentation-{label}-{backend.lower()}.json"
-            pres = present_trace.correlate_run(result_file, pm_csv, copied_log if copied_log.exists() else None, pres_out)
+            pres = present_trace.correlate_run(result_file, pm_csv, copied_log if copied_log.exists() else None, pres_out, clock_offset_ms)
+            for scene, result in pres["scenes"].items():
+                if result["captureStatus"] != "ok":
+                    print(f"  [PresentMon] {scene} unavailable ({result['captureStatus']})", flush=True)
+            data["presentation"] = pres
             ov = pres["overallPresentation"]
             disp = ov["displayInterval"]
+            if not disp["samples"]:
+                print("  [PresentMon] No reliable display timing for this run.", flush=True)
+                return data
+            delta = ov["adjacentDisplayDeltaMs"]["p99"]
+            variation = f"adjacent change p99 {delta:.2f} ms | " if delta is not None else ""
+            for key, label in (("sameModeAdjacentDeltaMs", "same mode"), ("modeSwitchAdjacentDeltaMs", "mode switch")):
+                group = ov[key]
+                if group["samples"]:
+                    variation += f"{label} p99 {group['p99']:.2f} ms (n={group['samples']}) | "
             print(
-                f"  [PresentMon] displayed {disp['avgFps']:.1f} FPS | med {disp['medianMs']:.2f} ms | "
-                f"p99 {disp['p99Ms']:.2f} ms | 1%L {disp['onePercentLowFps']:.1f} | "
-                f"dropped {ov['droppedCount']}/{ov['presentCount']} ({ov['droppedPct']:.2f}%) | modes {ov['presentModes']}",
+                f"  [PresentMon] {disp['samples']} complete display intervals | med {disp['medianMs']:.2f} ms | "
+                f"p99 {disp['p99Ms']:.2f} ms | max {disp['maxMs']:.2f} ms | "
+                f"{variation}dropped {ov['droppedCount']}/{ov['droppedCount'] + ov['displayedCount']} ({ov['droppedPct']:.2f}%) | "
+                f"mode changes {ov['presentModeChangeCount']} | modes {ov['presentModes']}",
                 flush=True,
             )
-            data["presentation"] = pres
         return data
     else:
         print(f"  FAILED: no {result_file.name} produced (exit {proc.returncode}). Check {gradle_log}", flush=True)
@@ -391,13 +444,19 @@ def main() -> None:
     ap.add_argument("--spark", action="store_true")
     ap.add_argument("--extra-jvm", default="")
     ap.add_argument("--render-distance", type=int, default=20)
-    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all"])
+    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
     ap.add_argument("--fps-cap", type=int, default=0, help="explicit FPS cap for frame-pacing validation (0 = uncapped)")
+    ap.add_argument("--refresh-hz", type=int, default=0, help="model fixed-refresh camera sampling in the motion suite (0 = off)")
     ap.add_argument("--vsync", action="store_true", help="enable VSync during benchmark run")
-    ap.add_argument("--borderless", action="store_true", help="record borderless presentation mode metadata")
+    ap.add_argument("--borderless", action="store_true", help="request borderless fullscreen and leave the game on its default display")
     ap.add_argument("--presentmon", default="", help="attach PresentMon ('auto' or path to PresentMon-x64.exe)")
+    ap.add_argument("--clock-offset-ms", type=int, default=0, help="Add this verified offset to PresentMon timestamps")
     args = ap.parse_args()
+    if args.refresh_hz:
+        if args.suite != "motion" or not 1 <= args.refresh_hz <= 2000:
+            ap.error("--refresh-hz needs --suite motion and a frequency from 1 to 2000")
+        args.extra_jvm = f"{args.extra_jvm} -Dephemera.bench.refreshHz={args.refresh_hz}".strip()
 
     out_dir = Path(args.out).resolve()
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
@@ -416,6 +475,7 @@ def main() -> None:
                     target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
                     args.render_distance, args.suite, args.spark, minecraft,
                     fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
+                    clock_offset_ms=args.clock_offset_ms,
                 )
                 if res:
                     summary[key] = res

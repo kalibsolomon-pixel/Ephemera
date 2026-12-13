@@ -16,6 +16,7 @@ import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -334,8 +335,16 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$pendingGraphics = true;
 	}
 
-	@Inject(method = "createRenderPass", at = @At("HEAD"), cancellable = true)
-	private void ephemera$coalesceOrFlushBeforeRenderPass(RenderPassDescriptor descriptor, CallbackInfoReturnable<RenderPassBackend> cir) {
+	// Keep the wrappers small so HotSpot can inline the continuation. Resuming a pass
+	// needs neither a cancellable callback nor an argument array for the vanilla call.
+	@WrapMethod(method = "createRenderPass")
+	private RenderPassBackend ephemera$openPass(RenderPassDescriptor descriptor, Operation<RenderPassBackend> original) {
+		VulkanRenderPass resumed = ephemera$coalesceOrFlushBeforeRenderPass(descriptor);
+		return resumed != null ? resumed : original.call(descriptor);
+	}
+
+	@Unique
+	private VulkanRenderPass ephemera$coalesceOrFlushBeforeRenderPass(RenderPassDescriptor descriptor) {
 		List<RenderPassDescriptor.Attachment<java.util.Optional<org.joml.Vector4fc>>> colors = descriptor.colorAttachments();
 		boolean singleColor = colors != null && colors.size() == 1
 			&& colors.get(0) != null && colors.get(0).textureView() != null;
@@ -368,8 +377,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				if (VulkanDiagTracker.ENABLED) {
 					VulkanDiagTracker.recordRenderPass(true);
 				}
-				cir.setReturnValue(suspended);
-				return;
+				return suspended;
 			}
 			ephemera$finishSuspendedPass();
 		}
@@ -381,6 +389,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$activeDepthView = dView;
 		ephemera$activeRenderArea = area;
 		ephemera$flushBarriers();
+		return null;
 	}
 
 	@Inject(method = "endCommandBuffer", at = @At("HEAD"))
@@ -542,9 +551,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			if (enq <= 0L) {
 				return;
 			}
-			// Worker hasn't finished vkQueueSubmit2KHR yet; estimate arrival conservatively (~80 us).
-			// Upgraded in-place on the next frame once the worker publishes the measured timestamp.
-			arriveNs = enq + 80_000L;
+			// Replaced in place next frame once the worker publishes the measured timestamp.
+			arriveNs = VulkanLowLatencyRuntime.controller().provisionalArrivalNs(enq);
 			estimated = true;
 		} else {
 			ephemera$lastObservedArrivalId = submitIndex;
@@ -846,8 +854,13 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	// --- Render pass end: lazily suspend compatible passes or release pooled bindings & defer barrier ---
 
-	@Inject(method = "submitRenderPass", at = @At("HEAD"), cancellable = true)
-	private void ephemera$suspendOrReleasePass(CallbackInfo ci) {
+	@WrapMethod(method = "submitRenderPass")
+	private void ephemera$closePass(Operation<Void> original) {
+		if (!ephemera$suspendOrReleasePass()) original.call();
+	}
+
+	@Unique
+	private boolean ephemera$suspendOrReleasePass() {
 		if (currentRenderPass != null
 			&& ephemera$activeSingleColor
 			&& currentCommandBuffer != null
@@ -860,12 +873,12 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			ephemera$suspendedDepthView = ephemera$activeDepthView;
 			ephemera$suspendedRenderArea = ephemera$activeRenderArea;
 			currentRenderPass = null;
-			ci.cancel();
-			return;
+			return true;
 		}
 		if (currentRenderPass instanceof VulkanRenderPassBridge bridge) {
 			bridge.ephemera$releaseBindings();
 		}
+		return false;
 	}
 
 	@WrapOperation(

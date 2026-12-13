@@ -69,7 +69,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "ServerLevelFastChunkLookupMixin" -> cfg.engineFastCollisions;
 			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
 			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin",
-				 "PalettedContainerDataCowMixin" -> cfg.engineFastPalettedStorage;
+				 "PalettedContainerDataCowMixin", "ChunkSectionSaveMixin" -> cfg.engineFastPalettedStorage;
 			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "BulkSectionAccessFastMixin", "CubicSplineFastMixin",
 				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin",
 				 "MaterialColumnFastMixin", "MaterialRuleContextPoolMixin", "MaterialSystemFastMixin",
@@ -158,6 +158,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("LinearPaletteFastMixin", "lithium", "radium", "canary", "c2me");
 		registerYield("PalettedContainerFastMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PalettedContainerDataCowMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
+		registerYield("ChunkSectionSaveMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("AquiferFastMixin", "c2me", "noisium");
 		registerYield("BlenderFastMixin", "c2me", "noisium");
 		registerYield("BlendingDataFastMixin", "c2me", "noisium");

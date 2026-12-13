@@ -6,6 +6,35 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DynamicLightGridTest {
 	@Test
+	void retainedLightsFollowTheNextTickAcrossCellBoundaries() {
+		for (int n : new int[]{0, 20}) {
+			DynamicLightGrid grid = new DynamicLightGrid(32);
+			for (int i = 0; i < n; i++) grid.add(100 + i, 0, 0, 4);
+			int slot = grid.insert(12, 0, 0, 4, 0, 0, 14, 1);
+			float before = grid.lightAt(16, 0, 0, 0.99f);
+			grid.updateMotion(slot, 16, 0, 0, 4, 0, 0);
+			assertEquals(before, grid.lightAt(16, 0, 0, 0.01f), 1e-5f);
+			assertEquals(14, grid.lightAt(18, 0, 0, 0.5f));
+			grid.updateMotion(slot, -64, 0, 0, 0, 0, 0);
+			assertEquals(0, grid.lightAt(18, 0, 0));
+			assertEquals(14, grid.lightAt(-64, 0, 0));
+		}
+	}
+
+	@Test
+	void movingLightReachIncludesItsStartEvenForLargeSteps() {
+		DynamicLightGrid grid = new DynamicLightGrid(20);
+		for (int i = 0; i < 19; i++) grid.add(100 + i, 0, 0, 3);
+		int slot = grid.insert(0, 0, 0, 32, 0, 0, 8, 20);
+		assertEquals(8, grid.lightAt(0, 0, 0, 0));
+		assertEquals(8, grid.lightAt(16, 0, 0, 0.5f));
+		assertEquals(-1, grid.insert(0, 0, 0, 0, 0, 0, 15, 21));
+		assertEquals(slot, grid.insert(-2, 0, 0, -16, 0, 0, 2.5f, 1));
+		assertEquals(2.5f, grid.lightAt(-6, 0, 0, 0.25f));
+		assertEquals(0, grid.lightAt(32, 0, 0));
+	}
+
+	@Test
 	void emptyGridReturnsZero() {
 		DynamicLightGrid grid = new DynamicLightGrid(8);
 		assertTrue(grid.isEmpty());

@@ -15,6 +15,10 @@ import com.ephemera.visuals.IrisCompatService;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.resources.sounds.BeeAggressiveSoundInstance;
+import net.minecraft.client.resources.sounds.BeeFlyingSoundInstance;
+import net.minecraft.client.resources.sounds.MinecartSoundInstance;
+import java.lang.invoke.MethodHandles;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -87,6 +91,7 @@ public final class EphemeraClient implements ClientModInitializer {
 		GuiFeatures.init();
 		Win32DisplayRuntime.init();
 		CaptureOptimizationService.init();
+		prepareEntitySounds();
 
 		if (cfg.engineWorkerPriorityIsolation) {
 			try {
@@ -96,6 +101,19 @@ public final class EphemeraClient implements ClientModInitializer {
 		}
 
 		LOGGER.info("Ephemera {} initialized ({})", version, MixinHealth.summary());
+	}
+
+	// ClientPacketListener constructs these on the render thread as entities arrive.
+	// Initialize the concrete classes during loading without creating or playing sounds.
+	private static void prepareEntitySounds() {
+		var lookup = MethodHandles.lookup();
+		try {
+			lookup.ensureInitialized(MinecartSoundInstance.class);
+			lookup.ensureInitialized(BeeFlyingSoundInstance.class);
+			lookup.ensureInitialized(BeeAggressiveSoundInstance.class);
+		} catch (IllegalAccessException unavailable) {
+			LOGGER.debug("Deferring entity sound initialization to first use", unavailable);
+		}
 	}
 
 	private static String resolveBackend() {

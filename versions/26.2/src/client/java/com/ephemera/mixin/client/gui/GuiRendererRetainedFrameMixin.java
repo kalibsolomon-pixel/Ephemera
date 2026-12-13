@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.gui.GuiFeatures;
+import com.ephemera.render.gui.GuiItemBatchAccess;
 import com.ephemera.render.gui.GuiRetainedFrameCache;
 import com.ephemera.render.gui.GuiRetainedFrameInvalidator;
 import com.ephemera.render.gui.StagedVertexBufferRetainAccess;
@@ -84,11 +85,17 @@ abstract class GuiRendererRetainedFrameMixin {
 
 		if (enabled && this.ephemera$retained) {
 			WindowRenderState win = Minecraft.getInstance().gameRenderer.gameRenderState().windowRenderState;
-			if (this.ephemera$retainedCache.matches(
-					this.renderState, this.itemAtlas, this.draws, this.vertexBuffer, win, features)) {
-				this.ephemera$hitThisFrame = true;
-				this.ephemera$backoff.recordHit();
-				return;
+			GuiItemBatchAccess batch = features.glintRateLimit && itemAtlas instanceof GuiItemBatchAccess access ? access : null;
+			if (batch != null) batch.ephemera$beginItems();
+			try {
+				if (this.ephemera$retainedCache.matches(
+						this.renderState, this.itemAtlas, this.draws, this.vertexBuffer, win, features)) {
+					this.ephemera$hitThisFrame = true;
+					this.ephemera$backoff.recordHit();
+					return;
+				}
+			} finally {
+				if (batch != null) batch.ephemera$endItems();
 			}
 		}
 		// Any enabled non-hit frame is a miss: a failed match, and also frames with nothing retained

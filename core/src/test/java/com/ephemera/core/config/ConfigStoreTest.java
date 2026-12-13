@@ -80,6 +80,15 @@ final class ConfigStoreTest {
 	}
 
 	@Test
+	void preservesSubRefreshCapAcrossRestarts(@TempDir Path dir) {
+		ConfigStore store = new ConfigStore(dir.resolve("ephemera.json"));
+		var settings = new EphemeraConfig();
+		settings.extendedFpsLimit = 237;
+		store.save(settings);
+		assertEquals(237, store.load().extendedFpsLimit);
+	}
+
+	@Test
 	void saveAndLoadRoundTripsEveryField(@TempDir Path dir) throws Exception {
 		Path cfgPath = dir.resolve("ephemera.json");
 		ConfigStore store = new ConfigStore(cfgPath);

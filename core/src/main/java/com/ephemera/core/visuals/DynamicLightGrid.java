@@ -13,8 +13,8 @@ public final class DynamicLightGrid {
 	private static final int CELL_SHIFT = 4;
 	/** Below this emitter count a flat linear scan avoids 27 spatial-hash lookups per query. */
 	private static final int LINEAR_SCAN_THRESHOLD = 16;
-	/** Maximum velocity padding (blocks/tick) considered for spatial hash cell overlap. */
-	private static final double MAX_VEL_PAD = 4.0;
+	/** For unusually large displacements, scanning all emitters costs less than probing empty cells. */
+	private static final double MAX_HASH_PAD = 2 * CELL_SIZE;
 
 	private final int capacity;
 	private final double[] xs;
@@ -35,6 +35,7 @@ public final class DynamicLightGrid {
 	private double minX, minY, minZ;
 	private double maxX, maxY, maxZ;
 	private double maxVelPad;
+	private float maxReach;
 
 	private final long[] cellKeys;
 	private final int[] cellHeads;
@@ -72,6 +73,7 @@ public final class DynamicLightGrid {
 		maxY = Double.NEGATIVE_INFINITY;
 		maxZ = Double.NEGATIVE_INFINITY;
 		maxVelPad = 0.0;
+		maxReach = 0.0f;
 		Arrays.fill(cellHeads, -1);
 	}
 
@@ -104,7 +106,7 @@ public final class DynamicLightGrid {
 		levels[idx] = clamped;
 		reachSqs[idx] = (double) clamped * clamped;
 		distSqs[idx] = 0.0;
-		expandBounds(x, y, z, 0.0, 0.0, 0.0);
+		expandBounds(x, y, z, 0.0, 0.0, 0.0, clamped);
 
 		if (!spatialDirty) {
 			linkIntoSpatialHash(idx, x, y, z);
@@ -131,64 +133,64 @@ public final class DynamicLightGrid {
 	 */
 	public boolean addPrioritized(double xOld, double yOld, double zOld, double vx, double vy, double vz,
 			float level, double distSq) {
-		if (!Float.isFinite(level) || level <= 0.001f) {
-			return false;
-		}
+		return insert(xOld, yOld, zOld, vx, vy, vz, level, distSq) >= 0;
+	}
+
+	/** Returns the retained slot, or -1 if rejected. A closer light can reuse a slot on overflow. */
+	public int insert(double xOld, double yOld, double zOld, double vx, double vy, double vz,
+			float level, double distSq) {
+		if (!Float.isFinite(level) || level <= 0.001f) return -1;
+		boolean replace = count == capacity;
+		if (replace && (maxDistIdx < 0 || distSq >= maxDistSq)) return -1;
+		int idx = replace ? maxDistIdx : count++;
 		float clamped = Math.min(level, (float) MAX_LEVEL);
-		double reachSq = (double) clamped * clamped;
-		double cx = xOld + vx;
-		double cy = yOld + vy;
-		double cz = zOld + vz;
-		if (count < capacity) {
-			int idx = count++;
-			xs[idx] = xOld;
-			ys[idx] = yOld;
-			zs[idx] = zOld;
-			vxs[idx] = vx;
-			vys[idx] = vy;
-			vzs[idx] = vz;
-			levels[idx] = clamped;
-			reachSqs[idx] = reachSq;
-			distSqs[idx] = distSq;
+		xs[idx] = xOld;
+		ys[idx] = yOld;
+		zs[idx] = zOld;
+		vxs[idx] = vx;
+		vys[idx] = vy;
+		vzs[idx] = vz;
+		levels[idx] = clamped;
+		reachSqs[idx] = (double) clamped * clamped;
+		distSqs[idx] = distSq;
+		if (replace) {
+			spatialDirty = true;
+			maxDistSq = -1.0;
+			for (int i = 0; i < count; i++) {
+				if (distSqs[i] > maxDistSq) {
+					maxDistSq = distSqs[i];
+					maxDistIdx = i;
+				}
+			}
+		} else {
 			if (distSq > maxDistSq) {
 				maxDistSq = distSq;
 				maxDistIdx = idx;
 			}
-			expandBounds(xOld, yOld, zOld, vx, vy, vz);
 			if (!spatialDirty) {
-				linkIntoSpatialHash(idx, cx, cy, cz);
-			}
-			return true;
-		}
-		if (maxDistIdx < 0 || distSq >= maxDistSq) {
-			return false;
-		}
-		int replace = maxDistIdx;
-		xs[replace] = xOld;
-		ys[replace] = yOld;
-		zs[replace] = zOld;
-		vxs[replace] = vx;
-		vys[replace] = vy;
-		vzs[replace] = vz;
-		levels[replace] = clamped;
-		reachSqs[replace] = reachSq;
-		distSqs[replace] = distSq;
-		spatialDirty = true;
-		// Recompute the new farthest slot (O(capacity), only executed on overflow replacements).
-		double bestDist = -1.0;
-		int bestIdx = 0;
-		for (int i = 0; i < count; i++) {
-			if (distSqs[i] > bestDist) {
-				bestDist = distSqs[i];
-				bestIdx = i;
+				expandBounds(xOld, yOld, zOld, vx, vy, vz, clamped);
+				linkIntoSpatialHash(idx, xOld + vx, yOld + vy, zOld + vz);
 			}
 		}
-		maxDistSq = bestDist;
-		maxDistIdx = bestIdx;
-		return true;
+		return idx;
 	}
 
-	private void expandBounds(double xOld, double yOld, double zOld, double vx, double vy, double vz) {
+	/** Advance a retained emitter to the next tick without rescanning for light sources. */
+	public void updateMotion(int idx, double x, double y, double z, double vx, double vy, double vz) {
+		if (idx < 0 || idx >= count) throw new IndexOutOfBoundsException(idx);
+		if (xs[idx] == x && ys[idx] == y && zs[idx] == z
+				&& vxs[idx] == vx && vys[idx] == vy && vzs[idx] == vz) return;
+		xs[idx] = x;
+		ys[idx] = y;
+		zs[idx] = z;
+		vxs[idx] = vx;
+		vys[idx] = vy;
+		vzs[idx] = vz;
+		spatialDirty = true;
+	}
+
+	private void expandBounds(double xOld, double yOld, double zOld, double vx, double vy, double vz, float reach) {
+		maxReach = Math.max(maxReach, reach);
 		double x1 = xOld + vx;
 		double y1 = yOld + vy;
 		double z1 = zOld + vz;
@@ -198,15 +200,15 @@ public final class DynamicLightGrid {
 		double hiY = Math.max(yOld, y1);
 		double loZ = Math.min(zOld, z1);
 		double hiZ = Math.max(zOld, z1);
-		if (loX < minX) minX = loX;
-		if (hiX > maxX) maxX = hiX;
-		if (loY < minY) minY = loY;
-		if (hiY > maxY) maxY = hiY;
-		if (loZ < minZ) minZ = loZ;
-		if (hiZ > maxZ) maxZ = hiZ;
+		minX = Math.min(minX, loX - reach);
+		maxX = Math.max(maxX, hiX + reach);
+		minY = Math.min(minY, loY - reach);
+		maxY = Math.max(maxY, hiY + reach);
+		minZ = Math.min(minZ, loZ - reach);
+		maxZ = Math.max(maxZ, hiZ + reach);
 		if (vx != 0.0 || vy != 0.0 || vz != 0.0) {
 			hasMotion = true;
-			double pad = Math.min(MAX_VEL_PAD, Math.max(Math.abs(vx), Math.max(Math.abs(vy), Math.abs(vz))));
+			double pad = Math.max(Math.abs(vx), Math.max(Math.abs(vy), Math.abs(vz)));
 			if (pad > maxVelPad) {
 				maxVelPad = pad;
 			}
@@ -226,10 +228,11 @@ public final class DynamicLightGrid {
 		maxZ = Double.NEGATIVE_INFINITY;
 		hasMotion = false;
 		maxVelPad = 0.0;
+		maxReach = 0.0f;
 		for (int i = 0; i < count; i++) {
 			double xo = xs[i], yo = ys[i], zo = zs[i];
 			double vx = vxs[i], vy = vys[i], vz = vzs[i];
-			expandBounds(xo, yo, zo, vx, vy, vz);
+			expandBounds(xo, yo, zo, vx, vy, vz, levels[i]);
 			linkIntoSpatialHash(i, xo + vx, yo + vy, zo + vz);
 		}
 		spatialDirty = false;
@@ -260,14 +263,16 @@ public final class DynamicLightGrid {
 			ensureSpatialHashBuilt();
 		}
 		// O(1) AABB reject: skips almost all queries when emitters are clustered away from the entity.
-		if (x < minX - MAX_LEVEL || x > maxX + MAX_LEVEL
-				|| y < minY - MAX_LEVEL || y > maxY + MAX_LEVEL
-				|| z < minZ - MAX_LEVEL || z > maxZ + MAX_LEVEL) {
+		if (x < minX || x > maxX
+				|| y < minY || y > maxY
+				|| z < minZ || z > maxZ) {
 			return 0.0f;
 		}
 		double pt = hasMotion ? Math.max(0.0, Math.min(1.0, partialTick)) : 1.0;
 		// Fast linear scan for small emitter counts avoids up to 27 cell hashes per entity.
-		if (n <= LINEAR_SCAN_THRESHOLD) {
+		// The hash stores end positions, so only the remaining fraction of motion needs padding.
+		double pad = maxReach + maxVelPad * (1.0 - pt);
+		if (n <= LINEAR_SCAN_THRESHOLD || pad > MAX_HASH_PAD) {
 			float best = 0.0f;
 			for (int e = 0; e < n; e++) {
 				double dx = (hasMotion ? xs[e] + vxs[e] * pt : xs[e]) - x;
@@ -284,7 +289,6 @@ public final class DynamicLightGrid {
 			return best;
 		}
 
-		double pad = MAX_LEVEL + maxVelPad;
 		int minCx = cell(x - pad);
 		int maxCx = cell(x + pad);
 		int minCy = cell(y - pad);

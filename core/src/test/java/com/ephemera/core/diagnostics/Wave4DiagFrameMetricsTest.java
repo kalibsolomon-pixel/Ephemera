@@ -13,6 +13,20 @@ class Wave4DiagFrameMetricsTest {
 	private static final float EPS = 1e-4f;
 
 	@Test
+	void narrowGraphPreservesSpikesAcrossTheWholeSnapshot() {
+		float[] frames = {31, 2, 3, 4, 16, 1, 2, 3, 11, 99};
+		float[] points = new float[3];
+		assertEquals(3, FrameMetrics.copyPeaks(frames, 9, points, 3));
+		assertArrayEquals(new float[]{31, 16, 11}, points, EPS);
+		assertEquals(2, FrameMetrics.copyPeaks(frames, 9, points, 2));
+		assertArrayEquals(new float[]{31, 16}, Arrays.copyOf(points, 2), EPS);
+		assertEquals(2, FrameMetrics.copyPeaks(frames, 2, points, 180));
+		assertArrayEquals(new float[]{31, 2}, Arrays.copyOf(points, 2), EPS);
+		assertEquals(0, FrameMetrics.copyPeaks(frames, 0, points, 3));
+		assertEquals(0, FrameMetrics.copyPeaks(frames, 9, points, 0));
+	}
+
+	@Test
 	void copyRecentMsReturnsZeroOnEmptyRingAndBadArgs() {
 		FrameMetrics m = new FrameMetrics(8);
 		float[] dst = new float[8];

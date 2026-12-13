@@ -9,6 +9,9 @@ public interface GuiAtlasSlotState {
 
 	void ephemera$setContentVersion(long version);
 
+	boolean ephemera$staticFoil();
+	void ephemera$setStaticFoil(boolean value);
+
 	/** Marks a ready slot as stale so {@code GuiItemAtlas} redraws it on the current lookup. */
 	void ephemera$markStale();
 

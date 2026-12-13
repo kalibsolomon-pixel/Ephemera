@@ -40,24 +40,12 @@ public final class EntityClassIndex {
 
 	/** True when the hierarchy up to (excluding) {@link BlockBehaviour} declares {@code entityInside}. */
 	public static boolean hasEntityInside(Class<?> type) {
-		Boolean cached = HAS_ENTITY_INSIDE.get(type);
-		if (cached != null) {
-			return cached;
-		}
-		boolean value = walkHierarchy(type, BlockBehaviour.class, "entityInside");
-		HAS_ENTITY_INSIDE.put(type, value);
-		return value;
+		return lookup(HAS_ENTITY_INSIDE, type, BlockBehaviour.class, "entityInside", null);
 	}
 
 	/** True when the hierarchy up to (excluding) {@link Entity} declares a collide override. */
 	public static boolean canCollideOverride(Class<?> type) {
-		Boolean cached = CAN_COLLIDE_OVERRIDE.get(type);
-		if (cached != null) {
-			return cached;
-		}
-		boolean value = walkHierarchy(type, Entity.class, "canCollideWith", "canBeCollidedWith");
-		CAN_COLLIDE_OVERRIDE.put(type, value);
-		return value;
+		return lookup(CAN_COLLIDE_OVERRIDE, type, Entity.class, "canCollideWith", "canBeCollidedWith");
 	}
 
 	/**
@@ -67,13 +55,7 @@ public final class EntityClassIndex {
 	 * cells contain must fall back to vanilla instead of taking the air-only fast path.
 	 */
 	public static boolean hasOnInsideBlockOverride(Class<?> type) {
-		Boolean cached = HAS_ON_INSIDE_BLOCK.get(type);
-		if (cached != null) {
-			return cached;
-		}
-		boolean value = walkHierarchy(type, Entity.class, "onInsideBlock");
-		HAS_ON_INSIDE_BLOCK.put(type, value);
-		return value;
+		return lookup(HAS_ON_INSIDE_BLOCK, type, Entity.class, "onInsideBlock", null);
 	}
 
 	/**
@@ -84,23 +66,31 @@ public final class EntityClassIndex {
 	 * standable source fluids — a shape the empty-context 2-arg query can never produce.
 	 */
 	public static boolean canStandOnFluidOverride(Class<?> type) {
-		Boolean cached = CAN_STAND_ON_FLUID_OVERRIDE.get(type);
-		if (cached != null) {
-			return cached;
-		}
-		boolean value = walkHierarchy(type, LivingEntity.class, "canStandOnFluid");
-		CAN_STAND_ON_FLUID_OVERRIDE.put(type, value);
+		return lookup(CAN_STAND_ON_FLUID_OVERRIDE, type, LivingEntity.class, "canStandOnFluid", null);
+	}
+
+	private static boolean lookup(ConcurrentHashMap<Class<?>, Boolean> cache, Class<?> type,
+								  Class<?> stop, String name, String alternate) {
+		Boolean cached = cache.get(type);
+		return cached != null ? cached : resolve(cache, type, stop, name, alternate);
+	}
+
+	// Cache each ancestor's own result so newly encountered siblings skip shared base methods.
+	// Recursive updates to the same map are unsafe inside computeIfAbsent.
+	private static boolean resolve(ConcurrentHashMap<Class<?>, Boolean> cache, Class<?> type,
+								   Class<?> stop, String name, String alternate) {
+		Class<?> parent = type.getSuperclass();
+		boolean value = type != stop && (declares(type, name, alternate)
+			|| (parent != null && parent != stop && lookup(cache, parent, stop, name, alternate)));
+		cache.putIfAbsent(type, value);
 		return value;
 	}
 
-	private static boolean walkHierarchy(Class<?> type, Class<?> stop, String... names) {
-		for (Class<?> c = type; c != null && c != stop; c = c.getSuperclass()) {
-			for (var m : c.getDeclaredMethods()) {
-				for (String name : names) {
-					if (name.equals(m.getName())) {
-						return true;
-					}
-				}
+	private static boolean declares(Class<?> type, String name, String alternate) {
+		for (var method : type.getDeclaredMethods()) {
+			String candidate = method.getName();
+			if (candidate.equals(name) || candidate.equals(alternate)) {
+				return true;
 			}
 		}
 		return false;

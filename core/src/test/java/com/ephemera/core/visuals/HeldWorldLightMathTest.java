@@ -6,6 +6,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class HeldWorldLightMathTest {
 	@Test
+	void dampedLightCannotSlideIntoTheWallBehindTheProbe() {
+		double[] safe = {-0.02, 65.3, -0.4};
+		assertTrue(HeldWorldLightMath.dampedOriginBlocked(safe, 0.02, 65.3, -0.4, (x, y, z) -> x >= 0));
+		assertFalse(HeldWorldLightMath.dampedOriginBlocked(safe, -0.1, 65.3, -0.4,
+			(x, y, z) -> fail("Do not resample the same block")));
+		assertFalse(HeldWorldLightMath.dampedOriginBlocked(safe, 0.02, 65.3, -0.4, (x, y, z) -> false));
+	}
+
+	@Test
 	void clampsRadiusAndStrengthSafely() {
 		assertEquals(HeldWorldLightMath.DEFAULT_RADIUS, HeldWorldLightMath.clampRadius(Float.NaN));
 		assertEquals(HeldWorldLightMath.DEFAULT_RADIUS, HeldWorldLightMath.clampRadius(0.0f));

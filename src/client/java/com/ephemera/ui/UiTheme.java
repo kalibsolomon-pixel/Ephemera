@@ -6,51 +6,41 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
-/** Flat monotone gray-and-black palette shared by the settings screen and the diagnostics HUD (ARGB). */
+/** Ephemera's slate panels, ice-blue controls and amber pending-change markers (ARGB). */
 final class UiTheme {
-	/** Light scrim over vanilla's blurred menu background; the panels carry their own translucency. */
-	static final int BACKDROP = 0x50000000;
-	/** Translucent black panels in the Reese's Sodium Options style: idle rows, buttons, rail headers, hover. */
-	static final int ROW = 0x40000000;
-	static final int PANEL = 0x90000000;
-	static final int PANEL_HEADER = 0xBE000000;
-	static final int PANEL_HOVER = 0xE0000000;
-	static final int SCROLLBAR = 0xFFAAAAAA;
-	/** Opaque so the rows the description box covers do not read through it. */
-	static final int TOOLTIP_BACK = 0xFF0C0C0C;
-	static final int TOOLTIP_BORDER = 0xFF7A7A7A;
-	static final int SURFACE_HOVER = 0xF0242424;
-	static final int SURFACE_SUNKEN = 0xFF0C0C0C;
-	static final int BORDER = 0xFF2E2E2E;
-	static final int TRACK = 0xFF303030;
-	static final int TICK = 0xFF4C4C4C;
-	/** Dark gray fill for active controls (switch on, selected segment, primary button). */
-	static final int ACCENT = 0xFF4A4A4A;
-	static final int ACCENT_HOVER = 0xFF5C5C5C;
-	/** Crisp light-gray accent for thin 1-2 px lines (focus ring, rail indicator, pips, HUD spine). */
-	static final int ACCENT_LINE = 0xFFD0D0D0;
-	/** Translucent neutral wash behind selected rail tabs. */
-	static final int ACCENT_SOFT = 0x1EFFFFFF;
-	/** Crisp white highlight for search matches and tab counts. */
-	static final int ACCENT_TEXT = 0xFFFFFFFF;
-	/** Text and knobs drawn on an {@link #ACCENT} fill. */
-	static final int ON_ACCENT = 0xFFF2F2F2;
-	static final int SLIDER_FILL = 0xFF808080;
-	static final int SLIDER_FILL_HOVER = 0xFF9C9C9C;
-	/** Faint rule between flush option rows. */
-	static final int DIVIDER = 0x14FFFFFF;
-	/** Frame-time graph reference lines. */
-	static final int GRID = 0x26FFFFFF;
-	static final int KNOB = 0xFFF2F2F2;
-	static final int TEXT = 0xFFF2F2F2;
-	static final int TEXT_DIM = 0xFF9C9C9C;
-	static final int TEXT_FAINT = 0xFF5E5E5E;
+	static final int BACKDROP = 0x6C070E19;
+	static final int ROW = 0xB3182635;
+	static final int PANEL = 0xE4111D2C;
+	static final int PANEL_HEADER = 0xF00D1825;
+	static final int PANEL_HOVER = 0xFA263C51;
+	static final int SCROLLBAR = 0xFF7896AD;
+	static final int TOOLTIP_BACK = 0xFF111D2C;
+	static final int TOOLTIP_BORDER = 0xFF52748B;
+	static final int SURFACE_HOVER = 0xFF253F54;
+	static final int SURFACE_SUNKEN = 0xFF0A1420;
+	static final int BORDER = 0xFF324A5F;
+	static final int TRACK = 0xFF344B60;
+	static final int TICK = 0xFF526B7E;
+	static final int ACCENT = 0xFF216579;
+	static final int ACCENT_HOVER = 0xFF297D91;
+	static final int ACCENT_LINE = 0xFF79E3ED;
+	static final int ACCENT_SOFT = 0x6843A5C0;
+	static final int ACCENT_TEXT = 0xFF95EFF4;
+	static final int ON_ACCENT = 0xFFF3FFFF;
+	static final int SLIDER_FILL = 0xFF56BDCD;
+	static final int SLIDER_FILL_HOVER = 0xFF9EF9FF;
+	static final int DIVIDER = 0x249DC9DB;
+	static final int GRID = 0x309DC9DB;
+	static final int KNOB = 0xFFDBF5FA;
+	static final int TEXT = 0xFFF3F8FC;
+	static final int TEXT_DIM = 0xFFB2C8DA;
+	static final int TEXT_FAINT = 0xFF8197AB;
 	static final int GOOD = 0xFF34D399;
 	static final int WARN = 0xFFFBBF24;
 	static final int BAD = 0xFFF87171;
 	static final int HUD_BACK = 0x900A0A0A;
-	static final int LOGO_BG = 0xFF000000;
-	static final int LOGO_FG = 0xFFFFFFFF;
+	static final int LOGO_BG = 0xFF216579;
+	static final int LOGO_FG = 0xFFBCF8FF;
 
 	/** Screen margin a cursor-anchored mini-tooltip always stays inside. */
 	private static final int MINI_TIP_MARGIN = 4;
@@ -171,13 +161,15 @@ final class UiTheme {
 
 	/** {@link #approach(double, double, double)} with a custom snap distance for 0..1 animation blends. */
 	static double approach(double current, double target, double dtSeconds, double epsilon) {
+		if (current == target) return target;
 		double next = current + (target - current) * (1.0 - Math.exp(-dtSeconds * 18.0));
 		return Math.abs(target - next) < epsilon ? target : next;
 	}
 
 	/** Channel-wise ARGB blend of {@code fromArgb} to {@code toArgb} at {@code t} in 0..1 (clamped). */
 	static int lerpColor(int fromArgb, int toArgb, double t) {
-		t = Math.max(0.0, Math.min(1.0, t));
+		if (t <= 0.0) return fromArgb;
+		if (t >= 1.0) return toArgb;
 		int a = lerpChannel(fromArgb >>> 24, toArgb >>> 24, t);
 		int r = lerpChannel(fromArgb >>> 16 & 0xFF, toArgb >>> 16 & 0xFF, t);
 		int gr = lerpChannel(fromArgb >>> 8 & 0xFF, toArgb >>> 8 & 0xFF, t);
@@ -202,7 +194,7 @@ final class UiTheme {
 
 	/**
 	 * Draws the minimalist Ephemera stylized "E" badge matching {@code assets/ephemera/icon.png}:
-	 * plain black square with crisp white spine, top/bottom bars, and detached middle bar.
+	 * a square with a crisp spine, top/bottom bars, and detached middle bar.
 	 */
 	static void drawLogo(GuiGraphicsExtractor g, int x, int y, int size) {
 		if (size < 7) {

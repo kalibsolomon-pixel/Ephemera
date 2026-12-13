@@ -38,6 +38,16 @@ final class Wave8MixinIntrospectionAllowlistTest {
 	}
 
 	@Test
+	void fluidRendererAllowsDispatchAndOverlayHooksOnly() {
+		String target = "net.minecraft.client.renderer.block.FluidRenderer";
+		String mixin = "net.fabricmc.fabric.mixin.client.rendering.fluid.FluidRendererMixin";
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "handler$abc$onHeadRender"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "modifyExpressionValue$abc$modifyNonOverlayCheck"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, mixin, "handler$abc$changeHeight"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, "other.Mod", "handler$abc$onHeadRender"));
+	}
+
+	@Test
 	void allowsFabricItemDecorationsHandlerOnly() {
 		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(GUI_TARGET, FABRIC_GUI_MIXIN, "drawStackOverlay"));
 		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(
@@ -80,6 +90,18 @@ final class Wave8MixinIntrospectionAllowlistTest {
 			"net.minecraft.client.renderer.StagedVertexBuffer", FABRIC_DRAW_ACCESSOR, "fabric$indexCount"));
 		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(
 			GUI_TARGET, FABRIC_DRAW_ACCESSOR, "fabric$indexCount"));
+	}
+
+	@Test
+	void allowsOnlyFabricLayerAndEquipmentHooksForBodyYaw() {
+		String renderer = "net.minecraft.client.renderer.entity.LivingEntityRenderer";
+		String fabric = "net.fabricmc.fabric.mixin.client.rendering.LivingEntityRenderer";
+		String head = "wrapOperation$abc000$fabric-rendering-v1$toggleDefaultHeadItem";
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(renderer, fabric + "Accessor", "callAddLayer"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(renderer, fabric + "Mixin", head));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(renderer, fabric + "Mixin", head + "$mixinextras$bridge$34"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(renderer, fabric + "Mixin", "setupRotations"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(renderer, "third.party.Mixin", head));
 	}
 
 	@Test

@@ -98,7 +98,6 @@ abstract class MinecraftTaskPacingMixin {
 		this.ephemera$escalatedThisFrame = false;
 		this.ephemera$taskDeadlineNs = Long.MAX_VALUE;
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
-		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		if (this.ephemera$ticksDueThisFrame > 0) {
 			// Frames about to run a 20 Hz simulation tick always drain all queued packets before
@@ -117,8 +116,7 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		long nowNs = System.nanoTime();
-		long headroomNs = cappedFps > 0 ? frameBudget.remainingCappedPeriodHeadroomNs(nowNs) : Long.MAX_VALUE;
-		long budgetNs = packetBudget.computeBudgetNs(cappedFps, headroomNs, nowNs);
+		long budgetNs = packetBudget.computeBudgetNs(frameBudget, nowNs);
 		if (budgetNs == Long.MAX_VALUE) {
 			this.ephemera$escalatedThisFrame = true;
 			packetBudget.recordEscalationDrain();
@@ -143,7 +141,6 @@ abstract class MinecraftTaskPacingMixin {
 	)
 	private void ephemera$paceRunAllTasks(Minecraft instance, Operation<Void> original) {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
-		int cappedFps = frameBudget.effectiveTargetFps();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		int ticksDue = this.ephemera$ticksDueThisFrame;
 		this.ephemera$ticksDueThisFrame = 0;
@@ -177,8 +174,7 @@ abstract class MinecraftTaskPacingMixin {
 				return;
 			}
 			long nowNs = System.nanoTime();
-			long headroomNs = cappedFps > 0 ? frameBudget.remainingCappedPeriodHeadroomNs(nowNs) : Long.MAX_VALUE;
-			long budgetNs = packetBudget.computeBudgetNs(cappedFps, headroomNs, nowNs);
+			long budgetNs = packetBudget.computeBudgetNs(frameBudget, nowNs);
 			if (budgetNs == Long.MAX_VALUE) {
 				packetBudget.recordEscalationDrain();
 				original.call(instance);

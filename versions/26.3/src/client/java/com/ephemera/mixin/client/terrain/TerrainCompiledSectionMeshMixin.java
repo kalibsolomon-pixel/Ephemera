@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.terrain;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.render.terrain.CompileResultsLayout;
 import com.ephemera.render.terrain.CompileResultsSprites;
+import com.ephemera.render.terrain.SectionBuildOrder;
 import com.ephemera.render.terrain.SectionDrawState;
 import com.ephemera.render.terrain.SectionLayout;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
@@ -30,7 +31,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * mirror (26.3 added {@code long compileTaskStartTimeNs} to the constructor).
  */
 @Mixin(CompiledSectionMesh.class)
-public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRenderCache {
+public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRenderCache, SectionBuildOrder.Tagged {
+	@Unique private long ephemera$buildId;
+
+	@Override
+	public void ephemera$setBuildId(long id) {
+		this.ephemera$buildId = id;
+	}
+
+	@Override
+	public long ephemera$buildId() {
+		return ephemera$buildId;
+	}
+
 	@Unique
 	private static final int LAYER_COUNT = ChunkSectionLayer.values().length;
 	@Unique

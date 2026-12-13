@@ -12,6 +12,7 @@ abstract class AtlasSlotMixin implements GuiAtlasSlotState {
 	@Shadow private boolean discardAfterFrame;
 
 	@Unique private long ephemera$contentVersion;
+	@Unique private boolean ephemera$staticFoil;
 	@Unique private Object ephemera$owner;
 
 	@Override
@@ -22,6 +23,16 @@ abstract class AtlasSlotMixin implements GuiAtlasSlotState {
 	@Override
 	public void ephemera$setContentVersion(long version) {
 		ephemera$contentVersion = version;
+	}
+
+	@Override
+	public boolean ephemera$staticFoil() {
+		return ephemera$staticFoil;
+	}
+
+	@Override
+	public void ephemera$setStaticFoil(boolean value) {
+		ephemera$staticFoil = value;
 	}
 
 	@Override
@@ -37,6 +48,7 @@ abstract class AtlasSlotMixin implements GuiAtlasSlotState {
 	@Override
 	public void ephemera$setOwner(Object key) {
 		ephemera$owner = key;
+		ephemera$staticFoil = false;
 	}
 
 	@Override

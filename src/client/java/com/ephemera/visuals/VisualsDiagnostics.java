@@ -3,14 +3,20 @@ package com.ephemera.visuals;
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.diagnostics.FrameBudget;
+import com.ephemera.core.diagnostics.FrameHitches;
 import com.ephemera.core.diagnostics.FrameMetrics;
+import com.ephemera.core.diagnostics.InputCadence;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.core.diagnostics.MotionTiming;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.culling.EphemeraVisibilityService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.Component;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.Locale;
 import java.util.function.ToIntFunction;
 
@@ -20,7 +26,14 @@ import java.util.function.ToIntFunction;
  * volatile read per frame.
  */
 public final class VisualsDiagnostics {
-	private static final FrameMetrics METRICS = new FrameMetrics(600);
+	private static final float[] snapshotFrames = new float[600];
+	private static final FrameMetrics METRICS = new FrameMetrics(snapshotFrames.length);
+	private static final InputCadence INPUT = new InputCadence();
+	private static String inputJitter;
+	private static final MotionTiming MOTION = new MotionTiming();
+	private static double motionStepMs = Double.NaN;
+	private static FrameHitches hitches;
+	private static FrameHitches.Snapshot hitchSnapshot;
 	private static final long SNAPSHOT_INTERVAL_NS = 250_000_000L;
 
 	private static volatile int viewers;
@@ -49,6 +62,18 @@ public final class VisualsDiagnostics {
 		return viewers > 0 || VisualsRuntime.cfg().diagnosticsHudOverlay;
 	}
 
+	/** Called immediately before Minecraft consumes mouse movement. Ignore menus and lost focus. */
+	public static void onMouseSample(Minecraft mc) {
+		if (wasSampling && mc.level != null && mc.isWindowActive() && mc.mouseHandler.isMouseGrabbed()
+				&& mc.gui.screen() == null && mc.gui.overlay() == null && !mc.isPaused()) {
+			INPUT.sampled(System.nanoTime());
+		}
+	}
+
+	public static void onMotionStep(double elapsedMs) {
+		if (wasSampling) motionStepMs = elapsedMs;
+	}
+
 	/** Called once per rendered frame; samples the clock only while a consumer is watching. */
 	public static void onFrame() {
 		onFrame(0L);
@@ -68,11 +93,53 @@ public final class VisualsDiagnostics {
 				// a fresh start must not fold the idle gap into its first sample (a stale
 				// lastFrameNs would otherwise record a multi-minute "frame").
 				METRICS.reset();
+				INPUT.reset();
+				MOTION.reset();
+				motionStepMs = Double.NaN;
+				if (hitches == null) hitches = new FrameHitches();
+				else hitches.reset();
+				hitchSnapshot = null;
+				inputJitter = null;
 				cacheInitialized = false;
 			}
 		}
 		if (wants) {
-			METRICS.recordTimestamp(timestampNs != 0L ? timestampNs : System.nanoTime());
+			long now = timestampNs != 0L ? timestampNs : System.nanoTime();
+			METRICS.recordTimestamp(now);
+			INPUT.frame(now);
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && mc.level != null && mc.isWindowActive() && mc.gui.screen() == null
+					&& mc.gui.overlay() == null && !mc.isPaused()) {
+				hitches.frame(now, targetFps(mc), EphemeraPacerRuntime.detectedRefreshRate(mc), GcCounters.count());
+				MOTION.frame(now, motionStepMs, EphemeraPacerRuntime.renderOffsetNs());
+			} else {
+				hitches.suspend();
+				MOTION.suspend();
+			}
+			motionStepMs = Double.NaN;
+		}
+	}
+
+	/** Resolve the JVM counters only when sampling gameplay. Negative means unavailable. */
+	private static final class GcCounters {
+		private static final GarbageCollectorMXBean[] BEANS = findCollectors();
+
+		private static GarbageCollectorMXBean[] findCollectors() {
+			try {
+				return ManagementFactory.getGarbageCollectorMXBeans().toArray(GarbageCollectorMXBean[]::new);
+			} catch (SecurityException | LinkageError unavailable) {
+				return new GarbageCollectorMXBean[0];
+			}
+		}
+
+		static long count() {
+			long total = 0;
+			for (GarbageCollectorMXBean bean : BEANS) {
+				long count = bean.getCollectionCount();
+				if (count < 0) return -1;
+				total += count;
+			}
+			return BEANS.length == 0 ? -1 : total;
 		}
 	}
 
@@ -91,11 +158,52 @@ public final class VisualsDiagnostics {
 		long now = System.nanoTime();
 		if (!cacheInitialized || now - cachedAtNs >= SNAPSHOT_INTERVAL_NS) {
 			cached = METRICS.snapshot();
+			hitchSnapshot = hitches == null ? null : hitches.snapshot();
+			METRICS.copyRecentMs(snapshotFrames, snapshotFrames.length);
+			double jitter = INPUT.p99Ms();
+			inputJitter = Double.isFinite(jitter) ? String.format(Locale.ROOT, "%.2f ms", jitter) : null;
 			cachedText = null;
 			cachedAtNs = now;
 			cacheInitialized = true;
 		}
 		return cached;
+	}
+
+	/** Plot the same frames as the cached percentiles, even on narrow settings screens. */
+	public static int copySnapshotPeaks(float[] points, int width) {
+		return FrameMetrics.copyPeaks(snapshotFrames, cached.samples(), points, width);
+	}
+
+	public static String inputJitter() {
+		snapshot();
+		return inputJitter;
+	}
+
+	public static FrameHitches.Snapshot gameplayHitches() {
+		snapshot();
+		return hitchSnapshot;
+	}
+
+	public static MotionTiming.Peak motionPeak() {
+		return MOTION.peak();
+	}
+
+	public static MotionTiming.Timeline motionTimeline() {
+		return MOTION.timeline();
+	}
+
+	public static FrameHitches.Timeline gameplayTimeline() {
+		return hitches == null ? null : hitches.timeline();
+	}
+
+	public static String hitchText() {
+		var stats = gameplayHitches();
+		if (stats == null) return Component.translatable("ephemera.stat.inputJitter.idle").getString();
+		if (stats.count() == 0) return "0";
+		String peak = String.format(Locale.ROOT, "%.1f", stats.worstMs());
+		return stats.withGc() < 0
+			? Component.translatable("ephemera.stat.hitches.value", stats.count(), peak).getString()
+			: Component.translatable("ephemera.stat.hitches.gc", stats.count(), peak, stats.withGc()).getString();
 	}
 
 	public record FrameText(String fps, String median, String onePercentLow, String pointOnePercentLow, String p99) {}
@@ -145,7 +253,7 @@ public final class VisualsDiagnostics {
 			? mc.getFramerateLimitTracker().getFramerateLimit()
 			: mc.options.framerateLimit().get();
 		int capFps = Math.max(0, FrameRateLimitPolicy.resolveEffectiveLimit(
-			nativeLimit, VisualsRuntime.cfg().extendedFpsLimit));
+			nativeLimit, mc.options.framerateLimit().get(), VisualsRuntime.cfg().extendedFpsLimit));
 		int refreshHz = vsync ? EphemeraPacerRuntime.cachedRefreshRate(mc) : 0;
 		return FrameBudget.targetFps(capFps, vsync, refreshHz);
 	}

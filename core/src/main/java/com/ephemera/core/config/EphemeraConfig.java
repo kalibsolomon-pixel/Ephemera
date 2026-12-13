@@ -100,7 +100,7 @@ public final class EphemeraConfig {
 	public boolean framePacerSubMsTimer = true;
 	public boolean framePacerAdaptiveUploadBudget = true;
 	public int framePacerSpinTailMicros = 500;
-	/** Extended FPS limit for caps > 250 (260..300 step 10, 400..1000 step 100); 0 defers to vanilla option. */
+	/** Exact limits outside the vanilla slider's steps. Zero defers to the vanilla option. */
 	public int extendedFpsLimit = 0;
 	public boolean unfocusedFpsLimitEnabled = false;
 	public int unfocusedFpsLimit = 30;
@@ -110,6 +110,8 @@ public final class EphemeraConfig {
 	public boolean windowsLowLatencyRuntime = true;
 	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
 	public boolean windowsBufferedRawMouseInput = true;
+	/** Opt-in fractional report timing for the Windows raw input reader. Direct aim stays the default. */
+	public boolean windowsMouseResampling = false;
 	public CaptureOptimizationMode captureOptimizationMode = CaptureOptimizationMode.AUTO;
 	public CaptureFpsCapMode captureFpsCapMode = CaptureFpsCapMode.OFF;
 

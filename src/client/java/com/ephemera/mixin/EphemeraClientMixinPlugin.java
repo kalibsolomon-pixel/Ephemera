@@ -94,6 +94,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("StagedVertexBufferUploadMixin", "vulkanmod");
 		registerYield("StagedVertexBufferBuilderPoolMixin", "vulkanmod");
 		registerYield("StagedVertexBufferSortFastMixin", "vulkanmod");
+		registerYield("FrameGraphResourcesMixin", "vulkanmod");
 		registerYield("PhaseSubmitGrouperPoolMixin", "vulkanmod");
 		registerYield("PreparedFrameListRecycleMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
@@ -201,6 +202,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ClientChunkCacheStorageMixin", "sodium", "lithium", "radium", "canary", "c2me");
 		registerYield("ClientLevelAnimateTickFastMixin", "lithium", "radium", "canary", "badoptimizations");
 		registerYield("ClientLevelTickFastMixin", "lithium", "radium", "canary");
+		registerYield("LocalPlayerClearanceMixin", "lithium", "radium", "canary");
+		registerYield("BubbleColumnSoundMixin", "badoptimizations");
 		registerYield("MobClientTickFastMixin", "lithium", "radium", "canary");
 		// Note: ByteBufferBuilderShrinkMixin, MinecraftMemoryGuardMixin, ModelManagerReloadMixin,
 		// MinecraftFramePacingMixin, and FramerateLimiterPacingMixin intentionally cooperate alongside
@@ -285,7 +288,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "StagedVertexBufferPoolMixin", "StagedVertexBufferDrawMixin",
 				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin",
 				 "StagedVertexBufferBuilderPoolMixin", "StagedVertexBufferSortFastMixin", "BufferBuilderResetAccess",
-				 "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin" ->
+				 "FrameGraphResourcesMixin", "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
@@ -301,7 +304,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
-				 "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "LivingEntityRendererLayersFastMixin",
+				 "ChestLidMixin", "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin",
+				 "LivingEntityRendererLayersFastMixin", "LivingEntityRotationMixin",
 				 "ModelFeatureRendererScopeMixin",
 				 "ModelFeatureRendererSpriteExpanderMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
 				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
@@ -312,8 +316,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			// Client engine / memory / loading
 			case "SpriteContentsMixin", "TextureAtlasMipMixin" -> cfg.memoryFreeSpriteMipmaps;
 			case "ClientChunkCacheFastMixin", "ClientChunkCacheStorageMixin", "ClientLevelAnimateTickFastMixin", "ClientLevelTickFastMixin" -> cfg.engineFastChunkLookup;
-			case "ParticleMoveFastMixin" -> cfg.engineFastCollisions;
-			case "MobClientTickFastMixin" -> cfg.engineIdleShortCircuits;
+			case "ParticleMoveFastMixin", "LocalPlayerClearanceMixin" -> cfg.engineFastCollisions;
+			case "MobClientTickFastMixin", "BubbleColumnSoundMixin" -> cfg.engineIdleShortCircuits;
 			case "QuadCollectionDedupMixin" -> cfg.memoryDeduplicateModels;
 			case "ByteBufferBuilderShrinkMixin" -> cfg.memoryTrimNativeBuffers;
 			// Always on: releases previous-world references even when the full sweep is disabled.

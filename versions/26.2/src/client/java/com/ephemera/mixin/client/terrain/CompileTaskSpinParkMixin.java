@@ -1,10 +1,13 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.terrain.SectionBuildOrder;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
+import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 
 import java.util.concurrent.locks.LockSupport;
@@ -18,6 +21,17 @@ import java.util.concurrent.locks.LockSupport;
  */
 @Mixin(targets = "net.minecraft.client.renderer.chunk.SectionRenderDispatcher$RenderSection$CompileTask")
 public abstract class CompileTaskSpinParkMixin {
+	@Unique private final long ephemera$buildId = SectionBuildOrder.issue();
+
+	// An empty rebuild publishes on the worker immediately. A nonempty one can wait
+	// several frames for its last layer, so both paths must carry the original order.
+	@ModifyExpressionValue(method = "doTask", at = @At(value = "NEW",
+		target = "net/minecraft/client/renderer/chunk/CompiledSectionMesh"))
+	private CompiledSectionMesh ephemera$tagBuild(CompiledSectionMesh mesh) {
+		if (mesh instanceof SectionBuildOrder.Tagged tagged) tagged.ephemera$setBuildId(ephemera$buildId);
+		return mesh;
+	}
+
 	@WrapOperation(
 		method = "doTask",
 		at = @At(value = "INVOKE", target = "Ljava/lang/Thread;onSpinWait()V")

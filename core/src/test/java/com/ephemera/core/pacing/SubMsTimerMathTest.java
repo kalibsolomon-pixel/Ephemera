@@ -7,6 +7,53 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SubMsTimerMathTest {
+	@Test
+	void tickWorkBelongsToTheFrameAboutToRender() {
+		// From a 26.2 walk. Clock samples straddling a tick are 0.6204 and 1.3356 ms
+		// apart, but the renderer spends another 0.6883 ms on that first frame.
+		var timer = new TimerSim();
+		long start = 10_000_000_000L;
+		timer.advance(start, start);
+		timer.residual = 0.99;
+		double before = timer.gameTime();
+		timer.advance(start + 620_400, start + 620_400);
+		assertEquals(1, timer.totalTicks);
+		long lateNs = SubMsTimerMath.tickRenderOffsetNs((float) timer.residual, 688_300L);
+		double rendered = timer.gameTime() + lateNs / 50_000_000.0;
+		assertEquals(1.3087, (rendered - before) * 50, 1e-6);
+		timer.advance(start + 1_956_000, start + 1_956_000);
+		assertEquals(0.6473, (timer.gameTime() - rendered) * 50, 1e-6);
+		assertEquals(1.956, (timer.gameTime() - before) * 50, 1e-6);
+	}
+
+	@Test
+	void longTickDoesNotSendMissedMotionIntoTheNextShortFrame() {
+		// 26.2 Vulkan walk. The tick started 0.5792 ms after the last sample.
+		// The camera was extracted 14.58 ms later, before the next timer update.
+		var timer = new TimerSim();
+		long start = 10_000_000_000L;
+		timer.advance(start, start);
+		timer.residual = 0.990514;
+		double before = timer.gameTime();
+		long tick = start + 579_200;
+		timer.advance(tick, tick);
+		long offset = SubMsTimerMath.tickRenderOffsetNs((float) timer.residual, 14_580_000);
+		double rendered = timer.gameTime() + offset / 50_000_000.0;
+		assertEquals(15.1592, (rendered - before) * 50, 1e-6);
+		timer.advance(tick + 15_322_900, tick + 15_322_900);
+		assertEquals(0.7429, (timer.gameTime() - rendered) * 50, 1e-6);
+		assertEquals(1, timer.totalTicks);
+	}
+
+	@Test
+	void lateSampleNeverExtrapolatesBeyondTheLatestPose() {
+		assertEquals(0, SubMsTimerMath.tickRenderOffsetNs(0.1f, -1));
+		assertEquals(0, SubMsTimerMath.tickRenderOffsetNs(1, 1_000_000));
+		assertEquals(0, SubMsTimerMath.tickRenderOffsetNs(Float.NaN, 1_000_000));
+		assertEquals(37_500_000, SubMsTimerMath.tickRenderOffsetNs(0.25f, 70_000_000));
+		assertEquals(390_625, SubMsTimerMath.tickRenderOffsetNs(0.9921875f, 1_000_000));
+	}
+
 	/**
 	 * Replays the {@code SubMsDeltaTrackerMixin.advanceGameTime} arithmetic: returns
 	 * {ticks, sampleNs, wallNs, preciseResidual} after one frame.
@@ -181,6 +228,82 @@ final class SubMsTimerMathTest {
 		// Within float precision retains double precision
 		double kept = SubMsTimerMath.syncResidual(0.3333333333, 0.33333334f);
 		assertTrue(Math.abs(kept - 0.3333333333) < 1e-9);
+	}
+
+	@Test
+	void uniformScanoutWithUnevenPresentReturnsKeepsMotionUniform() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		// The display scans out every 4.167 ms. The driver returns 0, 180 or 360 us later.
+		long previous = 1_000_000_000L;
+		q.observePresent(previous, 240);
+		double worstStepError = 0.0;
+		for (int i = 1; i <= 600; i++) {
+			long present = 1_000_000_000L + Math.round(i * 1e9 / 240) + (i % 3) * 180_000L;
+			q.observePresent(present, 240);
+			double step = q.quantizeElapsedMs((present - previous) * 1e-6, 240);
+			if (i > 120) {
+				worstStepError = Math.max(worstStepError, Math.abs(step - 1000.0 / 240));
+			}
+			previous = present;
+		}
+		assertTrue(worstStepError < 0.025, "Uneven motion despite fixed scanout, worst step error (ms) " + worstStepError);
+	}
+
+	@Test
+	void nearRefreshVrrDoesNotRedefineTheMonitorPeriodAndRefreshChangesResetHistory() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 150; i++) {
+			t += Math.round(1e9 / 231);
+			q.observePresent(t, 240);
+		}
+		assertFalse(q.isFixedRefreshLocked());
+		for (int i = 0; i < 120; i++) {
+			t += i % 10 == 0 ? 8_333_333L : 4_166_667L;
+			q.observePresent(t, 240);
+		}
+		assertTrue(q.isFixedRefreshLocked());
+		assertEquals(1e9 / 240, q.effectivePeriodNs(240), 1.0);
+		q.observePresent(t + 16_666_667L, 60);
+		assertFalse(q.isFixedRefreshLocked());
+		assertEquals(1e9 / 60, q.effectivePeriodNs(60), 1.0);
+	}
+
+	@Test
+	void shortFrameAfterEarlyWakesStillAdvancesAndSettlesWithoutDrift() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		for (int i = 0; i < 50; i++) {
+			q.observePresent(1_000_000_000L + i * 4_166_667L, 240);
+		}
+		assertTrue(q.isFixedRefreshLocked());
+		for (double earlyOrLate : new double[] {3.25, 5.05}) {
+			double elapsed = 0.0;
+			double advanced = 0.0;
+			for (double ms : new double[] {earlyOrLate, earlyOrLate, 0.5, 0.5, 0.5, 25.0}) {
+				double step = q.quantizeElapsedMs(ms, 240);
+				assertTrue(step >= 0.5 * ms && step <= 1.5 * ms,
+					"Residual correction turned a " + ms + " ms frame into " + step + " ms");
+				elapsed += ms;
+				advanced += step;
+				assertEquals(elapsed, advanced + q.errorNs() * 1e-6, 1e-9);
+			}
+			assertEquals(elapsed, advanced, 1e-9);
+			assertEquals(0.0, q.errorNs());
+		}
+	}
+
+	@Test
+	void earlyWakeBurstsCannotCreateGameTimeWhenResidualHitsItsLimit() {
+		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		for (int i = 0; i < 50; i++) {
+			q.observePresent(1_000_000_000L + i * 10_000_000L, 100);
+		}
+		double total = 0;
+		for (double ms : new double[] {8, 8, 8, 20, 16}) {
+			total += q.quantizeElapsedMs(ms, 100);
+		}
+		assertEquals(60.0, total, 1e-9);
+		assertEquals(0.0, q.errorNs());
 	}
 
 	@Test

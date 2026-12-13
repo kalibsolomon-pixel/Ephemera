@@ -14,6 +14,7 @@ import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.EXTPresentModeFifoLatestReady;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
+import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.NVLowLatency2;
 import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VK12;
@@ -61,7 +62,23 @@ public final class VulkanModernCapabilities {
 	private static volatile String bypassedCheckpointExt;
 	private static volatile boolean surfaceCapabilities2Enabled;
 	private static volatile boolean meshEngineActive;
-	private static volatile boolean fifoLatestReadyActive;
+	private static volatile PresentMode presentMode = PresentMode.UNKNOWN;
+
+	/** Mode used to create the current swapchain. The compositor can still change scanout. */
+	public enum PresentMode {
+		UNKNOWN, IMMEDIATE, MAILBOX, FIFO, FIFO_RELAXED, FIFO_LATEST_READY;
+
+		public static PresentMode fromVulkan(int mode) {
+			return switch (mode) {
+				case KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR -> IMMEDIATE;
+				case KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR -> MAILBOX;
+				case KHRSurface.VK_PRESENT_MODE_FIFO_KHR -> FIFO;
+				case KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR -> FIFO_RELAXED;
+				case KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR -> FIFO_LATEST_READY;
+				default -> UNKNOWN;
+			};
+		}
+	}
 
 	public record Snapshot(
 		boolean initialized,
@@ -134,11 +151,15 @@ public final class VulkanModernCapabilities {
 	}
 
 	public static boolean isFifoLatestReadyActive() {
-		return fifoLatestReadyActive;
+		return presentMode == PresentMode.FIFO_LATEST_READY;
 	}
 
-	public static void setFifoLatestReadyActive(boolean active) {
-		fifoLatestReadyActive = active;
+	public static PresentMode presentMode() {
+		return presentMode;
+	}
+
+	public static void setPresentMode(PresentMode mode) {
+		presentMode = mode;
 	}
 
 	public static void noteCheckpointsBypassed(String extensionName) {
@@ -342,7 +363,7 @@ public final class VulkanModernCapabilities {
 		);
 		current = snap;
 		meshEngineActive = false;
-		fifoLatestReadyActive = false;
+		presentMode = PresentMode.UNKNOWN;
 
 		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, nvLowLatency2={}, subgroups={}, taskBallot={}",
 			snap.vendorLabel(), deviceName, snap.modernSyncEnabled(), snap.checkpointsBypassed(),
@@ -374,7 +395,7 @@ public final class VulkanModernCapabilities {
 			0, 0, 0, 0, 0, old.maxComputeWorkGroupCountX(), old.maxDrawIndirectCount()
 		);
 		meshEngineActive = false;
-		fifoLatestReadyActive = false;
+		presentMode = PresentMode.UNKNOWN;
 	}
 
 	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount,

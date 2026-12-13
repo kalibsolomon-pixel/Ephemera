@@ -2,6 +2,7 @@ package com.ephemera.visuals;
 
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.visuals.HeldWorldLightMath;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -80,7 +81,7 @@ public final class HeldWorldLightTracker {
 			fromMainHand = lastEmittingFromMainHand;
 		}
 
-		long now = System.nanoTime();
+		long now = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
 		float dtSec = lastSampleNs == 0L ? 1.0f : Math.max(0.0f, (now - lastSampleNs) / 1_000_000_000.0f);
 		lastSampleNs = now;
 		smoothedLevel = HeldWorldLightMath.smoothLevel(smoothedLevel, targetEmission, dtSec);
@@ -122,7 +123,6 @@ public final class HeldWorldLightTracker {
 		probeLevel = level;
 		HeldWorldLightMath.probeWallSafe(ex, ey, ez,
 			ex + fwdX * 0.28 + sideX * 0.22, ey - 0.24, ez + fwdZ * 0.28 + sideZ * 0.22, SOLID, PROBE_OUT);
-		probeLevel = null;
 		double targetOffX = PROBE_OUT[0] - ex;
 		double targetOffY = PROBE_OUT[1] - ey;
 		double targetOffZ = PROBE_OUT[2] - ez;
@@ -136,7 +136,14 @@ public final class HeldWorldLightTracker {
 			smoothedOffX += (targetOffX - smoothedOffX) * alpha;
 			smoothedOffY += (targetOffY - smoothedOffY) * alpha;
 			smoothedOffZ += (targetOffZ - smoothedOffZ) * alpha;
+			if (HeldWorldLightMath.dampedOriginBlocked(PROBE_OUT,
+					ex + smoothedOffX, ey + smoothedOffY, ez + smoothedOffZ, SOLID)) {
+				smoothedOffX = targetOffX;
+				smoothedOffY = targetOffY;
+				smoothedOffZ = targetOffZ;
+			}
 		}
+		probeLevel = null;
 
 		EphemeraConfig cfg = VisualsRuntime.cfg();
 		float effRadius = HeldWorldLightMath.effectiveRadius(smoothedLevel, cfg.visualHeldWorldLightRadius);

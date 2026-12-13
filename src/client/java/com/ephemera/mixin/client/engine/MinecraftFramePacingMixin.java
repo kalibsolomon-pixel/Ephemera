@@ -1,8 +1,12 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.visuals.VisualsDiagnostics;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.MouseHandler;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -14,6 +18,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = Minecraft.class, priority = 10500)
 abstract class MinecraftFramePacingMixin {
+	@Unique private MouseHandler ephemera$pendingMouse;
+
 	@Inject(
 		method = "run",
 		at = @At(value = "INVOKE", target = "Lcom/mojang/jtracy/DiscontinuousFrame;start()V", shift = At.Shift.AFTER)
@@ -30,6 +36,34 @@ abstract class MinecraftFramePacingMixin {
 	@Inject(method = "tick", at = @At("HEAD"))
 	private void ephemera$onGameTick(CallbackInfo ci) {
 		EphemeraPacerRuntime.onGameTickRan();
+	}
+
+	@WrapWithCondition(method = "runTick", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/MouseHandler;handleAccumulatedMovement()V"))
+	private boolean ephemera$beforeMouseMovement(MouseHandler handler) {
+		Minecraft mc = (Minecraft) (Object) this;
+		if (EphemeraPacerRuntime.prepareBufferedMouse(mc)) {
+			ephemera$pendingMouse = handler;
+			return false;
+		}
+		EphemeraPacerRuntime.beforeMouseMovement(mc);
+		VisualsDiagnostics.onMouseSample(mc);
+		return true;
+	}
+
+	// The surface wait ends before advanceRealTime, even when acquisition failed.
+	// RETURN also covers an already acquired surface that skips the whole update.
+	@Inject(method = "renderFrame", at = {
+		@At(value = "INVOKE", target = "Lnet/minecraft/client/DeltaTracker$Timer;advanceRealTime(J)V"),
+		@At("RETURN")
+	})
+	private void ephemera$consumeBufferedMouse(CallbackInfo ci) {
+		MouseHandler handler = ephemera$pendingMouse;
+		if (handler != null) {
+			ephemera$pendingMouse = null;
+			VisualsDiagnostics.onMouseSample((Minecraft) (Object) this);
+			handler.handleAccumulatedMovement();
+		}
 	}
 
 	@Inject(method = "renderFrame", at = @At("TAIL"))

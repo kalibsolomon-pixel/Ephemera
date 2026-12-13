@@ -175,7 +175,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			// streaming budget setup, and vanilla's loop entirely; if non-empty, vanilla's loop
 			// iterates only the dirty subset (eliminating the double-walk on dirty/border frames).
 			if (this.sectionUpdateTracker instanceof SectionUpdateTrackerFrameCache fc
-				&& fc.ephemera$collectDirtyVisible(visibleList.elements(), vSize, this.ephemera$dirtyScratch)) {
+				&& fc.ephemera$collectDirtyVisible(this.levelRenderer.viewArea(), visibleList.elements(),
+					vSize, this.ephemera$dirtyScratch)) {
 				if (this.ephemera$dirtyScratch.isEmpty()) {
 					this.ephemera$skipScan = true;
 					this.ephemera$streamingBudgetActive = false;

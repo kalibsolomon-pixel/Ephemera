@@ -16,6 +16,7 @@
     "BulkSectionAccessFastMixin",
     "ChatFormattingFastLookupMixin",
     "ChunkModuloMixin",
+    "ChunkSectionSaveMixin",
     "ClimateRTreeFastMixin",
     "ClimateRTreeNodeFastMixin",
     "CollisionGetterFastMixin",

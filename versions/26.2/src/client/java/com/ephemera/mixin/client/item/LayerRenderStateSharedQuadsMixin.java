@@ -34,6 +34,11 @@ public abstract class LayerRenderStateSharedQuadsMixin implements LayerSharedQua
 		this.ephemera$sharedQuads = quads;
 	}
 
+	@Override
+	public List<BakedQuad> ephemera$renderQuads() {
+		return ephemera$sharedQuads != null ? ephemera$sharedQuads : quads;
+	}
+
 	@Inject(method = "clear", at = @At("HEAD"))
 	private void ephemera$clearSharedQuads(CallbackInfo ci) {
 		this.ephemera$sharedQuads = null;

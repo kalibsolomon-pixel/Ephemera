@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 import sys
 
@@ -14,6 +15,23 @@ def write_run(base: Path, subdir: str, filename: str, scenes: dict) -> None:
     d = base / subdir
     d.mkdir(parents=True, exist_ok=True)
     (d / filename).write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
+
+
+class FrameCapTest(unittest.TestCase):
+    def test_exact_cap_storage_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp, APPDATA=tmp):
+            import run_bench
+            root = Path(tmp)
+            path = root / "config" / "ephemera.json"
+            run_bench.configure_ephemera_cap(root, 0)
+            self.assertFalse(path.exists())
+            run_bench.configure_ephemera_cap(root, 237)
+            self.assertEqual(json.loads(path.read_text()), {"extendedFpsLimit": 237})
+            for fps, native, separate in [(237, 260, 237), (240, 240, 0), (260, 260, 260),
+                                          (360, 260, 360), (0, 260, 0)]:
+                self.assertEqual(native, run_bench.native_fps_setting(fps))
+                run_bench.configure_ephemera_cap(root, fps)
+                self.assertEqual(separate, json.loads(path.read_text())["extendedFpsLimit"])
 
 
 class CompareVersionsTest(unittest.TestCase):
@@ -64,6 +82,165 @@ class CompareVersionsTest(unittest.TestCase):
 
 
 class PresentTraceTest(unittest.TestCase):
+    def test_presentmon_single_digit_hours_preserve_clock_and_subseconds(self):
+        for hour in (0, 5, 9):
+            for suffix in ("", "Z", "-05:00"):
+                expected = present_trace._parse_epoch_ms(f"2026-12-13T{hour:02}:19:13.834206{suffix}")
+                self.assertIsNotNone(expected)
+                actual = present_trace._parse_epoch_ms(f"2026-12-13 {hour}:19:13.834206200{suffix}")
+                self.assertEqual(expected, actual)
+
+    def test_display_intervals_crossing_scene_edges_do_not_count_as_stutters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            bench = root / "run.json"
+            for duration, expected in [("DisplayedTime", 4.0), ("MsBetweenDisplayChange", 5.0)]:
+                path.write_text(
+                    f"CPUStartDateTime,FrameTime,DisplayLatency,{duration}\n"
+                    "2026-11-23T12:00:00.000Z,4,1,4\n"
+                    "2026-11-23T12:00:00.005Z,5,1,5\n"
+                )
+                start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+                bench.write_text(json.dumps({"fpsCap": 0, "refreshHz": 360, "scenes": {"pan": {
+                    "samples": 2, "startEpochMs": start, "endEpochMs": start + 10,
+                }}}))
+                report = present_trace.correlate_run(bench, path)
+                data = report["overallPresentation"]
+                self.assertEqual(report["fpsCap"], 0)
+                self.assertEqual(data["longDisplayCount"], int(expected > 1500 / 360))
+                self.assertEqual(data["presentCount"], 2)
+                self.assertEqual(data["displayInterval"]["samples"], 1)
+                self.assertEqual(data["displayInterval"]["maxMs"], expected)
+
+    def test_only_measured_frames_contribute_after_clock_correction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,FrameTime,DisplayedTime\n"
+                "2026-11-23T12:00:00Z,90,90\n"
+                "2026-11-23T12:00:01Z,4.167,4.167\n"
+                "2026-11-23T12:00:02Z,120,120\n"
+            )
+            start = present_trace.parse_presentmon_csv(path)[1]["epochMs"] + 3_600_000
+            bench = root / "run.json"
+            bench.write_text(json.dumps({"scenes": {"pan": {
+                "samples": 1, "startEpochMs": start, "endEpochMs": start + 1000,
+            }}}))
+            report = present_trace.correlate_run(bench, path, clock_offset_ms=3_600_000)
+            self.assertEqual(report["scenes"]["pan"]["captureStatus"], "ok")
+            ov = report["overallPresentation"]
+            self.assertEqual(ov["presentCount"], 1)
+            self.assertEqual(ov["displayInterval"]["maxMs"], 4.167)
+
+    def test_distinguishes_unknown_frames_from_drops_and_measures_motion_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "present.csv"
+            path.write_text(
+                "FrameTime,DisplayedTime,AnimationError,DisplayLatency,AllowsTearing\n"
+                "4.166,4.166,-0.8,4.5,1\n"
+                "4.166,8.332,0.1,4.5,1\n"
+                "4.166,NA,NA,NA,0\n"
+                "4.166,0,NA,NA,0\n"
+            )
+            summary = present_trace.summarize_present_rows(present_trace.parse_presentmon_csv(path), 240)
+            self.assertEqual(summary["displayedCount"], 2)
+            self.assertEqual(summary["unknownCount"], 1)
+            self.assertEqual(summary["droppedCount"], 1)
+            self.assertEqual(summary["absoluteAnimationErrorMs"]["p99"], 0.8)
+            self.assertEqual(summary["tearingAllowedCount"], 2)
+            self.assertEqual(summary["longDisplayCount"], 1)
+
+    def test_adjacent_display_intervals_detect_judder_at_constant_frame_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.csv"
+            path.write_text("FrameTime,DisplayedTime\n4,3.5\n4,4.5\n4,NA\n4,8\n4,0\n4,4\n")
+            rows = present_trace.parse_presentmon_csv(path)
+            summary = present_trace.summarize_present_rows(rows, 250)
+            self.assertEqual(summary["presentInterval"]["p99Ms"], 4)
+            delta = summary["adjacentDisplayDeltaMs"]
+            self.assertEqual(delta["samples"], 1)
+            self.assertEqual(delta["p99"], 1)
+            invalid = present_trace.summarize_present_rows(rows, 250, valid_capture=False)
+            self.assertIsNone(invalid["adjacentDisplayDeltaMs"]["p99"])
+
+    def test_adjacent_display_intervals_never_bridge_different_scenes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text("CPUStartDateTime,FrameTime,DisplayedTime\n"
+                            "2026-11-23T13:00:00Z,4,4\n2026-11-23T13:00:01Z,4,8\n")
+            start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+            bench = root / "run.json"
+            bench.write_text(json.dumps({"scenes": {
+                "pan": {"startEpochMs": start, "endEpochMs": start + 50},
+                "flight": {"startEpochMs": start + 1000, "endEpochMs": start + 1050},
+            }}))
+            ov = present_trace.correlate_run(bench, path)["overallPresentation"]
+            self.assertEqual(ov["displayInterval"]["samples"], 2)
+            self.assertEqual(ov["adjacentDisplayDeltaMs"]["samples"], 0)
+
+    def test_mode_changes_keep_visible_judder_but_exclude_separate_swapchains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.csv"
+            path.write_text("SwapChainAddress,DisplayedTime,PresentMode\n"
+                            "A,4,Flip\nA,3,Flip\nA,5,Composed\nB,12,Flip\n")
+            summary = present_trace.summarize_present_rows(present_trace.parse_presentmon_csv(path))
+            self.assertEqual(summary["adjacentDisplayDeltaMs"]["samples"], 2)
+            self.assertEqual(summary["adjacentDisplayDeltaMs"]["p99"], 2)
+            self.assertEqual(summary["presentModeChangeCount"], 1)
+
+    def test_mode_attribution_checks_both_ends_of_both_intervals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.csv"
+            for field, durations in (("DisplayedTime", [3, 5, 4, 4, 12]),
+                                     ("MsBetweenDisplayChange", [12, 3, 5, 4, 4])):
+                path.write_text(f"SwapChainAddress,{field},PresentMode\n" + "".join(
+                    f"A,{ms},{mode}\n" for ms, mode in zip(durations, ["Flip", "Overlay", "Flip", "Flip", "Flip"])))
+                rows = present_trace.parse_presentmon_csv(path)
+                summary = present_trace.summarize_present_rows(rows)
+                self.assertEqual(summary["adjacentDisplayDeltaMs"]["samples"], 4)
+                self.assertEqual(summary["sameModeAdjacentDeltaMs"]["samples"], 1)
+                self.assertEqual(summary["sameModeAdjacentDeltaMs"]["p99"], 0)
+                self.assertEqual(summary["modeSwitchAdjacentDeltaMs"]["samples"], 2)
+                self.assertEqual(summary["modeSwitchAdjacentDeltaMs"]["p99"], 2)
+                for attr, value in (("sceneStart", True), ("swapchain", "B"), ("dropped", True),
+                                    ("presentMode", "Unknown")):
+                    split = rows.copy()
+                    split[2] = dict(rows[2], **{attr: value})
+                    result = present_trace.summarize_present_rows(split)
+                    self.assertEqual(result["modeSwitchAdjacentDeltaMs"]["samples"], 0)
+                    self.assertEqual(result["sameModeAdjacentDeltaMs"]["samples"], int(attr == "sceneStart"))
+
+    def test_untracked_presents_are_never_reported_as_late_displayed_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "present.csv"
+            path.write_text("FrameTime,DisplayedTime,WasBatched\n16,NA,1\n")
+            summary = present_trace.summarize_present_rows(present_trace.parse_presentmon_csv(path), 240)
+            self.assertFalse(summary["displayTrackingAvailable"])
+            self.assertNotIn("lateDisplayedCount", summary)
+
+    def test_sparse_trace_cannot_stand_in_for_gameplay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,FrameTime,DisplayedTime\n"
+                "2026-11-23T13:00:00Z,4.167,4.167\n"
+                "2026-11-23T13:00:01Z,4.167,4.167\n"
+            )
+            start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+            bench = root / "run.json"
+            bench.write_text(json.dumps({"scenes": {"pan": {
+                "samples": 240, "startEpochMs": start, "endEpochMs": start + 1000,
+            }}}))
+            sc = present_trace.correlate_run(bench, path)["scenes"]["pan"]
+            self.assertFalse(sc["presentation"]["displayTrackingAvailable"])
+            self.assertEqual(sc["presentation"]["displayInterval"]["samples"], 0)
+            self.assertEqual(sc["presentation"]["presentCount"], 1)
+            self.assertEqual(sc["captureStatus"], "frame-count-mismatch")
+
     def test_parses_presentmon_csv_and_correlates_scene_windows_and_vkdiag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

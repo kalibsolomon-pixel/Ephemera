@@ -8,6 +8,8 @@ import com.ephemera.mixin.client.terrain.SingleVariantAccessor;
 import com.ephemera.mixin.client.terrain.TerrainFluidStateModelSetAccessor;
 import com.ephemera.mixin.client.terrain.WeightedVariantsAccessor;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderingRegistry;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.FluidModel;
 import net.minecraft.client.renderer.block.FluidStateModelSet;
@@ -37,9 +39,9 @@ import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jspecify.annotations.Nullable;
 
-import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * Per-section companion to vanilla {@code SectionCompiler.compile}. It does not replace the
@@ -147,52 +149,33 @@ public final class FastSectionCompiler {
 		return CLASS_UNSAFE;
 	}
 
-	private static volatile boolean fluidHandlersChecked;
-	private static volatile boolean waterHandlerDefault = true;
-	private static volatile boolean lavaHandlerDefault = true;
+	// Fabric API is optional. Cache availability, never a handler that can be replaced later.
+	private static final Predicate<Fluid> DEFAULT_RENDERER = defaultRendererCheck();
 
-	private static boolean isDefaultFluidHandler(Fluid fluid) {
-		if (!fluidHandlersChecked) {
-			checkDefaultFluidHandlers();
-		}
-		if (fluid == Fluids.WATER || fluid == Fluids.FLOWING_WATER) {
-			return waterHandlerDefault;
-		}
-		if (fluid == Fluids.LAVA || fluid == Fluids.FLOWING_LAVA) {
-			return lavaHandlerDefault;
-		}
-		return false;
-	}
-
-	private static void checkDefaultFluidHandlers() {
-		boolean waterOk = true;
-		boolean lavaOk = true;
+	private static Predicate<Fluid> defaultRendererCheck() {
 		try {
-			Class<?> regClass = Class.forName("net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderHandlerRegistry");
-			Object instance = regClass.getField("INSTANCE").get(null);
-			Method get = regClass.getMethod("get", Fluid.class);
-			waterOk = isBuiltinFluidHandler(get.invoke(instance, Fluids.WATER))
-				&& isBuiltinFluidHandler(get.invoke(instance, Fluids.FLOWING_WATER));
-			lavaOk = isBuiltinFluidHandler(get.invoke(instance, Fluids.LAVA))
-				&& isBuiltinFluidHandler(get.invoke(instance, Fluids.FLOWING_LAVA));
-		} catch (ClassNotFoundException ignored) {
-			// Fabric fluid rendering API not installed -> vanilla FluidRenderer only.
-		} catch (Throwable t) {
-			waterOk = false;
-			lavaOk = false;
+			Class.forName("net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderingRegistry", false,
+				FastSectionCompiler.class.getClassLoader()).getMethod("getOverride", Fluid.class);
+			return fluid -> FluidRenderingRegistry.getOverride(fluid) == null;
+		} catch (ClassNotFoundException absent) {
+			boolean vanilla = !FabricLoader.getInstance().isModLoaded("fabric-rendering-fluids-v1");
+			return fluid -> vanilla;
+		} catch (NoSuchMethodException | LinkageError incompatible) {
+			return fluid -> false;
 		}
-		waterHandlerDefault = waterOk;
-		lavaHandlerDefault = lavaOk;
-		fluidHandlersChecked = true;
 	}
 
-	private static boolean isBuiltinFluidHandler(@Nullable Object handler) {
-		if (handler == null) {
-			return true;
-		}
-		String name = handler.getClass().getName();
-		return name.startsWith("net.fabricmc.fabric.impl.client.rendering.fluid.FluidRenderHandlerRegistryImpl$")
-			|| name.startsWith("net.minecraft.");
+	static boolean isDefaultFluidHandler(Fluid type) {
+		return (type == Fluids.WATER || type == Fluids.FLOWING_WATER
+			|| type == Fluids.LAVA || type == Fluids.FLOWING_LAVA) && DEFAULT_RENDERER.test(type);
+	}
+
+	// Match FluidRenderer.isFaceOccludedByNeighbor for a full opposing face. A solid
+	// ceiling still leaves the top surface visible when the fluid is below full height.
+	static boolean hidesFluidFace(Fluid type, BlockState neighbor, Direction towardNeighbor) {
+		return neighbor.getFluidState().getType().isSame(type)
+			|| (towardNeighbor != Direction.UP
+				&& neighbor.getFaceOcclusionShape(towardNeighbor.getOpposite()) == Shapes.block());
 	}
 
 	private FastSectionCompiler() {}
@@ -348,13 +331,7 @@ public final class FastSectionCompiler {
 			}
 		}
 
-		/**
-		 * Returns true when a vanilla water/lava block is completely surrounded on all 6 cardinal
-		 * faces by the same fluid type, meaning both vanilla {@code FluidRenderer.tesselate} and
-		 * Fabric's default fluid handler emit zero quads. Skipping the call avoids 6 neighbor
-		 * {@code BlockPos} allocations plus Fabric's per-block {@code ScopedValue}/lambda churn
-		 * for ocean, river, and aquifer interiors (~400-560 MB during chunk compilation).
-		 */
+		/** Skip vanilla fluid tessellation only if all six faces are known to be hidden. */
 		public boolean shouldSkipBuriedFluid(FluidState fluidState, BlockPos pos) {
 			if (!skipBuried) {
 				return false;
@@ -368,23 +345,13 @@ public final class FastSectionCompiler {
 			int z = pos.getZ();
 			BlockPos.MutableBlockPos p = scratchPos;
 			RenderSectionRegion r = region;
-			// Check UP first: immediately rejects open ocean/river surface blocks in 1 lookup.
-			if (!r.getBlockState(p.set(x, y + 1, z)).getFluidState().getType().isSame(type)) {
-				return false;
-			}
-			if (!r.getBlockState(p.set(x, y - 1, z)).getFluidState().getType().isSame(type)) {
-				return false;
-			}
-			if (!r.getBlockState(p.set(x, y, z - 1)).getFluidState().getType().isSame(type)) {
-				return false;
-			}
-			if (!r.getBlockState(p.set(x, y, z + 1)).getFluidState().getType().isSame(type)) {
-				return false;
-			}
-			if (!r.getBlockState(p.set(x - 1, y, z)).getFluidState().getType().isSame(type)) {
-				return false;
-			}
-			return r.getBlockState(p.set(x + 1, y, z)).getFluidState().getType().isSame(type);
+			// Reject exposed surfaces before looking up the other five neighbors.
+			return hidesFluidFace(type, r.getBlockState(p.set(x, y + 1, z)), Direction.UP)
+				&& hidesFluidFace(type, r.getBlockState(p.set(x, y - 1, z)), Direction.DOWN)
+				&& hidesFluidFace(type, r.getBlockState(p.set(x, y, z - 1)), Direction.NORTH)
+				&& hidesFluidFace(type, r.getBlockState(p.set(x, y, z + 1)), Direction.SOUTH)
+				&& hidesFluidFace(type, r.getBlockState(p.set(x - 1, y, z)), Direction.WEST)
+				&& hidesFluidFace(type, r.getBlockState(p.set(x + 1, y, z)), Direction.EAST);
 		}
 
 		/**

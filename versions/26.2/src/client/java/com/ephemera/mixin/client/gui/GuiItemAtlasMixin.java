@@ -1,19 +1,30 @@
 package com.ephemera.mixin.client.gui;
 
+import com.ephemera.core.gui.AtlasRow;
 import com.ephemera.core.gui.ModelIdentityKey;
+import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.gui.GuiAtlasSlotState;
 import com.ephemera.render.gui.GuiItemBakingManager;
+import com.ephemera.render.gui.GuiItemBatchAccess;
+import com.ephemera.render.gui.GuiItemLayer;
 import com.ephemera.render.gui.GuiRetainedFrameCache;
 import com.ephemera.render.gui.GuiSlotLookup;
+import com.ephemera.visuals.VisualsRuntime;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.mojang.blaze3d.textures.GpuTextureView;
+import com.mojang.blaze3d.vertex.PoseStack;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.Arrays;
 import net.minecraft.client.gui.render.DynamicAtlasAllocator;
 import net.minecraft.client.gui.render.GuiItemAtlas;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,23 +33,98 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(GuiItemAtlas.class)
-abstract class GuiItemAtlasMixin {
+abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 	// SlotView's texture-view type moved packages in 26.3, so misses construct through a handle
 	// typed with Object (as the cache compares it by identity only).
 	@Unique private static final MethodHandle EPHEMERA$NEW_SLOT_VIEW = ephemera$resolveSlotViewConstructor();
 
 	@Shadow @Final private int textureSize;
 	@Shadow @Final private int slotTextureSize;
+	@Shadow @Final private GpuTextureView textureView;
+	@Shadow @Final private GpuTextureView depthTextureView;
 
 	// One SlotView per allocator slot, indexed y * slotsPerRow + x. A slot's coordinates are final
 	// and so are the atlas texture view and sizes, so a slot's view never changes while the atlas
 	// lives; the identity and UV checks on every hit only guard against that ever changing.
 	@Unique private GuiItemAtlas.SlotView[] ephemera$slotViews;
 	@Unique private DynamicAtlasAllocator.Slot ephemera$lastSlot;
+	@Unique private boolean ephemera$collecting;
+	@Unique private final AtlasRow<ItemStackRenderState> ephemera$row =
+		new AtlasRow<>((x, y, row) -> {
+			boolean cleared = RenderPlatform.clearItemRow(textureView, depthTextureView,
+				x * slotTextureSize, textureSize - (y + 1) * slotTextureSize, row.width() * slotTextureSize, slotTextureSize);
+			drawToSlot(x, y, !cleared, row.item(0));
+		});
+
+	@Shadow private void drawToSlot(int x, int y, boolean clear, ItemStackRenderState state) {
+		throw new AssertionError();
+	}
+
+	@Override
+	public void ephemera$beginItems() {
+		ephemera$collecting = true;
+	}
+
+	@Override
+	public void ephemera$endItems() {
+		ephemera$collecting = false;
+		ephemera$row.flush();
+	}
+
+	@WrapWithCondition(method = "getOrUpdate", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/gui/render/GuiItemAtlas;drawToSlot(IIZLnet/minecraft/client/renderer/item/ItemStackRenderState;)V"))
+	private boolean ephemera$drawImmediately(GuiItemAtlas atlas, int x, int y, boolean clear, ItemStackRenderState state) {
+		if (!ephemera$collecting) return true;
+		if (clear && ephemera$lastSlot instanceof GuiAtlasSlotState slot && slot.ephemera$staticFoil()
+				&& ephemera$fitsSlot(state)) {
+			ephemera$row.add(x, y, state);
+			return false;
+		}
+		ephemera$row.flush();
+		return true;
+	}
+
+	@Unique
+	private static boolean ephemera$fitsSlot(ItemStackRenderState state) {
+		if (state.usesBlockLight() || state.isOversizedInGui() || VisualsRuntime.externalShadersActive()) return false;
+		var access = (ItemStackRenderStateAccessor) state;
+		if (access.ephemera$activeLayerCount() != 1) return false;
+		var layer = (GuiItemLayer) access.ephemera$layers()[0];
+		if (layer.ephemera$foilType() != ItemStackRenderState.FoilType.STANDARD || layer.ephemera$hasSpecialRenderer()) return false;
+		var box = state.getModelBoundingBox();
+		return AtlasRow.fits(box.minX, box.minY, box.maxX, box.maxY);
+	}
+
+	// 26.3 adds a trailing argument and moves CommandEncoder. Both versions have
+	// one rectangular clear in drawToSlot, with width at argument six.
+	@ModifyArg(method = "drawToSlot", at = @At(value = "INVOKE", target = "clearColorAndDepthTextures"),
+		index = 6, require = 1, allow = 1)
+	private int ephemera$clearRowWidth(int width) {
+		return width * ephemera$row.width();
+	}
+
+	@ModifyArg(method = "drawToSlot", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/systems/RenderSystem;enableScissorForRenderTypeDraws(IIII)V"), index = 2)
+	private int ephemera$clipRowWidth(int width) {
+		return width * ephemera$row.width();
+	}
+
+	@WrapOperation(method = "drawToSlot", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/renderer/item/ItemStackRenderState;submit(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;III)V"))
+	private void ephemera$submitRow(ItemStackRenderState first, PoseStack pose, SubmitNodeCollector collector,
+			int light, int overlay, int outline, Operation<Void> original) {
+		original.call(first, pose, collector, light, overlay, outline);
+		// The atlas pose already scales a unit to the slot size and is popped after drawing.
+		for (int i = 1; i < ephemera$row.width(); i++) {
+			pose.translate(1f, 0f, 0f);
+			original.call(ephemera$row.item(i), pose, collector, light, overlay, outline);
+		}
+	}
 
 	@Unique
 	private static MethodHandle ephemera$resolveSlotViewConstructor() {
@@ -79,7 +165,7 @@ abstract class GuiItemAtlasMixin {
 				memo.remember(allocator, slot);
 			}
 		}
-		GuiItemBakingManager.afterLookup(plan, slot);
+		GuiItemBakingManager.afterLookup(plan, slot, state);
 		this.ephemera$lastSlot = slot;
 		return slot;
 	}

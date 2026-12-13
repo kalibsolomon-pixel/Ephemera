@@ -7,9 +7,7 @@ import net.minecraft.client.Options;
 import net.minecraft.network.chat.Component;
 
 /**
- * Extended Max Framerate slider for Ephemera's Video Settings screen:
- * {@code 10..250} in steps of 10 (synced to vanilla {@code options.txt}),
- * {@code 260..300} in steps of 10, {@code 400..1000} in steps of 100, and {@code Unlimited}.
+ * Drag for common limits, then use arrow keys to fine-tune the cap by one FPS.
  */
 final class FrameRateLimitBinding extends Binding<Integer> {
 	private static final SettingRow.SliderModel<Integer> SLIDER_MODEL = new SettingRow.SliderModel<>() {
@@ -29,8 +27,13 @@ final class FrameRateLimitBinding extends Binding<Integer> {
 		}
 
 		@Override
+		public boolean fineControls() {
+			return true;
+		}
+
+		@Override
 		public Integer step(Integer value, int dir) {
-			return FrameRateLimitPolicy.step(value == null ? FrameRateLimitPolicy.UNLIMITED : value, dir);
+			return FrameRateLimitPolicy.fineStep(value == null ? FrameRateLimitPolicy.UNLIMITED : value, dir);
 		}
 	};
 
@@ -42,6 +45,21 @@ final class FrameRateLimitBinding extends Binding<Integer> {
 
 	static SettingRow.Slider<Integer> row(Options options) {
 		return new SettingRow.Slider<>(new FrameRateLimitBinding(options), SLIDER_MODEL, false);
+	}
+
+	static boolean canMatch(int hz) {
+		return hz >= FrameRateLimitPolicy.MIN_FPS && hz <= FrameRateLimitPolicy.MAX_FINITE_FPS;
+	}
+
+	/** One edit, just like nudging the slider. Moving between displays never changes the saved cap. */
+	static boolean matchDisplay(SettingRow row, SettingRow.Host host) {
+		if (!(row instanceof SettingRow.Slider<?> slider) || !slider.enabled()
+				|| !(slider.binding instanceof FrameRateLimitBinding cap)) return false;
+		int hz = host.displayHz();
+		if (!canMatch(hz) || cap.get() == hz) return false;
+		cap.set(hz);
+		host.changed(cap);
+		return true;
 	}
 
 	@Override
@@ -72,16 +90,8 @@ final class FrameRateLimitBinding extends Binding<Integer> {
 	void set(Integer value) {
 		int target = value == null ? FrameRateLimitPolicy.UNLIMITED : value;
 		EphemeraConfig cfg = EphemeraCommon.config();
-		if (target == FrameRateLimitPolicy.UNLIMITED) {
-			cfg.extendedFpsLimit = FrameRateLimitPolicy.UNLIMITED;
-			options.framerateLimit().set(FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF);
-		} else if (target < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF) {
-			cfg.extendedFpsLimit = FrameRateLimitPolicy.UNLIMITED;
-			options.framerateLimit().set(target);
-		} else {
-			cfg.extendedFpsLimit = FrameRateLimitPolicy.sanitizeExtended(target);
-			options.framerateLimit().set(FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF);
-		}
+		cfg.extendedFpsLimit = FrameRateLimitPolicy.sanitizeExtended(target);
+		options.framerateLimit().set(FrameRateLimitPolicy.vanillaSetting(target));
 	}
 
 	@Override

@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.render.culling.EntityOcclusionManager;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.EntitySmoothLightAccess;
 import com.ephemera.visuals.VisualsRuntime;
@@ -25,7 +26,7 @@ public abstract class EntityRendererLightMixin {
 		if (VisualsRuntime.smoothEntityLighting() && entity instanceof EntitySmoothLightAccess access) {
 			light = access.ephemera$smoothLight(
 				light,
-				EntityOcclusionManager.frameTimeNs(),
+				EphemeraPacerRuntime.visualClockNs(EntityOcclusionManager.frameTimeNs()),
 				entity.getX(), entity.getY(), entity.getZ(),
 				System.identityHashCode(entity.level())
 			);

@@ -44,8 +44,8 @@ public final class DiagnosticsHud {
 	// Per-sparkline-column scratch; far wider than any plausible HUD text, clamped on use.
 	private static final int MAX_SPARK_COLS = 512;
 
-	private static final int LINES = 4;
-	private static final int[] MAX_SEGS = {1, 3, 2, 1};
+	private static final int LINES = 5;
+	private static final int[] MAX_SEGS = {1, 3, 3, 1, 1};
 	private static final String[][] SEGS = new String[LINES][];
 	private static final int[][] SEG_COLORS = new int[LINES][];
 	private static final int[][] SEG_W = new int[LINES][];
@@ -336,12 +336,20 @@ public final class DiagnosticsHud {
 			set(2, 1, hudText("ephemera.hud.p99Ms", String.format(Locale.ROOT, "%.2f", s.p99Ms())),
 				UiTheme.frameTimeColor((float) s.p99Ms(), cachedBudgetMs));
 			SEG_COUNT[2] = 2;
+			String jitter = VisualsDiagnostics.inputJitter();
+			if (jitter != null) {
+				set(2, 2, hudText("ephemera.hud.inputJitter", jitter), UiTheme.TEXT_DIM);
+				SEG_COUNT[2] = 3;
+			}
 		}
+		var hitches = VisualsDiagnostics.gameplayHitches();
+		setSeg(3, hitches == null ? "" : hudText("ephemera.hud.hitches", VisualsDiagnostics.hitchText()),
+			hitches != null && hitches.count() > 0 ? UiTheme.WARN : UiTheme.TEXT_DIM);
 		if (visSections >= 0 || occEntities >= 0 || occBlockEntities >= 0) {
-			setSeg(3, hudText("ephemera.hud.culling",
+			setSeg(4, hudText("ephemera.hud.culling",
 				formatStat(visSections), formatStat(occEntities), formatStat(occBlockEntities)), UiTheme.TEXT_DIM);
 		} else {
-			SEG_COUNT[3] = 0;
+			SEG_COUNT[4] = 0;
 		}
 		return true;
 	}

@@ -17,6 +17,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class MinecraftPrePresentPacingMixin {
 	@Inject(
 		method = "renderFrame",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/CommandEncoder;submit()V"),
+		require = 0
+	)
+	private void ephemera$onPreSubmit(boolean advanceGameTime, CallbackInfo ci) {
+		EphemeraPacerRuntime.onPreSubmit();
+	}
+
+	@Inject(
+		method = "renderFrame",
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/GpuSurface;present()V")
 	)
 	private void ephemera$onPrePresent(boolean advanceGameTime, CallbackInfo ci) {

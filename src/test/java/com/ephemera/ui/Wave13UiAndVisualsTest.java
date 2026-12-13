@@ -3,6 +3,7 @@ package com.ephemera.ui;
 import com.ephemera.core.config.EphemeraConfig;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.minecraft.network.chat.Component;
 import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
@@ -13,6 +14,18 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class Wave13UiAndVisualsTest {
+	@Test
+	void explainedReadingsAreSearchableAndKeyboardAccessibleWithoutBecomingButtons() {
+		var row = new SettingRow.Stat("ephemera.stat.hitches", () -> "0", () -> 0);
+		assertFalse(row.focusable());
+		assertNull(row.title());
+		row.hintWhen(() -> Component.literal("Frame timing"));
+		assertTrue(row.focusable());
+		assertFalse(row.interactive());
+		assertNotNull(row.title());
+		assertEquals("Frame timing", row.description().getString());
+	}
+
 	@Test
 	void hudCornerOffsetsAvoidStatusEffectsAndOpenChat() {
 		assertEquals(0, DiagnosticsHud.cornerOffsetY(EphemeraConfig.DiagnosticsHudCorner.TOP_RIGHT, false, false, false));

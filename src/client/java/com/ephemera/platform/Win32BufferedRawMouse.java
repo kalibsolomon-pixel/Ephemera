@@ -1,7 +1,9 @@
 package com.ephemera.platform;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.platform.RawMouseResampler;
 import com.ephemera.core.platform.Win32RawMouseParser;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
@@ -60,6 +62,8 @@ public final class Win32BufferedRawMouse {
 
 	/** Atomic packed relative motion: high 32 bits = signed int dx, low 32 bits = signed int dy. */
 	private static final AtomicLong PENDING_XY = new AtomicLong();
+	// One instance per grab so a late packet can never leak a fraction into the next session.
+	private static volatile RawMouseResampler resampler;
 	/** Monotonic sync generation bumped by activate, deactivate, and reassert requests. */
 	private static final AtomicLong TARGET_GEN = new AtomicLong();
 	/** Set while a reassert {@code WM_APP_SYNC} is queued; the input thread clears it on receipt. */
@@ -118,7 +122,9 @@ public final class Win32BufferedRawMouse {
 
 	/** Atomically drains and returns packed {@code (dx, dy)} so diagonal mouse motion can never tear across frames. */
 	public static long takePendingXY() {
-		return PENDING_XY.getAndSet(0L);
+		// Avoid an atomic write on idle frames. A packet arriving after an empty read
+		// remains queued for the next frame, just as it would after an empty exchange.
+		return PENDING_XY.get() == 0L ? 0L : PENDING_XY.getAndSet(0L);
 	}
 
 	public static int unpackDx(long packed) {
@@ -127,6 +133,13 @@ public final class Win32BufferedRawMouse {
 
 	public static int unpackDy(long packed) {
 		return (int) packed;
+	}
+
+	/** The default direct path takes no lock and reads no extra clock. */
+	public static RawMouseResampler sampleMotion() {
+		RawMouseResampler active = resampler;
+		if (active != null) active.sample(System.nanoTime(), EphemeraPacerRuntime.mouseFrameDeadlineNs());
+		return active;
 	}
 
 	/** Atomically adds {@code (dx, dy)} into {@link #PENDING_XY} with int saturation. */
@@ -155,6 +168,7 @@ public final class Win32BufferedRawMouse {
 			return;
 		}
 		PENDING_XY.set(0L);
+		resampler = EphemeraCommon.config().windowsMouseResampling ? new RawMouseResampler() : null;
 		requestSync(true);
 	}
 
@@ -183,6 +197,7 @@ public final class Win32BufferedRawMouse {
 	 * an out-of-order {@code RIDEV_REMOVE} or observe a stale {@code registered == true}.
 	 */
 	public static void deactivate() {
+		resampler = null;
 		PENDING_XY.set(0L);
 		if (!started) {
 			desiredRegistered = false;
@@ -490,7 +505,12 @@ public final class Win32BufferedRawMouse {
 				return;
 			}
 			if (registered && desiredRegistered && appliedGen >= activationGen && (batch.dx != 0L || batch.dy != 0L)) {
-				addPendingXY(batch.dx, batch.dy);
+				RawMouseResampler active = resampler;
+				if (active != null) {
+					active.add(batch.dx, batch.dy, batch.mousePackets, System.nanoTime());
+				} else {
+					addPendingXY(batch.dx, batch.dy);
+				}
 			}
 		}
 	}
@@ -506,6 +526,7 @@ public final class Win32BufferedRawMouse {
 	/** Package-private test seams for verifying registration generation & handoff invariants without Win32 hooks. */
 	static void resetStateForTest() {
 		synchronized (SYNC_LOCK) {
+			resampler = null;
 			PENDING_XY.set(0L);
 			TARGET_GEN.set(0L);
 			REASSERT_PENDING.set(false);

@@ -32,6 +32,27 @@ final class FramePacketBudgetTest {
 	}
 
 	@Test
+	void uncappedChunkBurstsScaleToActualCadenceAndStillCatchUp() {
+		FramePacketBudget packets = new FramePacketBudget();
+		FrameBudgetPacer frame = new FrameBudgetPacer();
+		long t = 1_000_000_000L;
+		frame.beginFrameWork(t);
+		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, packets.computeBudgetNs(frame, t));
+		t += 500_000L;
+		frame.beginFrameWork(t);
+		long slice = packets.computeBudgetNs(frame, t);
+		assertTrue(slice > 0 && slice <= 500_000L, "Heavy queue must not claim several frames at once");
+		packets.observeDrainResult(true, t);
+		assertEquals(slice * 2, packets.computeBudgetNs(frame, t + FramePacketBudget.BACKLOG_STEP1_AGE_NS));
+		assertEquals(Long.MAX_VALUE, packets.computeBudgetNs(frame, t + FramePacketBudget.BACKLOG_DRAIN_AGE_NS));
+		packets.clearBacklog();
+		frame.reset();
+		frame.beginFrameWork(t);
+		frame.beginFrameWork(t + 16_666_667L);
+		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, packets.computeBudgetNs(frame, t + 16_666_667L));
+	}
+
+	@Test
 	void cappedBudgetScalesWithRemainingHeadroomAndRespectsFloorAndCeiling() {
 		FramePacketBudget budget = new FramePacketBudget();
 		long t0 = 2_000_000_000L;

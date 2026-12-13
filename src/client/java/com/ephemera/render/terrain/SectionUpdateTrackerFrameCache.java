@@ -1,6 +1,7 @@
 package com.ephemera.render.terrain;
 
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 
 /**
@@ -23,6 +24,7 @@ public interface SectionUpdateTrackerFrameCache {
 	 * access is unavailable (caller must fall back to vanilla's full iterator).
 	 */
 	boolean ephemera$collectDirtyVisible(
+		ViewArea viewArea,
 		Object[] visibleElements,
 		int size,
 		ObjectArrayList<SectionRenderDispatcher.RenderSection> out

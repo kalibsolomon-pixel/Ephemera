@@ -7,8 +7,7 @@ import org.joml.Matrix4fc;
 
 /**
  * Render-thread-only, top-level-frame-scoped arena pool for short-lived {@link PoseStack.Pose}
- * and {@link Matrix4f} copies created by {@code SubmitNodeCollection.submitModel} and
- * {@code submitShadow}.
+ * and {@link Matrix4f} copies used by submit nodes and per-frame transform uniforms.
  *
  * <p>Because Minecraft owns multiple {@code SubmitNodeStorage} instances per frame
  * ({@code LevelRenderer}, {@code GameRenderer}, {@code GuiItemAtlas}, and each
@@ -35,6 +34,9 @@ public final class FrameSubmitMatrixPool {
 	private static int matrixUsed;
 	private static int matrixAllocated;
 
+	private static final PoseStack[] stacks = new PoseStack[8];
+	private static int stackUsed;
+
 	private static int idleFrames;
 
 	private static volatile Thread renderThread;
@@ -51,6 +53,22 @@ public final class FrameSubmitMatrixPool {
 			return true;
 		}
 		return false;
+	}
+
+	/** One stack per world, feature, sky or hand pass, including nested views within the frame. */
+	public static PoseStack freshStack() {
+		if (!onRenderThread() || stackUsed == stacks.length) {
+			return new PoseStack();
+		}
+		int index = stackUsed++;
+		PoseStack stack = stacks[index];
+		if (stack == null || !stack.isEmpty()) {
+			return stacks[index] = new PoseStack();
+		}
+		// setIdentity resets the root pose, normal matrix and trusted-normal flag.
+		// pushPose overwrites each deeper slot from its parent before exposing it.
+		stack.setIdentity();
+		return stack;
 	}
 
 	public static PoseStack.Pose copyPose(PoseStack.Pose src) {
@@ -131,10 +149,13 @@ public final class FrameSubmitMatrixPool {
 		}
 		poseUsed = 0;
 		matrixUsed = 0;
+		stackUsed = 0;
 	}
 
 	/** Releases retained backing arrays on world/dispatcher teardown. */
 	public static void release() {
+		stackUsed = 0;
+		java.util.Arrays.fill(stacks, null);
 		poseUsed = 0;
 		poseAllocated = 0;
 		matrixUsed = 0;

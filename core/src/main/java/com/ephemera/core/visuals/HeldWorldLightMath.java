@@ -79,6 +79,13 @@ public final class HeldWorldLightMath {
 		return t;
 	}
 
+	/** A damped hand can lag behind the wall probe when walking into a corner.
+	 * Recheck only if it entered a different block from the known-safe point. */
+	public static boolean dampedOriginBlocked(double[] safe, double x, double y, double z, SolidProbe solid) {
+		return (Math.floor(x) != Math.floor(safe[0]) || Math.floor(y) != Math.floor(safe[1])
+			|| Math.floor(z) != Math.floor(safe[2])) && solid.solidAt(x, y, z);
+	}
+
 	public static float clampRadius(float radius) {
 		if (!Float.isFinite(radius) || radius <= 0.0f) {
 			return DEFAULT_RADIUS;
@@ -100,7 +107,7 @@ public final class HeldWorldLightMath {
 	public static float smoothLevel(float currentLevel, float targetLevel, float dtSeconds) {
 		float clampedTarget = Math.max(0.0f, Math.min(15.0f, targetLevel));
 		float clampedCurrent = Math.max(0.0f, Math.min(15.0f, currentLevel));
-		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
+		if (clampedCurrent == clampedTarget || !Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
 			return clampedCurrent;
 		}
 		if (dtSeconds >= 0.5f) {

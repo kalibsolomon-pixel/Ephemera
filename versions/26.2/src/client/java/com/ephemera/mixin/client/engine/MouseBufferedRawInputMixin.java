@@ -99,18 +99,17 @@ abstract class MouseBufferedRawInputMixin {
 		if (!Win32BufferedRawMouse.isActive()) {
 			return;
 		}
-		long packed = Win32BufferedRawMouse.takePendingXY();
-		if (packed != 0L) {
-			int dx = Win32BufferedRawMouse.unpackDx(packed);
-			int dy = Win32BufferedRawMouse.unpackDy(packed);
+		var sampled = Win32BufferedRawMouse.sampleMotion();
+		long packed = sampled == null ? Win32BufferedRawMouse.takePendingXY() : 0L;
+		if (sampled != null || packed != 0L) {
 			// Apply relative device counts directly without touching xpos/ypos or ignoreFirstMove:
 			// GLFW's virtual cursor stays frozen at the grab origin while Win32BufferedRawMouse
 			// owns WM_INPUT, so drifting xpos/ypos causes phantom snaps (or dropped turns) whenever
 			// GLFW fires onMove, and clearing ignoreFirstMove early lets GLFW's queued post-warp
 			// callback jump the camera.
-			this.accumulatedDX += (double) dx;
-			this.accumulatedDY += (double) dy;
-			this.minecraft.getFramerateLimitTracker().onInputReceived();
+			this.accumulatedDX += sampled != null ? sampled.dx() : Win32BufferedRawMouse.unpackDx(packed);
+			this.accumulatedDY += sampled != null ? sampled.dy() : Win32BufferedRawMouse.unpackDy(packed);
+			// Vanilla handleAccumulatedMovement immediately reports nonzero motion to the limiter.
 		}
 	}
 }

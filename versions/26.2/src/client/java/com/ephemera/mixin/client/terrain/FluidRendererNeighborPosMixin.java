@@ -1,15 +1,19 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.terrain.FluidSurface;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
 import net.minecraft.client.renderer.block.FluidRenderer;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionCopy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
@@ -38,6 +42,50 @@ public abstract class FluidRendererNeighborPosMixin {
 	private static final boolean EPHEMERA_CLEAN_SECTION_READS =
 		!ClientMixinIntrospection.hasForeignMixins(RenderSectionRegion.class)
 			&& !ClientMixinIntrospection.hasForeignMixins(SectionCopy.class);
+	@Unique
+	private static final boolean EPHEMERA_CLEAN_SURFACE = EPHEMERA_CLEAN_SECTION_READS
+		&& !ClientMixinIntrospection.hasForeignMixins(FluidRenderer.class)
+		&& !ClientMixinIntrospection.hasForeignMixins(FluidState.class);
+
+	@Shadow
+	private float calculateAverageHeight(BlockAndTintGetter level, Fluid type, float center, float first,
+										 float second, BlockPos diagonal) {
+		throw new AssertionError();
+	}
+
+	@Shadow
+	private float getHeight(BlockAndTintGetter level, Fluid type, BlockPos pos) {
+		throw new AssertionError();
+	}
+
+	@Redirect(
+		method = "tesselate",
+		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/FluidRenderer;calculateAverageHeight(Lnet/minecraft/client/renderer/block/BlockAndTintGetter;Lnet/minecraft/world/level/material/Fluid;FFFLnet/minecraft/core/BlockPos;)F"),
+		require = 4, allow = 4
+	)
+	private float ephemera$cornerHeight(FluidRenderer renderer, BlockAndTintGetter level, Fluid type, float center,
+									   float first, float second, BlockPos diagonal) {
+		if (!EPHEMERA_CLEAN_SURFACE || level.getClass() != RenderSectionRegion.class || !EPHEMERA_SCRATCH.get().vanillaFluid) {
+			return calculateAverageHeight(level, type, center, first, second, diagonal);
+		}
+		if (first >= 1f || second >= 1f) return 1f;
+		float height = first > 0f || second > 0f ? getHeight(level, type, diagonal) : -1f;
+		return FluidSurface.cornerHeight(center, first, second, height);
+	}
+
+	@Redirect(
+		method = "tesselate",
+		at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/material/FluidState;shouldRenderBackwardUpFace(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Z"),
+		require = 1, allow = 1
+	)
+	private boolean ephemera$renderUnderside(FluidState state, BlockGetter level, BlockPos above) {
+		EphemeraFluidPosScratch scratch = EPHEMERA_SCRATCH.get();
+		if (!EPHEMERA_CLEAN_SURFACE || level.getClass() != RenderSectionRegion.class
+				|| !scratch.vanillaFluid || !ephemera$isPlainPos(above)) {
+			return state.shouldRenderBackwardUpFace(level, above);
+		}
+		return FluidSurface.renderUnderside(level, state.getType(), above, scratch.helperPos);
+	}
 
 	@Unique
 	private static boolean ephemera$isPlainPos(BlockPos pos) {

@@ -37,6 +37,7 @@ public abstract class EntitySmoothLightMixin implements EntitySmoothLightAccess 
 		long elapsedNs = nowNs - ephemera$smoothLightNs;
 		float dtSec = elapsedNs > 0L ? elapsedNs * 1.0e-9f : 0.0f;
 		boolean snap = ephemera$smoothBlock < 0.0f
+			|| (ephemera$smoothBlock == targetBlock && ephemera$smoothSky == targetSky)
 			|| levelId != ephemera$smoothLightLevelId
 			|| dtSec >= EntityLightSmoothing.MAX_DT_SECONDS;
 		if (!snap) {

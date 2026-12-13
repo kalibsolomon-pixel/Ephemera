@@ -92,9 +92,20 @@ Iris / Oculus are **not** mixin yields: Ephemera's visuals stay loaded and switc
 - **Enhanced AO** — the four corner colours of each smooth-lit quad go through `ao^visualAoStrength` via a 256-entry table.
 - **Anisotropic filtering** — the block atlas gets a Blaze3D sampler (`GpuDevice.createSampler`) with the configured level,
   clamped to `DeviceLimits.maxAnisotropy()`; minification is LINEAR (anisotropy needs a filtered path), magnification stays
-  NEAREST. Samplers are cached for the session. Works on both backends.
+  NEAREST. Both the block atlas and terrain keep stronger filtering if it is already active.
+  Samplers are cached for the session. Works on both backends.
 - **Iris compat** — `IrisCompatService implements EphemeraShaderHooks`; reflection only (`net.irisshaders.iris.api.v0.IrisApi`),
   no compile-time Iris dependency. `ownsSmoothFog/GradientDithering/DynamicLighting` return `false` while a pack is active.
+
+When a terrain texel covers less than one screen pixel, sampling follows the camera continuously
+on that axis. Magnified axes keep their sharp pixel edges. The shader preserves the original
+gradients for mip selection. This applies to the Vulkan mesh renderer and to Minecraft's terrain
+fragment shader on both backends. The latter only changes when the vanilla sampler matches and
+no external shader pack is active.
+
+RGSS measures the footprint in texels on each axis so rectangular atlases use the same
+detail level as square ones. Close surfaces skip the eight RGSS texture reads when their
+blend weight is zero. Distant surfaces skip the unused close-up sample.
 
 ## When changes take effect
 
@@ -133,8 +144,101 @@ toolbar underneath. The pages:
 Rows edit a `Binding` (an `EphemeraConfig` field or a vanilla `OptionInstance`), so the controls are shared. Anything
 sliderable gets a slider, including options vanilla only cycles (GUI Scale commits on release because it resizes the
 screen). Booleans get switches, and fixed lists get a segmented control or a cycling chip. Sliders that only matter with
-a parent switch on (dither strength, held-light radius, glint FPS, ...) grey out while it is off. After a short hover,
-the option's description and default show in a box under the row, as wide as the row.
+a parent switch on (dither strength, held-light radius, glint FPS, ...) grey out while it is off. Wide layouts show
+the description and default beside the controls. Compact layouts use a delayed tooltip. Keyboard focus stays clear
+of the list fades, and the help panel follows the focused row until the pointer moves.
+
+**Quality → Textures** groups Minecraft's mipmaps and filtering with Crisp Texture Filtering and
+Crisp Filtering Level. Terrain Filter shows what the renderer will request for blocks. RGSS takes
+priority. Otherwise Ephemera can raise Minecraft's anisotropy up to the device limit, even with
+Minecraft's Texture Filtering off. Devices with known filtering issues keep Minecraft's setting.
+An active shader pack gets its own label because it can control filtering independently.
+
+In a world, open **Quality** and hold **F1** to see your terrain. While holding F1, hold **C**
+to see the same view with Minecraft's terrain filter, then release C to compare. This also works
+while holding the mouse button on **Hold to Preview**. The comparison appears only when Ephemera
+raises the terrain sampler's filtering level and no shader or texture reload is pending. It leaves
+the block atlas, other graphics options and Undo history alone. Leaving the preview restores the
+enhanced sampler even if C is still held.
+
+**Visuals → Camera** groups Minecraft's FOV, FOV Effects and View Bobbing controls with the three camera
+smoothing options. On wide screens, the FOV slider projects a small lighthouse scene at the selected angle.
+The preview uses GUI geometry and follows the slider during a drag. All three Minecraft options participate
+in search, Undo, Redo and Reset Page.
+
+Eye height and FOV use the camera entity's tick count and the same partial tick as its rendered position.
+Each tick halves the remaining distance to the target. Only the part of the frame after a pose change counts
+towards the new pose. Extra render passes at the same instant return the same value. FOV Effects still
+controls sprint widening, and setting it to zero preserves spyglass zoom. Third-person collision recovery
+uses the visual clock and stops while paused. Moving inward to avoid an obstacle is always immediate.
+When the camera moves back out, it slows down through the final fraction of a block. On wider screens,
+select **Smooth Third-Person Camera** and move across the preview timeline to see where the camera
+would be after clearing a wall. Toggle the option to compare the same moment with smoothing on or off.
+
+**General → Max Framerate** supports every whole FPS from 10 through 1,000, plus Unlimited.
+Drag the slider for common limits. Use the minus and plus buttons or the left and right arrow keys
+for one-FPS steps. Hover or focus the slider and press **M** to copy the monitor refresh rate to
+the FPS cap. Wider layouts also have an **Hz** button. This keeps VSync unchanged and sets the cap
+once, so moving the window to another monitor preserves your choice. The help panel compares the
+selected frame budget with the time between refreshes. Both are targets, independent of measured gameplay timings.
+For a cap such as 237 FPS, Ephemera saves the exact value in its own config and
+leaves Minecraft's native slider at Unlimited. A finite cap selected on the vanilla screen takes precedence.
+
+**Frame Pacing → High-Precision Motion Timer** smooths small changes to the frame schedule when
+Low-Latency Pacing is active, Vulkan uses FIFO Latest Ready, VSync is on and the cap matches a display
+running at 120 Hz or above. A late frame can otherwise make the next walking step too large. The game
+clock can trail the presentation target by up to one third of a frame or 1.5 ms, whichever is smaller.
+The clock catches up over subsequent frames. Mouse sampling and GPU submission keep their original
+deadlines. A missed refresh advances movement by the full interval without adding any earlier
+correction to the jump. Recovery resumes on subsequent frames. Capture and Unlimited skip this adjustment.
+
+With **Unlimited** and VSync off, the timer can instead account for time spent running a game tick.
+When Low-Latency Pacing is on, the renderer samples movement after the tick, stopping at the
+current pose. A slow tick no longer shifts movement into the next short frame. This keeps the
+simulation clock and mouse input unchanged. The correction requires focused gameplay at the normal
+tick rate and turns off during capture or a detected refresh lock.
+
+On wider screens the timer preview compares movement steps at an example frame rate matching
+the display. At 240 FPS a whole-millisecond clock alternates between 4 and 5 ms steps, while the
+precise clock advances about 4.17 ms each time. The highlighted row follows the switch.
+
+**Diagnostics → Peak Motion Gap** compares the game's frame interval and the time used to advance
+motion on that same frame. Enable High-Precision Motion Timer and Diagnostics HUD Overlay and play
+for a few seconds. The row shows the largest absolute difference over the last 600 gameplay samples.
+Focus the row for both times. For example, a 4 ms frame advancing motion by 10 ms gives a 6 ms gap.
+The measurement excludes monitor scanout. A large gap can indicate a catch-up step after a stall.
+The chart groups up to 600 samples into 40 columns, oldest on the left. Each column shows the frame
+with the largest gap in that group. Hover to see its frame interval in cyan and its motion step in amber.
+
+**Diagnostics → Long Frames (10 s)** counts gameplay frame intervals longer than 1.5 periods at the lower
+of your FPS cap and the detected monitor refresh rate. Unlimited uses the monitor rate. At 240 Hz and
+240 FPS the threshold is 6.25 ms. The HUD shows the number of long frames, the longest interval and how many
+long frames coincided with a change in the JVM's garbage collection count. This is a timing correlation.
+Some pauses, including a G1 remark, can occur without a change in collection count.
+The counters do not measure scanout or establish the cause of a stall. Menus freeze the last reading.
+Enable the Diagnostics HUD Overlay during play to collect samples.
+On wide screens, point to **Long Frames** to see the last ten seconds of gameplay. Each column
+covers 200 ms. Cyan bars show the longest frame without a reported collection, and amber bars show
+the longest frame with one. Both can appear side by side. Hover over a column for the total number
+of long frames, peak duration and collection count. The live frame graph continues to sample menus.
+
+**Frame Pacing → Vulkan Present Mode** reports the mode used to create the current Vulkan swapchain.
+It updates after a successful mode change. Windows and driver settings can affect how frames actually
+reach the display. With FIFO Latest Ready on Minecraft 26.2, **Low-Latency Pacing** reads buffered
+Windows mouse motion after the wait for a swapchain image and before the camera update. This applies
+only to focused gameplay with the mouse grabbed. It adds no delay for interpolation.
+
+On Windows with Minecraft 26.2, **Frame Pacing → Mouse Input → Smooth Mouse Motion** is off by default.
+It requires Raw Input in Minecraft and Windows Off-Thread Raw Mouse in Ephemera. At 240 FPS a 1 kHz mouse
+usually sends four reports per frame and sometimes five. During a steady turn, smoothing divides that
+movement more evenly across frames. On wide screens the help panel illustrates the difference using a
+simulated 1 kHz mouse and a frame rate matching the display refresh rate.
+
+The sampler uses up to 1 ms of recent input, including reports Windows delivers together. When Low-Latency
+Pacing supplies frame targets, it can adjust the sampling time back by up to 0.75 ms to compensate for
+late ticks. Without a target it uses the actual sample time. Remaining movement is applied on the first
+frame after the 1 ms window. Starts, sparse reports and direction reversals pass through immediately.
+Releasing the cursor clears the session. Minecraft 26.3 uses SDL and leaves this control disabled.
 
 - **Fullscreen Mode** (Windowed / Borderless / Exclusive) maps onto vanilla Fullscreen + Exclusive Fullscreen. Borderless is
   native on 26.3; on 26.2 `WindowBorderlessMixin` supplies it (undecorated window at the monitor's desktop mode, one pixel
@@ -142,12 +246,19 @@ the option's description and default show in a box under the row, as wide as the
 - Changes apply live; **Done** / Esc saves (Ephemera config, `options.txt`, fullscreen video mode, texture reload when
   mipmaps or filtering changed). **Undo** restores what the screen opened with. **Reset Page** (two-click) restores the
   current page's defaults.
+- **Changed only** (Ctrl+M outside the search box) shows options with non-default values or pending restarts
+  and shader reloads. Press it again to return to the previous page. The shortcut also works when the window
+  is too short for the button. The numbers beside page names normally count options that differ from defaults.
 - **Search** (click the bar or Ctrl+F) matches every word against option names, descriptions, sections, and page names
-  across all pages; results list under one header per page and the rail shows each page's match count. Esc or a rail
-  click leaves the search.
+  across all pages. The sidebar counts matches on each page. Click a matching page to jump to its results,
+  then again to open it. Esc clears the search.
 - Tab / Shift+Tab switch pages; wheel, the draggable scrollbar, Up/Down, PgUp/PgDn, Home/End scroll; Left/Right adjust
   the hovered option. Hovering a rail page shows what it covers.
 - "Vanilla screen..." at the left of the toolbar opens the original Video Settings.
+- Hold **F1** in a world to hide Video Settings and its background blur. On wider screens
+  you can also hold **Hold to Preview** with the mouse or focus it and hold Enter.
+  Release to return to the same page. The preview keeps the game's pause state and shows
+  live changes. Choose **Done** to apply pending texture and shader reloads.
 - Diagnostics page: backend (OpenGL/Vulkan), FPS, median, p99, 1% / 0.1% low (`FrameMetrics`), `MixinHealth` summary and
   failed mixins, visible sections and occluded entities / block entities (`EphemeraApi.visibility()`), shader-pack state,
   dynamic light emitters.

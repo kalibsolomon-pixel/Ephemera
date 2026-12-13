@@ -84,7 +84,7 @@ public final class ShaderPatchService {
 		}
 		if (type == ShaderType.VERTEX && isTerrainShader(shaderName)
 			&& stageSource != null && stageSource.contains(ShaderSourcePatcher.HELD_LIGHT_POS_UNIFORM)) {
-			return new PatchedIncludeShaderSource(delegate, null, true, shaderName);
+			return new PatchedIncludeShaderSource(delegate, null, true, false, shaderName);
 		}
 		if (type != ShaderType.FRAGMENT || !isCoreShader(shaderName)) {
 			return delegate;
@@ -95,7 +95,9 @@ public final class ShaderPatchService {
 		// vertex stage includes; OpenGL rejects programs whose Globals declarations differ across
 		// stages. Harmless when the fragment never includes globals.glsl (the include is then
 		// simply never requested).
-		boolean heldLight = isTerrainShader(shaderName) && vertexHeldLightPatchApplies(delegate);
+		boolean terrain = isTerrainShader(shaderName);
+		boolean heldLight = terrain && vertexHeldLightPatchApplies(delegate);
+		boolean terrainSampling = terrain && !VisualsRuntime.externalShadersActive();
 		EphemeraConfig cfg = VisualsRuntime.cfg();
 		ShaderSourcePatcher.Options options = new ShaderSourcePatcher.Options(
 			VisualsRuntime.smoothFog(),
@@ -103,16 +105,10 @@ public final class ShaderPatchService {
 			cfg.visualDitherStrength,
 			VisualsRuntime.atmosphericHorizon()
 		);
-		if (isTerrainShader(shaderName)) {
-			if (!options.any() && !heldLight) {
-				return delegate;
-			}
-			return new PatchedIncludeShaderSource(delegate, options.any() ? options : null, heldLight, shaderName);
-		}
-		if (!options.any()) {
+		if (!options.any() && !heldLight && !terrainSampling) {
 			return delegate;
 		}
-		return new PatchedIncludeShaderSource(delegate, options, false, shaderName);
+		return new PatchedIncludeShaderSource(delegate, options.any() ? options : null, heldLight, terrainSampling, shaderName);
 	}
 
 	/** Frees any native {@code CachedIncludeSource} entries created during a single compilation. */
@@ -251,13 +247,16 @@ public final class ShaderPatchService {
 		private final ShaderSource delegate;
 		private final ShaderSourcePatcher.Options options;
 		private final boolean heldLightGlobals;
+		private final boolean terrainSampling;
 		private final String shaderName;
 		private final List<CachedIncludeSource> ownedIncludes = new ArrayList<>(1);
 
-		PatchedIncludeShaderSource(ShaderSource delegate, ShaderSourcePatcher.Options options, boolean heldLightGlobals, String shaderName) {
+		PatchedIncludeShaderSource(ShaderSource delegate, ShaderSourcePatcher.Options options, boolean heldLightGlobals,
+				boolean terrainSampling, String shaderName) {
 			this.delegate = delegate;
 			this.options = options;
 			this.heldLightGlobals = heldLightGlobals;
+			this.terrainSampling = terrainSampling;
 			this.shaderName = shaderName;
 		}
 
@@ -273,7 +272,8 @@ public final class ShaderPatchService {
 				return raw;
 			}
 			boolean pathIsGlobals = "globals.glsl".equals(id.getPath());
-			boolean match = heldLightGlobals && pathIsGlobals
+			boolean sampleTerrain = terrainSampling && "texture_sampling.glsl".equals(id.getPath());
+			boolean match = sampleTerrain || heldLightGlobals && pathIsGlobals
 				|| options != null && "fog.glsl".equals(id.getPath());
 			if (!match) {
 				return raw;
@@ -287,7 +287,12 @@ public final class ShaderPatchService {
 					return raw;
 				}
 				String patchedText;
-				if (heldLightGlobals && pathIsGlobals) {
+				if (sampleTerrain) {
+					patchedText = ShaderSourcePatcher.patchTerrainSampling(rawText);
+					if (patchedText == rawText) {
+						return raw;
+					}
+				} else if (heldLightGlobals && pathIsGlobals) {
 					patchedText = resolvePatchedGlobalsText(rawText);
 				} else if (options != null && "fog.glsl".equals(id.getPath())) {
 					patchedText = resolvePatchedFogText(rawText, options, shaderName);

@@ -1,0 +1,206 @@
+package com.ephemera.core.platform;
+
+import com.ephemera.core.config.EphemeraConfig;
+import java.util.Random;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RawMouseResamplerTest {
+	@Test
+	void variableArrivalTimesAtOneKilohertzDoNotSetTheSpeedOfTheTurn() {
+		var mouse = new RawMouseResampler();
+		var random = new Random(144);
+		int sent = 0;
+		long packet = 1_000_000;
+		double travel = 0;
+		double error = 0;
+		for (int frame = 1; frame <= 2400; frame++) {
+			long now = Math.round(frame * 1e9 / 240);
+			while (packet <= now) {
+				mouse.add(1, 0, 1, packet);
+				sent++;
+				packet = (sent + 1) * 1_000_000L + random.nextLong(200_000);
+			}
+			mouse.sample(now);
+			travel += mouse.dx();
+			assertTrue(mouse.dx() >= 0 && travel <= sent + 1e-8);
+			if (frame > 10) error += Math.abs(mouse.dx() - 1000.0 / 240);
+		}
+		assertTrue(error / 2390 < 0.055, "mean absolute step error " + error / 2390);
+	}
+
+	@Test
+	void lateTickInputDoesNotGiveAConstantTurnOneLongStepThenOneShortStep() {
+		for (int hz : new int[]{1000, 2000, 4000, 8000}) {
+			var mouse = new RawMouseResampler();
+			long period = 1_000_000_000L / hz;
+			long packet = period;
+			double travel = 0;
+			int sent = 0;
+			for (int frame = 1; frame <= 240; frame++) {
+				long ideal = Math.round(frame * 1e9 / 240);
+				long now = ideal + (frame % 12 == 0 ? 350_000 : 0);
+				while (packet <= now) {
+					mouse.add(1, -2, 1, packet);
+					packet += period;
+					sent++;
+				}
+				mouse.sample(now, ideal + 800_000);
+				travel += mouse.dx();
+				assertTrue(travel <= sent + 1e-8);
+				assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
+				if (frame > 1) {
+					assertEquals(1e9 / 240, mouse.dx() * period, 40_000, hz + " Hz, frame " + frame);
+				}
+			}
+			mouse.sample(packet + 1_000_000, 0);
+			assertEquals(sent, travel + mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
+	void eightKilohertzReportsDeliveredTogetherRespectTheSameFrameTarget() {
+		var single = new RawMouseResampler();
+		var grouped = new RawMouseResampler();
+		single.sample(0, 800_000);
+		grouped.sample(0, 800_000);
+		for (int i = 1; i <= 38; i++) {
+			single.add(1, -2, 1, i * 125_000L);
+			if (i <= 30) grouped.add(1, -2, 1, i * 125_000L);
+		}
+		grouped.add(8, -16, 8, 4_750_000);
+		single.sample(4_750_000, 4_800_000);
+		grouped.sample(4_750_000, 4_800_000);
+		assertEquals(single.dx(), grouped.dx(), 1e-8);
+		assertEquals(single.dy(), grouped.dy(), 1e-8);
+		double travel = grouped.dx();
+		grouped.sample(5_750_000);
+		assertEquals(38, travel + grouped.dx(), 1e-8);
+	}
+
+	@Test
+	void delayedSampleNeverDefersAReportForLongerThanOneMillisecond() {
+		var mouse = new RawMouseResampler();
+		mouse.sample(0, 800_000);
+		for (int i = 1; i <= 38; i++) mouse.add(1, 1, 1, i * 125_000L);
+		mouse.sample(4_750_000, 4_800_000);
+		double travel = mouse.dx();
+		assertTrue(travel < 37 && travel >= 30);
+		mouse.sample(5_750_000, 4_990_000);
+		assertEquals(38, travel + mouse.dx(), 1e-8);
+		mouse.sample(5_850_000, 0);
+		assertEquals(0, mouse.dx());
+		assertEquals(0, mouse.dy());
+	}
+
+	@Test
+	void reversalClearsAllDeferredSamplesAndAppliesTheNewDirectionAtOnce() {
+		var mouse = new RawMouseResampler();
+		mouse.sample(0, 800_000);
+		for (int i = 1; i <= 38; i++) mouse.add(1, -1, 1, i * 125_000L);
+		mouse.sample(4_750_000, 4_800_000);
+		double travel = mouse.dx();
+		mouse.add(-20, 20, 1, 4_875_000);
+		mouse.sample(4_875_000, 4_925_000);
+		assertEquals(18, travel + mouse.dx(), 1e-8);
+		assertEquals(-mouse.dx(), mouse.dy());
+		mouse.sample(5_000_000, 5_050_000);
+		assertEquals(0, mouse.dx());
+	}
+
+	@Test
+	void directByDefaultAndNoDelayOnFirstMotionSlowReportsOrReversals() {
+		assertFalse(new EphemeraConfig().windowsMouseResampling);
+		var mouse = new RawMouseResampler();
+		long time = -10_000_000L;
+		for (int dx : new int[]{2, -3, 8, -4}) {
+			mouse.add(dx, 0, 1, time);
+			mouse.sample(time);
+			assertEquals(dx, mouse.dx());
+			time += 1_000_000L;
+		}
+		mouse.add(-4, 0, 1, time + 8_000_000L);
+		mouse.sample(time + 8_000_000L);
+		assertEquals(-4, mouse.dx());
+	}
+
+	@Test
+	void onlyOneReportsWorthCanBeHeldAcrossAFrameBoundary() {
+		var mouse = new RawMouseResampler();
+		mouse.add(3, -1, 1, 0);
+		mouse.add(12, -4, 4, 4_000_000);
+		mouse.sample(4_000_000);
+		assertEquals(12, mouse.dx());
+		assertEquals(-4, mouse.dy());
+		mouse.sample(4_250_000);
+		assertEquals(0.75, mouse.dx());
+		assertEquals(-0.25, mouse.dy());
+		mouse.sample(5_000_000);
+		assertEquals(2.25, mouse.dx());
+		assertEquals(-0.75, mouse.dy());
+		mouse.sample(6_000_000);
+		assertEquals(0, mouse.dx());
+		assertEquals(0, mouse.dy());
+	}
+
+	@Test
+	void rendersBetweenPacketsAndHandlesJitterInReportArrival() {
+		for (int hz : new int[]{1000, 2000, 4000, 8000}) {
+			for (int fps : new int[]{240, 1800}) {
+				var mouse = new RawMouseResampler();
+				var random = new Random(1000L * hz + fps);
+				long period = 1_000_000_000L / hz;
+				long packet = period, previous = 0;
+				int sent = 0;
+				double rawError = 0, sampledError = 0, travel = 0;
+				for (int frame = 1; frame <= fps; frame++) {
+					long now = Math.round(frame * 1e9 / fps);
+					int count = 0;
+					while (packet <= now) {
+						mouse.add(1, 0, 1, packet);
+						sent++;
+						count++;
+						packet = (sent + 1) * period + random.nextLong(-period / 20, period / 20);
+					}
+					mouse.sample(now);
+					double expected = (double) (now - previous) / period;
+					previous = now;
+					travel += mouse.dx();
+					assertTrue(mouse.dx() >= 0 && travel <= sent + 1e-8, "no reversal or prediction");
+					if (frame > 10) {
+						rawError += Math.abs(count - expected);
+						sampledError += Math.abs(mouse.dx() - expected);
+					}
+				}
+				assertTrue(sampledError < rawError * 0.5, hz + " Hz at " + fps + " FPS");
+				mouse.sample(previous + 1_000_000);
+				assertEquals(sent, travel + mouse.dx(), 1e-8);
+			}
+		}
+	}
+
+	@Test
+	void preservesTravelAcrossBatchingReversalsAndFrameStalls() {
+		var mouse = new RawMouseResampler();
+		var random = new Random(240);
+		long now = 0, x = 0, y = 0;
+		double measuredX = 0, measuredY = 0;
+		for (int i = 0; i < 50_000; i++) {
+			now += random.nextLong(50_000, 1_500_000);
+			if (random.nextBoolean()) {
+				int dx = random.nextInt(-60, 61), dy = random.nextInt(-60, 61);
+				mouse.add(dx, dy, random.nextInt(1, 6), now);
+				x += dx;
+				y += dy;
+			} else {
+				mouse.sample(now);
+				measuredX += mouse.dx();
+				measuredY += mouse.dy();
+			}
+		}
+		mouse.sample(now + 1_000_000);
+		assertEquals(x, measuredX + mouse.dx(), 1e-8);
+		assertEquals(y, measuredY + mouse.dy(), 1e-8);
+	}
+}

@@ -5,6 +5,7 @@ import com.ephemera.mixin.client.visuals.AbstractTextureAccessor;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.textures.AddressMode;
 import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuSampler;
 import net.minecraft.client.Minecraft;
@@ -19,6 +20,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.Set;
 
 /**
@@ -32,7 +34,8 @@ import java.util.Set;
  * exact sampler vanilla last assigned it, so vanilla's own filtering choice is never overwritten.
  */
 public final class AnisotropyService {
-	private static final Map<String, GpuSampler> CACHE = new HashMap<>();
+	private record SamplerKey(int level, AddressMode u, AddressMode v, FilterMode mag, OptionalDouble maxLod) {}
+	private static final Map<SamplerKey, GpuSampler> CACHE = new HashMap<>();
 	private static GpuDevice cacheDevice;
 	private static final int MAX_RETIRED = 64;
 	/** Samplers this service closed itself; treated as closed on every backend. */
@@ -75,17 +78,18 @@ public final class AnisotropyService {
 				activeSampler = null;
 				return vanilla(current);
 			}
-			int level = Math.max(1, Math.min(requested, device.getDeviceInfo().limits().maxAnisotropy()));
-			if (level <= 1) {
+			// Compare against the borrowed sampler, never our previous override. That way a
+			// stronger pack/mod setting survives, but lowering our own level still works.
+			GpuSampler base = vanillaSampler != null && !isSamplerClosed(vanillaSampler) ? vanillaSampler : current;
+			int existing = base == vanillaSampler ? base.getMaxAnisotropy() : 1;
+			int level = effectiveLevel(existing, requested, device.getDeviceInfo().limits().maxAnisotropy());
+			if (level <= existing) {
 				activeSampler = null;
 				return vanilla(current);
 			}
-			// Derive from vanilla's sampler, not a previous Ephemera variant, so level changes never
-			// compound onto an already-modified sampler.
-			GpuSampler base = vanillaSampler != null && !isSamplerClosed(vanillaSampler) ? vanillaSampler : current;
 			// Anisotropy only engages on a filtered, mipmapped minification path, so minify linearly
 			// while keeping magnification nearest for crisp close-up texels.
-			String key = level + "|" + base.getAddressModeU() + "|" + base.getAddressModeV() + "|" + base.getMagFilter() + "|" + base.getMaxLod();
+			SamplerKey key = new SamplerKey(level, base.getAddressModeU(), base.getAddressModeV(), base.getMagFilter(), base.getMaxLod());
 			GpuSampler cached = CACHE.get(key);
 			if (cached == null || isSamplerClosed(cached)) {
 				cached = device.createSampler(
@@ -125,11 +129,14 @@ public final class AnisotropyService {
 			if (device == null || device.getDeviceInfo().hintsAndWorkarounds().anisotropyHasKnownIssues()) {
 				return vanillaAnisotropy;
 			}
-			int level = Math.min(requested, device.getDeviceInfo().limits().maxAnisotropy());
-			return Math.max(vanillaAnisotropy, level);
+			return effectiveLevel(vanillaAnisotropy, requested, device.getDeviceInfo().limits().maxAnisotropy());
 		} catch (RuntimeException e) {
 			return vanillaAnisotropy;
 		}
+	}
+
+	static int effectiveLevel(int existing, int requested, int limit) {
+		return Math.max(existing, Math.min(requested, limit));
 	}
 
 	/**

@@ -11,7 +11,7 @@ package com.ephemera.core.visuals;
 public final class CameraZoomSmoothing {
 	/** Exponential ease-out time constant (~70 ms): smooth recovery past trees/doorways without feeling sluggish. */
 	public static final float TAU_SECONDS = 0.07f;
-	/** Snap threshold in blocks so the camera reaches exact vanilla distance cleanly. */
+	/** Extra distance in blocks used to bring the exponential curve to the target in finite time. */
 	public static final float SNAP_EPSILON = 0.002f;
 	/** Gaps at or above this duration (pauses, first detached frame) snap straight to target. */
 	public static final float MAX_DT_SECONDS = 0.25f;
@@ -33,15 +33,13 @@ public final class CameraZoomSmoothing {
 		if (target <= current) {
 			return target;
 		}
-		if (dtSeconds <= 0.0f) {
+		if (!Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
 			return current;
 		}
-		float diff = target - current;
-		if (diff <= SNAP_EPSILON) {
-			return target;
-		}
-		float alpha = 1.0f - (float) Math.exp(-dtSeconds / TAU_SECONDS);
-		float next = current + diff * alpha;
-		return (target - next) <= SNAP_EPSILON ? target : next;
+		// Aim slightly beyond the endpoint and stop exactly at it. Snapping the remaining
+		// epsilon in a single frame produced a visible acceleration at high refresh rates.
+		double distance = (double) target - current + SNAP_EPSILON;
+		double alpha = 1.0 - Math.exp(-(double) dtSeconds / TAU_SECONDS);
+		return Math.min(target, (float) (current + distance * alpha));
 	}
 }

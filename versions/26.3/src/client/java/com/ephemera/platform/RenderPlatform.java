@@ -25,11 +25,16 @@ import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalDouble;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.render.GuiRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.world.entity.Entity;
@@ -47,6 +52,17 @@ import org.joml.Matrix4fc;
  */
 public final class RenderPlatform {
 	private RenderPlatform() {}
+
+	/** Use the atlas's existing views and restrict Vulkan's attachment clears to the updated slots. */
+	public static boolean clearItemRow(GpuTextureView color, GpuTextureView depth, int x, int y, int width, int height) {
+		if (!(color instanceof VulkanGpuTextureView) || !(depth instanceof VulkanGpuTextureView)) return false;
+		var pass = RenderPassDescriptor.builder(() -> "Clear GUI item row")
+			.withColorAttachment(color, Optional.of(GuiRenderer.CLEAR_COLOR))
+			.withDepthAttachment(depth, OptionalDouble.of(0))
+			.withRenderArea(new RenderPass.RenderArea(x, y, width, height)).build();
+		RenderSystem.getDevice().createCommandEncoder().createRenderPass(pass).close();
+		return true;
+	}
 
 	/** Leaving a world: drop GPU-side caches tied to its render data. */
 	public static void onWorldUnload() {
@@ -100,6 +116,10 @@ public final class RenderPlatform {
 	/** True when driver-native NVIDIA Reflex ({@code VK_NV_low_latency2}) paces frames instead of Ephemera's emulation. */
 	public static boolean isVulkanNativeLowLatencyActive() {
 		return VulkanLowLatencyRuntime.nativeActive();
+	}
+
+	public static boolean hasVulkanEncoder() {
+		return VulkanLowLatencyRuntime.hasEncoder();
 	}
 
 	/** Diagnostics label for the active Vulkan low-latency path (native NVIDIA Reflex or Ephemera's emulation). */

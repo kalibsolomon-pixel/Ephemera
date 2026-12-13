@@ -22,6 +22,20 @@ final class Wave4UiControlsTest {
 	}
 
 	@Test
+	void fineButtonsLeaveTheMiddleOfTheSliderAvailableForDragging() {
+		int x = 100;
+		for (int width : new int[]{96, 128, 170}) {
+			assertEquals(0, SettingRow.Slider.stepDirection(x - 1, x, width));
+			assertEquals(-1, SettingRow.Slider.stepDirection(x, x, width));
+			assertEquals(-1, SettingRow.Slider.stepDirection(x + 13.9, x, width));
+			assertEquals(0, SettingRow.Slider.stepDirection(x + 14, x, width));
+			assertEquals(0, SettingRow.Slider.stepDirection(x + width - 15, x, width));
+			assertEquals(1, SettingRow.Slider.stepDirection(x + width - 14, x, width));
+			assertEquals(0, SettingRow.Slider.stepDirection(x + width, x, width));
+		}
+	}
+
+	@Test
 	void choiceLeftArrowStepsBackAndEmptyListsAreSafe() {
 		int cx = 200;
 		assertEquals(-1, SettingRow.Choice.clickDirection(cx + 2, cx));

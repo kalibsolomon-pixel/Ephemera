@@ -58,7 +58,10 @@ if (-not $p) { Write-Output "NOWINDOW"; exit 1 }
 $h = $p.MainWindowHandle
 if ($h -eq [IntPtr]::Zero) { Write-Output "NOWINDOW"; exit 1 }
 
-if ($Action -eq "move") {
+if ($Action -eq "locate") {
+  # Minecraft manages the bounds of a borderless fullscreen window.
+  Write-Output "LOCATED pid=$($p.Id)"
+} elseif ($Action -eq "move") {
   Add-Type -AssemblyName System.Windows.Forms
   $scr = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
   $wr = New-Object WinMove+RECT

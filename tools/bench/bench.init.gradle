@@ -27,6 +27,9 @@ gradle.projectsEvaluated {
 		options.release = 25
 		options.encoding = 'UTF-8'
 	}
+	p.sourceSets.test.java.srcDir p.file('tools/bench/probe/test')
+	p.sourceSets.test.compileClasspath += probe.output
+	p.sourceSets.test.runtimeClasspath += probe.output
 	def probeJar = p.tasks.register('benchProbeJar', Jar) {
 		from probe.output
 		archiveFileName = 'ephemera-bench-probe.jar'

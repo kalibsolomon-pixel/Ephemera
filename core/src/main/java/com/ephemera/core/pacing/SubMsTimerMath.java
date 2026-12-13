@@ -21,6 +21,17 @@ public final class SubMsTimerMath {
 	private SubMsTimerMath() {}
 
 	/**
+	 * Elapsed work since a 20 Hz tick's clock sample. Only advance the visual
+	 * interpolation within the known pair of poses. A smaller time cap would
+	 * push movement from a slow tick into the next, often very short, frame.
+	 */
+	public static long tickRenderOffsetNs(float residual, long elapsedNs) {
+		if (elapsedNs <= 0 || !(residual >= 0 && residual < 1)) return 0;
+		long remainingNs = (long) ((1.0 - residual) * 50_000_000.0);
+		return Math.min(remainingNs, elapsedNs);
+	}
+
+	/**
 	 * Resolves elapsed milliseconds with nanosecond resolution when {@code currentMs - lastMs}
 	 * agrees with monotonic {@code nowNs - lastNs}, otherwise falls back to exact integer
 	 * {@code (double)(currentMs - lastMs)} so synthetic clocks work identically to vanilla.
@@ -107,13 +118,14 @@ public final class SubMsTimerMath {
 		private static final long MIN_VALID_PERIOD_NS = 1_000_000L; // 1000 Hz cap sanity
 		private static final long MAX_VALID_PERIOD_NS = 50_000_000L; // 20 Hz floor sanity
 
-		private final boolean[] alignedRing = new boolean[WINDOW];
+		private final long[] intervalNs = new long[WINDOW];
+		private final byte[] periods = new byte[WINDOW];
 		private int ringHead;
 		private int ringCount;
 		private int alignedCount;
+		private long alignedNs;
+		private int alignedPeriods;
 		private long lastPresentNs;
-		private double ewmaPeriodNs;
-		private double ewmaSignedBias;
 		private double errorNs;
 		private int lastRefreshHz;
 
@@ -122,8 +134,8 @@ public final class SubMsTimerMath {
 			ringCount = 0;
 			alignedCount = 0;
 			lastPresentNs = 0L;
-			ewmaPeriodNs = 0.0;
-			ewmaSignedBias = 0.0;
+			alignedNs = 0L;
+			alignedPeriods = 0;
 			errorNs = 0.0;
 			lastRefreshHz = 0;
 		}
@@ -154,43 +166,36 @@ public final class SubMsTimerMath {
 			if (lastPresentNs != 0L) {
 				long dt = presentNs - lastPresentNs;
 				if (dt > 0L && dt <= nominalNs * 6L) {
-					double refP = ewmaPeriodNs > 0.0 ? ewmaPeriodNs : (double) nominalNs;
-					long n = Math.max(1L, Math.round(dt / refP));
-					double signedBias = (dt - n * refP) / refP;
-					double fracErr = Math.abs(signedBias);
-					double tolFrac = Math.max(VRR_TOLERANCE_FRAC, Math.min(HIGH_REFRESH_VRR_MAX_FRAC, HIGH_REFRESH_VRR_JITTER_NS / refP));
-					boolean aligned = n <= MAX_QUANTIZED_PERIODS && fracErr <= tolFrac;
-					recordAlignment(aligned);
-					if (n <= MAX_QUANTIZED_PERIODS) {
-						ewmaSignedBias = ringCount <= 1 ? signedBias : ewmaSignedBias * 0.88 + signedBias * 0.12;
-					}
-					if (n == 1L && Math.abs(dt - nominalNs) <= nominalNs * 0.05) {
-						ewmaPeriodNs = ewmaPeriodNs == 0.0 ? dt : ewmaPeriodNs * 0.95 + dt * 0.05;
-					}
-				} else if (dt > nominalNs * 6L) {
-					// Long stall (alt-tab, shader compile, loading): keep period history; residual
-					// drains naturally on the next pass-through frame so total time stays exact.
+					int n = (int) Math.max(1L, (dt + nominalNs / 2) / nominalNs);
+					double toleranceNs = Math.max(VRR_TOLERANCE_FRAC * nominalNs,
+						Math.min(HIGH_REFRESH_VRR_MAX_FRAC * nominalNs, HIGH_REFRESH_VRR_JITTER_NS));
+					boolean aligned = n <= MAX_QUANTIZED_PERIODS && Math.abs(dt - n * nominalNs) <= toleranceNs;
+					recordInterval(dt, aligned ? n : 0);
 				}
 			}
 			lastPresentNs = presentNs;
 		}
 
-		private void recordAlignment(boolean aligned) {
-			if (ringCount < WINDOW) {
-				alignedRing[ringHead] = aligned;
-				if (aligned) {
-					alignedCount++;
+		// Measure over the same window used for lock. A late return lengthens one interval
+		// and shortens the next. Filtering just one side biases the inferred refresh rate.
+		private void recordInterval(long dt, int count) {
+			if (ringCount == WINDOW) {
+				if (periods[ringHead] != 0) {
+					alignedNs -= intervalNs[ringHead];
+					alignedPeriods -= periods[ringHead];
+					alignedCount--;
 				}
-				ringHead = (ringHead + 1) % WINDOW;
-				ringCount++;
 			} else {
-				boolean evicted = alignedRing[ringHead];
-				if (evicted != aligned) {
-					alignedCount += aligned ? 1 : -1;
-				}
-				alignedRing[ringHead] = aligned;
-				ringHead = (ringHead + 1) % WINDOW;
+				ringCount++;
 			}
+			intervalNs[ringHead] = dt;
+			periods[ringHead] = (byte) count;
+			if (count != 0) {
+				alignedNs += dt;
+				alignedPeriods += count;
+				alignedCount++;
+			}
+			ringHead = (ringHead + 1) % WINDOW;
 		}
 
 		/**
@@ -201,13 +206,14 @@ public final class SubMsTimerMath {
 		public boolean isFixedRefreshLocked() {
 			return ringCount >= VRR_LOCK_MIN_SAMPLES
 				&& (double) alignedCount / ringCount >= VRR_LOCK_RATIO
-				&& Math.abs(ewmaSignedBias) <= VRR_MAX_MEAN_BIAS_FRAC;
+				&& Math.abs(alignedNs * (double) lastRefreshHz - alignedPeriods * 1e9)
+					<= VRR_MAX_MEAN_BIAS_FRAC * alignedPeriods * 1e9;
 		}
 
 		/** Measured display period in nanoseconds, or the nominal period for {@code refreshHz}. */
 		public double effectivePeriodNs(int refreshHz) {
-			if (ewmaPeriodNs > 0.0) {
-				return ewmaPeriodNs;
+			if (alignedPeriods > 0 && refreshHz == lastRefreshHz) {
+				return (double) alignedNs / alignedPeriods;
 			}
 			return refreshHz > 0 ? 1_000_000_000.0 / refreshHz : 0.0;
 		}
@@ -215,13 +221,16 @@ public final class SubMsTimerMath {
 		/**
 		 * Quantizes a raw frame delta in milliseconds to whole display periods when fixed-refresh
 		 * lock is confirmed. On any pass-through (unlocked/VRR, warmup, or spikes exceeding
-		 * {@code +/-25%} of a multiple or {@code > 4} periods), flushes any accumulated residual
-		 * error into the returned delta so cumulative game time never drifts from wall time.
+		 * {@code +/-25%} of a multiple or {@code > 4} periods), settles accumulated error
+		 * as the elapsed time allows. A short catch-up frame must still advance the camera.
 		 */
 		public double quantizeElapsedMs(double rawElapsedMs, int refreshHz) {
-			if (!Double.isFinite(rawElapsedMs) || rawElapsedMs <= 0.0) {
+			if (!Double.isFinite(rawElapsedMs) || rawElapsedMs < 0.0) {
 				errorNs = 0.0;
 				return rawElapsedMs;
+			}
+			if (rawElapsedMs == 0.0) {
+				return 0.0;
 			}
 			double dtNs = rawElapsedMs * 1_000_000.0;
 			if (!isFixedRefreshLocked()) {
@@ -236,15 +245,23 @@ public final class SubMsTimerMath {
 			if (n > MAX_QUANTIZED_PERIODS || Math.abs(dtNs - quantizedNs) > SNAP_TOLERANCE_FRAC * p) {
 				return flushPassThroughMs(dtNs);
 			}
-			double halfP = 0.5 * p;
-			errorNs = Math.max(-halfP, Math.min(halfP, errorNs + dtNs - quantizedNs));
+			// n is at least one. Several early wakes can otherwise clip a negative
+			// residual and permanently advance the simulation ahead of wall time.
+			double residual = errorNs + dtNs - quantizedNs;
+			if (Math.abs(residual) > 0.5 * p) {
+				return flushPassThroughMs(dtNs);
+			}
+			errorNs = residual;
 			return quantizedNs * 1.0e-6;
 		}
 
 		private double flushPassThroughMs(double dtNs) {
-			double outNs = Math.max(0.0, dtNs + errorNs);
-			errorNs = 0.0;
-			return outNs * 1.0e-6;
+			// After several early (or late) wakes the correction can exceed a whole short
+			// frame. Apply at most half its elapsed time and carry the balance forward.
+			double limit = 0.5 * dtNs;
+			double correction = Math.clamp(errorNs, -limit, limit);
+			errorNs -= correction;
+			return (dtNs + correction) * 1.0e-6;
 		}
 
 		/** Current bounded residual error in nanoseconds (package/test inspection). */

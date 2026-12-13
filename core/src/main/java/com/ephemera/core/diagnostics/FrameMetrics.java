@@ -61,6 +61,21 @@ public final class FrameMetrics {
 		return n;
 	}
 
+	/** Reduce consecutive groups of frames to their slowest sample without dropping a partial group. */
+	public static int copyPeaks(float[] frames, int count, float[] points, int width) {
+		int n = Math.min(count, frames.length);
+		int columns = Math.min(Math.min(n, width), points.length);
+		if (columns <= 0) return 0;
+		int from = 0;
+		for (int i = 0; i < columns; i++) {
+			int end = (int) ((long) (i + 1) * n / columns);
+			float peak = frames[from++];
+			while (from < end) peak = Math.max(peak, frames[from++]);
+			points[i] = peak;
+		}
+		return columns;
+	}
+
 	public Snapshot snapshot() {
 		if (count == 0) {
 			return Snapshot.EMPTY;

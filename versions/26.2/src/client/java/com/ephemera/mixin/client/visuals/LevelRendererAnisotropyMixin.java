@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.visuals.AnisotropyService;
+import com.ephemera.visuals.TerrainFilterPreview;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.TextureFilteringMethod;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -8,6 +9,7 @@ import net.minecraft.client.renderer.state.OptionsRenderState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 
@@ -20,7 +22,14 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
  * terrain-replacing mod reshapes the main pass; the atlas sampler path still applies then.
  */
 @Mixin(LevelRenderer.class)
-public abstract class LevelRendererAnisotropyMixin {
+public abstract class LevelRendererAnisotropyMixin implements TerrainFilterPreview.Access {
+	@Unique private final TerrainFilterPreview ephemera$filter = new TerrainFilterPreview();
+
+	@Override
+	public TerrainFilterPreview ephemera$terrainFilterPreview() {
+		return ephemera$filter;
+	}
+
 	@Shadow
 	@Final
 	private OptionsRenderState optionsRenderState;
@@ -31,7 +40,14 @@ public abstract class LevelRendererAnisotropyMixin {
 		require = 0
 	)
 	private boolean ephemera$resetForAnisotropy(boolean reset) {
-		return AnisotropyService.consumeTerrainSamplerReset() || reset;
+		boolean refresh = AnisotropyService.consumeTerrainSamplerReset();
+		if (reset || ephemera$filter.needsReset()) return true;
+		// Closing settings or undoing unrelated changes also refreshes the atlas.
+		// Only replace a live terrain sampler if the effective level changed.
+		if (!refresh) return false;
+		int base = ephemera$filter.minecraftLevel();
+		return ephemera$filter.enhancedLevel() != AnisotropyService.terrainAnisotropy(base,
+			optionsRenderState.textureFiltering == TextureFilteringMethod.RGSS);
 	}
 
 	@ModifyArg(
@@ -41,6 +57,8 @@ public abstract class LevelRendererAnisotropyMixin {
 		require = 0
 	)
 	private int ephemera$terrainAnisotropy(int vanillaAnisotropy) {
-		return AnisotropyService.terrainAnisotropy(vanillaAnisotropy, optionsRenderState.textureFiltering == TextureFilteringMethod.RGSS);
+		int enhanced = AnisotropyService.terrainAnisotropy(vanillaAnisotropy,
+			optionsRenderState.textureFiltering == TextureFilteringMethod.RGSS);
+		return ephemera$filter.select(vanillaAnisotropy, enhanced);
 	}
 }

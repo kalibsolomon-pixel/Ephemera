@@ -382,7 +382,7 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
-	void twoStageHeadParksWithoutSpinningAndStillWakesAheadOfTargetPresent() {
+	void coarseTimerParksWithoutSpinningAndStillWakesAheadOfTargetPresent() {
 		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
 		ops.parkOvershootNs = 60_000L;
 		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
@@ -396,7 +396,7 @@ final class EphemeraFramePacerTest {
 			long before = ops.nowNs;
 			long waited = pacer.paceTwoStageHead(fps, true, tick ? 0L : Long.MAX_VALUE, 500, false);
 			long target = pacer.latchedTargetPresentNs();
-			assertEquals(0, ops.spins, "Stage 1 must never busy-spin (frame " + f + ")");
+			assertEquals(0, ops.spins, "Coarse timers must not spin at Stage 1 (frame " + f + ")");
 			assertTrue(waited > 0L && ops.nowNs > before, "Stage 1 must still park (frame " + f + ")");
 			assertTrue(target > 0L && ops.nowNs < target, "Stage 1 must wake ahead of targetPresent (frame " + f + ")");
 			ops.nowNs += tick ? 1_500_000L : 400_000L;
@@ -404,6 +404,45 @@ final class EphemeraFramePacerTest {
 			pacer.paceTwoStagePrePresent(fps, 500, false);
 			assertTrue(ops.nowNs >= target, "Stage 2 keeps the exact spin-tail present alignment");
 		}
+	}
+
+	@Test
+	void preciseInputWaitAbsorbsWakeJitterWithoutSignallingThePresentWorker() {
+		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+		ops.precise = true;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		for (int i = 0; i < 100; i++) {
+			ops.spins = 0;
+			ops.parkOvershootNs = (i % 5) * 100_000L;
+			long deadline = ops.nowNs + 3_000_000L;
+			pacer.waitForInput(deadline, 500, false, 4_166_667L);
+			assertEquals(deadline, ops.nowNs);
+			assertTrue(ops.spins <= 10, "input spin must fit in 500 us");
+		}
+		assertEquals(100, ops.parkRequests.size());
+		assertTrue(ops.spinTailDeadlines.isEmpty());
+	}
+
+	@Test
+	void inputWaitYieldsDuringCaptureSlowCapsInterruptsAndLargeEarlyWakes() {
+		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+		ops.precise = true;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		pacer.waitForInput(ops.nowNs + 3_000_000L, 500, true, 4_166_667L);
+		pacer.waitForInput(ops.nowNs + 3_000_000L, 500, false, 16_666_667L);
+		pacer.waitForInput(ops.nowNs + 100_000L, 500, false, 4_166_667L);
+		ops.interrupted = true;
+		pacer.waitForInput(ops.nowNs + 3_000_000L, 500, false, 4_166_667L);
+		ops.interrupted = false;
+		// One millisecond left is too short to re-park but too long to busy-wait.
+		ops.earlyWakeActualNs = 2_000_000L;
+		pacer.waitForInput(ops.nowNs + 3_000_000L, 500, false, 4_166_667L);
+		assertEquals(0, ops.spins);
+		int previousParks = ops.parkRequests.size();
+		ops.earlyWakeActualNs = 1_000L;
+		pacer.waitForInput(ops.nowNs + 3_000_000L, 500, false, 4_166_667L);
+		assertEquals(previousParks + 2, ops.parkRequests.size());
+		assertTrue(ops.spins <= 10);
 	}
 
 	@Test
@@ -433,6 +472,7 @@ final class EphemeraFramePacerTest {
 		// Outside the sanity window (> 1.25 periods ahead, or well behind) falls back to now.
 		long maxLead = periodNs + (periodNs >> 2);
 		assertEquals(stable - maxLead - 1L, pacer.stableSampleNs(stable - maxLead - 1L));
+		assertEquals(stable, pacer.stableSampleNs(ops.nowNs), "An early query must not invalidate this frame");
 		assertEquals(stable + 400_000L, pacer.stableSampleNs(stable + 400_000L));
 		// Stage 2 consumes it.
 		ops.nowNs += 2_500_000L;
@@ -465,6 +505,245 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
+	void smallDeadlineShiftDoesNotSpeedUpOneWalkingFrameOrMoveTheGpuDeadline() {
+		for (int fps : new int[]{144, 240, 360}) {
+			var a = new FakeWaitOps(10_000_000_000L);
+			var b = new FakeWaitOps(a.nowNs);
+			var paced = new EphemeraFramePacer(a);
+			var reference = new EphemeraFramePacer(b);
+			long period = Math.round(1e9 / fps);
+			long previous = 0;
+			for (int i = 0; i < 36; i++) {
+				paced.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+				reference.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true);
+				long target = paced.latchedTargetPresentNs();
+				long sample = paced.stableSampleNs(a.nowNs);
+				assertEquals(reference.latchedTargetPresentNs(), target);
+				assertEquals(reference.latchedStableSampleNs(), paced.latchedStableSampleNs());
+				if (i >= 20) {
+					assertTrue(sample <= target && target - sample <= 1_500_000);
+					assertEquals(period, sample - previous, period * .06, fps + " Hz walking frame " + i);
+				}
+				if (i == 35) assertEquals(target, sample);
+				previous = sample;
+				a.nowNs = b.nowNs = i == 20 ? target + Math.min(1_562_500L, period * 3 / 8) : a.nowNs + 500_000;
+				paced.paceTwoStagePrePresent(fps, 500, false);
+				reference.paceTwoStagePrePresent(fps, 500, false);
+				assertEquals(b.nowNs, a.nowNs);
+			}
+		}
+	}
+
+	@Test
+	void consecutiveLateSubmitsNeverReleaseAllPriorCorrectionInOneStep() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		var pacer = new EphemeraFramePacer(ops);
+		long previous = 0;
+		for (int i = 0; i < 60; i++) {
+			pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+			long target = pacer.latchedTargetPresentNs();
+			long sample = pacer.stableSampleNs(ops.nowNs);
+			if (i > 10) {
+				assertTrue(target - sample <= 1_388_889 && sample <= target);
+				assertTrue(sample - previous <= 5_500_000, "walking step " + (sample - previous));
+			}
+			if (i == 59) assertEquals(target, sample);
+			previous = sample;
+			ops.nowNs = i >= 20 && i < 40 ? target + 1_562_500 : ops.nowNs + 500_000;
+			pacer.paceTwoStagePrePresent(240, 500, false);
+		}
+	}
+
+	@Test
+	void missedRefreshDoesNotAddAnEarlierCorrectionToTheCameraJump() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		var pacer = new EphemeraFramePacer(ops);
+		long lastTarget = 0;
+		long lastSample = 0;
+		for (int i = 0; i < 24; i++) {
+			pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+			long target = pacer.latchedTargetPresentNs();
+			long sample = pacer.stableSampleNs(ops.nowNs);
+			if (i == 11) assertTrue(target - sample > 900_000);
+			if (i == 12) {
+				long interval = target - lastTarget;
+				assertTrue(interval >= 10_000_000);
+				assertEquals(interval, sample - lastSample, 210_000.0);
+			}
+			if (i == 23) assertEquals(target, sample);
+			lastTarget = target;
+			lastSample = sample;
+			ops.nowNs = switch (i) {
+				case 10 -> target + 1_450_000L;
+				case 11 -> target + 6_000_000L;
+				default -> ops.nowNs + 300_000L;
+			};
+			pacer.paceTwoStagePrePresent(240, 500, false);
+		}
+	}
+
+	@Test
+	void lateWallClockSampleDoesNotShortenTheNextWalkingStep() {
+		for (int fps : new int[]{144, 240, 360}) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			var pacer = new EphemeraFramePacer(ops);
+			long period = Math.round(1e9 / fps);
+			long previous = 0L;
+			for (int i = 0; i < 20; i++) {
+				pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+				long target = pacer.latchedTargetPresentNs();
+				if (i == 8) ops.nowNs = target + period / 4;
+				long sample = pacer.stableSampleNs(ops.nowNs);
+				if (i == 8) assertEquals(ops.nowNs, sample);
+				if (i > 8) {
+					assertEquals(period, sample - previous, period * .06, fps + " Hz step " + i);
+					assertTrue(sample <= target);
+				}
+				if (i == 19) assertEquals(target, sample);
+				previous = sample;
+				ops.nowNs += period / 6;
+				pacer.paceTwoStagePrePresent(fps, 500, false);
+			}
+		}
+	}
+
+	@Test
+	void wallClockFallbackCancelsAnUnconsumedCorrection() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		var pacer = new EphemeraFramePacer(ops);
+		for (int i = 0; i < 8; i++) {
+			pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+			long target = pacer.latchedTargetPresentNs();
+			if (i == 6) ops.nowNs = target + 6_000_000;
+			long sample = pacer.stableSampleNs(ops.nowNs);
+			if (i == 6) assertEquals(ops.nowNs, sample);
+			if (i == 7) {
+				assertTrue(target > 0);
+				assertEquals(target, sample);
+			}
+			ops.nowNs = i == 5 ? target + 1_450_000L : ops.nowNs + 300_000L;
+			pacer.paceTwoStagePrePresent(240, 500, false);
+		}
+	}
+
+	@Test
+	void missedRefreshOrCaptureUsesFullElapsedTimeImmediately() {
+		for (boolean capture : new boolean[]{true, false}) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			var pacer = new EphemeraFramePacer(ops);
+			for (int i = 0; i < 12; i++) {
+				pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, capture, true, true);
+				long target = pacer.latchedTargetPresentNs();
+				if (i > 0) assertEquals(target, pacer.stableSampleNs(ops.nowNs));
+				ops.nowNs = target == 0 ? ops.nowNs : target + (capture ? 1_500_000L : 10_000_000L);
+				pacer.paceTwoStagePrePresent(240, 500, capture);
+			}
+		}
+	}
+
+	@Test
+	void quickTickUsesTheNormalInputTimeWithoutDelayingPresent() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		ops.precise = true;
+		var pacer = new EphemeraFramePacer(ops);
+		pacer.observeCpuWork(700_000L, false);
+		pacer.observeCpuWork(1_450_000L, true);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+		long normalLead = pacer.latchedTargetPresentNs() - ops.nowNs;
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		pacer.paceTwoStageHead(240, true, 0L, 500, false, true, true);
+		long target = pacer.latchedTargetPresentNs();
+		ops.nowNs += 450_000L;
+		int notifications = ops.spinTailDeadlines.size();
+		pacer.paceBufferedTick(ops.nowNs - 450_000L, 500);
+		assertEquals(normalLead, target - ops.nowNs, 55_000.0);
+		assertEquals(notifications, ops.spinTailDeadlines.size());
+		ops.nowNs += 700_000L;
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		assertEquals(target, ops.nowNs, 50_000.0);
+	}
+
+	@Test
+	void bufferedTickWaitRequiresAStableDeadlineAndFitsTheInputTail() {
+		for (String mode : List.of("capture", "low refresh", "no sync", "coarse", "interrupted", "late", "limited")) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			ops.precise = !mode.equals("coarse");
+			var pacer = new EphemeraFramePacer(ops);
+			pacer.observeCpuWork(700_000L, false);
+			pacer.observeCpuWork(2_000_000L, true);
+			int fps = mode.equals("low refresh") ? 60 : 240;
+			boolean capture = mode.equals("capture");
+			pacer.paceTwoStageHead(fps, true, 0L, 500, capture, true, true);
+			pacer.paceTwoStagePrePresent(fps, 500, capture);
+			pacer.paceTwoStageHead(fps, true, 0L, 500, capture, true, !mode.equals("no sync"));
+			long start = ops.nowNs;
+			ops.nowNs += mode.equals("late") ? 1_900_000L : 400_000L;
+			ops.interrupted = mode.equals("interrupted");
+			long before = ops.nowNs;
+			long wait = pacer.paceBufferedTick(start, 150);
+			assertEquals(mode.equals("limited") ? 150_000L : 0L, wait, mode);
+			assertEquals(wait, ops.nowNs - before, mode);
+			assertEquals(0L, pacer.paceBufferedTick(start, 150), "no duplicate waits");
+		}
+	}
+
+	@Test
+	void heavierRenderingDoesNotHideTheTickBeforeBufferedInput() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		ops.precise = true;
+		var pacer = new EphemeraFramePacer(ops);
+		long previousLead = 0L;
+		for (int frame = 0; frame < 120; frame++) {
+			boolean tick = frame % 12 == 0;
+			pacer.paceTwoStageHead(240, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
+			long start = ops.nowNs;
+			if (tick) {
+				ops.nowNs += 550_000L;
+				pacer.paceBufferedTick(start, 500);
+			}
+			long lead = pacer.latchedTargetPresentNs() - ops.nowNs;
+			// Render cost rises between ticks. The camera should still see the same
+			// amount of a constant-speed turn on either side of the next tick.
+			if (frame >= 84 && (tick || frame % 12 == 1)) {
+				assertEquals(previousLead, lead, 75_000.0, "input lead at frame " + frame);
+			}
+			previousLead = lead;
+			ops.nowNs += frame < 73 ? 700_000L : 1_400_000L;
+			pacer.observeCpuWork(ops.nowNs - start, tick);
+			pacer.paceTwoStagePrePresent(240, 500, false);
+		}
+	}
+
+	@Test
+	void constantMouseTurnTracksPresentIntervalsAcrossEarlyTickWakes() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		long lastInput = 0L, lastPresent = 0L;
+		for (int frame = 0; frame < 240; frame++) {
+			boolean tick = frame % 12 == 0;
+			pacer.paceTwoStageHead(240, true, tick, 500, false);
+			long start = ops.nowNs;
+			if (tick) {
+				ops.nowNs += 1_900_000L;
+			}
+			// At constant speed the camera turns in proportion to time between input polls.
+			boolean refresh = pacer.shouldRefreshMouseInput(tick, start);
+			assertEquals(tick, refresh);
+			long input = refresh ? ops.nowNs : start;
+			ops.nowNs += 500_000L;
+			pacer.observeCpuWork(ops.nowNs - start, tick);
+			pacer.paceTwoStagePrePresent(240, 500, false);
+			if (frame >= 60) {
+				assertEquals(ops.nowNs - lastPresent, input - lastInput, 100_000.0);
+			}
+			lastInput = input;
+			lastPresent = ops.nowNs;
+		}
+	}
+
+	@Test
 	void observePostPresentReanchorsAfterSingleFramePresentStall() {
 		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
 		ops.parkOvershootNs = 0L;
@@ -488,6 +767,72 @@ final class EphemeraFramePacerTest {
 		long nextTarget = pacer.latchedTargetPresentNs();
 		assertTrue(nextTarget >= stallEnd + 4_000_000L,
 			"Single-frame present stall must re-anchor a full period ahead; delta=" + (nextTarget - stallEnd));
+	}
+
+	@Test
+	void vulkanSubmitKeepsAnEvenCadenceAcrossEarlyAndLateCpuFinishes() {
+		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+		ops.precise = true;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		long previousSubmit = 0L;
+		for (int i = 0; i < 32; i++) {
+			pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false);
+			long target = pacer.latchedTargetPresentNs();
+			ops.nowNs = target - (i % 2 == 0 ? 1_250_000L : 620_000L);
+			pacer.paceVulkanSubmit(500, false);
+			assertEquals(i, ops.spinTailDeadlines.size(), "Only present should wake the worker");
+			assertEquals(target, pacer.latchedStableSampleNs());
+			if (previousSubmit != 0L) {
+				assertEquals(4_166_667L, ops.nowNs - previousSubmit, 50_000L);
+			}
+			previousSubmit = ops.nowNs;
+			assertTrue(target - previousSubmit >= 350_000L, "Keep GPU overlap ahead of present");
+			ops.nowNs += 70_000L;
+			int parks = ops.parkRequests.size();
+			pacer.paceTwoStagePrePresent(240, 500, false);
+			assertEquals(parks, ops.parkRequests.size(), "Never park twice for one deadline");
+			assertEquals(target, ops.nowNs, 50_000L);
+		}
+	}
+
+	@Test
+	void vulkanSubmitLeavesLateFramesCaptureAndCoarseTimersAlone() {
+		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false);
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false);
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+		ops.precise = true;
+		assertEquals(0L, pacer.paceVulkanSubmit(500, true));
+		assertEquals(0L, pacer.paceVulkanSubmit(300, false));
+		ops.interrupted = true;
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+		ops.interrupted = false;
+		ops.nowNs = pacer.latchedTargetPresentNs() - 150_000L;
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+		pacer.reset();
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+	}
+
+	@Test
+	void vulkanSubmitRequiresALatchedHighRefreshFrameAndRoomForGpuOverlap() {
+		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+		ops.precise = true;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		for (int fps : new int[]{60, 120, 237, 240, 360, 500, 1000}) {
+			pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+			assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+			pacer.paceTwoStagePrePresent(fps, 500, false);
+			pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false);
+			assertEquals(fps >= 120 && fps <= 360, pacer.paceVulkanSubmit(500, false) > 0, "fps=" + fps);
+			pacer.paceTwoStagePrePresent(fps, 500, false);
+			pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, false);
+			assertEquals(0L, pacer.paceVulkanSubmit(500, false));
+		}
 	}
 
 	@Test

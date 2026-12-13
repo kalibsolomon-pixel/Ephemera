@@ -113,8 +113,16 @@ plus run-merge tests.
   `DynamicAtlasAllocator` free their slot every frame. Sprite-only items now keep the slot and are redrawn once per
   `TextureManager.tick()` (sprite animation only advances there). Glint items keep vanilla's per-frame redraw unless
   `guiGlintRateLimit` is on. Moving, visible glint then advances at `guiGlintFps`. Changes to strength or speed
-  refresh the slot, and sprite animations still follow texture ticks. Compass and clock-style items use separate
+  refresh the slot. Ordinary enchanted tools with static textures skip the extra 20 Hz redraw.
+  The atlas checks every layer once when it allocates a slot, including shared item geometry on
+  26.2. Animated textures, special renderers and layers with no inspectable geometry keep the
+  texture tick refresh even when glint is paused. Compass and clock-style items use separate
   model identities for their property states.
+- **Glint redraws.** Neighboring slots in one atlas row can share a clear and draw when they
+  use a single flat, static model layer with standard foil. The renderer checks transformed
+  bounds before widening the scissor. A gap, a row change or an incompatible draw ends the
+  batch. The retained HUD follows the same rule. Vulkan clears just that rectangle using the
+  atlas's existing texture views. External shader packs keep their usual per-slot draws.
 - **Item state cache** is active when `guiAnimatedItemBaking` (default true) or `guiHudFrameCache` is on. A resolved
   state is reused only within one client tick (`TextureManager.tick()` counter) and only if the very same
   `ItemStack` instance still has the same count, level, owner and seed and an unchanged component patch. The item of

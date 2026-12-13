@@ -229,7 +229,7 @@ public final class VulkanMeshTerrainEngine {
 			if (!ensureGraphicsPipelines(vkDev, encoder, colorFmt, depthFmt)) {
 				return false;
 			}
-			arena.beginFrame(encoder);
+			arena.beginFrame(vkDev, encoder);
 			frameDevice = gpu;
 			frameBridge = bridge;
 			return true;

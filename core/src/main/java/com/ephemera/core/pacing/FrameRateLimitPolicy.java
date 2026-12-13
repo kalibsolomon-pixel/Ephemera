@@ -3,7 +3,7 @@ package com.ephemera.core.pacing;
 /**
  * Pure-Java definition and mapping for Ephemera's extended frame rate limit slider.
  *
- * <p>Scale:
+ * <p>Drag stops (arrow keys can select any whole FPS between stops):
  * <ul>
  *   <li>{@code 10..250} in steps of {@code 10} (vanilla range, synced to {@code options.txt})</li>
  *   <li>{@code 260..300} in steps of {@code 10} (extended past 250 to 300)</li>
@@ -12,11 +12,9 @@ package com.ephemera.core.pacing;
  * </ul>
  *
  * <p>Vanilla {@code options.txt} stores {@code maxFps} in {@code [10, 260]} where {@code 260} is
- * Unlimited. To preserve complete compatibility with vanilla saves and existing users who had
- * {@code maxFps:260} (Unlimited), extended caps ({@code 260..1000}) live in
- * {@code EphemeraConfig.extendedFpsLimit} while keeping vanilla's option at {@code 260}, and only
- * apply when vanilla's tracker is unthrottled ({@code >= 260}). Any stricter vanilla/AFK/minimized
- * throttle ({@code < 260}) automatically wins.
+ * Unlimited. Minecraft rounds its setting down to a multiple of ten. Other caps live in
+ * {@code EphemeraConfig.extendedFpsLimit} while keeping vanilla's option at {@code 260}.
+ * Any stricter vanilla/AFK/minimized throttle automatically wins.
  */
 public final class FrameRateLimitPolicy {
 	public static final int UNLIMITED = 0;
@@ -65,21 +63,16 @@ public final class FrameRateLimitPolicy {
 		return false;
 	}
 
-	/** Sanitizes {@code EphemeraConfig.extendedFpsLimit} (0 = none, or valid extended stop 260..1000). */
+	/** The native slider can store exactly the multiples of ten up through 250 FPS. */
+	public static int vanillaSetting(int fps) {
+		return fps >= MIN_FPS && fps < VANILLA_UNLIMITED_CUTOFF && fps % 10 == 0
+			? fps : VANILLA_UNLIMITED_CUTOFF;
+	}
+
+	/** Only store a separate limit if Minecraft cannot represent it. */
 	public static int sanitizeExtended(int raw) {
-		if (raw < VANILLA_UNLIMITED_CUTOFF) {
-			return UNLIMITED;
-		}
-		if (raw <= 300) {
-			return Math.max(260, Math.min(300, ((raw + 5) / 10) * 10));
-		}
-		if (raw < 350) {
-			return 300;
-		}
-		if (raw >= MAX_FINITE_FPS) {
-			return MAX_FINITE_FPS;
-		}
-		return Math.max(400, Math.min(MAX_FINITE_FPS, ((raw + 50) / 100) * 100));
+		return raw < MIN_FPS || vanillaSetting(raw) != VANILLA_UNLIMITED_CUTOFF
+			? UNLIMITED : Math.min(raw, MAX_FINITE_FPS);
 	}
 
 	/**
@@ -94,6 +87,12 @@ public final class FrameRateLimitPolicy {
 			return ext > 0 ? Math.min(vanillaTrackerLimit, ext) : vanillaTrackerLimit;
 		}
 		return ext;
+	}
+
+	/** A native cap chosen on another options screen supersedes any saved precise limit.
+	 * Temporary tracker throttles, such as the AFK cap, can only lower the active limit. */
+	public static int resolveEffectiveLimit(int tracker, int vanillaOption, int savedLimit) {
+		return resolveEffectiveLimit(tracker, vanillaOption < VANILLA_UNLIMITED_CUTOFF ? 0 : savedLimit);
 	}
 
 	/** Maps any finite FPS or {@link #UNLIMITED} (0) to the nearest ordered stop index. */
@@ -117,7 +116,10 @@ public final class FrameRateLimitPolicy {
 	}
 
 	public static double toSliderFraction(int fps) {
-		return (double) nearestIndex(fps) / (STOPS.length - 1);
+		if (fps <= 0) return 1.0;
+		int capped = Math.clamp(fps, MIN_FPS, MAX_FINITE_FPS);
+		double index = capped <= 300 ? (capped - MIN_FPS) / 10.0 : 29 + (capped - 300) / 100.0;
+		return index / (STOPS.length - 1);
 	}
 
 	public static int fromSliderFraction(double fraction) {
@@ -129,5 +131,11 @@ public final class FrameRateLimitPolicy {
 	public static int step(int currentFps, int dir) {
 		int idx = nearestIndex(currentFps);
 		return stopAt(idx + Integer.signum(dir));
+	}
+
+	public static int fineStep(int currentFps, int dir) {
+		if (currentFps == UNLIMITED) return dir < 0 ? MAX_FINITE_FPS : UNLIMITED;
+		int next = currentFps + Integer.signum(dir);
+		return next > MAX_FINITE_FPS ? UNLIMITED : Math.max(MIN_FPS, next);
 	}
 }

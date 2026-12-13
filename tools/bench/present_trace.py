@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import datetime as dt
 import json
 import math
@@ -70,6 +71,27 @@ def build_presentmon_command(exe: Path, pid: int, output_csv: Path) -> list[str]
     ]
 
 
+# EVENT_TRACE_PROPERTIES up to the two offsets consists of a 48-byte WNODE_HEADER,
+# 14 DWORDs and one HANDLE. Windows writes the two trailing names into this buffer.
+class _TraceProperties(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32), ("rest_of_wnode", ctypes.c_byte * 44),
+        ("settings", ctypes.c_uint32 * 14), ("logger_thread", ctypes.c_void_p),
+        ("file_offset", ctypes.c_uint32), ("name_offset", ctypes.c_uint32),
+        ("name", ctypes.c_wchar * 1024), ("file", ctypes.c_wchar * 1024),
+    ]
+
+
+def flush_presentmon(pid: int) -> int:
+    """Deliver only this benchmark's ETW buffers before high FPS overruns PresentMon's queue."""
+    props = _TraceProperties(size=ctypes.sizeof(_TraceProperties),
+                             name_offset=_TraceProperties.name.offset, file_offset=_TraceProperties.file.offset)
+    control = ctypes.windll.advapi32.ControlTraceW
+    control.argtypes = (ctypes.c_uint64, ctypes.c_wchar_p, ctypes.POINTER(_TraceProperties), ctypes.c_uint32)
+    control.restype = ctypes.c_uint32
+    return control(0, f"EphemeraBench_{pid}", ctypes.byref(props), 3)  # EVENT_TRACE_CONTROL_FLUSH
+
+
 def _parse_float(value: str | None) -> float | None:
     if value is None:
         return None
@@ -92,6 +114,9 @@ def _parse_epoch_ms(raw: str | None) -> float | None:
         return None
     # PresentMon outputs e.g. "2026-11-23 13:45:12.123456789" or ISO 8601
     s = s.replace(" ", "T")
+    # AMD's PresentMon emits an unpadded local hour, e.g. 2026-12-13 0:19:13.834206200.
+    if len(s) > 12 and s[10] == "T" and s[11].isdigit() and s[12] == ":":
+        s = s[:11] + "0" + s[11:]
     if "." in s:
         head, frac = s.split(".", 1)
         # Strip trailing timezone if present, clamp subseconds to microseconds
@@ -162,7 +187,7 @@ def parse_presentmon_csv(csv_path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if not csv_path.is_file():
         return rows
-    with csv_path.open("r", encoding="utf-8", errors="ignore", newline="") as f:
+    with csv_path.open("r", encoding="utf-8-sig", errors="ignore", newline="") as f:
         reader = csv.DictReader(f)
         if not reader.fieldnames:
             return rows
@@ -185,7 +210,10 @@ def parse_presentmon_csv(csv_path: Path) -> list[dict[str, Any]]:
                 get(raw, "MsUntilRenderComplete", "GPUTime", "MsGPUActive", "GPUBusy", "GPUDuration")
             )
             ms_until_displayed = _parse_float(get(raw, "MsUntilDisplayed", "DisplayLatency"))
-            dropped_raw = get(raw, "Dropped", "WasBatched")
+            # Batching describes how a present was submitted, not whether it was shown.
+            dropped_raw = get(raw, "Dropped")
+            if dropped_raw and dropped_raw.strip().upper() == "NA":
+                dropped_raw = None
             if dropped_raw is not None:
                 dropped: bool | None = dropped_raw.strip().lower() in ("1", "true", "yes")
             elif ms_between_display is not None:
@@ -195,16 +223,20 @@ def parse_presentmon_csv(csv_path: Path) -> list[dict[str, Any]]:
                 dropped = None
             present_mode = (get(raw, "PresentMode") or "Unknown").strip()
             time_sec = _parse_float(get(raw, "TimeInSeconds", "CPUStartTime"))
-            epoch_ms = _parse_epoch_ms(get(raw, "CPUStartDateTime", "TimeInSeconds", "CPUStartTime", "DateTime"))
+            epoch_ms = _parse_epoch_ms(get(raw, "CPUStartDateTime", "DateTime", "CPUStartTime"))
             rows.append(
                 {
                     "timeSec": time_sec,
+                    "swapchain": get(raw, "SwapChainAddress"),
                     "epochMs": epoch_ms,
                     "msBetweenPresents": ms_between_presents,
                     "msBetweenDisplayChange": ms_between_display,
+                    "forwardDisplayInterval": get(raw, "DisplayedTime") is not None,
                     "msInPresentApi": ms_in_present_api,
                     "msUntilRenderComplete": ms_render_complete,
                     "msUntilDisplayed": ms_until_displayed,
+                    "animationErrorMs": _parse_float(get(raw, "AnimationError")),
+                    "tearingAllowed": (get(raw, "AllowsTearing") or "").strip().lower() in ("1", "true", "yes"),
                     "dropped": dropped,
                     "presentMode": present_mode,
                 }
@@ -212,16 +244,55 @@ def parse_presentmon_csv(csv_path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def summarize_present_rows(rows: list[dict[str, Any]], target_fps: int = 0) -> dict[str, Any]:
+def _absolute_ms(samples: list[float]) -> dict[str, float | int | None]:
+    values = sorted(abs(v) for v in samples)
+    return {
+        "samples": len(values),
+        "median": round(_percentile(values, 0.5), 3) if values else None,
+        "p95": round(_percentile(values, 0.95), 3) if values else None,
+        "p99": round(_percentile(values, 0.99), 3) if values else None,
+    }
+
+
+def summarize_present_rows(rows: list[dict[str, Any]], target_fps: int = 0, *,
+                           valid_capture: bool = True) -> dict[str, Any]:
     """Computes displayed-frame pacing, drop rate, latency, and PresentMode distribution."""
     total = len(rows)
     presents = [r["msBetweenPresents"] for r in rows if r["msBetweenPresents"] is not None and r["msBetweenPresents"] > 0.0]
-    display_tracking_available = any(r["dropped"] is not None for r in rows)
-    displays = [
-        r["msBetweenDisplayChange"]
-        for r in rows
-        if r["dropped"] is False and r["msBetweenDisplayChange"] is not None and r["msBetweenDisplayChange"] > 0.0
-    ]
+    tracked = rows if valid_capture else []
+    display_tracking_available = any(r["dropped"] is not None for r in tracked)
+    displays = []
+    deltas = []
+    same_mode_deltas = []
+    switch_deltas = []
+    mode_changes = 0
+    previous = earlier = None
+    for r in tracked:
+        duration = r["msBetweenDisplayChange"]
+        if r["dropped"] is not False or duration is None or duration <= 0:
+            previous = earlier = None
+            continue
+        displays.append(duration)
+        # A long-short pair can average exactly one refresh per frame. Only compare
+        # consecutive visible intervals from the same scene and swapchain.
+        if (previous is not None and not r.get("sceneStart")
+                and previous.get("swapchain") == r.get("swapchain")):
+            deltas.append(duration - previous["msBetweenDisplayChange"])
+            if "Unknown" not in (previous["presentMode"], r["presentMode"]):
+                mode_changes += int(previous["presentMode"] != r["presentMode"])
+            # Two intervals span three visible events. DisplayedTime describes the
+            # interval starting at an event, MsBetweenDisplayChange the one ending there.
+            if earlier is not None:
+                modes = (earlier["presentMode"], previous["presentMode"], r["presentMode"])
+                forward = r.get("forwardDisplayInterval", False)
+                if ("Unknown" not in modes and forward == earlier.get("forwardDisplayInterval", False)
+                        and forward == previous.get("forwardDisplayInterval", False)):
+                    group = same_mode_deltas if modes[0] == modes[1] == modes[2] else switch_deltas
+                    group.append(deltas[-2] if forward else deltas[-1])
+            earlier = previous
+        else:
+            earlier = None
+        previous = r
     present_api = [r["msInPresentApi"] for r in rows if r["msInPresentApi"] is not None and r["msInPresentApi"] >= 0.0]
     gpu_complete = [
         r["msUntilRenderComplete"]
@@ -230,10 +301,13 @@ def summarize_present_rows(rows: list[dict[str, Any]], target_fps: int = 0) -> d
     ]
     displayed_lat = [
         r["msUntilDisplayed"]
-        for r in rows
+        for r in tracked
         if r["dropped"] is False and r["msUntilDisplayed"] is not None and r["msUntilDisplayed"] >= 0.0
     ]
-    dropped = sum(1 for r in rows if r["dropped"] is True)
+    dropped = sum(1 for r in tracked if r["dropped"] is True)
+    displayed = sum(1 for r in tracked if r["dropped"] is False)
+    errors = [r["animationErrorMs"] for r in tracked
+              if r["dropped"] is False and r.get("animationErrorMs") is not None]
     modes: dict[str, int] = {}
     for r in rows:
         m = r["presentMode"]
@@ -242,9 +316,16 @@ def summarize_present_rows(rows: list[dict[str, Any]], target_fps: int = 0) -> d
     out: dict[str, Any] = {
         "presentCount": total,
         "displayTrackingAvailable": display_tracking_available,
-        "displayedCount": (total - dropped) if display_tracking_available else 0,
-        "droppedCount": dropped if display_tracking_available else 0,
-        "droppedPct": round((dropped * 100.0) / total, 2) if (total > 0 and display_tracking_available) else 0.0,
+        "displayedCount": displayed,
+        "unknownCount": total - displayed - dropped,
+        "droppedCount": dropped,
+        "droppedPct": round(dropped * 100.0 / (displayed + dropped), 2) if display_tracking_available else None,
+        "tearingAllowedCount": sum(1 for r in rows if r.get("tearingAllowed")),
+        "absoluteAnimationErrorMs": _absolute_ms(errors),
+        "adjacentDisplayDeltaMs": _absolute_ms(deltas),
+        "sameModeAdjacentDeltaMs": _absolute_ms(same_mode_deltas),
+        "modeSwitchAdjacentDeltaMs": _absolute_ms(switch_deltas),
+        "presentModeChangeCount": mode_changes,
         "presentInterval": _summarize_ms(presents),
         "displayInterval": _summarize_ms(displays),
         "presentApiMs": {
@@ -261,13 +342,13 @@ def summarize_present_rows(rows: list[dict[str, Any]], target_fps: int = 0) -> d
         },
         "presentModes": modes,
     }
-    pacing_series = displays if displays else presents
-    if target_fps > 0 and pacing_series:
+    if target_fps > 0 and displays:
         late_ms = (1000.0 / target_fps) * 1.15
-        late_disp = sum(1 for d in pacing_series if d > late_ms)
+        late_disp = sum(1 for d in displays if d > late_ms)
         out["targetFps"] = target_fps
         out["lateDisplayedCount"] = late_disp
-        out["lateDisplayedPct"] = round((late_disp * 100.0) / len(pacing_series), 2)
+        out["lateDisplayedPct"] = round((late_disp * 100.0) / len(displays), 2)
+        out["longDisplayCount"] = sum(d > 1500.0 / target_fps for d in displays)
     return out
 
 
@@ -325,22 +406,53 @@ def correlate_run(
     presentmon_csv: Path | None,
     log_path: Path | None = None,
     out_json: Path | None = None,
+    clock_offset_ms: int = 0,
 ) -> dict[str, Any]:
     """Correlates BenchProbe JSON scenes with PresentMon displayed-frame rows and VkDiag logs."""
     bench = json.loads(bench_json.read_text(encoding="utf-8"))
-    target_fps = int(bench.get("fpsCap", 0) or 0)
+    fps_cap = int(bench.get("fpsCap", 0) or 0)
+    refresh_hz = int(bench.get("refreshHz", 0) or 0)
+    target_fps = fps_cap or refresh_hz
     rows = parse_presentmon_csv(presentmon_csv) if presentmon_csv else []
     has_epoch = any(r["epochMs"] is not None for r in rows)
 
     correlated_scenes: dict[str, Any] = {}
+    measured_rows = []
     for scene_name, sc in bench.get("scenes", {}).items():
         start_ms = sc.get("startEpochMs")
         end_ms = sc.get("endEpochMs")
         if has_epoch and start_ms is not None and end_ms is not None:
-            window = [r for r in rows if r["epochMs"] is not None and start_ms <= r["epochMs"] <= end_ms]
+            window = [r for r in rows if r["epochMs"] is not None and start_ms <= r["epochMs"] + clock_offset_ms < end_ms]
+            # PresentMon v2 measures how long this image stayed visible. The last frame can
+            # include teardown. V1 instead measures time since the preceding display change.
+            # Keep the present for coverage checks but omit intervals crossing either edge.
+            for i, row in enumerate(window):
+                duration = row["msBetweenDisplayChange"]
+                latency = row["msUntilDisplayed"]
+                if duration is None or latency is None or duration <= 0:
+                    continue
+                displayed_at = row["epochMs"] + clock_offset_ms + latency
+                begin = displayed_at if row["forwardDisplayInterval"] else displayed_at - duration
+                if begin < start_ms or begin + duration > end_ms:
+                    window[i] = {**row, "msBetweenDisplayChange": None}
         else:
             window = []
+        if window:
+            window[0] = {**window[0], "sceneStart": True}
+        measured_rows.extend(window)
+        expected = sc.get("samples", 0)
+        # BenchProbe times deltas, so it normally sees one fewer sample than presents.
+        # Permit a few boundary frames, but never turn gaps in ETW into "visible stutters".
+        status = "ok"
+        if not window:
+            status = "no-overlap" if rows else "no-trace"
+        elif expected and abs(len(window) - expected) > max(4, expected * 0.01):
+            status = "frame-count-mismatch"
+        elif not any(r["dropped"] is False and r["msBetweenDisplayChange"] for r in window):
+            status = "no-display-timing"
         correlated_scenes[scene_name] = {
+            "captureStatus": status,
+            "expectedFrames": expected,
             "bench": {
                 "avgFps": sc.get("avgFps", 0.0),
                 "medianMs": sc.get("medianMs", 0.0),
@@ -351,16 +463,21 @@ def correlate_run(
                 "renderP99Ms": sc.get("renderP99Ms", 0.0),
                 "lateFramePct": sc.get("lateFramePct", 0.0),
             },
-            "presentation": summarize_present_rows(window, target_fps),
+            "presentation": summarize_present_rows(window, target_fps, valid_capture=status != "frame-count-mismatch"),
         }
 
     report: dict[str, Any] = {
         "label": bench.get("label", ""),
         "backend": bench.get("requestedBackend", ""),
-        "fpsCap": target_fps,
+        "fpsCap": fps_cap,
+        "refreshHz": refresh_hz,
         "vsync": bool(bench.get("vsync", False)),
         "borderless": bool(bench.get("borderless", False)),
-        "overallPresentation": summarize_present_rows(rows, target_fps),
+        "clockOffsetMs": clock_offset_ms,
+        "overallPresentation": summarize_present_rows(measured_rows, target_fps, valid_capture=all(
+            scene["captureStatus"] not in ("frame-count-mismatch", "no-overlap")
+            for scene in correlated_scenes.values()
+        )),
         "vkDiag": parse_vkdiag_log(log_path),
         "scenes": correlated_scenes,
     }
@@ -376,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--presentmon-csv", default="", help="Path to PresentMon CSV trace")
     ap.add_argument("--log", default="", help="Optional path to Minecraft latest.log for VkDiag correlation")
     ap.add_argument("--out", default="", help="Optional output JSON path")
+    ap.add_argument("--clock-offset-ms", type=int, default=0, help="Add this verified offset to PresentMon timestamps")
     args = ap.parse_args(argv)
 
     bench_path = Path(args.bench)
@@ -383,15 +501,17 @@ def main(argv: list[str] | None = None) -> int:
     log_path = Path(args.log) if args.log else None
     out_path = Path(args.out) if args.out else None
 
-    report = correlate_run(bench_path, csv_path, log_path, out_path)
+    report = correlate_run(bench_path, csv_path, log_path, out_path, args.clock_offset_ms)
     ov = report["overallPresentation"]
-    if ov.get("displayTrackingAvailable", False):
+    if ov["displayInterval"]["samples"]:
         disp = ov["displayInterval"]
+        delta = ov["adjacentDisplayDeltaMs"]["p99"]
+        variation = f"adjacent change p99={delta:.2f}ms | " if delta is not None else ""
         print(
             f"Presentation [{report['label']} {report['backend']}]: "
-            f"displayed={disp['avgFps']:.1f} FPS (med {disp['medianMs']:.2f}ms, p99 {disp['p99Ms']:.2f}ms, 1%L {disp['onePercentLowFps']:.1f}) | "
-            f"dropped={ov['droppedCount']}/{ov['presentCount']} ({ov['droppedPct']:.2f}%) | "
-            f"modes={ov['presentModes']}"
+            f"complete display intervals={disp['samples']} (med {disp['medianMs']:.2f}ms, p99 {disp['p99Ms']:.2f}ms, max {disp['maxMs']:.2f}ms) | "
+            f"dropped={ov['droppedCount']}/{ov['displayedCount'] + ov['droppedCount']} ({ov['droppedPct']:.2f}%) | "
+            f"{variation}mode changes={ov['presentModeChangeCount']} | modes={ov['presentModes']}"
         )
     else:
         pres = ov["presentInterval"]

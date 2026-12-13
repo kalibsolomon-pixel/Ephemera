@@ -6,6 +6,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void bufferedInputWaitIsExcludedFromCpuCostButStillConsumesThisFramesTime() {
+		var budget = new FrameBudgetPacer();
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		long start = 1_000_000_000L;
+		budget.beginFrameWork(start);
+		long before = budget.computeUploadBudgetNs(8, true, start + 2_500_000L);
+		assertEquals(before - 400_000L, budget.computeUploadBudgetNs(8, true, start + 2_900_000L));
+		budget.endFrameWork(start + 2_900_000L, 400_000L);
+		budget.beginFrameWork(start + 4_166_667L);
+		assertEquals(before, budget.computeUploadBudgetNs(8, true, start + 4_166_667L));
+	}
+
+	@Test
 	void clearCadenceResumesFrameAndJitterEstimatesAfterTwoStageCappedFrames() {
 		FrameBudgetPacer budget = new FrameBudgetPacer();
 		long t = 1_000_000_000L;
@@ -95,6 +108,33 @@ final class FrameBudgetPacerTest {
 		long uploadBudgetNs = budget.computeUploadBudgetNs(4, true, t + 4_166_666L + 3_300_000L);
 		assertTrue(uploadBudgetNs <= 175_000L && uploadBudgetNs >= 0L,
 			"240 FPS frame with ~172 us headroom must NOT receive a 500 us floor; got " + uploadBudgetNs);
+	}
+
+	@Test
+	void lateStageOneWakeLeavesTimeForDrawingAfterAChunkBurst() {
+		FrameBudgetPacer budget = new FrameBudgetPacer();
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		long start = 1_000_000_000L;
+		// Previous frame took 1.4 ms, of which 0.3 ms was streaming.
+		budget.beginFrameWork(start);
+		budget.setLatchedPresentTargetNs(start + 1_800_000L);
+		budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, start + 200_000L);
+		budget.recordStreamingWork(300_000L);
+		budget.endFrameWork(start + 1_400_000L);
+
+		start += 4_166_667L;
+		budget.beginFrameWork(start);
+		long present = start + 1_800_000L;
+		budget.setLatchedPresentTargetNs(present);
+		long now = start + 200_000L;
+		budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, now);
+		long available = budget.remainingStreamingHeadroomNs(now);
+		assertTrue(available >= 300_000L, "Do not reserve the previous chunk cost twice");
+		assertTrue(now + available + 900_000L <= present, "Chunk burst crowds out the remaining draw work");
+		budget.recordStreamingWork(200_000L);
+		budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, now + 800_000L);
+		assertTrue(budget.remainingStreamingHeadroomNs(now + 800_000L) > 0L,
+			"Drawing between stages should not consume the reserved GPU upload slice");
 	}
 
 	@Test

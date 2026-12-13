@@ -12,6 +12,7 @@ import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.engine.ReusableListIterators;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
@@ -73,6 +74,8 @@ public final class EphemeraPacerRuntime {
 	private static volatile AuroraLimits auroraLimits;
 	private static int postSwapTargetWithoutNativeLimiter;
 	private static int prePresentTarget;
+	private static long preSubmitWaitNs;
+	private static long inputWaitNs;
 	private static int postPresentTarget;
 	private static int prePresentSpinTailMicros;
 	private static boolean prePresentCapture;
@@ -82,6 +85,10 @@ public final class EphemeraPacerRuntime {
 	private static boolean stage1Slept;
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
+	private static boolean uncappedTickSampling;
+	private static SubMsDeltaTrackerBridge renderTimer;
+	private static long renderOffsetNs;
+	private static float renderOffsetTicks;
 	private static long timeToNextTickNs = Long.MAX_VALUE;
 	private static boolean vsyncBypassLogged;
 	private static long prePresentWallNs;
@@ -105,6 +112,7 @@ public final class EphemeraPacerRuntime {
 
 	private static final long REFRESH_CACHE_TTL_NS = 1_000_000_000L;
 	private static int cachedRefreshRate = FALLBACK_REFRESH_RATE;
+	private static int detectedRefreshRate;
 	private static int cachedWinX = Integer.MIN_VALUE;
 	private static int cachedWinY = Integer.MIN_VALUE;
 	private static int cachedWinW = -1;
@@ -133,6 +141,13 @@ public final class EphemeraPacerRuntime {
 	/** Cached monitor refresh rate (1 s TTL, zero per-frame {@code findBestMonitor} allocation). */
 	public static int cachedRefreshRate(Minecraft mc) {
 		return safeRefreshRate(mc, System.nanoTime());
+	}
+
+	/** For the settings screen. Never present a fallback pacing target as a detected monitor mode. */
+	public static int detectedRefreshRate(Minecraft mc) {
+		if (mc == null || mc.getWindow() == null) return 0;
+		safeRefreshRate(mc, System.nanoTime());
+		return detectedRefreshRate;
 	}
 
 	public static void setAuroraLimits(IntUnaryOperator cap, BooleanSupplier forceVsyncOff) {
@@ -224,7 +239,7 @@ public final class EphemeraPacerRuntime {
 		lastFrameSoftwarePaced = false;
 	}
 
-	/** Returns Ephemera's sanitized extended FPS cap ({@code 260..1000}), or {@code 0} when Unlimited. */
+	/** Returns the exact FPS cap stored outside vanilla's slider, or zero when none is set. */
 	public static int effectiveExtendedLimitForDebug() {
 		return FrameRateLimitPolicy.sanitizeExtended(EphemeraCommon.config().extendedFpsLimit);
 	}
@@ -247,15 +262,55 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
-		long untilTick = nsUntilNextGameTick(mc);
-		timeToNextTickNs = untilTick;
-		if (RenderPlatform.isVulkanNativeLowLatencyActive() || !isCappedOrVsyncFrame(mc)) {
+		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
+		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
+		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
+			RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
+		} else if (!RenderPlatform.hasVulkanEncoder()) {
+			return;
+		} else if (!isCappedOrVsyncFrame(mc)) {
+			long untilTick = nsUntilNextGameTick(mc);
+			timeToNextTickNs = untilTick;
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
 			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
 		}
 		runPollInputNs = System.nanoTime();
+	}
+
+	/** Only the independent Win32 reader collects motion during both tick pacing and
+	 * surface acquisition. Keep GLFW events and menu input at their vanilla positions. */
+	public static boolean prepareBufferedMouse(Minecraft mc) {
+		if (!Win32BufferedRawMouse.isActive() || !RenderPlatform.isVulkanFifoLatestReadyActive()) {
+			return false;
+		}
+		EphemeraConfig cfg = EphemeraCommon.config();
+		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency && cfg.windowsBufferedRawMouseInput
+			&& canSampleInGame(mc);
+		if (defer && frameHadGameTick && prePresentTarget >= 120 && !prePresentCapture
+				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
+			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
+		}
+		return defer;
+	}
+
+	private static boolean canSampleInGame(Minecraft mc) {
+		return mc.level != null && mc.isWindowActive() && mc.mouseHandler.isMouseGrabbed()
+			&& !mc.isPaused() && mc.gui.screen() == null && mc.gui.overlay() == null;
+	}
+
+	/** Pick up motion that arrived during simulation before vanilla consumes its deltas.
+	 * The Win32 reader already drains at this point. Never poll again for UI or paused frames. */
+	public static void beforeMouseMovement(Minecraft mc) {
+		if (!frameHadGameTick || Win32BufferedRawMouse.isActive() || !canSampleInGame(mc)) {
+			return;
+		}
+		EphemeraConfig cfg = EphemeraCommon.config();
+		if (cfg.framePacerEnabled && cfg.framePacerLowLatency
+			&& PACER.shouldRefreshMouseInput(frameHadGameTick, frameWorkStartNs)) {
+			RenderPlatform.pollInputEvents(mc);
+		}
 	}
 
 	private static boolean isCappedOrVsyncFrame(Minecraft mc) {
@@ -265,7 +320,7 @@ public final class EphemeraPacerRuntime {
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
-		int activeLimit = resolveUserLimit(nativeLimit, cfg);
+		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			return BUDGET.effectiveTargetFps(now, activeLimit) > 0;
@@ -300,15 +355,19 @@ public final class EphemeraPacerRuntime {
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
-		int activeLimit = resolveUserLimit(nativeLimit, cfg);
+		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
 		postSwapTargetWithoutNativeLimiter = 0;
 		prePresentTarget = 0;
+		preSubmitWaitNs = 0L;
+		inputWaitNs = 0L;
 		postPresentTarget = 0;
 		vanillaExtendedFallbackTarget = 0;
 		prePresentWallNs = 0L;
 		stage1Slept = false;
 		frameHadGameTick = false;
+		uncappedTickSampling = false;
+		clearTickSample();
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
 		vsyncQuantizeActive = false;
@@ -364,7 +423,7 @@ public final class EphemeraPacerRuntime {
 
 		if (!cfg.framePacerEnabled) {
 			// Adaptive Frame Pacer is disabled: yield standard caps to vanilla/VSync, while still
-			// honoring Ephemera's extended cap (>= 260 fps) via vanilla's FramerateLimiter.
+			// honoring Ephemera's exact cap via vanilla's FramerateLimiter.
 			PACER.reset();
 			BUDGET.clearCadence();
 			boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(vsync, fifoLatestReady, bypassed, activeLimit);
@@ -436,6 +495,8 @@ public final class EphemeraPacerRuntime {
 		}
 
 		BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, target);
+		uncappedTickSampling = target <= 0 && !vsync && !captureActive
+			&& windowActive && !windowMinimized && cfg.framePacerLowLatency && cfg.framePacerSubMsTimer;
 		boolean twoStage = target > 0 && isPrePresentHookApplied();
 		if (!twoStage) {
 			// Only two-stage frames feed present-anchored cadence timestamps.
@@ -445,7 +506,9 @@ public final class EphemeraPacerRuntime {
 			long nsUntilTick = nsUntilNextGameTick(mc);
 			boolean subMsStable = cfg.framePacerSubMsTimer && mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge;
 			long beforeStage1 = now;
-			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive, subMsStable);
+			boolean smoothRecovery = fifoLatestReady && target == refresh && windowActive && !windowMinimized;
+			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
+				subMsStable, smoothRecovery);
 			now = System.nanoTime();
 			stage1Slept = (now - beforeStage1) > 50_000L;
 			prePresentTarget = target;
@@ -494,6 +557,38 @@ public final class EphemeraPacerRuntime {
 		return prePresentTarget > 0 ? PACER.stableSampleNs(nowNs) : nowNs;
 	}
 
+	/** At Unlimited FPS the tick runs after the game clock sample. Use its actual
+	 * duration for this render only, without changing the timer's tick accumulator. */
+	public static void sampleAfterTick(SubMsDeltaTrackerBridge timer, float residual, long elapsedNs) {
+		if (!uncappedTickSampling || !frameHadGameTick) return;
+		// FIFO Latest Ready can tear above refresh with VSync off on Windows.
+		// Skip a measured refresh lock and any remaining quantizer correction.
+		if (vsyncQuantizeActive && (VSYNC_QUANTIZER.isFixedRefreshLocked() || VSYNC_QUANTIZER.errorNs() != 0)) return;
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.getDeltaTracker() != timer || !canSampleInGame(mc)) return;
+		renderOffsetNs = SubMsTimerMath.tickRenderOffsetNs(residual, elapsedNs);
+		renderOffsetTicks = renderOffsetNs / 50_000_000f;
+		renderTimer = timer;
+	}
+
+	public static float renderPartialTick(SubMsDeltaTrackerBridge timer, float residual) {
+		return timer == renderTimer ? Math.min(1.0f, residual + renderOffsetTicks) : residual;
+	}
+
+	public static long renderOffsetNs() {
+		return renderOffsetNs;
+	}
+
+	private static void clearTickSample() {
+		renderTimer = null;
+		renderOffsetNs = 0L;
+	}
+
+	/** Input follows the spacing between stable samples. Zero means the frame is unpaced. */
+	public static long mouseFrameDeadlineNs() {
+		return prePresentTarget > 0 ? PACER.latchedStableSampleNs() : 0L;
+	}
+
 	/**
 	 * Quantizes wall-clock elapsed milliseconds to whole display periods on locked (non-VRR)
 	 * hardware VSync frames, eliminating present-return micro-judder while keeping game time
@@ -513,7 +608,7 @@ public final class EphemeraPacerRuntime {
 
 	/**
 	 * Advances the stabilized visual clock in lockstep with {@code DeltaTracker.Timer}'s smoothed
-	 * frame delta so continuous camera/FOV/eye-height smoothers stay free of 20 Hz tick-wake and
+	 * frame delta so third-person recovery and light transitions stay free of 20 Hz tick-wake and
 	 * VSync wakeup jitter and never double-step when sampled multiple times in one frame.
 	 */
 	public static void advanceVisualClock(long wallNs, double elapsedMs, boolean wallAligned) {
@@ -521,6 +616,7 @@ public final class EphemeraPacerRuntime {
 			visualClockNs = wallNs;
 		} else {
 			visualClockNs += Math.round(elapsedMs * 1_000_000.0);
+			VisualsDiagnostics.onMotionStep(elapsedMs);
 		}
 		visualClockWallNs = wallNs;
 		visualClockValid = true;
@@ -539,7 +635,7 @@ public final class EphemeraPacerRuntime {
 		if (!visualClockValid || Math.abs(wallNs - visualClockWallNs) > 250_000_000L) {
 			return wallNs;
 		}
-		return visualClockNs;
+		return visualClockNs + renderOffsetNs;
 	}
 
 	/** Timestamp when the current frame's CPU work began (after pre-frame waits), for Reflex timing. */
@@ -555,6 +651,14 @@ public final class EphemeraPacerRuntime {
 	/** Whether a 20 Hz {@code Minecraft.tick()} ran during the current frame. */
 	public static boolean frameHadGameTick() {
 		return frameHadGameTick;
+	}
+
+	/** Keep FIFO latest-ready submissions steady without taking over driver-managed pacing. */
+	public static void onPreSubmit() {
+		if (prePresentTarget > 0 && RenderPlatform.isVulkanFifoLatestReadyActive()
+				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
+			preSubmitWaitNs += PACER.paceVulkanSubmit(prePresentSpinTailMicros, prePresentCapture);
+		}
 	}
 
 	/**
@@ -631,6 +735,7 @@ public final class EphemeraPacerRuntime {
 			// Nothing was presented (minimized/occluded surface) or the pre-present hook stood down.
 			recordDiagnosticsFrame(now);
 		}
+		clearTickSample();
 
 		int target = postSwapTargetWithoutNativeLimiter;
 		postSwapTargetWithoutNativeLimiter = 0;
@@ -666,7 +771,7 @@ public final class EphemeraPacerRuntime {
 		}
 		Minecraft mc = Minecraft.getInstance();
 		boolean captureActive = CaptureOptimizationService.isCaptureActive();
-		int activeLimit = resolveUserLimit(fps, cfg);
+		int activeLimit = resolveUserLimit(mc, fps, cfg);
 		int active = resolveTargetFps(fps, activeLimit, managedAurora);
 		if (captureActive) {
 			active = CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, safeRefreshRate(mc, now), active);
@@ -699,10 +804,12 @@ public final class EphemeraPacerRuntime {
 	private static void finishCpuWork(long now) {
 		if (!externalBeforeWaitActive && !frameWorkEnded) {
 			frameWorkEnded = true;
-			BUDGET.endFrameWork(now);
+			// Include the actual submit cost. Counting the wait as work makes each wake earlier.
+			now -= preSubmitWaitNs;
+			BUDGET.endFrameWork(now, inputWaitNs);
 			long start = frameWorkStartNs;
 			if (start > 0L) {
-				long workNs = now - start;
+				long workNs = now - start - inputWaitNs;
 				if (workNs > 0L) {
 					PACER.observeCpuWork(workNs, frameHadGameTick);
 				}
@@ -746,8 +853,12 @@ public final class EphemeraPacerRuntime {
 		return Math.round(msUntilTick * 1_000_000.0);
 	}
 
-	private static int resolveUserLimit(int nativeFps, EphemeraConfig cfg) {
-		return FrameRateLimitPolicy.resolveEffectiveLimit(nativeFps, cfg.extendedFpsLimit);
+	private static int resolveUserLimit(Minecraft mc, int nativeFps, EphemeraConfig cfg) {
+		int saved = cfg.extendedFpsLimit;
+		if (saved > 0 && nativeFps < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF && mc != null && mc.options != null) {
+			return FrameRateLimitPolicy.resolveEffectiveLimit(nativeFps, mc.options.framerateLimit().get(), saved);
+		}
+		return FrameRateLimitPolicy.resolveEffectiveLimit(nativeFps, saved);
 	}
 
 	private static int resolveTargetFps(int nativeFps, int activeUserLimit, boolean managedAurora) {
@@ -790,6 +901,7 @@ public final class EphemeraPacerRuntime {
 			return cachedRefreshRate;
 		}
 		int refresh = RenderPlatform.refreshRate(mc);
+		detectedRefreshRate = refresh;
 		cachedRefreshRate = refresh > 0 ? refresh : FALLBACK_REFRESH_RATE;
 		cachedWinX = x;
 		cachedWinY = y;

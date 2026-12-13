@@ -72,7 +72,11 @@ Each feature also has a fail-soft latch (`TerrainFeatures.disable*`, including `
    - all six neighbours present a full face toward it;
    - its vanilla model has no unculled quads for its seed.
 
-   A skipped block emits zero quads in vanilla too. VisGraph, block entities and fluids are unaffected. Non-vanilla (modded or FRAPI-wrapper) model classes are never skipped. Air-only sections never build the mask.
+   A skipped block emits zero quads in vanilla too. VisGraph and block entities are unaffected. Non-vanilla (modded or FRAPI-wrapper) model classes are never skipped. Air-only sections never build the mask.
+
+   Fluid geometry has a separate check. Water and lava can skip tessellation when the same fluid covers the top and each remaining face touches either the same fluid or a full opposing occlusion face. A solid ceiling alone leaves room for a visible surface below it. Fabric fluid renderer overrides bypass this check, including overrides registered after the first section build.
+
+   For visible surfaces in vanilla section snapshots, `FluidSurface` computes corner heights in Minecraft's addition order and reuses a per-thread position for the underside scan. `FluidMeshingTest` checks the results against Minecraft's renderer and verifies the occlusion rule against registered block states.
 4. **Radix translucent sort**: same JOML distance as vanilla and a stable descending order, so the quad order is identical to vanilla's stable merge sort.
 5. **Visible-only sprite animation** (block atlas only): an animation state's blit is skipped while its sprite has not been stamped within 200 ms by any of these:
    - a drawn section's model sprites;

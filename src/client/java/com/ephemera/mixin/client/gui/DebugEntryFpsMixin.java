@@ -9,7 +9,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 /**
- * Displays Ephemera's configured extended FPS cap ({@code 260..1000}) in the F3 FPS line instead
+ * Displays Ephemera's configured exact FPS cap in the F3 FPS line instead
  * of vanilla's {@code T: inf} whenever vanilla's tracker is unthrottled ({@code 260}).
  */
 @Mixin(DebugEntryFps.class)

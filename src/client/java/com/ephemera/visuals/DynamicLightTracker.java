@@ -41,7 +41,8 @@ import java.util.IdentityHashMap;
  * <p>Render-thread only.
  */
 public final class DynamicLightTracker {
-	private static final DynamicLightGrid GRID = new DynamicLightGrid(256);
+	private static final int[] emitterIds = new int[256];
+	private static final DynamicLightGrid GRID = new DynamicLightGrid(emitterIds.length);
 	/** Per-entity smoothed light levels (0..15) so non-local emitters fade cleanly instead of popping. */
 	private static Int2FloatOpenHashMap smoothedLevels = new Int2FloatOpenHashMap(64);
 	private static Int2FloatOpenHashMap nextSmoothedLevels = new Int2FloatOpenHashMap(64);
@@ -260,11 +261,14 @@ public final class DynamicLightTracker {
 		}
 		long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
 		// Synchronize to game ticks only when configured for default/faster refresh (<= 50 ms); slower user intervals stay respected.
-		boolean tickSync = interval <= 50_000_000L && EphemeraPacerRuntime.frameHadGameTick();
+		boolean ticked = EphemeraPacerRuntime.frameHadGameTick();
+		boolean tickSync = interval <= 50_000_000L && ticked;
 		if (hasRebuilt && !levelOrCameraChanged && !tickSync) {
 			// While an emitter is actively mid-fade, refresh at ~60 Hz so transitions glide smoothly.
 			if (now - lastRebuildNs < (anyEmitterFading ? Math.min(interval, 16_000_000L) : interval)) {
-				return;
+				// Partial ticks wrap to zero on a game tick. Refresh just the retained positions
+				// so a slow discovery interval never replays the previous tick's movement.
+				if (!ticked || refreshPositions(level)) return;
 			}
 		}
 
@@ -320,18 +324,7 @@ public final class DynamicLightTracker {
 				if (tracked) {
 					nextSmoothedLevels.put(id, levelNow);
 				}
-				double halfH = entity.getBbHeight() * 0.5;
-				double ex = entity.getX();
-				double ey = entity.getY() + halfH;
-				double ez = entity.getZ();
-				double vx = ex - entity.xOld;
-				double vy = entity.getY() - entity.yOld;
-				double vz = ez - entity.zOld;
-				if (vx * vx + vy * vy + vz * vz <= MAX_INTERP_STEP_SQ) {
-					GRID.addPrioritized(entity.xOld, entity.yOld + halfH, entity.zOld, vx, vy, vz, levelNow, distSq);
-				} else {
-					GRID.addPrioritized(ex, ey, ez, 0.0, 0.0, 0.0, levelNow, distSq);
-				}
+				updateEmitter(entity, -1, levelNow, distSq);
 			}
 		}
 		anyEmitterFading = stillFading;
@@ -339,6 +332,37 @@ public final class DynamicLightTracker {
 		smoothedLevels = nextSmoothedLevels;
 		nextSmoothedLevels = swap;
 		nextSmoothedLevels.clear();
+	}
+
+	private static boolean refreshPositions(ClientLevel level) {
+		for (int i = 0; i < GRID.size(); i++) {
+			Entity source = level.getEntity(emitterIds[i]);
+			if (source == null || source.isRemoved()) return false;
+			updateEmitter(source, i, 0.0f, 0.0);
+		}
+		return true;
+	}
+
+	private static void updateEmitter(Entity entity, int slot, float level, double distSq) {
+		double x = entity.xOld;
+		double y = entity.yOld;
+		double z = entity.zOld;
+		double vx = entity.getX() - x;
+		double vy = entity.getY() - y;
+		double vz = entity.getZ() - z;
+		if (vx * vx + vy * vy + vz * vz > MAX_INTERP_STEP_SQ) {
+			x = entity.getX();
+			y = entity.getY();
+			z = entity.getZ();
+			vx = vy = vz = 0.0;
+		}
+		y += entity.getBbHeight() * 0.5;
+		if (slot >= 0) {
+			GRID.updateMotion(slot, x, y, z, vx, vy, vz);
+		} else {
+			int retained = GRID.insert(x, y, z, vx, vy, vz, level, distSq);
+			if (retained >= 0) emitterIds[retained] = entity.getId();
+		}
 	}
 
 	private static int emission(Entity entity) {

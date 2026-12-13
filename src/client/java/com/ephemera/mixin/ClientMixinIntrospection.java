@@ -42,6 +42,23 @@ public final class ClientMixinIntrospection {
 	 * still failing closed if Fabric adds any new hook method to these classes in a future release.
 	 */
 	static boolean isAllowedFabricMixinMethod(String targetName, String mixinName, String methodName) {
+		if ("net.minecraft.client.renderer.block.FluidRenderer".equals(targetName)
+				&& "net.fabricmc.fabric.mixin.client.rendering.fluid.FluidRendererMixin".equals(mixinName)) {
+			// Handler dispatch and overlay selection leave corner heights untouched.
+			return methodName.endsWith("$onHeadRender") || methodName.endsWith("$modifyNonOverlayCheck");
+		}
+		if ("net.minecraft.client.renderer.entity.LivingEntityRenderer".equals(targetName)) {
+			// Fabric 25.3.3 exposes addLayer and checks head equipment during state extraction.
+			// Neither hook runs during setupRotations or receives its quaternion.
+			if ("net.fabricmc.fabric.mixin.client.rendering.LivingEntityRendererAccessor".equals(mixinName)) {
+				return "callAddLayer".equals(methodName);
+			}
+			if ("net.fabricmc.fabric.mixin.client.rendering.LivingEntityRendererMixin".equals(mixinName)) {
+				return methodName.startsWith("wrapOperation$")
+					&& (methodName.endsWith("$toggleDefaultHeadItem")
+						|| methodName.contains("$toggleDefaultHeadItem$mixinextras$bridge$"));
+			}
+		}
 		if ("net.minecraft.client.model.Model".equals(targetName)
 				&& "net.fabricmc.fabric.mixin.client.rendering.ModelMixin".equals(mixinName)) {
 			// ModelMixin (fabric-rendering-v1) only populates childPartMap at <init> TAIL and

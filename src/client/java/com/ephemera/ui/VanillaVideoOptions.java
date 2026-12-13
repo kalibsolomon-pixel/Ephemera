@@ -20,7 +20,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Every option of vanilla Video Settings, grouped into the General and Quality pages. Also owns the
+ * Every option of vanilla Video Settings, plus camera options on the Visuals page. Also owns the
  * screen-local "Fullscreen Resolution" option (vanilla builds it inside the screen) and the
  * open-time values used for Undo and for deciding whether textures need a reload on close.
  */
@@ -76,9 +76,26 @@ final class VanillaVideoOptions {
 		add(r, options.vignette());
 	}
 
-	void quality(List<SettingRow> r) {
+	void camera(List<SettingRow> r) {
+		add(r, options.fov());
+		add(r, options.fovEffectScale());
+		add(r, options.bobView());
+	}
+
+	void presetAndTextures(List<SettingRow> r) {
 		r.add(new SettingRow.Header("ephemera.section.preset"));
 		add(r, options.graphicsPreset());
+		r.add(new SettingRow.Header("ephemera.section.textures"));
+		add(r, options.mipmapLevels());
+		add(r, options.textureFiltering());
+		SettingRow anisotropy = row(options.maxAnisotropyBit());
+		if (anisotropy != null) {
+			anisotropy.enabledWhen(() -> options.textureFiltering().get() == TextureFilteringMethod.ANISOTROPIC);
+			r.add(anisotropy);
+		}
+	}
+
+	void chunksAndEffects(List<SettingRow> r) {
 		r.add(new SettingRow.Header("ephemera.section.chunks"));
 		add(r, options.prioritizeChunkUpdates());
 		add(r, options.chunkSectionFadeInTime());
@@ -92,19 +109,11 @@ final class VanillaVideoOptions {
 		add(r, options.entityShadows());
 		add(r, options.cutoutLeaves());
 		add(r, options.improvedTransparency());
-		r.add(new SettingRow.Header("ephemera.section.textures"));
-		add(r, options.mipmapLevels());
-		add(r, options.textureFiltering());
-		SettingRow anisotropy = row(options.maxAnisotropyBit());
-		if (anisotropy != null) {
-			anisotropy.enabledWhen(() -> options.textureFiltering().get() == TextureFilteringMethod.ANISOTROPIC);
-			r.add(anisotropy);
-		}
 	}
 
 	// --- lifecycle ---
 
-	/** Options on both pages, preset first so restoring it does not overwrite the others. */
+	/** Options across all pages, preset first so restoring it does not overwrite the others. */
 	List<OptionInstance<?>> all() {
 		List<OptionInstance<?>> all = new ArrayList<>(List.of(
 			options.graphicsPreset(),
@@ -112,6 +121,7 @@ final class VanillaVideoOptions {
 			options.framerateLimit(), options.enableVsync(), options.inactivityFpsLimit(),
 			options.guiScale(), options.gamma(), options.menuBackgroundBlurriness(), options.attackIndicator(),
 			options.showAutosaveIndicator(), options.vignette(),
+			options.fov(), options.fovEffectScale(), options.bobView(),
 			options.renderDistance(), options.simulationDistance(), options.entityDistanceScaling(),
 			options.prioritizeChunkUpdates(), options.chunkSectionFadeInTime(), options.biomeBlendRadius(),
 			options.ambientOcclusion(), options.cloudStatus(), options.cloudRange(), options.weatherRadius(),
@@ -178,13 +188,17 @@ final class VanillaVideoOptions {
 		}
 	}
 
+	boolean needsTextureReload() {
+		return !snapshot.get(options.mipmapLevels()).equals(options.mipmapLevels().get())
+			|| !snapshot.get(options.maxAnisotropyBit()).equals(options.maxAnisotropyBit().get())
+			|| snapshot.get(options.textureFiltering()) != options.textureFiltering().get();
+	}
+
 	/** Vanilla's close-time work: apply the fullscreen mode, persist, and reload textures if needed. */
 	void apply() {
 		minecraft.getWindow().changeFullscreenVideoMode();
 		options.save();
-		if (!snapshot.get(options.mipmapLevels()).equals(options.mipmapLevels().get())
-			|| !snapshot.get(options.maxAnisotropyBit()).equals(options.maxAnisotropyBit().get())
-			|| snapshot.get(options.textureFiltering()) != options.textureFiltering().get()) {
+		if (needsTextureReload()) {
 			minecraft.updateMaxMipLevel(options.mipmapLevels().get());
 			minecraft.delayTextureReload();
 		}

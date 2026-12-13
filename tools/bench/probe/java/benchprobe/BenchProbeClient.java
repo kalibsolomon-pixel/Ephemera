@@ -96,8 +96,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static boolean measuringFrames = false;
 
 	// Camera motion modes during frame measurement
-	private static int motionMode = 0; // 0=none, 1=steady sweep, 2=mouse whip flick, 3=fast chunk flight, 4=worldgen frontier
+	private static int motionMode = 0; // 0=none, 1=sweep, 2=flick, 3=flight, 4=frontier, 5=timed camera pan
 	private static long sweepStartNs = 0L;
+	private static final boolean MOTION = "motion".equals(SUITE);
+	private static final int REFRESH_HZ = MOTION ? Integer.getInteger("ephemera.bench.refreshHz", 0) : 0;
+	private static final CameraPan CAMERA_PAN = MOTION ? new CameraPan() : null;
+	private static final long[] COMPLETION_DELTAS = MOTION ? new long[FRAME_DELTAS.length] : null;
+	private static long lastCompletionNs;
+	private static int completedIntervals;
+	private static boolean ticked;
 	private static int fluidStep = 0;
 	private static int startLoadedChunks = 0;
 	private static int maxLoadedChunks = 0;
@@ -142,6 +149,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
+		if (MOTION) CAMERA_PAN.renderStarted(currentRenderStartNs);
 	}
 
 	public static void onRenderFrameEnd() {
@@ -184,6 +192,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 			if (mc.player != null) {
 				double t = (now - sweepStartNs) / 1_000_000_000.0;
 				switch (motionMode) {
+					case 5 -> {
+						// Sample the rendered camera, then turn using the game's interpolation clock.
+						CAMERA_PAN.observe(mc.gameRenderer.mainCamera().yRot());
+						float yaw = CAMERA_PAN.advance(mc.getDeltaTracker().getGameTimeDeltaTicks());
+						mc.player.absSnapTo(0.5, 128.0, 0.5, yaw, 16.0f);
+					}
 					case 1 -> {
 						float yaw = (float) ((t * 36.0) % 360.0);
 						mc.player.setYRot(yaw);
@@ -216,7 +230,24 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 	}
 
+	public static void onMouseSample() {
+		if (!MOTION || !measuringFrames) return;
+		CAMERA_PAN.mouseSample(System.nanoTime(), ticked);
+		ticked = false;
+	}
+
+	/** Include the pre-present pacing wait, which occurs after GameRenderer.render returns. */
+	public static void onFrameComplete() {
+		if (!MOTION || !measuringFrames) return;
+		long now = System.nanoTime();
+		if (lastCompletionNs != 0 && completedIntervals < COMPLETION_DELTAS.length) {
+			COMPLETION_DELTAS[completedIntervals++] = now - lastCompletionNs;
+		}
+		lastCompletionNs = now;
+	}
+
 	public static void onClientTick() {
+		ticked = true;
 		Minecraft mc = Minecraft.getInstance();
 		if (phase == Phase.DONE) {
 			return;
@@ -239,7 +270,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case INIT_WORLD -> {
 				if (phaseTicks == 1) {
 					mc.options.enableVsync().set(VSYNC_ENABLED);
-					mc.options.framerateLimit().set(FPS_CAP > 0 ? Math.min(260, Math.max(10, FPS_CAP)) : 260);
+					boolean nativeLimit = FPS_CAP > 0 && FPS_CAP < 260 && FPS_CAP % 10 == 0;
+					mc.options.framerateLimit().set(nativeLimit ? FPS_CAP : 260);
+					if (!nativeLimit && FPS_CAP > 0 && !FabricLoader.getInstance().isModLoaded("ephemera")) {
+						// Other targets have no separate cap setting. Avoid slider rounding.
+						mc.getFramerateLimitTracker().setFramerateLimit(FPS_CAP);
+					}
 					mc.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
 					mc.options.guiScale().set(3);
 					mc.options.renderDistance().set(VISTA_RD);
@@ -248,9 +284,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 					send(mc, "difficulty peaceful");
 					send(mc, "time set 6000");
 					send(mc, "weather clear 999999");
-					send(mc, "gamerule doDaylightCycle false");
-					send(mc, "gamerule doWeatherCycle false");
-					send(mc, "gamerule doMobSpawning false");
+					send(mc, "gamerule minecraft:advance_time false");
+					send(mc, "gamerule minecraft:advance_weather false");
+					send(mc, "gamerule minecraft:spawn_mobs false");
 					send(mc, "tp @s 0.5 128.0 0.5 0 16");
 				}
 				if (phaseTicks >= 20) {
@@ -279,21 +315,21 @@ public final class BenchProbeClient implements ClientModInitializer {
 				enter(Phase.SCENE1_SETTLE, now);
 			}
 			case SCENE1_SETTLE -> {
-				if (phaseTicks == 10) {
+				if (!MOTION && phaseTicks == 10) {
 					captureScreenshot(mc, "scene1_terrain_vista");
 				}
-				if (phaseTicks >= 30) {
-					motionMode = 1;
+				if (phaseTicks >= (MOTION ? 100 : 30)) {
+					motionMode = MOTION ? 5 : 1;
 					sweepStartNs = now;
-					beginMeasure(SCENE1_NAME, now);
+					beginMeasure(MOTION ? "camera_pan" : SCENE1_NAME, now);
 					enter(Phase.SCENE1_MEASURE, now);
 				}
 			}
 			case SCENE1_MEASURE -> {
 				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
 					motionMode = 0;
-					endMeasure(SCENE1_NAME, now, null);
-					enter(Phase.SCENE2_SETUP, now);
+					endMeasure(MOTION ? "camera_pan" : SCENE1_NAME, now, null);
+					enter(MOTION ? Phase.FINISH : Phase.SCENE2_SETUP, now);
 				}
 			}
 			case SCENE2_SETUP -> {
@@ -761,6 +797,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("gcCount", gcCount);
 		row.put("gcTimeMs", gcTimeMs);
 		row.put("usedHeapMb", round2(usedHeapMb));
+		if (MOTION) {
+			row.putAll(CAMERA_PAN.summary(FPS_CAP));
+			if (REFRESH_HZ > 0 && completedIntervals == n && CAMERA_PAN.matchesFrames(n)) {
+				row.put("simulatedRefresh", CAMERA_PAN.sampleRefresh(COMPLETION_DELTAS, REFRESH_HZ));
+			}
+		}
 		if (extra != null) {
 			row.putAll(extra);
 		}
@@ -787,6 +829,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			root.put("label", LABEL);
 			root.put("requestedBackend", BACKEND.toUpperCase());
 			root.put("fpsCap", FPS_CAP);
+			if (REFRESH_HZ > 0) root.put("refreshHz", REFRESH_HZ);
 			root.put("vsync", VSYNC_ENABLED);
 			root.put("borderless", BORDERLESS_ENABLED);
 			root.put("probeStartEpochMs", PROBE_INIT_EPOCH_MS);

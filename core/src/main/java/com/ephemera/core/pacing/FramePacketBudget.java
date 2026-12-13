@@ -73,6 +73,20 @@ public final class FramePacketBudget {
 		escalationDrains++;
 	}
 
+	/** Bound heavy uncapped bursts to half a typical frame, with the same minimum slice
+	 * as capped play. Keep the full allowance during warmup and on slower machines. */
+	public long computeBudgetNs(FrameBudgetPacer frame, long nowNs) {
+		int fps = frame.effectiveTargetFps();
+		if (fps > 0) {
+			return computeBudgetNs(fps, frame.remainingCappedPeriodHeadroomNs(nowNs), nowNs);
+		}
+		double meanMs = frame.meanFrameMs();
+		long slice = meanMs > 0.0
+			? Math.clamp(Math.round(meanMs * 500_000.0), CAPPED_MIN_BUDGET_NS, UNCAPPED_BASE_BUDGET_NS)
+			: UNCAPPED_BASE_BUDGET_NS;
+		return scaleForBacklog(slice, nowNs);
+	}
+
 	/**
 	 * Computes the current frame's packet+task drain budget in nanoseconds, or {@link Long#MAX_VALUE}
 	 * when the oldest deferred item has reached {@link #BACKLOG_DRAIN_AGE_NS}.
@@ -82,16 +96,20 @@ public final class FramePacketBudget {
 	 * @param nowNs            monotonic timestamp
 	 */
 	public long computeBudgetNs(int cappedTargetFps, long cappedHeadroomNs, long nowNs) {
-		long ageNs = backlogAgeNs(nowNs);
-		if (ageNs >= BACKLOG_DRAIN_AGE_NS) {
-			return Long.MAX_VALUE;
-		}
 		long base;
 		if (cappedTargetFps > 0) {
 			long scaled = Math.max(0L, cappedHeadroomNs) * 45L / 100L;
 			base = Math.max(CAPPED_MIN_BUDGET_NS, Math.min(CAPPED_MAX_BUDGET_NS, scaled));
 		} else {
 			base = UNCAPPED_BASE_BUDGET_NS;
+		}
+		return scaleForBacklog(base, nowNs);
+	}
+
+	private long scaleForBacklog(long base, long nowNs) {
+		long ageNs = backlogAgeNs(nowNs);
+		if (ageNs >= BACKLOG_DRAIN_AGE_NS) {
+			return Long.MAX_VALUE;
 		}
 		if (ageNs >= BACKLOG_STEP2_AGE_NS) {
 			return base * 4L;

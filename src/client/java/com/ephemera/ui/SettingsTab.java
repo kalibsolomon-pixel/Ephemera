@@ -7,15 +7,19 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.core.visuals.StandDownPolicy;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.visuals.AnisotropyService;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.TextureFilteringMethod;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
@@ -75,16 +79,57 @@ enum SettingsTab {
 		List<SettingRow> r = new ArrayList<>();
 		switch (this) {
 			case GENERAL -> vanilla.general(r);
-			case QUALITY -> vanilla.quality(r);
+			case QUALITY -> quality(r, c, vanilla);
 			case PACING -> pacing(r, c);
 			case RENDERING -> rendering(r, c);
 			case CULLING -> culling(r, c);
-			case VISUALS -> visuals(r, c);
+			case VISUALS -> visuals(r, c, vanilla);
 			case INTERFACE -> gui(r, c);
 			case ENGINE -> engine(r, c);
 			case DIAGNOSTICS -> diagnostics(r, c);
 		}
 		return r;
+	}
+
+	private static void quality(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
+		vanilla.presetAndTextures(r);
+		toggles(r, c, "visualCrispMipmaps");
+		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? text("ephemera.ui.off") : v + "x")
+			.dependsOn("visualCrispMipmaps", () -> c.visualCrispMipmaps));
+		r.add(new SettingRow.Stat("ephemera.stat.terrainFilter", () -> terrainFilter(vanilla), () -> UiTheme.ACCENT_TEXT)
+			.hintWhen(() -> Component.translatable(terrainFilterHint(vanilla))));
+		vanilla.chunksAndEffects(r);
+	}
+
+	private static String terrainFilter(VanillaVideoOptions vanilla) {
+		if (VisualsRuntime.externalShadersActive()) {
+			return text("ephemera.filter.shaderPack");
+		}
+		TextureFilteringMethod method = vanilla.options.textureFiltering().get();
+		if (method == TextureFilteringMethod.RGSS) {
+			return text("options.textureFiltering.rgss");
+		}
+		int level = method == TextureFilteringMethod.ANISOTROPIC ? vanilla.options.maxAnisotropyValue() : 1;
+		int effective = AnisotropyService.terrainAnisotropy(level, false);
+		return effective > 1 ? text("ephemera.filter.anisotropic", effective) : text("ephemera.filter.standard");
+	}
+
+	private static String terrainFilterHint(VanillaVideoOptions vanilla) {
+		String reason = terrainFilterOverride(vanilla);
+		return reason != null ? reason + ".hint" : "ephemera.stat.terrainFilter.hint";
+	}
+
+	static String terrainFilterOverride(VanillaVideoOptions vanilla) {
+		if (VisualsRuntime.externalShadersActive()) {
+			return "ephemera.filter.shaderPack";
+		}
+		if (vanilla.options.textureFiltering().get() == TextureFilteringMethod.RGSS) {
+			return "ephemera.filter.rgss";
+		}
+		if (VisualsRuntime.anisotropy() > 1 && AnisotropyService.terrainAnisotropy(1, false) == 1) {
+			return "ephemera.filter.unsupported";
+		}
+		return null;
 	}
 
 	/** Everything that decides when a frame reaches the screen: pacer, Vulkan latency, window path, capture. */
@@ -104,15 +149,15 @@ enum SettingsTab {
 				? "ephemera.latency.ultraBoost" : "ephemera.latency.ultra");
 		}));
 		toggles(r, c, "backendVulkanMailboxUncapped");
+		if (VulkanModernCapabilities.presentMode() != VulkanModernCapabilities.PresentMode.UNKNOWN) {
+			r.add(new SettingRow.Stat("ephemera.stat.presentMode",
+				() -> text(presentModeKey()), () -> UiTheme.ACCENT_TEXT)
+				.hintWhen(() -> Component.translatable(presentModeKey() + ".hint")));
+		}
 		r.add(new SettingRow.Header("ephemera.section.windowsInput"));
 		r.add(toggle(c, "borderlessFlipOptimization").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
 		r.add(toggle(c, "windowsLowLatencyRuntime").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
-		SettingRow.Toggle rawMouse = toggle(c, "windowsBufferedRawMouseInput");
-		rawMouse.enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS && RenderPlatform.supportsRawMouseInput());
-		if (Win32DisplayRuntime.IS_WINDOWS && !RenderPlatform.supportsRawMouseInput()) {
-			rawMouse.disable(Component.translatable("ephemera.tooltip.windowsBufferedRawMouseInput.sdl"));
-		}
-		r.add(rawMouse);
+		mouseOptions(r, c);
 		r.add(new SettingRow.Header("ephemera.section.capture"));
 		r.add(choice(c, "captureOptimizationMode", List.of(EphemeraConfig.CaptureOptimizationMode.values()),
 			m -> text("ephemera.ui." + m.name().toLowerCase(Locale.ROOT))));
@@ -154,6 +199,29 @@ enum SettingsTab {
 			default -> text("ephemera.unit.threads", v.intValue());
 		}));
 		r.add(slider(c, "maxSectionUploadsPerFrameMs", 1, 32, 1, v -> text("ephemera.unit.milliseconds", v.intValue())));
+	}
+
+	private static String presentModeKey() {
+		return "ephemera.present." + VulkanModernCapabilities.presentMode().name().toLowerCase(Locale.ROOT);
+	}
+
+	private static void mouseOptions(List<SettingRow> r, EphemeraConfig c) {
+		r.add(new SettingRow.Header("ephemera.section.mouse"));
+		SettingRow.Toggle raw = toggle(c, "windowsBufferedRawMouseInput");
+		SettingRow.Toggle resample = toggle(c, "windowsMouseResampling");
+		resample.dependsOn("windowsBufferedRawMouseInput", () -> c.windowsBufferedRawMouseInput);
+		String reason = null;
+		if (!Win32DisplayRuntime.IS_WINDOWS) reason = "windows";
+		else if (!RenderPlatform.supportsRawMouseInput()) reason = "sdl";
+		else if (!Win32BufferedRawMouse.isSupported()) reason = "unavailable";
+		else if (!RenderPlatform.isRawMouseInputEnabled(net.minecraft.client.Minecraft.getInstance())) reason = "disabled";
+		if (reason != null) {
+			Component explanation = Component.translatable("ephemera.tooltip.windowsBufferedRawMouseInput." + reason);
+			raw.disable(explanation);
+			resample.disable(explanation);
+		}
+		r.add(raw);
+		r.add(resample);
 	}
 
 	private static void gui(List<SettingRow> r, EphemeraConfig c) {
@@ -200,7 +268,24 @@ enum SettingsTab {
 		toggles(r, c, "modStandDownEnabled");
 	}
 
-	private static void visuals(List<SettingRow> r, EphemeraConfig c) {
+	private static SettingRow.Toggle cameraToggle(EphemeraConfig config, String field, String mixin) {
+		SettingRow.Toggle row = toggle(config, field);
+		String blocker = MixinHealth.stoodDown().get(mixin);
+		if (blocker != null && !blocker.isBlank() && !"config".equals(blocker)) {
+			row.disable(FabricLoader.getInstance().isModLoaded(blocker)
+				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(blocker))
+				: Component.translatable("ephemera.ui.off"));
+		}
+		return row;
+	}
+
+	private static void visuals(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
+		r.add(new SettingRow.Header("ephemera.section.camera"));
+		vanilla.camera(r);
+		r.add(cameraToggle(c, "visualSmoothFov", "CameraSmoothFovMixin"));
+		r.add(cameraToggle(c, "visualSmoothEyeHeight", "CameraSmoothEyeHeightMixin"));
+		r.add(cameraToggle(c, "visualSmoothThirdPersonCamera", "CameraSmoothZoomMixin"));
+
 		if (VisualsRuntime.externalShadersActive()) {
 			r.add(new SettingRow.Stat("ephemera.stat.builtInVisuals",
 				() -> text("ephemera.status.visuals.shaderPack"), () -> UiTheme.WARN));
@@ -255,45 +340,11 @@ enum SettingsTab {
 		}
 		r.add(smoothEntityToggle);
 		toggles(r, c, "visualSmoothLightmap");
-		r.add(new SettingRow.Header("ephemera.section.camera"));
-		SettingRow.Toggle smoothCameraToggle = toggle(c, "visualSmoothThirdPersonCamera");
-		String cameraStandDown = MixinHealth.stoodDown().get("CameraSmoothZoomMixin");
-		if (cameraStandDown != null && !cameraStandDown.isBlank() && !"config".equals(cameraStandDown)) {
-			smoothCameraToggle.enabledWhen(() -> c.visualSmoothThirdPersonCamera);
-			Component reason = FabricLoader.getInstance().isModLoaded(cameraStandDown)
-				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(cameraStandDown))
-				: Component.translatable("ephemera.ui.off");
-			smoothCameraToggle.disable(reason);
-		}
-		r.add(smoothCameraToggle);
-		SettingRow.Toggle smoothEyeToggle = toggle(c, "visualSmoothEyeHeight");
-		String eyeStandDown = MixinHealth.stoodDown().get("CameraSmoothEyeHeightMixin");
-		if (eyeStandDown != null && !eyeStandDown.isBlank() && !"config".equals(eyeStandDown)) {
-			smoothEyeToggle.enabledWhen(() -> c.visualSmoothEyeHeight);
-			Component reason = FabricLoader.getInstance().isModLoaded(eyeStandDown)
-				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(eyeStandDown))
-				: Component.translatable("ephemera.ui.off");
-			smoothEyeToggle.disable(reason);
-		}
-		r.add(smoothEyeToggle);
-		SettingRow.Toggle smoothFovToggle = toggle(c, "visualSmoothFov");
-		String fovStandDown = MixinHealth.stoodDown().get("CameraSmoothFovMixin");
-		if (fovStandDown != null && !fovStandDown.isBlank() && !"config".equals(fovStandDown)) {
-			smoothFovToggle.enabledWhen(() -> c.visualSmoothFov);
-			Component reason = FabricLoader.getInstance().isModLoaded(fovStandDown)
-				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(fovStandDown))
-				: Component.translatable("ephemera.ui.off");
-			smoothFovToggle.disable(reason);
-		}
-		r.add(smoothFovToggle);
 		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
 		toggles(r, c, "visualSmoothChunkFade");
 		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
 			v -> text("ephemera.unit.seconds", String.format(Locale.ROOT, "%.2f", v)))
 			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
-		toggles(r, c, "visualCrispMipmaps");
-		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? text("ephemera.ui.off") : v + "x")
-			.dependsOn("visualCrispMipmaps", () -> c.visualCrispMipmaps));
 	}
 
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
@@ -314,6 +365,26 @@ enum SettingsTab {
 			int target = VisualsDiagnostics.targetFps(Minecraft.getInstance());
 			return UiTheme.frameTimeColor((float) snap.p99Ms(), target > 0 ? 1000f / target : 0f);
 		}));
+		r.add(new SettingRow.Stat("ephemera.stat.inputJitter", () -> {
+			String value = VisualsDiagnostics.inputJitter();
+			return value == null ? text("ephemera.stat.inputJitter.idle") : value;
+		}, () -> UiTheme.TEXT).hintWhen(() -> Component.translatable("ephemera.stat.inputJitter.hint")));
+		r.add(new SettingRow.Stat("ephemera.stat.motionGap", () -> {
+			var peak = VisualsDiagnostics.motionPeak();
+			return peak == null ? text("ephemera.stat.inputJitter.idle") : milliseconds(peak.gapMs());
+		}, () -> UiTheme.TEXT).hintWhen(() -> {
+			var peak = VisualsDiagnostics.motionPeak();
+			return peak == null ? Component.translatable("ephemera.stat.motionGap.idle")
+				: Component.translatable("ephemera.stat.motionGap.hint", milliseconds(peak.frameMs()), milliseconds(peak.motionMs()));
+		}).withMotionTimeline(VisualsDiagnostics::motionTimeline));
+		r.add(new SettingRow.Stat("ephemera.stat.hitches", VisualsDiagnostics::hitchText, () -> {
+			var stats = VisualsDiagnostics.gameplayHitches();
+			return stats == null ? UiTheme.TEXT_DIM : stats.count() > 0 ? UiTheme.WARN : UiTheme.GOOD;
+		}).hintWhen(() -> {
+			var stats = VisualsDiagnostics.gameplayHitches();
+			return stats == null ? Component.translatable("ephemera.stat.hitches.idle")
+				: Component.translatable("ephemera.stat.hitches.hint", String.format(Locale.ROOT, "%.2f", 1500.0 / stats.rate()));
+		}).withTimeline(VisualsDiagnostics::gameplayTimeline));
 		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> UiTheme.TEXT));
 		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 			() -> UiTheme.TEXT));
@@ -368,30 +439,43 @@ enum SettingsTab {
 	}
 
 	/**
-	 * Option and action rows from every page whose label, description, section, or page name holds
-	 * every word of {@code query}, under one header per page. {@code matches} receives each page's count.
+	 * Keep one group per page. Promote groups with direct label matches, and list those rows
+	 * first within their group. Ties keep the normal page and row order.
 	 */
 	static List<SettingRow> search(String query, EphemeraConfig c, VanillaVideoOptions vanilla, Map<SettingsTab, Integer> matches) {
 		String[] words = query.toLowerCase(Locale.ROOT).trim().split("\\s+");
 		List<SettingRow> results = new ArrayList<>();
+		List<SettingRow> indirect = new ArrayList<>();
 		for (SettingsTab tab : values()) {
 			String page = Component.translatable(tab.titleKey()).getString();
 			String section = "";
 			List<SettingRow> found = new ArrayList<>();
+			int labels = 0;
 			for (SettingRow row : tab.rows(c, vanilla)) {
 				if (row instanceof SettingRow.Header header) {
 					section = header.title.getString();
-				} else if (row.title() != null && matchesAll(words, page, section, row.title().getString(),
-					row.description() == null ? "" : row.description().getString())) {
-					found.add(row);
+					continue;
+				}
+				Component title = row.title();
+				if (title == null) continue;
+				String label = title.getString();
+				if (matchesAll(words, label)) {
+					found.add(labels++, row);
+				} else {
+					Component description = row.description();
+					if (matchesAll(words, page, section, label, description == null ? "" : description.getString())) {
+						found.add(row);
+					}
 				}
 			}
 			if (!found.isEmpty()) {
-				results.add(new SettingRow.Header(Component.translatable(tab.titleKey())));
-				results.addAll(found);
+				List<SettingRow> group = labels > 0 ? results : indirect;
+				group.add(new SettingRow.Header(Component.translatable(tab.titleKey())));
+				group.addAll(found);
 				matches.put(tab, found.size());
 			}
 		}
+		results.addAll(indirect);
 		return results;
 	}
 
@@ -454,6 +538,8 @@ enum SettingsTab {
 			+ MixinHealth.stoodDown().size() + " stood down, "
 			+ MixinHealth.failed().size() + " failed";
 		String failed = MixinHealth.hasAnyFailure() ? String.join(", ", MixinHealth.failed().keySet()) : "None";
+		String jitter = VisualsDiagnostics.inputJitter();
+		var peak = VisualsDiagnostics.motionPeak();
 		return formatDiagnosticsReport(
 			ephemeraVersion, mcVersion, VisualsDiagnostics.backendName(),
 			os, javaVer, cpuThreads, modCount,
@@ -463,7 +549,14 @@ enum SettingsTab {
 			CaptureOptimizationService.statusLabel(),
 			mixins, failed, shaderPack,
 			dynamicLightsStatus(), heldWorldLightStatus()
-		);
+		) + (jitter == null ? "" : "\nInput timing jitter (p99): " + jitter)
+			+ (peak == null ? "" : "\nPeak motion gap  " + milliseconds(peak.gapMs())
+				+ " (frame " + milliseconds(peak.frameMs()) + ", motion " + milliseconds(peak.motionMs()) + ")")
+			+ (VisualsDiagnostics.gameplayHitches() == null ? "" : "\nLong frames (10 s)  " + VisualsDiagnostics.hitchText());
+	}
+
+	private static String milliseconds(double ms) {
+		return String.format(Locale.ROOT, "%.2f ms", ms);
 	}
 
 	static String formatDiagnosticsReport(String ephemeraVersion, String mcVersion, String backend,

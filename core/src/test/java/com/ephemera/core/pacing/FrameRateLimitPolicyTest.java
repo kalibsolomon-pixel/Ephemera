@@ -69,14 +69,48 @@ final class FrameRateLimitPolicyTest {
 	}
 
 	@Test
-	void sanitizeExtendedSnapsAndRejectsOutOfRangeValues() {
+	void everyArrowStepRoundTripsThroughBothSettingsAndMovesTheThumb() {
+		int previous = FrameRateLimitPolicy.MIN_FPS;
+		assertEquals(previous, FrameRateLimitPolicy.fineStep(previous, -1));
+		for (int fps = previous + 1; fps <= 1000; fps++) {
+			assertEquals(fps, FrameRateLimitPolicy.fineStep(previous, 1));
+			assertEquals(previous, FrameRateLimitPolicy.fineStep(fps, -1));
+			assertTrue(FrameRateLimitPolicy.toSliderFraction(previous) < FrameRateLimitPolicy.toSliderFraction(fps));
+			int vanilla = FrameRateLimitPolicy.vanillaSetting(fps);
+			assertEquals(0, vanilla % 10);
+			assertEquals(fps, FrameRateLimitPolicy.resolveEffectiveLimit(vanilla, FrameRateLimitPolicy.sanitizeExtended(fps)));
+			previous = fps;
+		}
+		assertEquals(0, FrameRateLimitPolicy.fineStep(1000, 1));
+		assertEquals(0, FrameRateLimitPolicy.fineStep(0, 1));
+		assertEquals(1000, FrameRateLimitPolicy.fineStep(0, -1));
+		assertEquals(260, FrameRateLimitPolicy.vanillaSetting(0));
+	}
+
+	@Test
+	void nativeSettingsOverrideStalePreciseLimitsWhileTemporaryThrottlesOnlyLowerThem() {
+		assertEquals(240, FrameRateLimitPolicy.resolveEffectiveLimit(240, 240, 237));
+		assertEquals(237, FrameRateLimitPolicy.resolveEffectiveLimit(260, 260, 237));
+		assertEquals(30, FrameRateLimitPolicy.resolveEffectiveLimit(30, 260, 237));
+		assertEquals(24, FrameRateLimitPolicy.resolveEffectiveLimit(60, 260, 24));
+	}
+
+	@Test
+	void exactCapsSurviveSanitizingAndRespectRuntimeThrottles() {
+		for (int fps : new int[]{11, 59, 141, 144, 165, 237, 239, 255, 259, 260, 268, 320, 360, 480, 999}) {
+			assertEquals(fps, FrameRateLimitPolicy.sanitizeExtended(fps));
+			assertEquals(fps, FrameRateLimitPolicy.resolveEffectiveLimit(260, fps));
+			assertEquals(Math.min(30, fps), FrameRateLimitPolicy.resolveEffectiveLimit(30, fps));
+		}
+	}
+
+	@Test
+	void sanitizeExtendedLeavesVanillaCapsInOptionsAndRejectsInvalidLimits() {
+		assertEquals(0, FrameRateLimitPolicy.sanitizeExtended(-1));
 		assertEquals(0, FrameRateLimitPolicy.sanitizeExtended(0));
+		assertEquals(0, FrameRateLimitPolicy.sanitizeExtended(9));
+		assertEquals(0, FrameRateLimitPolicy.sanitizeExtended(240));
 		assertEquals(0, FrameRateLimitPolicy.sanitizeExtended(250));
-		assertEquals(260, FrameRateLimitPolicy.sanitizeExtended(260));
-		assertEquals(270, FrameRateLimitPolicy.sanitizeExtended(268));
-		assertEquals(300, FrameRateLimitPolicy.sanitizeExtended(320));
-		assertEquals(400, FrameRateLimitPolicy.sanitizeExtended(360));
-		assertEquals(700, FrameRateLimitPolicy.sanitizeExtended(740));
 		assertEquals(1000, FrameRateLimitPolicy.sanitizeExtended(2500));
 	}
 }

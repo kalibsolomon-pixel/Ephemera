@@ -67,6 +67,15 @@ public final class VulkanReflexController {
 
 	private long fallbackDelayNs;
 
+	/**
+	 * With GPU timing, predict from the earliest possible arrival until the worker reports
+	 * the real one. Adding speculative latency here also delays the next input poll and
+	 * can leave a fast GPU idle. Keep the legacy delay for the timer-free fallback.
+	 */
+	public long provisionalArrivalNs(long enqueueNs) {
+		return hasGpuTiming ? enqueueNs : enqueueNs + 80_000L;
+	}
+
 	public void reset() {
 		lastArriveNs = 0L;
 		lastAwaitBlockReturnNs = 0L;

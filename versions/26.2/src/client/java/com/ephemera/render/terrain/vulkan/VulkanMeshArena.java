@@ -6,6 +6,7 @@ import com.ephemera.core.terrain.BakedSectionMeshlets;
 import com.ephemera.core.terrain.MeshletBaker;
 import com.ephemera.core.terrain.MeshletSlabAllocator;
 import com.ephemera.render.backend.VulkanEncoderBridge;
+import com.mojang.blaze3d.systems.DeviceType;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
@@ -13,6 +14,7 @@ import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import net.minecraft.client.Minecraft;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -20,10 +22,13 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.util.vma.VmaAllocationCreateInfo;
 import org.lwjgl.util.vma.VmaAllocationInfo;
+import org.lwjgl.util.vma.VmaBudget;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties;
+import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 
 /**
  * Persistent device-local GPU memory arena for Ephemera's {@code VK_EXT_mesh_shader} terrain
@@ -43,6 +48,8 @@ final class VulkanMeshArena {
 	static final int MAX_VISIBLE_MESHLETS_PER_LAYER = 131_072;
 
 	private static final int INITIAL_QUADS = 1_048_576; // 64 MB device-local
+	private static final int LARGE_WORLD_QUADS = INITIAL_QUADS * 4;
+	private static final int LARGE_VIEW_DISTANCE = 20;
 	private static final int INITIAL_MESHLETS = 262_144; // 4 MB device-local (avoids mid-session grow copy+barriers at RD 20-32)
 	private static final int INITIAL_SECTIONS = 32_768; // 2 MB device-local
 	private static final int INITIAL_VISIBLE_TASKS = 32_768; // 128 KB/frame
@@ -116,6 +123,7 @@ final class VulkanMeshArena {
 	private int resetShrinkFrames;
 
 	private MeshletSlabAllocator quadAlloc = new MeshletSlabAllocator(INITIAL_QUADS);
+	private boolean firstWorldFrame = true;
 	private MeshletSlabAllocator meshletAlloc = new MeshletSlabAllocator(INITIAL_MESHLETS);
 	private int sectionCapacity = INITIAL_SECTIONS;
 	private int[] freeSlots = new int[INITIAL_SECTIONS];
@@ -200,8 +208,57 @@ final class VulkanMeshArena {
 	GpuBuf cullParamsBuf() { return cullParamsRing[ringSlot]; }
 	GpuBuf meshFrameBuf() { return meshFrameRing[ringSlot]; }
 
+	static int worldQuadCapacity(int renderDistance, boolean discrete, long freeBytes, long maxStorageBytes) {
+		long bytes = (long) LARGE_WORLD_QUADS * MeshletBaker.BYTES_PER_QUAD;
+		// The optional reservation may consume at most 1/16 of available device memory.
+		return discrete && renderDistance >= LARGE_VIEW_DISTANCE && maxStorageBytes >= bytes
+			&& freeBytes >= 16L * bytes ? LARGE_WORLD_QUADS : INITIAL_QUADS;
+	}
+
+	/** At RD 20 a first turn can grow the quad pool twice, copying both old buffers.
+	 * Reserve once while the arena is empty. Menus and world unload keep the small pool. */
+	private void reserveWorldQuads(VulkanDevice device, VulkanCommandEncoder encoder) {
+		// The integrated server can still advertise its startup distance (10) when
+		// the first world frame arrives. Remote servers may impose a lasting cap.
+		Minecraft mc = Minecraft.getInstance();
+		int distance = mc.hasSingleplayerServer() ? mc.options.renderDistance().get()
+			: mc.options.getEffectiveRenderDistance();
+		boolean discrete = device.getDeviceInfo().type() == DeviceType.DISCRETE;
+		if (!discrete || distance < LARGE_VIEW_DISTANCE || quadAlloc.used() != 0) return;
+		int capacity;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			var physical = device.vkDevice().getPhysicalDevice();
+			var props = VkPhysicalDeviceProperties.calloc(stack);
+			VK12.vkGetPhysicalDeviceProperties(physical, props);
+			var memory = VkPhysicalDeviceMemoryProperties.calloc(stack);
+			VK12.vkGetPhysicalDeviceMemoryProperties(physical, memory);
+			var budgets = VmaBudget.calloc(VK12.VK_MAX_MEMORY_HEAPS, stack);
+			Vma.vmaGetHeapBudgets(vma, budgets);
+			long available = 0;
+			for (int i = 0; i < memory.memoryHeapCount(); i++) {
+				var heap = memory.memoryHeaps(i);
+				if ((heap.flags() & VK12.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+				var budget = budgets.get(i);
+				available = Math.max(available, Math.min(heap.size(), budget.budget()) - budget.usage());
+			}
+			capacity = worldQuadCapacity(distance, discrete, available,
+				Integer.toUnsignedLong(props.limits().maxStorageBufferRange()));
+		}
+		if (capacity <= quadAlloc.capacity()) return;
+		int usage = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT
+			| VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		var fresh = createDeviceBuffer((long) capacity * MeshletBaker.BYTES_PER_QUAD, usage, true);
+		if (fresh == null) return;
+		replaceDeviceBuffer(encoder, quadBuf, fresh);
+		quadAlloc.grow(capacity);
+	}
+
 	/** Advances the 3-frame ring, reclaims retired section allocations, and shrinks oversized staging rings. */
-	void beginFrame(VulkanCommandEncoder encoder) {
+	void beginFrame(VulkanDevice device, VulkanCommandEncoder encoder) {
+		if (firstWorldFrame) {
+			firstWorldFrame = false;
+			reserveWorldQuads(device, encoder);
+		}
 		stagingLastUsage[ringSlot] = stagingOffset;
 		frameCounter++;
 		ringSlot = (ringSlot + 1) % RING_FRAMES;
@@ -551,6 +608,7 @@ final class VulkanMeshArena {
 	}
 
 	void resetAllSections(VulkanCommandEncoder encoder) {
+		firstWorldFrame = true;
 		arenaEpoch = nextArenaEpoch++;
 		if (!closed && encoder != null) {
 			// Replace persistent VRAM pools with fresh initial-size buffers and queue the old ones
@@ -599,7 +657,10 @@ final class VulkanMeshArena {
 	}
 
 	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, long newBytes, int usage) {
-		GpuBuf fresh = createDeviceBuffer(newBytes, usage);
+		replaceDeviceBuffer(encoder, target, createDeviceBuffer(newBytes, usage));
+	}
+
+	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, GpuBuf fresh) {
 		long oldBuf = target.buffer;
 		long oldAlloc = target.allocation;
 		target.buffer = fresh.buffer;
@@ -757,6 +818,10 @@ final class VulkanMeshArena {
 	}
 
 	private GpuBuf createDeviceBuffer(long byteSize, int usage) {
+		return createDeviceBuffer(byteSize, usage, false);
+	}
+
+	private @Nullable GpuBuf createDeviceBuffer(long byteSize, int usage, boolean optional) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkBufferCreateInfo bufInfo = VkBufferCreateInfo.calloc(stack)
 				.sType$Default()
@@ -765,10 +830,12 @@ final class VulkanMeshArena {
 				.sharingMode(VK12.VK_SHARING_MODE_EXCLUSIVE);
 			VmaAllocationCreateInfo allocInfo = VmaAllocationCreateInfo.calloc(stack)
 				.usage(Vma.VMA_MEMORY_USAGE_GPU_ONLY);
+			if (optional) allocInfo.flags(Vma.VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
 			LongBuffer pBuf = stack.callocLong(1);
 			PointerBuffer pAlloc = stack.callocPointer(1);
 			int res = Vma.vmaCreateBuffer(vma, bufInfo, allocInfo, pBuf, pAlloc, null);
 			if (res != VK12.VK_SUCCESS) {
+				if (optional) return null;
 				throw new IllegalStateException("vmaCreateBuffer (device) failed: " + res);
 			}
 			GpuBuf b = new GpuBuf();

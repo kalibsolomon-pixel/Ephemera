@@ -14,6 +14,7 @@ import java.util.Arrays;
 import net.minecraft.client.RotatingSectionStorage;
 import net.minecraft.client.SectionUpdateTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.ViewArea;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
@@ -131,6 +132,7 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 
 	@Override
 	public boolean ephemera$collectDirtyVisible(
+		ViewArea viewArea,
 		Object[] visibleElements,
 		int size,
 		ObjectArrayList<SectionRenderDispatcher.RenderSection> out
@@ -155,44 +157,21 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		int baseX = w.baseXMod();
 		int baseZ = w.baseZMod();
 		long[] dirtyBits = !this.ephemera$dirtyBitsTainted ? this.ephemera$dirtyBits : null;
-		if (dirtyBits != null) {
-			if (this.ephemera$dirtyCount == 0) {
-				return true;
-			}
-			for (int i = 0; i < size; i++) {
-				SectionRenderDispatcher.RenderSection section =
-					(SectionRenderDispatcher.RenderSection) visibleElements[i];
-				long node = section.getSectionNode();
-				int dy = SectionPos.y(node) - minY;
-				if (Integer.compareUnsigned(dy, gridY) >= 0) {
-					continue;
-				}
-				int dx = SectionPos.x(node) - minX;
-				if (Integer.compareUnsigned(dx, gridXZ) >= 0) {
-					continue;
-				}
-				int dz = SectionPos.z(node) - minZ;
-				if (Integer.compareUnsigned(dz, gridXZ) >= 0) {
-					continue;
-				}
-				int gx = baseX + dx;
-				if (gx >= gridXZ) {
-					gx -= gridXZ;
-				}
-				int gz = baseZ + dz;
-				if (gz >= gridXZ) {
-					gz -= gridXZ;
-				}
-				int slot = (gz * gridY + dy) * gridXZ + gx;
-				if ((dirtyBits[slot >>> 6] & (1L << slot)) != 0L) {
-					out.add(section);
-				}
-			}
-			return true;
-		}
+		if (dirtyBits != null && this.ephemera$dirtyCount == 0) return true;
+		// Both grids use RotatingSectionStorage. With equal dimensions and vertical origin,
+		// RenderSection.index is the same modular slot even while the camera crosses a seam.
+		// A clean slot lets us skip the volatile node read and all three coordinate conversions.
+		// Dirty candidates still go through the bounds checks in case the two windows differ.
+		boolean sharedSlots = dirtyBits != null && viewArea != null && viewArea.size() == vals.length
+			&& viewArea.minSectionY() == minY && viewArea.maxSectionY() == minY + gridY - 1;
 		for (int i = 0; i < size; i++) {
 			SectionRenderDispatcher.RenderSection section =
 				(SectionRenderDispatcher.RenderSection) visibleElements[i];
+			if (sharedSlots) {
+				int index = section.index;
+				if (Integer.compareUnsigned(index, vals.length) < 0
+					&& (dirtyBits[index >>> 6] & (1L << index)) == 0L) continue;
+			}
 			long node = section.getSectionNode();
 			int dy = SectionPos.y(node) - minY;
 			if (Integer.compareUnsigned(dy, gridY) >= 0) {
@@ -214,9 +193,10 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 			if (gz >= gridXZ) {
 				gz -= gridXZ;
 			}
-			SectionUpdateTracker.SectionDirtyState state =
-				(SectionUpdateTracker.SectionDirtyState) vals[(gz * gridY + dy) * gridXZ + gx];
-			if (state != null && state.isDirty()) {
+			int slot = (gz * gridY + dy) * gridXZ + gx;
+			if (dirtyBits != null) {
+				if ((dirtyBits[slot >>> 6] & (1L << slot)) != 0L) out.add(section);
+			} else if (vals[slot] instanceof SectionUpdateTracker.SectionDirtyState state && state.isDirty()) {
 				out.add(section);
 			}
 		}

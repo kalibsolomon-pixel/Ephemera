@@ -1,5 +1,6 @@
 package com.ephemera.platform;
 
+import com.ephemera.core.platform.RawMouseResampler;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,6 +67,32 @@ final class Win32BufferedRawMouseStateTest {
 		} finally {
 			exec.shutdownNow();
 		}
+	}
+
+	@Test
+	void constantSpeedMouseProducesEvenMovementAt240Hz() {
+		RawMouseResampler sampler = new RawMouseResampler();
+		long packetNs = 1_000_000;
+		double rawError = 0, maxError = 0, total = 0;
+		for (int frame = 1; frame <= 240; frame++) {
+			long frameNs = Math.round(frame * 1e9 / 240);
+			while (packetNs <= frameNs) {
+				Win32BufferedRawMouse.addPendingXY(1, -2);
+				sampler.add(1, -2, 1, packetNs);
+				packetNs += 1_000_000;
+			}
+			long packed = Win32BufferedRawMouse.takePendingXY();
+			double step = Win32BufferedRawMouse.unpackDx(packed);
+			rawError = Math.max(rawError, Math.abs(step - 1000.0 / 240));
+			sampler.sample(frameNs);
+			total += sampler.dx();
+			assertEquals(-2 * sampler.dx(), sampler.dy(), 1e-9);
+			if (frame > 1) maxError = Math.max(maxError, Math.abs(sampler.dx() - 1000.0 / 240));
+		}
+		assertEquals(5.0 - 1000.0 / 240, rawError, 1e-5);
+		assertEquals(0, maxError, 1e-5);
+		sampler.sample(packetNs);
+		assertEquals(1000, total + sampler.dx(), 1e-8);
 	}
 
 	@Test

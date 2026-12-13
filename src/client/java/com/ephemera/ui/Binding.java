@@ -151,6 +151,10 @@ abstract class Binding<T> {
 
 		@Override
 		Component description() {
+			if (label().getContents() instanceof TranslatableContents caption) {
+				String override = "ephemera.tooltip." + caption.getKey();
+				if (Language.getInstance().has(override)) return Component.translatable(override);
+			}
 			Tooltip tooltip = access.ephemera$tooltip().apply(get());
 			return tooltip == null ? null : ((TooltipAccessor) tooltip).ephemera$message();
 		}

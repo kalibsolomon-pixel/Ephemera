@@ -2,6 +2,7 @@ package com.ephemera.render.fastwrite;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import org.joml.Matrix4f;
+import org.joml.Matrix4fStack;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -49,7 +50,69 @@ final class Wave2HotPathMatrixPoolTest {
     }
 
     @Test
-    void offThreadCopiesStayInvocationOwned() {
+    void worldAndHandStacksKeepSeparateTransformsAndRestartClean() {
+        PoseStack world = FrameSubmitMatrixPool.freshStack();
+        PoseStack hand = FrameSubmitMatrixPool.freshStack();
+        assertNotSame(world, hand);
+        world.translate(4, 5, 6);
+        world.scale(1, 2, 3);
+        hand.pushPose();
+        hand.translate(1, 2, 3);
+        PoseStack.Pose nested = hand.last();
+        assertEquals(4f, world.last().pose().m30());
+        hand.popPose();
+        FrameSubmitMatrixPool.resetFrame();
+        PoseStack nextWorld = FrameSubmitMatrixPool.freshStack();
+        assertSame(world, nextWorld);
+        assertEquals(new Matrix4f(), nextWorld.last().pose());
+        assertEquals(new org.joml.Matrix3f(), nextWorld.last().normal());
+        PoseStack nextHand = FrameSubmitMatrixPool.freshStack();
+        nextHand.pushPose();
+        assertSame(nested, nextHand.last());
+        assertEquals(new Matrix4f(), nested.pose());
+        nextHand.popPose();
+    }
+
+    @Test
+    void abandonedStackIsDiscardedAndTeardownReleasesAllStacks() {
+        PoseStack unbalanced = FrameSubmitMatrixPool.freshStack();
+        unbalanced.pushPose();
+        FrameSubmitMatrixPool.resetFrame();
+        PoseStack next = FrameSubmitMatrixPool.freshStack();
+        assertNotSame(unbalanced, next);
+        assertTrue(next.isEmpty());
+        FrameSubmitMatrixPool.release();
+        assertNotSame(next, FrameSubmitMatrixPool.freshStack());
+    }
+
+    @Test
+    void modelViewSnapshotsSurviveStackChangesAndIndependentLayerOffsets() {
+        Matrix4fStack camera = new Matrix4fStack(3);
+        camera.translate(2, 3, 4).rotateY(0.75f);
+        Matrix4f sky = FrameSubmitMatrixPool.copyMatrix4f(camera);
+        Matrix4f layer = FrameSubmitMatrixPool.copyMatrix4f(camera);
+        Matrix4f original = new Matrix4f(camera);
+        layer.translate(0, 0, -0.05f);
+        camera.pushMatrix().rotateX(1.2f);
+        Matrix4f particles = FrameSubmitMatrixPool.copyMatrix4f(camera);
+        camera.popMatrix();
+        assertEquals(original, sky);
+        assertEquals(original, new Matrix4f(camera));
+        assertEquals(new Matrix4f(original).rotateX(1.2f), particles);
+        assertEquals(new Matrix4f(original).translate(0, 0, -0.05f), layer);
+
+        FrameSubmitMatrixPool.resetFrame();
+        camera.identity();
+        assertSame(sky, FrameSubmitMatrixPool.copyMatrix4f(camera));
+        assertEquals(new Matrix4f(), sky);
+    }
+
+    @Test
+    void offThreadCopiesStayInvocationOwned() throws Exception {
+        renderThreadField().set(null, new Thread());
+        PoseStack independent = FrameSubmitMatrixPool.freshStack();
+        FrameSubmitMatrixPool.resetFrame();
+        assertNotSame(independent, FrameSubmitMatrixPool.freshStack());
         PoseStack stack = new PoseStack();
         PoseStack.Pose src = stack.last();
         PoseStack.Pose first = FrameSubmitMatrixPool.copyPose(src);
@@ -59,6 +122,20 @@ final class Wave2HotPathMatrixPoolTest {
         Matrix4f m1 = FrameSubmitMatrixPool.copyMatrix4f(src.pose());
         Matrix4f m2 = FrameSubmitMatrixPool.copyMatrix4f(src.pose());
         assertNotSame(m1, m2, "off-thread matrix copies must not be pooled");
+    }
+
+    @Test
+    void nestedViewsNeverWrapOntoAnActiveStack() {
+        PoseStack[] stacks = new PoseStack[32];
+        for (int i = 0; i < stacks.length; i++) {
+            stacks[i] = FrameSubmitMatrixPool.freshStack();
+            stacks[i].translate(i, 0, 0);
+        }
+        for (int i = 0; i < stacks.length; i++) {
+            assertEquals((float) i, stacks[i].last().pose().m30());
+        }
+        FrameSubmitMatrixPool.resetFrame();
+        assertSame(stacks[0], FrameSubmitMatrixPool.freshStack());
     }
 
     @Test

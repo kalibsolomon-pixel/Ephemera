@@ -54,6 +54,12 @@ public abstract class CameraSmoothZoomMixin {
 	)
 	private float ephemera$smoothZoomOut(Camera instance, float desiredDistance, Operation<Float> original) {
 		float clipped = original.call(instance, desiredDistance);
+		// With a clear view and no pending recovery, skip the clock and pose bookkeeping.
+		// The first blocked frame will establish the new recovery origin at the clipped distance.
+		if (clipped == desiredDistance && (this.ephemera$smoothedZoom < 0f || this.ephemera$smoothedZoom == clipped)) {
+			this.ephemera$smoothedZoom = -1f;
+			return clipped;
+		}
 		if (!EphemeraCommon.config().visualSmoothThirdPersonCamera) {
 			this.ephemera$smoothedZoom = -1.0f;
 			return clipped;
@@ -86,7 +92,8 @@ public abstract class CameraSmoothZoomMixin {
 			result = clipped;
 		} else {
 			long elapsedNs = nowNs - this.ephemera$lastZoomNs;
-			float dtSec = elapsedNs > 0L ? elapsedNs * 1.0e-9f : 0.0f;
+			boolean paused = this.minecraft != null && this.minecraft.isPaused();
+			float dtSec = !paused && elapsedNs > 0L ? elapsedNs * 1.0e-9f : 0.0f;
 			result = CameraZoomSmoothing.step(this.ephemera$smoothedZoom, clipped, dtSec);
 		}
 		this.ephemera$smoothedZoom = result;

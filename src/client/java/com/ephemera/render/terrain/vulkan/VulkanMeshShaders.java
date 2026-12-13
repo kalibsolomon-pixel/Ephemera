@@ -990,7 +990,9 @@ final class VulkanMeshShaders {
 			    vec2 uvTexelCoords = uv / pixelSize;
 			    vec2 texelCenter = round(uvTexelCoords) - 0.5;
 			    vec2 texelOffset = uvTexelCoords - texelCenter;
-			    texelOffset = (texelOffset - 0.5) * pixelSize / texelScreenSize + 0.5;
+			    // At minification keep the original UV continuous across texel centers.
+			    vec2 width = clamp(texelScreenSize, pixelSize * 0.00001, pixelSize);
+			    texelOffset = (texelOffset - 0.5) * pixelSize / width + 0.5;
 			    texelOffset = clamp(texelOffset, 0.0, 1.0);
 			    uv = (texelCenter + texelOffset) * pixelSize;
 			    return textureGrad(source, uv, du, dv);
@@ -1007,15 +1009,7 @@ final class VulkanMeshShaders {
 			    vec2 du = dFdx(uv);
 			    vec2 dv = dFdy(uv);
 			    vec2 texelScreenSize = sqrt(du * du + dv * dv);
-			    float maxTexelSize = max(texelScreenSize.x, texelScreenSize.y);
-			    float minPixelSize = min(pixelSize.x, pixelSize.y);
-			    float transitionStart = minPixelSize * 1.0;
-			    float transitionEnd = minPixelSize * 2.0;
-			    float blendFactor = smoothstep(transitionStart, transitionEnd, maxTexelSize);
-			    float duLength = length(du);
-			    float dvLength = length(dv);
-			    float effectiveDerivative = sqrt(min(duLength, dvLength) * max(duLength, dvLength));
-			    float mipLevelExact = max(0.0, log2(effectiveDerivative / minPixelSize));
+			""" + ShaderSourcePatcher.RGSS_FOOTPRINT + """
 			    float mipLevelLow = floor(mipLevelExact);
 			    float mipLevelHigh = mipLevelLow + 1.0;
 			    float mipBlend = fract(mipLevelExact);
@@ -1035,6 +1029,9 @@ final class VulkanMeshShaders {
 			    rgssColorLow *= 0.25;
 			    rgssColorHigh *= 0.25;
 			    vec4 rgssColor = mix(rgssColorLow, rgssColorHigh, mipBlend);
+			    if (blendFactor >= 1.0) {
+			        return rgssColor;
+			    }
 			    vec4 nearestColor = sampleNearest(source, uv, pixelSize, du, dv, texelScreenSize);
 			    return mix(nearestColor, rgssColor, blendFactor);
 			}

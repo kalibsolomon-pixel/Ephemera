@@ -32,6 +32,8 @@ public final class FrameBudgetPacer {
 	private long currentFrameWorkStartNs;
 	private double ewmaFrameNs;
 	private double ewmaWorkNs;
+	private double ewmaDrawTailNs;
+	private long firstStreamingStartNs;
 	private double ewmaJitterNs;
 	// Non-streaming jitter attribution: separates chunk-streaming bursts from unrelated frame jitter
 	// so heavy chunk flight never triggers the 35% jitter self-throttle when backlog is highest.
@@ -82,6 +84,7 @@ public final class FrameBudgetPacer {
 		lastCadenceRefNs = 0L;
 		ewmaFrameNs = 0.0;
 		ewmaWorkNs = 0.0;
+		ewmaDrawTailNs = 0.0;
 		ewmaJitterNs = 0.0;
 		ewmaNonStreamingFrameNs = 0.0;
 		ewmaNonStreamingJitterNs = 0.0;
@@ -93,6 +96,7 @@ public final class FrameBudgetPacer {
 
 	private void resetFrameStreaming() {
 		frameStreamingDeadlineSet = false;
+		firstStreamingStartNs = 0L;
 		frameStreamingBudgetNs = 0L;
 		frameStreamingSpentNs = 0L;
 		frameStreamingDeadlineNs = Long.MAX_VALUE;
@@ -228,6 +232,9 @@ public final class FrameBudgetPacer {
 	}
 
 	public void setActiveOwner(PacerOwner owner, int targetFps) {
+		if (this.owner != owner || this.effectiveTargetFps != targetFps) {
+			ewmaDrawTailNs = 0.0;
+		}
 		this.owner = owner;
 		this.effectiveTargetFps = Math.max(0, targetFps);
 	}
@@ -268,11 +275,25 @@ public final class FrameBudgetPacer {
 	 * Marks the end of active CPU frame work (before post-swap wait / after renderFrame).
 	 */
 	public void endFrameWork(long nowNs) {
+		endFrameWork(nowNs, 0L);
+	}
+
+	/** Input pacing happens before streaming. Exclude it from CPU cost while preserving
+	 * wall time for the current frame's upload deadline and the measured draw tail. */
+	public void endFrameWork(long nowNs, long inputWaitNs) {
 		if (currentFrameWorkStartNs == 0L) {
 			return;
 		}
-		long work = nowNs - currentFrameWorkStartNs;
+		long work = nowNs - currentFrameWorkStartNs - inputWaitNs;
 		if (work > 0L && work <= MAX_SAMPLE_NS) {
+			if (firstStreamingStartNs != 0L && frameLatchedPresentTargetNs > 0L && effectiveTargetFps > 0) {
+				// Learn only the work still to come at the first streaming gate. Counting
+				// uploads here too would progressively starve the next frame's streaming.
+				long tail = nowNs - firstStreamingStartNs - frameStreamingSpentNs;
+				if (tail > 0L && tail <= 1_000_000_000L / effectiveTargetFps) {
+					ewmaDrawTailNs = ewmaDrawTailNs == 0.0 ? tail : ewmaDrawTailNs * 0.85 + tail * 0.15;
+				}
+			}
 			if (ewmaWorkNs == 0.0) {
 				ewmaWorkNs = work;
 			} else {
@@ -354,6 +375,7 @@ public final class FrameBudgetPacer {
 		if (!frameStreamingDeadlineSet) {
 			// Seed the cached wall clock from the caller-supplied timestamp (free — no timer read)
 			// so Stage 1's gates start from this frame's real time instead of a stale value.
+			firstStreamingStartNs = nowNs;
 			frameStreamingClockNs = nowNs;
 			frameStreamingItemsAtClock = frameStreamingItemsDone;
 			frameStreamingSpentAtClockNs = frameStreamingSpentNs;
@@ -387,6 +409,12 @@ public final class FrameBudgetPacer {
 			frameStreamingDeadlineNs = targetFps > 0
 				? Math.min(nowNs + clamped, cappedPeriodDeadlineNs(nowNs, targetFps))
 				: Long.MAX_VALUE;
+			if (frameLatchedPresentTargetNs > 0L && targetFps > 0) {
+				// Stage 1 already spent most of the period. Limit cumulative streaming work
+				// without moving the hard deadline earlier for uploads after the draw work.
+				long remaining = frameLatchedPresentTargetNs - nowNs - Math.round(ewmaDrawTailNs);
+				frameStreamingBudgetNs = Math.min(clamped, Math.max(0L, remaining));
+			}
 			frameStreamingDeadlineSet = true;
 		} else {
 			// Stage 2 re-entry (Vulkan mesh upload drain): re-seed from the caller's fresh
