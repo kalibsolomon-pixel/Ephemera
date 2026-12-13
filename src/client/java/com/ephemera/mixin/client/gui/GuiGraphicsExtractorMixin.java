@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.gui;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.render.gui.GuiFeatures;
+import com.ephemera.render.gui.GuiFillCache;
 import com.ephemera.render.gui.GuiItemStateCache;
 import com.ephemera.render.gui.GuiSharedPoseStack;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -10,7 +11,10 @@ import net.minecraft.CrashReportCategory;
 import net.minecraft.ReportedException;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
+import net.minecraft.client.gui.render.TextureSetup;
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
+import net.minecraft.client.renderer.state.gui.ColoredRectangleRenderState;
 import net.minecraft.client.renderer.state.gui.GuiItemRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
 import net.minecraft.world.entity.LivingEntity;
@@ -26,16 +30,16 @@ import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(GuiGraphicsExtractor.class)
 abstract class GuiGraphicsExtractorMixin {
+	@Unique private static final GuiFillCache EPHEMERA$FILLS = new GuiFillCache();
 	@Unique private static final Matrix3x2f EPHEMERA$IDENTITY_POSE = new Matrix3x2f();
-	// Render-thread 64-slot direct-mapped cache of immutable non-identity Matrix3x2f pose snapshots
-	// across frames (eliminates ~22 MB/6s of InventoryScreen/container pose copies).
-	@Unique private static final int EPHEMERA$POSE_CACHE_SLOTS = 64;
-	@Unique private static final int EPHEMERA$POSE_CACHE_MASK = EPHEMERA$POSE_CACHE_SLOTS - 1;
-	@Unique private static final Matrix3x2f[] EPHEMERA$POSE_CACHE = new Matrix3x2f[EPHEMERA$POSE_CACHE_SLOTS];
+	// Two immutable snapshots per set. Integer HUD translations share many low float bits.
+	@Unique private static final int EPHEMERA$POSE_SET_BITS = 6;
+	@Unique private static final Matrix3x2f[] EPHEMERA$POSE_CACHE = new Matrix3x2f[2 << EPHEMERA$POSE_SET_BITS];
 
 	@Shadow @Final private Minecraft minecraft;
 	@Shadow @Final private Matrix3x2fStack pose;
@@ -93,7 +97,7 @@ abstract class GuiGraphicsExtractorMixin {
 
 	/**
 	 * Returns an immutable {@link Matrix3x2f} snapshot matching {@code src}, sharing a single
-	 * identity instance, reusing the last snapshot, and consulting a render-thread 64-slot cache
+	 * identity instance, reusing the last snapshot, and consulting a render-thread cache
 	 * for repeating container/HUD translations (exact raw float bit equality).
 	 */
 	@Unique
@@ -122,16 +126,19 @@ abstract class GuiGraphicsExtractorMixin {
 		}
 		if (ephemera$isRenderThread()) {
 			int h = b20 * 0x9E3779B9 ^ b21 * 0x85EBCA6B ^ b00 * 31 ^ b11 * 17 ^ b01 ^ b10;
-			int slot = (h ^ (h >>> 16)) & EPHEMERA$POSE_CACHE_MASK;
-			Matrix3x2f cached = EPHEMERA$POSE_CACHE[slot];
-			if (cached != null
-				&& Float.floatToRawIntBits(cached.m00) == b00 && Float.floatToRawIntBits(cached.m01) == b01
-				&& Float.floatToRawIntBits(cached.m10) == b10 && Float.floatToRawIntBits(cached.m11) == b11
-				&& Float.floatToRawIntBits(cached.m20) == b20 && Float.floatToRawIntBits(cached.m21) == b21) {
-				ephemera$lastPoseSnapshot = cached;
-				return cached;
+			int slot = ((h ^ (h >>> 16)) * 0x9E3779B9) >>> (32 - EPHEMERA$POSE_SET_BITS) << 1;
+			for (int i = slot; i <= slot + 1; i++) {
+				Matrix3x2f cached = EPHEMERA$POSE_CACHE[i];
+				if (cached != null
+					&& Float.floatToRawIntBits(cached.m00) == b00 && Float.floatToRawIntBits(cached.m01) == b01
+					&& Float.floatToRawIntBits(cached.m10) == b10 && Float.floatToRawIntBits(cached.m11) == b11
+					&& Float.floatToRawIntBits(cached.m20) == b20 && Float.floatToRawIntBits(cached.m21) == b21) {
+					ephemera$lastPoseSnapshot = cached;
+					return cached;
+				}
 			}
 			Matrix3x2f copy = new Matrix3x2f(m00, m01, m10, m11, m20, m21);
+			EPHEMERA$POSE_CACHE[slot + 1] = EPHEMERA$POSE_CACHE[slot];
 			EPHEMERA$POSE_CACHE[slot] = copy;
 			ephemera$lastPoseSnapshot = copy;
 			return copy;
@@ -141,13 +148,27 @@ abstract class GuiGraphicsExtractorMixin {
 		return copy;
 	}
 
+	// Bare method names select only the first overload. The texture-view overload
+	// takes version-specific GPU types, so search both innerBlit methods for NEW.
 	@Redirect(
-		method = {"innerFill", "innerBlit", "innerTiledBlit", "text", "map", "createDefaultTextParameters"},
+		method = {"innerFill", "innerBlit*", "innerTiledBlit",
+			"text(Lnet/minecraft/client/gui/Font;Lnet/minecraft/util/FormattedCharSequence;IIIZ)V",
+			"map", "createDefaultTextParameters"},
 		at = @At(value = "NEW", target = "(Lorg/joml/Matrix3x2fc;)Lorg/joml/Matrix3x2f;"),
+		expect = 6,
 		require = 0
 	)
 	private Matrix3x2f ephemera$reusePoseSnapshot(Matrix3x2fc src) {
 		return ephemera$snapshotPose(src);
+	}
+
+	@Redirect(method = "innerFill",
+		at = @At(value = "NEW", target = "net/minecraft/client/renderer/state/gui/ColoredRectangleRenderState"),
+		require = 0)
+	private ColoredRectangleRenderState ephemera$reuseFill(@Coerce Object pipeline, TextureSetup texture,
+			Matrix3x2fc pose, int x0, int y0, int x1, int y1, int top, int bottom, ScreenRectangle clip) {
+		return GuiFillCache.create(ephemera$isRenderThread() ? EPHEMERA$FILLS : null,
+			pipeline, texture, pose, x0, y0, x1, y1, top, bottom, clip);
 	}
 
 	/**

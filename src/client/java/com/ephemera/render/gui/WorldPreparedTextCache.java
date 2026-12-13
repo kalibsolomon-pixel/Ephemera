@@ -32,11 +32,19 @@ public final class WorldPreparedTextCache {
 
 	private static long generation = 1L;
 	private static long frameCounter = 1L;
+	private static boolean deferred;
 
 	private WorldPreparedTextCache() {}
 
 	public static void beginFrame() {
 		frameCounter++;
+		deferred = false;
+	}
+
+	/** Render thread only. A provider emitted a temporary glyph during text preparation.
+	 * Keep completed entries readable and retry new text after the next frame starts. */
+	public static void deferWrites() {
+		deferred = true;
 	}
 
 	/** Clears all cached glyph lists on resource reload, font reload, or world switch. */
@@ -106,7 +114,7 @@ public final class WorldPreparedTextCache {
 		int backgroundColor,
 		Font.PreparedText prepared
 	) {
-		if (font == null || seq == null || prepared == null
+		if (deferred || font == null || seq == null || prepared == null
 			|| !GuiFeatures.get().fastLtrText
 			|| !RenderSystem.isOnRenderThread()
 			|| !(prepared instanceof PreparedTextCacheable cacheable)

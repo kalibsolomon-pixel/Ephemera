@@ -18,6 +18,20 @@ def write_run(base: Path, subdir: str, filename: str, scenes: dict) -> None:
 
 
 class FrameCapTest(unittest.TestCase):
+    def test_borderless_flip_override_preserves_cap_and_other_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp, APPDATA=tmp):
+            import run_bench
+            root = Path(tmp)
+            path = root / "config" / "ephemera.json"
+            run_bench.configure_ephemera_cap(root, 240, disable_flip=True)
+            self.assertIs(json.loads(path.read_text())["borderlessFlipOptimization"], False)
+            path.write_text('{"other": 42, "borderlessFlipOptimization": true}')
+            run_bench.configure_ephemera_cap(root, 237, disable_flip=True)
+            self.assertEqual(json.loads(path.read_text()), {
+                "other": 42, "borderlessFlipOptimization": False, "extendedFpsLimit": 237})
+            with self.assertRaisesRegex(ValueError, "--borderless"):
+                run_bench.run_one("ephemera", "VULKAN", root, 30, False, disable_flip=True)
+
     def test_exact_cap_storage_and_reset(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp, APPDATA=tmp):
             import run_bench
@@ -82,6 +96,49 @@ class CompareVersionsTest(unittest.TestCase):
 
 
 class PresentTraceTest(unittest.TestCase):
+    @staticmethod
+    def age_rows():
+        return [dict(epochMs=1000 + i, msUntilDisplayed=2, msBetweenDisplayChange=1,
+                     dropped=False, swapchain="A", presentMode="Flip", forwardDisplayInterval=True)
+                for i in range(16)]
+
+    def test_refresh_sampling_tracks_multiple_presents_per_period_and_intermediate_mode_changes(self):
+        rows = self.age_rows()
+        rows[5]["presentMode"] = "Composed"
+        model = present_trace._refresh_frame_age(rows, 250)
+        self.assertEqual(model["ageChangeMs"]["samples"], 24)
+        self.assertEqual(model["ageChangeMs"]["p99"], 0)
+        self.assertEqual(model["repeatedFrames"], 0)
+        self.assertEqual(model["modeSwitchAgeChangeMs"]["samples"], 10)
+        self.assertEqual(model["sameModeAgeChangeMs"]["samples"], 14)
+
+    def test_refresh_sampling_detects_variable_age_with_perfect_display_spacing(self):
+        rows = self.age_rows()
+        for r in rows[4:8]:
+            r["epochMs"] -= 0.75
+            r["msUntilDisplayed"] += 0.75
+        model = present_trace._refresh_frame_age(rows, 250)
+        self.assertEqual(model["ageChangeMs"]["p99"], 0.75)
+        self.assertEqual(model["latencyChangeMs"]["p99"], 0.75)
+        self.assertEqual(model["holdChangeMs"]["p99"], 0)
+        self.assertEqual(model["repeatedFrames"], 0)
+
+    def test_refresh_sampling_of_a_held_image_keeps_display_latency_separate(self):
+        rows = self.age_rows()
+        rows[4]["msBetweenDisplayChange"] = 8
+        del rows[5:12]
+        model = present_trace._refresh_frame_age(rows, 250)
+        self.assertEqual(model["repeatedFrames"], 8)
+        self.assertEqual(model["latencyChangeMs"]["p99"], 0)
+        self.assertEqual(model["holdChangeMs"], model["ageChangeMs"])
+
+    def test_refresh_sampling_excludes_discontinuous_or_ambiguous_traces(self):
+        for patch in (dict(swapchain="B"), dict(epochMs=1020), dict(msUntilDisplayed=None),
+                      dict(dropped=None), dict(forwardDisplayInterval=False), dict(msBetweenDisplayChange=2)):
+            rows = self.age_rows()
+            rows[5].update(patch)
+            self.assertEqual(present_trace._refresh_frame_age(rows, 250), {}, patch)
+
     def test_presentmon_single_digit_hours_preserve_clock_and_subseconds(self):
         for hour in (0, 5, 9):
             for suffix in ("", "Z", "-05:00"):
@@ -112,6 +169,34 @@ class PresentTraceTest(unittest.TestCase):
                 self.assertEqual(data["presentCount"], 2)
                 self.assertEqual(data["displayInterval"]["samples"], 1)
                 self.assertEqual(data["displayInterval"]["maxMs"], expected)
+
+    def test_late_motion_uses_nearby_present_rows_only_with_verified_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,FrameTime,DisplayedTime,PresentMode,SwapChainAddress\n"
+                "2026-11-23T12:00:01.000Z,4,12,Flip,A\n"
+                "2026-11-23T12:00:01.012Z,4,4,Flip,A\n"
+                "2026-11-23T12:00:01.016Z,4,6,Composed,A\n"
+                "2026-11-23T12:00:01.020Z,4,4,Composed,B\n"
+                "2026-11-23T12:00:01.030Z,4,11,Flip,B\n"
+            )
+            start = present_trace.parse_presentmon_csv(path)[0]["epochMs"] + 3_600_000
+            bench = root / "run.json"
+            for samples in (4, 200):
+                bench.write_text(json.dumps({"fpsCap": 250, "scenes": {"pan": {
+                    "samples": samples, "startEpochMs": start, "endEpochMs": start + 40,
+                    "lateMotion": {"events": [{"intervalMs": 6, "endMs": 20}]},
+                }}}))
+                scene = present_trace.correlate_run(bench, path, clock_offset_ms=3_600_000)["scenes"]["pan"]
+                if samples == 200:
+                    self.assertNotIn("lateMotionContext", scene)
+                else:
+                    event = scene["lateMotionContext"][0]
+                    self.assertEqual(event["nearbyPresents"], 3)
+                    self.assertEqual(event["modeChanges"], 1)
+                    self.assertEqual(event["maxDisplayIntervalMs"], 6)
 
     def test_only_measured_frames_contribute_after_clock_correction(self):
         with tempfile.TemporaryDirectory() as tmp:

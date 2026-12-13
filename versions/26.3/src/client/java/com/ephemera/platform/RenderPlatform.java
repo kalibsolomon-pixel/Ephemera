@@ -4,6 +4,7 @@ import com.ephemera.EphemeraClient;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.mixin.client.engine.MinecraftSdlEventHandlerAccessor;
+import com.ephemera.mixin.client.engine.SdlMouseMotionInvoker;
 import com.ephemera.render.backend.RenderThreadTextureBindings;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
@@ -154,6 +155,21 @@ public final class RenderPlatform {
 	/** Reads the optional {@code renderArea} from a {@code RenderPassDescriptor} (field on 26.2, getter on 26.3). */
 	public static RenderPass.RenderArea renderArea(RenderPassDescriptor descriptor) {
 		return descriptor.renderArea();
+	}
+
+	public static boolean canDeferMouse(Minecraft mc, EphemeraConfig cfg) {
+		return Win32BufferedRawMouse.isSupported()
+			&& (Object) mc instanceof MinecraftSdlEventHandlerAccessor acc
+			&& (Object) acc.ephemera$sdlEventHandler() instanceof SdlMouseMotionInvoker;
+	}
+
+	public static void refreshLateMouse(Minecraft mc) {
+		// Poll at the same point on every eligible frame. A work-duration threshold
+		// can pick up new movement only on tick frames and cause a 20 Hz judder.
+		if ((Object) mc instanceof MinecraftSdlEventHandlerAccessor acc
+				&& (Object) acc.ephemera$sdlEventHandler() instanceof SdlMouseMotionInvoker handler) {
+			SdlLateMouse.poll(handler);
+		}
 	}
 
 	/** Re-polls OS input events immediately before camera movement on the render thread. */

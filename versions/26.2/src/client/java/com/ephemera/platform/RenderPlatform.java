@@ -157,6 +157,13 @@ public final class RenderPlatform {
 		return descriptor.renderArea;
 	}
 
+	public static boolean canDeferMouse(Minecraft mc, EphemeraConfig cfg) {
+		return cfg.windowsBufferedRawMouseInput && Win32BufferedRawMouse.isActive();
+	}
+
+	/** The dedicated reader keeps collecting motion during acquisition. */
+	public static void refreshLateMouse(Minecraft mc) {}
+
 	/** Re-polls OS input events immediately before camera movement on the render thread. */
 	public static void pollInputEvents(Minecraft mc) {
 		RenderSystem.pollEvents();

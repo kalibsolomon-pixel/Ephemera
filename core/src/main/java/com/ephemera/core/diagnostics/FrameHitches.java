@@ -19,6 +19,12 @@ public final class FrameHitches {
 
 	public record Snapshot(int rate, int count, int withGc, float worstMs) {}
 
+	/** A background cycle can finish on an unrelated frame long after the last pause. */
+	public static boolean isConcurrentCycle(String name) {
+		return name.equals("G1 Concurrent GC") || name.equals("Shenandoah Cycles")
+			|| (name.startsWith("ZGC ") && name.endsWith(" Cycles"));
+	}
+
 	/** One immutable view of the last ten seconds, in 200 ms bins from oldest to newest. */
 	public static final class Timeline {
 		public static final int BINS = 50;

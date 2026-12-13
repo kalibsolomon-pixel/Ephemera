@@ -42,7 +42,7 @@ abstract class MinecraftFramePacingMixin {
 		target = "Lnet/minecraft/client/MouseHandler;handleAccumulatedMovement()V"))
 	private boolean ephemera$beforeMouseMovement(MouseHandler handler) {
 		Minecraft mc = (Minecraft) (Object) this;
-		if (EphemeraPacerRuntime.prepareBufferedMouse(mc)) {
+		if (EphemeraPacerRuntime.prepareLateMouse(mc)) {
 			ephemera$pendingMouse = handler;
 			return false;
 		}
@@ -57,11 +57,13 @@ abstract class MinecraftFramePacingMixin {
 		@At(value = "INVOKE", target = "Lnet/minecraft/client/DeltaTracker$Timer;advanceRealTime(J)V"),
 		@At("RETURN")
 	})
-	private void ephemera$consumeBufferedMouse(CallbackInfo ci) {
+	private void ephemera$consumeLateMouse(CallbackInfo ci) {
 		MouseHandler handler = ephemera$pendingMouse;
 		if (handler != null) {
 			ephemera$pendingMouse = null;
-			VisualsDiagnostics.onMouseSample((Minecraft) (Object) this);
+			Minecraft mc = (Minecraft) (Object) this;
+			EphemeraPacerRuntime.refreshLateMouse(mc);
+			VisualsDiagnostics.onMouseSample(mc);
 			handler.handleAccumulatedMovement();
 		}
 	}

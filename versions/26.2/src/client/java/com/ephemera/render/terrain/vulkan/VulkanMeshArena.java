@@ -13,6 +13,7 @@ import com.mojang.blaze3d.vulkan.VulkanDevice;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import net.minecraft.client.Minecraft;
 import org.jspecify.annotations.Nullable;
@@ -48,6 +49,7 @@ final class VulkanMeshArena {
 	static final int MAX_VISIBLE_MESHLETS_PER_LAYER = 131_072;
 
 	private static final int INITIAL_QUADS = 1_048_576; // 64 MB device-local
+	private static final int MEDIUM_VIEW_DISTANCE = 16;
 	private static final int LARGE_WORLD_QUADS = INITIAL_QUADS * 4;
 	private static final int LARGE_VIEW_DISTANCE = 20;
 	private static final int INITIAL_MESHLETS = 262_144; // 4 MB device-local (avoids mid-session grow copy+barriers at RD 20-32)
@@ -104,10 +106,45 @@ final class VulkanMeshArena {
 	// chunk fading never emits vkCmdCopyBuffer or breaks dynamic render-pass coalescing.
 	private final GpuBuf[] sectionVisRing;
 	private float[] sectionVisShadow;
-	private final int[][] visDirtySlots;
-	private final int[] visDirtyCounts;
-	private final boolean[] visFullSync;
+	private final VisibilityUpdates[] visUpdates;
 	private static final int VIS_DIRTY_OVERFLOW = 2048;
+
+	/** Each mapped buffer needs the latest value once, even if it faded on all three frames. */
+	static final class VisibilityUpdates {
+		private final BitSet dirty = new BitSet(INITIAL_SECTIONS);
+		private boolean full = true;
+		int first, last;
+
+		void mark(int slot) {
+			if (!full) dirty.set(slot);
+		}
+
+		void invalidate() {
+			full = true;
+			dirty.clear();
+		}
+
+		/** Write in ascending address order and expose the range for non-coherent memory. */
+		int write(long address, float[] shadow) {
+			if (!full && dirty.isEmpty()) return 0;
+			int count = full ? shadow.length : dirty.cardinality();
+			if (full || count > VIS_DIRTY_OVERFLOW) {
+				first = 0;
+				last = shadow.length - 1;
+				MemoryUtil.memFloatBuffer(address, shadow.length).put(shadow);
+				count = shadow.length;
+			} else {
+				first = dirty.nextSetBit(0);
+				for (int slot = first; slot >= 0; slot = dirty.nextSetBit(slot + 1)) {
+					MemoryUtil.memPutFloat(address + ((long) slot << 2), shadow[slot]);
+					last = slot;
+				}
+			}
+			dirty.clear();
+			full = false;
+			return count;
+		}
+	}
 
 	// Allocated ONLY in compute-cull fallback mode (!taskShaderMode)
 	private final GpuBuf[] visibleMeshletsRing;
@@ -115,12 +152,42 @@ final class VulkanMeshArena {
 
 	private static final long STAGING_SHRINK_IDLE_NS = 120_000_000_000L; // 120 s idle before shrinking staging ring
 	private int ringSlot;
-	private long stagingOffset;
+	private final StagingCursor staging = new StagingCursor();
 	private final long[] stagingLastUsage = new long[RING_FRAMES];
 	private final long[] stagingIdleSinceNs = new long[RING_FRAMES];
 	// Frames left in which a reset lets an idle staging slot shrink without waiting for the idle timer.
 	// One pass around the ring, so each slot gets exactly one early-shrink chance per reset.
 	private int resetShrinkFrames;
+
+	static final class StagingCursor {
+		private long offset;
+		private long retiredBytes;
+
+		long replacementBytes(long capacity, long aligned) {
+			if (offset + aligned <= capacity) return 0;
+			// Earlier transfers still refer to their original buffers. Double the capacity
+			// or fit the entire burst so far, whichever would cover the next similar frame.
+			return Math.max(capacity * 2, retiredBytes + offset + aligned);
+		}
+
+		void replaced() {
+			retiredBytes += offset;
+			offset = 0;
+		}
+
+		long reserve(long aligned) {
+			long start = offset;
+			offset += aligned;
+			return start;
+		}
+
+		long finishFrame() {
+			long usage = retiredBytes + offset;
+			retiredBytes = 0;
+			offset = 0;
+			return usage;
+		}
+	}
 
 	private MeshletSlabAllocator quadAlloc = new MeshletSlabAllocator(INITIAL_QUADS);
 	private boolean firstWorldFrame = true;
@@ -137,7 +204,8 @@ final class VulkanMeshArena {
 	private static int nextArenaEpoch = 1;
 	private int arenaEpoch = nextArenaEpoch++;
 	private volatile boolean closed;
-	// One reusable native VkBufferCopy for single-region copies (render thread only; freed on close)
+	// The compute fallback shares this render-thread scratch with single-region copies.
+	static final int VIS_COPY_BATCH = 512;
 	private long copyRegionAddr;
 
 	VulkanMeshArena(VulkanDevice device, boolean taskShaderMode) {
@@ -157,16 +225,12 @@ final class VulkanMeshArena {
 			sectionVisRing = new GpuBuf[RING_FRAMES];
 			sectionVisShadow = new float[INITIAL_SECTIONS];
 			Arrays.fill(sectionVisShadow, 1.0f);
-			visDirtySlots = new int[RING_FRAMES][128];
-			visDirtyCounts = new int[RING_FRAMES];
-			visFullSync = new boolean[RING_FRAMES];
-			Arrays.fill(visFullSync, true);
+			visUpdates = new VisibilityUpdates[RING_FRAMES];
+			Arrays.setAll(visUpdates, i -> new VisibilityUpdates());
 		} else {
 			sectionVisRing = null;
 			sectionVisShadow = null;
-			visDirtySlots = null;
-			visDirtyCounts = null;
-			visFullSync = null;
+			visUpdates = null;
 		}
 
 		try {
@@ -194,7 +258,7 @@ final class VulkanMeshArena {
 						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 				}
 			}
-			copyRegionAddr = MemoryUtil.nmemCalloc(1L, VkBufferCopy.SIZEOF);
+			copyRegionAddr = MemoryUtil.nmemCallocChecked(taskShaderMode ? 1L : VIS_COPY_BATCH, VkBufferCopy.SIZEOF);
 		} catch (Throwable failure) {
 			close(null);
 			throw failure;
@@ -209,10 +273,13 @@ final class VulkanMeshArena {
 	GpuBuf meshFrameBuf() { return meshFrameRing[ringSlot]; }
 
 	static int worldQuadCapacity(int renderDistance, boolean discrete, long freeBytes, long maxStorageBytes) {
-		long bytes = (long) LARGE_WORLD_QUADS * MeshletBaker.BYTES_PER_QUAD;
-		// The optional reservation may consume at most 1/16 of available device memory.
-		return discrete && renderDistance >= LARGE_VIEW_DISTANCE && maxStorageBytes >= bytes
-			&& freeBytes >= 16L * bytes ? LARGE_WORLD_QUADS : INITIAL_QUADS;
+		if (!discrete || renderDistance < MEDIUM_VIEW_DISTANCE) return INITIAL_QUADS;
+		// Keep the same free-memory floor for either reservation. A world can
+		// start at 16 chunks before its final view distance takes effect.
+		long minFreeBytes = 16L * LARGE_WORLD_QUADS * MeshletBaker.BYTES_PER_QUAD;
+		int target = renderDistance >= LARGE_VIEW_DISTANCE ? LARGE_WORLD_QUADS : INITIAL_QUADS * 2;
+		return freeBytes >= minFreeBytes && maxStorageBytes >= (long) target * MeshletBaker.BYTES_PER_QUAD
+			? target : INITIAL_QUADS;
 	}
 
 	/** At RD 20 a first turn can grow the quad pool twice, copying both old buffers.
@@ -224,7 +291,7 @@ final class VulkanMeshArena {
 		int distance = mc.hasSingleplayerServer() ? mc.options.renderDistance().get()
 			: mc.options.getEffectiveRenderDistance();
 		boolean discrete = device.getDeviceInfo().type() == DeviceType.DISCRETE;
-		if (!discrete || distance < LARGE_VIEW_DISTANCE || quadAlloc.used() != 0) return;
+		if (!discrete || distance < MEDIUM_VIEW_DISTANCE || quadAlloc.used() != 0) return;
 		int capacity;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			var physical = device.vkDevice().getPhysicalDevice();
@@ -259,16 +326,17 @@ final class VulkanMeshArena {
 			firstWorldFrame = false;
 			reserveWorldQuads(device, encoder);
 		}
-		stagingLastUsage[ringSlot] = stagingOffset;
+		stagingLastUsage[ringSlot] = staging.finishFrame();
 		frameCounter++;
 		ringSlot = (ringSlot + 1) % RING_FRAMES;
-		stagingOffset = 0L;
 		boolean resetShrink = resetShrinkFrames > 0;
 		if (resetShrink) {
 			resetShrinkFrames--;
 		}
 
-		if (EphemeraCommon.config().memoryTrimNativeBuffers) {
+		if (!EphemeraCommon.config().memoryTrimNativeBuffers) {
+			stagingIdleSinceNs[ringSlot] = 0L;
+		} else {
 			GpuBuf cur = stagingRing[ringSlot];
 			if (cur != null && cur.byteSize > INITIAL_STAGING_BYTES) {
 				// A reset skips only the idle timer: a slot whose last frame still needed the large
@@ -430,15 +498,16 @@ final class VulkanMeshArena {
 	 * In Task+Mesh mode, writes straight to the CPU shadow + per-ring dirty lists (zero staging
 	 * copies, zero GPU barriers); in compute-cull fallback mode, stages copies to {@code sectionMetaBuf}.
 	 */
-	void uploadVisibilityUpdates(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge,
-								 int[] slots, float[] values, int count) {
+	void uploadVisibilityUpdates(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge, MeshVisibilityBatch updates) {
+		int count = updates.size();
 		if (count <= 0 || closed) {
 			return;
 		}
 		if (taskShaderMode) {
 			for (int i = 0; i < count; i++) {
-				recordSectionVisibility(slots[i], values[i]);
+				recordSectionVisibility(updates.slot(i), updates.value(i));
 			}
+			updates.uploaded();
 			return;
 		}
 		long bytes = (long) count * 4L;
@@ -449,30 +518,29 @@ final class VulkanMeshArena {
 		GpuBuf stage = stagingRing[ringSlot];
 		long ptr = stage.mappedPtr + stageBase;
 		for (int i = 0; i < count; i++) {
-			MemoryUtil.memPutFloat(ptr + ((long) i << 2), values[i]);
+			MemoryUtil.memPutFloat(ptr + ((long) i << 2), updates.value(i));
 		}
 		if (!stage.coherent) {
 			Vma.vmaFlushAllocation(vma, stage.allocation, stageBase, bytes);
 		}
 		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkBufferCopy.Buffer copies = VkBufferCopy.calloc(Math.min(64, count), stack);
-			int off = 0;
-			while (off < count) {
-				int batch = Math.min(copies.capacity(), count - off);
-				copies.limit(batch);
-				for (int i = 0; i < batch; i++) {
-					int idx = off + i;
-					copies.get(i)
-						.srcOffset(stageBase + ((long) idx << 2))
-						.dstOffset((long) slots[idx] * SECTION_META_BYTES + 16L)
-						.size(4L);
-				}
-				VK12.vkCmdCopyBuffer(cmd, stage.buffer, sectionMetaBuf.buffer, copies);
-				off += batch;
-			}
+		for (int off = 0; off < count; off += VIS_COPY_BATCH) {
+			int batch = writeVisibilityCopies(copyRegionAddr, stageBase, updates, off);
+			VK12.nvkCmdCopyBuffer(cmd, stage.buffer, sectionMetaBuf.buffer, batch, copyRegionAddr);
 		}
 		bridge.ephemera$markTransferWrite();
+		updates.uploaded();
+	}
+
+	static int writeVisibilityCopies(long address, long stageBase, MeshVisibilityBatch updates, int off) {
+		int batch = Math.min(VIS_COPY_BATCH, updates.size() - off);
+		for (int i = 0; i < batch; i++, address += VkBufferCopy.SIZEOF) {
+			int idx = off + i;
+			MemoryUtil.memPutLong(address + VkBufferCopy.SRCOFFSET, stageBase + ((long) idx << 2));
+			MemoryUtil.memPutLong(address + VkBufferCopy.DSTOFFSET, (long) updates.slot(idx) * SECTION_META_BYTES + 16L);
+			MemoryUtil.memPutLong(address + VkBufferCopy.SIZE, 4L);
+		}
+		return batch;
 	}
 
 	/** Flushes pending per-section visibility changes directly into the current ReBAR ring slot. */
@@ -484,68 +552,18 @@ final class VulkanMeshArena {
 		GpuBuf prev = sectionVisRing[ringSlot];
 		GpuBuf target = ensureHostWriteCapacity(encoder, sectionVisRing, ringSlot, neededBytes,
 			VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		if (target != prev) {
-			visFullSync[ringSlot] = true;
+		VisibilityUpdates updates = visUpdates[ringSlot];
+		if (target != prev) updates.invalidate();
+		if (updates.write(target.mappedPtr, sectionVisShadow) > 0 && !target.coherent) {
+			Vma.vmaFlushAllocation(vma, target.allocation, (long) updates.first << 2,
+				(long) (updates.last - updates.first + 1) << 2);
 		}
-		if (visFullSync[ringSlot]) {
-			MemoryUtil.memFloatBuffer(target.mappedPtr, sectionCapacity).put(sectionVisShadow, 0, sectionCapacity);
-			if (!target.coherent) {
-				Vma.vmaFlushAllocation(vma, target.allocation, 0L, neededBytes);
-			}
-			visFullSync[ringSlot] = false;
-			visDirtyCounts[ringSlot] = 0;
-			return;
-		}
-		int dirty = visDirtyCounts[ringSlot];
-		if (dirty <= 0) {
-			return;
-		}
-		int[] slots = visDirtySlots[ringSlot];
-		float[] shadow = sectionVisShadow;
-		long basePtr = target.mappedPtr;
-		int minSlot = Integer.MAX_VALUE;
-		int maxSlot = -1;
-		for (int i = 0; i < dirty; i++) {
-			int s = slots[i];
-			if (s >= 0 && s < sectionCapacity) {
-				MemoryUtil.memPutFloat(basePtr + ((long) s << 2), shadow[s]);
-				if (s < minSlot) {
-					minSlot = s;
-				}
-				if (s > maxSlot) {
-					maxSlot = s;
-				}
-			}
-		}
-		if (!target.coherent && maxSlot >= minSlot) {
-			Vma.vmaFlushAllocation(vma, target.allocation, (long) minSlot << 2, (long) (maxSlot - minSlot + 1) << 2);
-		}
-		visDirtyCounts[ringSlot] = 0;
 	}
 
 	private void recordSectionVisibility(int slot, float vis) {
-		if (slot < 0 || slot >= sectionVisShadow.length) {
-			return;
-		}
+		if (slot < 0 || slot >= sectionVisShadow.length || sectionVisShadow[slot] == vis) return;
 		sectionVisShadow[slot] = vis;
-		for (int r = 0; r < RING_FRAMES; r++) {
-			if (visFullSync[r]) {
-				continue;
-			}
-			int n = visDirtyCounts[r];
-			if (n >= VIS_DIRTY_OVERFLOW) {
-				visFullSync[r] = true;
-				visDirtyCounts[r] = 0;
-			} else {
-				int[] arr = visDirtySlots[r];
-				if (n == arr.length) {
-					arr = Arrays.copyOf(arr, Math.min(VIS_DIRTY_OVERFLOW, arr.length * 2));
-					visDirtySlots[r] = arr;
-				}
-				arr[n] = slot;
-				visDirtyCounts[r] = n + 1;
-			}
-		}
+		for (VisibilityUpdates updates : visUpdates) updates.mark(slot);
 	}
 
 	/**
@@ -630,16 +648,14 @@ final class VulkanMeshArena {
 					sectionVisShadow = new float[INITIAL_SECTIONS];
 				}
 				Arrays.fill(sectionVisShadow, 1.0f);
-				Arrays.fill(visFullSync, true);
-				Arrays.fill(visDirtyCounts, 0);
+				for (VisibilityUpdates updates : visUpdates) updates.invalidate();
 			}
 		} else {
 			quadAlloc.clear();
 			meshletAlloc.clear();
 			if (taskShaderMode && sectionVisShadow != null) {
 				Arrays.fill(sectionVisShadow, 1.0f);
-				Arrays.fill(visFullSync, true);
-				Arrays.fill(visDirtyCounts, 0);
+				for (VisibilityUpdates updates : visUpdates) updates.invalidate();
 			}
 		}
 		freeSlotCount = sectionCapacity;
@@ -767,8 +783,7 @@ final class VulkanMeshArena {
 			float[] grownShadow = Arrays.copyOf(sectionVisShadow, nextCap);
 			Arrays.fill(grownShadow, oldCap, nextCap, 1.0f);
 			sectionVisShadow = grownShadow;
-			Arrays.fill(visFullSync, true);
-			Arrays.fill(visDirtyCounts, 0);
+			for (VisibilityUpdates updates : visUpdates) updates.invalidate();
 		}
 		sectionCapacity = nextCap;
 		return true;
@@ -796,18 +811,16 @@ final class VulkanMeshArena {
 	private long reserveStaging(VulkanCommandEncoder encoder, long bytes) {
 		long aligned = align16(bytes);
 		GpuBuf cur = stagingRing[ringSlot];
-		if (stagingOffset + aligned > cur.byteSize) {
-			long newSize = Math.max(cur.byteSize * 2L, align16(stagingOffset + aligned) * 2L);
+		long newSize = staging.replacementBytes(cur.byteSize, aligned);
+		if (newSize != 0) {
 			GpuBuf bigger = createStagingBuffer(newSize);
 			long oldBuf = cur.buffer;
 			long oldAlloc = cur.allocation;
 			stagingRing[ringSlot] = bigger;
-			stagingOffset = 0L;
+			staging.replaced();
 			encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
 		}
-		long off = stagingOffset;
-		stagingOffset += aligned;
-		return off;
+		return staging.reserve(aligned);
 	}
 
 	private void pushFreeSlot(int slot) {

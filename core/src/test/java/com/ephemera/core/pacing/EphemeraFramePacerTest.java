@@ -1,5 +1,6 @@
 package com.ephemera.core.pacing;
 
+import com.ephemera.core.platform.RawMouseResampler;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -424,6 +425,26 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
+	void shortInputTailsStillSampleOnTheSame240HzDeadlineAfterAParkSpike() {
+		for (int micros : new int[] {100, 150, 250, 350, 450, 500}) {
+			FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
+			ops.precise = true;
+			EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+			pacer.observeParkOvershoot(1_000_000L, 2_000_000L);
+			for (int frame = 0; frame < 60; frame++) {
+				long deadline = ops.nowNs + 3_000_000L;
+				ops.parkOvershootNs = (frame % 3) * 50_000L;
+				ops.spins = 0;
+				pacer.waitForInput(deadline, micros, false, 4_166_667L);
+				assertEquals(deadline, ops.nowNs, "spin budget in us: " + micros);
+				assertTrue(ops.spins * 50 <= micros);
+			}
+			assertEquals(60, ops.parkRequests.size());
+			assertTrue(ops.spinTailDeadlines.isEmpty());
+		}
+	}
+
+	@Test
 	void inputWaitYieldsDuringCaptureSlowCapsInterruptsAndLargeEarlyWakes() {
 		FakeWaitOps ops = new FakeWaitOps(1_000_000_000L);
 		ops.precise = true;
@@ -502,6 +523,38 @@ final class EphemeraFramePacerTest {
 		assertEquals(ops.nowNs, pacer.stableSampleNs(ops.nowNs));
 		pacer.reset();
 		assertEquals(0L, pacer.latchedStableSampleNs());
+	}
+
+	@Test
+	void lateSubmissionKeepsMouseAndWalkingStepsTogether() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		var pacer = new EphemeraFramePacer(ops);
+		var mouse = new RawMouseResampler();
+		long packet = ops.nowNs, previous = 0;
+		int sent = 0;
+		double travel = 0;
+		for (int i = 0; i < 32; i++) {
+			pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true, true);
+			long target = pacer.latchedTargetPresentNs();
+			long walking = pacer.stableSampleNs(ops.nowNs);
+			while (packet <= ops.nowNs) {
+				mouse.add(1, 0, 1, packet);
+				packet += 125_000;
+				sent++;
+			}
+			mouse.sample(ops.nowNs, pacer.mouseSampleNs());
+			travel += mouse.dx();
+			if (i >= 10) {
+				assertEquals(walking - previous, mouse.dx() * 125_000, 65_000, "frame " + i);
+				assertEquals(target, pacer.latchedStableSampleNs());
+			}
+			previous = walking;
+			ops.nowNs = i == 15 ? target + 750_000 : ops.nowNs + 500_000;
+			pacer.paceTwoStagePrePresent(240, 500, false);
+			assertEquals(0, pacer.mouseSampleNs());
+		}
+		mouse.sample(packet + 1_000_000);
+		assertEquals(sent, travel + mouse.dx(), 1e-8);
 	}
 
 	@Test
@@ -642,6 +695,90 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
+	void returningToQuickTicksKeepsMouseTravelEvenWithoutMovingPresent() {
+		for (int fps : new int[]{144, 240, 360}) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			ops.precise = true;
+			var pacer = new EphemeraFramePacer(ops);
+			long previousLead = 0;
+			boolean parked = false;
+			for (int frame = 0; frame < 180; frame++) {
+				boolean tick = frame % 12 == 0;
+				pacer.paceTwoStageHead(fps, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
+				long target = pacer.latchedTargetPresentNs();
+				long start = ops.nowNs;
+				long simulation = tick ? (frame >= 24 && frame <= 84 ? 2_700_000L : 400_000L) : 0;
+				ops.nowNs += simulation;
+				if (tick) {
+					int spins = ops.spins;
+					int signals = ops.spinTailDeadlines.size();
+					int parks = ops.parkRequests.size();
+					long waited = pacer.paceBufferedTick(start, 500);
+					assertEquals(waited, ops.nowNs - start - simulation);
+					assertEquals(signals, ops.spinTailDeadlines.size());
+					assertTrue(ops.spins - spins <= 10);
+					if (frame >= 96 && ops.parkRequests.size() > parks) parked = true;
+				}
+				long lead = target - ops.nowNs;
+				if (frame >= 96) assertEquals(previousLead, lead, 100_000.0, fps + " Hz, frame " + frame);
+				previousLead = lead;
+				ops.nowNs += 650_000;
+				pacer.observeCpuWork(simulation + 650_000, tick);
+				pacer.paceTwoStagePrePresent(fps, 500, false);
+				if (frame >= 96) assertEquals(target, ops.nowNs, 50_000.0);
+				pacer.observePostPresent(ops.nowNs += 10_000, fps);
+			}
+			assertTrue(parked);
+		}
+	}
+
+	@Test
+	void twoExpensiveTicksGiveTheThirdEnoughTimeButAnOutlierDoesNotSetTheBudget() {
+		for (boolean sustained : new boolean[]{false, true}) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			ops.precise = true;
+			var pacer = new EphemeraFramePacer(ops);
+			long previousLead = 0;
+			for (int frame = 0; frame <= 60; frame++) {
+				boolean tick = frame % 12 == 0;
+				pacer.paceTwoStageHead(240, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
+				long start = ops.nowNs;
+				long simulation = tick ? (frame >= 36 && (sustained || frame == 36) ? 2_250_000 : 300_000) : 0;
+				ops.nowNs += simulation;
+				if (tick) pacer.paceBufferedTick(start, 500);
+				long lead = pacer.latchedTargetPresentNs() - ops.nowNs;
+				if (frame == 48 && !sustained) {
+					assertTrue(ops.nowNs - start - simulation <= 500_000L);
+				}
+				if (frame == 60) assertEquals(previousLead, lead, 100_000.0);
+				previousLead = lead;
+				ops.nowNs += 650_000;
+				pacer.observeCpuWork(simulation + 650_000, tick);
+				pacer.paceTwoStagePrePresent(240, 500, false);
+			}
+		}
+	}
+
+	@Test
+	void expensiveRenderingAloneDoesNotFundAnExtraInputPark() {
+		var ops = new FakeWaitOps(10_000_000_000L);
+		ops.precise = true;
+		var pacer = new EphemeraFramePacer(ops);
+		pacer.observeCpuWork(650_000L, false);
+		for (int frame = 0; frame < 12; frame++) {
+			pacer.paceTwoStageHead(240, true, 0L, 500, false, true, true);
+			long start = ops.nowNs;
+			ops.nowNs += 400_000L;
+			int parks = ops.parkRequests.size();
+			assertTrue(pacer.paceBufferedTick(start, 500) <= 500_000L);
+			assertEquals(parks, ops.parkRequests.size());
+			ops.nowNs += 2_000_000L;
+			pacer.observeCpuWork(2_400_000L, true);
+			pacer.paceTwoStagePrePresent(240, 500, false);
+		}
+	}
+
+	@Test
 	void quickTickUsesTheNormalInputTimeWithoutDelayingPresent() {
 		var ops = new FakeWaitOps(10_000_000_000L);
 		ops.precise = true;
@@ -740,6 +877,34 @@ final class EphemeraFramePacerTest {
 			}
 			lastInput = input;
 			lastPresent = ops.nowNs;
+		}
+	}
+
+	@Test
+	void blockingPresentAfterArmingOrAHitchDoesNotCompressTheNextFrame() {
+		for (int fps : new int[]{144, 240, 360}) {
+			for (String scenario : new String[]{"arming", "beforeHead", "duringRender"}) {
+				var ops = new FakeWaitOps(10_000_000_000L);
+				var pacer = new EphemeraFramePacer(ops);
+				long period = Math.round(1e9 / fps);
+				if (!scenario.equals("arming")) {
+					pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+					pacer.paceTwoStagePrePresent(fps, 500, false);
+					ops.nowNs += 50_000L;
+					pacer.observePostPresent(ops.nowNs, fps);
+				}
+				if (scenario.equals("beforeHead")) ops.nowNs += 2 * period;
+				pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+				if (scenario.equals("duringRender")) ops.nowNs += 2 * period;
+				pacer.paceTwoStagePrePresent(fps, 500, false);
+				ops.nowNs += period * 4 / 5;
+				long returned = ops.nowNs;
+				pacer.observePostPresent(returned, fps);
+				pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+				assertEquals(period, pacer.latchedTargetPresentNs() - returned, scenario + " at " + fps);
+				assertEquals(returned + period, pacer.mouseSampleNs());
+				assertEquals(returned + period, pacer.stableSampleNs(ops.nowNs));
+			}
 		}
 	}
 

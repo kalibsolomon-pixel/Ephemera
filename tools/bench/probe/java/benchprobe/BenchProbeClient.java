@@ -15,7 +15,6 @@ import net.minecraft.core.particles.ParticleTypes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -105,6 +104,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long lastCompletionNs;
 	private static int completedIntervals;
 	private static boolean ticked;
+	private static int motionTicks;
 	private static int fluidStep = 0;
 	private static int startLoadedChunks = 0;
 	private static int maxLoadedChunks = 0;
@@ -114,6 +114,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long sceneStartGcCount = 0L;
 	private static int sceneStartLoadedChunks = 0;
 	private static long sceneStartGcTimeMs = 0L;
+	private static long sceneStartCycles, sceneStartCycleMs;
 	private static long sceneMeasureStartNs = 0L;
 	private static long sceneMeasureStartEpochMs = 0L;
 	private static long renderThreadId = -1L;
@@ -149,7 +150,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
-		if (MOTION) CAMERA_PAN.renderStarted(currentRenderStartNs);
+		if (MOTION) {
+			CAMERA_PAN.renderStarted(currentRenderStartNs);
+			CAMERA_PAN.interpolation(motionTicks, Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false));
+		}
 	}
 
 	public static void onRenderFrameEnd() {
@@ -157,8 +161,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		long now = System.nanoTime();
-		long gcCount = totalGcCount();
+		long gcCount = GC.count();
 		boolean gcDuringFrame = gcCount != frameLastGcCount;
+		if (MOTION) CAMERA_PAN.renderEnded(now - sceneMeasureStartNs, gcDuringFrame);
 		frameLastGcCount = gcCount;
 		if (currentRenderStartNs != 0L && renderCount < RENDER_DURATIONS.length) {
 			long renderDt = now - currentRenderStartNs;
@@ -192,12 +197,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			if (mc.player != null) {
 				double t = (now - sweepStartNs) / 1_000_000_000.0;
 				switch (motionMode) {
-					case 5 -> {
-						// Sample the rendered camera, then turn using the game's interpolation clock.
-						CAMERA_PAN.observe(mc.gameRenderer.mainCamera().yRot());
-						float yaw = CAMERA_PAN.advance(mc.getDeltaTracker().getGameTimeDeltaTicks());
-						mc.player.absSnapTo(0.5, 128.0, 0.5, yaw, 16.0f);
-					}
+					case 5 -> CAMERA_PAN.observe(mc.gameRenderer.mainCamera().yRot());
 					case 1 -> {
 						float yaw = (float) ((t * 36.0) % 360.0);
 						mc.player.setYRot(yaw);
@@ -234,6 +234,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 		if (!MOTION || !measuringFrames) return;
 		CAMERA_PAN.mouseSample(System.nanoTime(), ticked);
 		ticked = false;
+		Minecraft mc = Minecraft.getInstance();
+		if (motionMode == 5 && mc.player != null) {
+			// Apply this frame's delta before camera extraction, at the same point as input.
+			float yaw = CAMERA_PAN.advance(mc.getDeltaTracker().getGameTimeDeltaTicks());
+			mc.player.absSnapTo(0.5, 128.0, 0.5, yaw, 16.0f);
+		}
 	}
 
 	/** Include the pre-present pacing wait, which occurs after GameRenderer.render returns. */
@@ -248,6 +254,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 	public static void onClientTick() {
 		ticked = true;
+		if (MOTION) motionTicks++;
 		Minecraft mc = Minecraft.getInstance();
 		if (phase == Phase.DONE) {
 			return;
@@ -315,6 +322,11 @@ public final class BenchProbeClient implements ClientModInitializer {
 				enter(Phase.SCENE1_SETTLE, now);
 			}
 			case SCENE1_SETTLE -> {
+				// Hold the pan's viewpoint during warmup. Creative players can otherwise
+				// fall to ground level and trigger a second visibility rebuild on frame one.
+				if (MOTION && mc.player != null) {
+					mc.player.absSnapTo(0.5, 128.0, 0.5, 0.0f, 16.0f);
+				}
 				if (!MOTION && phaseTicks == 10) {
 					captureScreenshot(mc, "scene1_terrain_vista");
 				}
@@ -669,11 +681,13 @@ public final class BenchProbeClient implements ClientModInitializer {
 		sceneMeasureStartNs = now;
 		sceneMeasureStartEpochMs = System.currentTimeMillis();
 		sceneStartAllocBytes = currentRenderAllocBytes();
-		sceneStartGcCount = totalGcCount();
-		sceneStartGcTimeMs = totalGcTimeMs();
+		sceneStartGcCount = GC.count();
+		sceneStartGcTimeMs = GC.timeMs();
+		sceneStartCycles = CONCURRENT_GC.count();
+		sceneStartCycleMs = CONCURRENT_GC.timeMs();
 		Minecraft mcStart = Minecraft.getInstance();
 		sceneStartLoadedChunks = mcStart.level != null ? mcStart.level.getChunkSource().getLoadedChunksCount() : 0;
-		frameLastGcCount = totalGcCount();
+		frameLastGcCount = sceneStartGcCount;
 		gcFrameMaxNs = 0L;
 		noGcFrameMaxNs = 0L;
 		gcFrameRenderMaxNs = 0L;
@@ -715,8 +729,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 		double elapsedSec = Math.max(0.001, (now - sceneMeasureStartNs) / 1e9);
 		long allocDelta = Math.max(0L, currentRenderAllocBytes() - sceneStartAllocBytes);
 		double allocMbPerSec = (allocDelta / (1024.0 * 1024.0)) / elapsedSec;
-		long gcCount = totalGcCount() - sceneStartGcCount;
-		long gcTimeMs = totalGcTimeMs() - sceneStartGcTimeMs;
+		long gcCount = GC.count() - sceneStartGcCount;
+		long gcTimeMs = GC.timeMs() - sceneStartGcTimeMs;
+		long cycles = CONCURRENT_GC.count() - sceneStartCycles;
+		long cycleMs = CONCURRENT_GC.timeMs() - sceneStartCycleMs;
 		double usedHeapMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024.0 * 1024.0);
 
 		int n = frameCount;
@@ -732,7 +748,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			long[] sorted = Arrays.copyOf(FRAME_DELTAS, n);
 			Arrays.sort(sorted);
 			long totalNs = 0L;
-			long lateThresholdNs = FPS_CAP > 0 ? Math.round((1_000_000_000.0 / FPS_CAP) * 1.15) : 0L;
+			long lateThresholdNs = CameraPan.lateThresholdNs(FPS_CAP);
 			int lateFrames = 0;
 			for (int i = 0; i < n; i++) {
 				totalNs += sorted[i];
@@ -796,9 +812,17 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("noGcFrameRenderMaxMs", round3(noGcFrameRenderMaxNs / 1e6));
 		row.put("gcCount", gcCount);
 		row.put("gcTimeMs", gcTimeMs);
+		row.put("gcBeans", GC.names());
+		row.put("concurrentGcBeans", CONCURRENT_GC.names());
+		row.put("concurrentGcCount", cycles);
+		row.put("concurrentGcTimeMs", cycleMs);
 		row.put("usedHeapMb", round2(usedHeapMb));
 		if (MOTION) {
 			row.putAll(CAMERA_PAN.summary(FPS_CAP));
+			if (FPS_CAP > 0 && completedIntervals == n && renderCount == n + 1) {
+				row.put("lateMotion", CAMERA_PAN.lateMotion(FPS_CAP, FRAME_DELTAS, RENDER_DURATIONS, COMPLETION_DELTAS, n));
+			}
+			row.put("interpolation", CAMERA_PAN.interpolationSummary(COMPLETION_DELTAS, completedIntervals));
 			if (REFRESH_HZ > 0 && completedIntervals == n && CAMERA_PAN.matchesFrames(n)) {
 				row.put("simulatedRefresh", CAMERA_PAN.sampleRefresh(COMPLETION_DELTAS, REFRESH_HZ));
 			}
@@ -891,25 +915,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 		return 0L;
 	}
 
-	private static final List<GarbageCollectorMXBean> GC_BEANS = ManagementFactory.getGarbageCollectorMXBeans();
-
-	private static long totalGcCount() {
-		long sum = 0L;
-		for (int i = 0, n = GC_BEANS.size(); i < n; i++) {
-			long c = GC_BEANS.get(i).getCollectionCount();
-			if (c > 0) sum += c;
-		}
-		return sum;
-	}
-
-	private static long totalGcTimeMs() {
-		long sum = 0L;
-		for (int i = 0, n = GC_BEANS.size(); i < n; i++) {
-			long t = GC_BEANS.get(i).getCollectionTime();
-			if (t > 0) sum += t;
-		}
-		return sum;
-	}
+	private static final GcCounters GC = new GcCounters(false);
+	private static final GcCounters CONCURRENT_GC = new GcCounters(true);
 
 	private static double tailFps(long[] sorted, int n, double frac) {
 		int k = Math.max(1, (int) Math.ceil(n * frac));

@@ -45,6 +45,8 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	@Unique private long ephemera$lastUiNs;
 	@Unique private boolean ephemera$uiNsInit;
 	@Unique private boolean ephemera$sampleTick;
+	@Unique private boolean ephemera$sampleOrdinaryFrame;
+	@Unique private final SubMsTimerMath.RenderDelay ephemera$renderDelay = new SubMsTimerMath.RenderDelay();
 
 	@Override
 	public long ephemera$lastGameNs() {
@@ -64,7 +66,9 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	@Overwrite
 	public int advanceGameTime(long currentMs) {
 		ephemera$sampleTick = false;
+		ephemera$sampleOrdinaryFrame = false;
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
+			ephemera$renderDelay.reset();
 			ephemera$gameNsInit = false;
 			EphemeraPacerRuntime.clearVisualClock();
 			this.deltaTicks = (float) (currentMs - this.lastMs) / this.targetMsptProvider.apply(this.msPerTick);
@@ -104,7 +108,9 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 			fResidual = Math.nextDown(1.0f);
 		}
 		this.deltaTickResidual = fResidual;
-		ephemera$sampleTick = ticks == 1 && wallAligned && sampleNs == wallNs && targetMspt == 50.0f;
+		boolean realtime = wallAligned && sampleNs == wallNs && targetMspt == 50.0f;
+		ephemera$sampleTick = realtime && ticks == 1;
+		ephemera$sampleOrdinaryFrame = realtime && ticks == 0;
 		return ticks;
 	}
 
@@ -125,17 +131,22 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 	public void advanceRealTime(long currentMs) {
 		if (!EphemeraCommon.config().framePacerSubMsTimer) {
 			ephemera$uiNsInit = false;
+			ephemera$renderDelay.reset();
 			this.realtimeDeltaTicks = (float) (currentMs - this.lastUiMs) / this.msPerTick;
 			this.lastUiMs = currentMs;
 			return;
 		}
 		long nowNs = System.nanoTime();
-		if (ephemera$sampleTick) {
-			ephemera$sampleTick = false;
-			if (!paused && !frozen) {
-				EphemeraPacerRuntime.sampleAfterTick(this, deltaTickResidual, nowNs - ephemera$lastGameWallNs);
-			}
+		// advanceRealTime follows acquisition, including on frames without a tick.
+		if ((ephemera$sampleTick || ephemera$sampleOrdinaryFrame) && !paused && !frozen
+				&& EphemeraPacerRuntime.canSampleRenderDelay(this, ephemera$sampleTick)) {
+			long offset = ephemera$renderDelay.offsetNs(deltaTickResidual,
+				nowNs - ephemera$lastGameWallNs, ephemera$sampleTick);
+			if (offset > 0) EphemeraPacerRuntime.applyRenderDelay(this, offset);
+		} else {
+			ephemera$renderDelay.reset();
 		}
+		ephemera$sampleTick = ephemera$sampleOrdinaryFrame = false;
 		double elapsedMs = SubMsTimerMath.resolveElapsedMs(
 			currentMs, this.lastUiMs, nowNs, ephemera$lastUiNs, ephemera$uiNsInit);
 		ephemera$lastUiNs = nowNs;

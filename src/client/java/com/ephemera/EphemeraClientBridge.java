@@ -56,6 +56,7 @@ final class EphemeraClientBridge implements EphemeraSettingsBridge {
 		// The values mixins were applied with, so restart warnings compare against them.
 		EphemeraSettingsScreen.RestartGate.capture(EphemeraCommon.config());
 		ObjectShare share = FabricLoader.getInstance().getObjectShare();
+		share.put("ephemera:defer_text_cache", (Runnable) com.ephemera.render.gui.WorldPreparedTextCache::deferWrites);
 
 		Map<String, MethodHandle> fastWrite = RenderPlatform.fastWriteHandles();
 		if (!fastWrite.isEmpty()) {

@@ -200,14 +200,16 @@ def native_fps_setting(fps_cap: int) -> int:
     return fps_cap if 10 <= fps_cap <= 250 and fps_cap % 10 == 0 else 260
 
 
-def configure_ephemera_cap(run_dir: Path, fps_cap: int) -> None:
+def configure_ephemera_cap(run_dir: Path, fps_cap: int, *, disable_flip: bool = False) -> None:
     config = run_dir / "config" / "ephemera.json"
     cap = fps_cap if native_fps_setting(fps_cap) == 260 else 0
-    if not cap and not config.exists():
+    if not cap and not disable_flip and not config.exists():
         return
     config.parent.mkdir(exist_ok=True)
     settings = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
     settings["extendedFpsLimit"] = cap
+    if disable_flip:
+        settings["borderlessFlipOptimization"] = False
     config.write_text(json.dumps(settings), encoding="utf-8")
 
 
@@ -250,8 +252,10 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
     (run_dir / "options.txt").write_text("\n".join(opts) + "\n", encoding="utf-8")
 
 
-def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0) -> dict | None:
+def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0, disable_flip: bool = False) -> dict | None:
     spec = MOD_SETS[target]
+    if disable_flip and (not borderless or spec["disable_ephemera"] or os.name != "nt"):
+        raise ValueError("--no-borderless-flip requires --borderless and Ephemera on Windows")
     if fps_cap != 0 and not 10 <= fps_cap <= (259 if spec["disable_ephemera"] else 1000):
         raise ValueError(f"{target} cannot apply a {fps_cap} FPS cap")
     minecraft = minecraft or default_minecraft()
@@ -261,7 +265,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
     run_dir = REPO / "build" / "bench" / f"game-{label}-{backend.lower()}"
     prepare_run_dir(run_dir, spec["mods"], backend, render_distance, fps_cap=fps_cap, vsync=vsync, borderless=borderless)
     if not spec["disable_ephemera"]:
-        configure_ephemera_cap(run_dir, fps_cap)
+        configure_ephemera_cap(run_dir, fps_cap, disable_flip=disable_flip)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     result_file = out_dir / f"bench-{label}-{backend.lower()}.json"
@@ -396,6 +400,9 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
 
     if result_file.exists():
         data = json.loads(result_file.read_text(encoding="utf-8"))
+        if disable_flip:
+            data["borderlessFlipOptimization"] = False
+            result_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         for sc_name, sc in data.get("scenes", {}).items():
             print(
                 f"  {sc_name:20s}: {sc['avgFps']:7.1f} FPS | med {sc['medianMs']:6.3f} ms | "
@@ -450,6 +457,7 @@ def main() -> None:
     ap.add_argument("--refresh-hz", type=int, default=0, help="model fixed-refresh camera sampling in the motion suite (0 = off)")
     ap.add_argument("--vsync", action="store_true", help="enable VSync during benchmark run")
     ap.add_argument("--borderless", action="store_true", help="request borderless fullscreen and leave the game on its default display")
+    ap.add_argument("--no-borderless-flip", action="store_true", help="disable Ephemera's Borderless Flip Optimization for a Windows --borderless run")
     ap.add_argument("--presentmon", default="", help="attach PresentMon ('auto' or path to PresentMon-x64.exe)")
     ap.add_argument("--clock-offset-ms", type=int, default=0, help="Add this verified offset to PresentMon timestamps")
     args = ap.parse_args()
@@ -475,7 +483,7 @@ def main() -> None:
                     target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
                     args.render_distance, args.suite, args.spark, minecraft,
                     fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
-                    clock_offset_ms=args.clock_offset_ms,
+                    clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
                 )
                 if res:
                     summary[key] = res

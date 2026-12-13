@@ -146,6 +146,14 @@ dependencies {
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
+// Keep the camera math and its tests together across benchmark and normal
+// builds. Only the opt-in benchmark run loads the actual Fabric probe.
+sourceSets.test.java.srcDir 'tools/bench/probe/test'
+tasks.named('compileTestJava') {
+	source file('tools/bench/probe/java/benchprobe/CameraPan.java')
+	source file('tools/bench/probe/java/benchprobe/GcCounters.java')
+}
+
 tasks.named('test') {
 	useJUnitPlatform()
 }

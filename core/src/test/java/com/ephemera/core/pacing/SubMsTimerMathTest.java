@@ -8,6 +8,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SubMsTimerMathTest {
 	@Test
+	void aSlowAcquisitionDoesNotTransferMotionIntoTheNextTick() {
+		var delay = new SubMsTimerMath.RenderDelay();
+		assertEquals(0, delay.offsetNs(.98f, 19_000, false));
+		assertEquals(244_000, delay.offsetNs(.99f, 263_000, false));
+		assertEquals(582_900, delay.offsetNs(.01f, 601_900, true));
+		assertEquals(12_000, delay.offsetNs(.02f, 31_000, false));
+	}
+
+	@Test
+	void sharedWaitsAndResetsDoNotCreateArtificialMotion() {
+		var delay = new SubMsTimerMath.RenderDelay();
+		for (int i = 0; i < 10; i++) assertEquals(0, delay.offsetNs(.5f, 3_600_000, false));
+		assertEquals(500_000, delay.offsetNs(.1f, 4_100_000, true));
+		assertEquals(390_625, delay.offsetNs(.9921875f, 5_000_000, false));
+		delay.reset();
+		assertEquals(0, delay.offsetNs(.5f, 6_000_000, false));
+		assertEquals(0, delay.offsetNs(.5f, 6_000_000, false));
+	}
+
+	@Test
+	void aSharedSurfaceWaitDoesNotMoveTheCameraTwiceOnTickFrames() {
+		// A queued 240 Hz swapchain can spend the same 3.6 ms waiting on every frame.
+		// Adding that wait only on a tick would turn two equal steps into 7.77 and 0.57 ms.
+		assertEquals(0, SubMsTimerMath.tickRenderOffsetNs(0.04f, 3_600_000, 3_600_000));
+		assertEquals(0, SubMsTimerMath.tickRenderOffsetNs(0.04f, 3_300_000, 3_600_000));
+		assertEquals(500_000, SubMsTimerMath.tickRenderOffsetNs(0.04f, 4_100_000, 3_600_000));
+		assertEquals(14_580_000, SubMsTimerMath.tickRenderOffsetNs(0.04f, 14_600_000, 20_000));
+		assertEquals(390_625, SubMsTimerMath.tickRenderOffsetNs(0.9921875f, 4_100_000, 3_600_000));
+	}
+
+	@Test
 	void tickWorkBelongsToTheFrameAboutToRender() {
 		// From a 26.2 walk. Clock samples straddling a tick are 0.6204 and 1.3356 ms
 		// apart, but the renderer spends another 0.6883 ms on that first frame.
@@ -250,6 +281,43 @@ final class SubMsTimerMathTest {
 	}
 
 	@Test
+	void asymmetricWakeJitterDoesNotAccumulateIntoACameraJump() {
+		for (double rate : new double[]{144, 239.76, 240}) {
+			int hz = (int) Math.round(rate);
+			var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+			long previous = 1_000_000_000L;
+			q.observePresent(previous, hz);
+			double elapsed = 0, advanced = 0;
+			for (int i = 1; i <= 1200; i++) {
+				// One late return, then two smaller recoveries. Only the late
+				// interval is outside the refresh lock detector's tolerance.
+				long delay = i % 24 == 0 ? 900_000 : i % 24 == 1 ? 450_000 : 0;
+				long present = 1_000_000_000L + Math.round(i * 1e9 / rate) + delay;
+				q.observePresent(present, hz);
+				double raw = (present - previous) * 1e-6;
+				double step = q.quantizeElapsedMs(raw, hz);
+				elapsed += raw;
+				advanced += step;
+				assertEquals(elapsed, advanced + q.errorNs() * 1e-6, 1e-7);
+				if (i > 120) {
+					assertTrue(q.isFixedRefreshLocked());
+					assertEquals(1000.0 / rate, step, 0.001, rate + " Hz, frame " + i);
+				}
+				previous = present;
+			}
+		}
+	}
+
+	@Test
+	void snapEligibleIntervalsAloneCannotEstablishRefreshLock() {
+		var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		for (int i = 0; i < 240; i++) {
+			q.observePresent(1_000_000_000L + Math.round(i * 1e9 / 240) + i % 2 * 900_000L, 240);
+			assertFalse(q.isFixedRefreshLocked());
+		}
+	}
+
+	@Test
 	void nearRefreshVrrDoesNotRedefineTheMonitorPeriodAndRefreshChangesResetHistory() {
 		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
 		long t = 1_000_000_000L;
@@ -356,6 +424,50 @@ final class SubMsTimerMathTest {
 		assertEquals(95.0, locked.quantizeElapsedMs(95.0, 60), 1e-9, ">4 periods must pass through");
 		assertEquals(0.0, locked.errorNs(), 1e-9, "Spike pass-through resets residual error");
 		assertEquals(24.5, locked.quantizeElapsedMs(24.5, 60), 1e-9, "Half-period off (>25%) must pass through");
+	}
+
+	@Test
+	void gradualWakeJitterAndMissedVblanksKeepLockButLongPausesClearIt() {
+		var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 130; i++) q.observePresent(t += 4_166_667L, 240);
+		for (int i = 0; i < 120; i++) {
+			// A 400 us delay accumulated over four wakes, followed by recovery.
+			long dt = switch (i % 6) {
+				case 4 -> 3_766_667L;
+				case 5 -> 8_333_333L;
+				default -> 4_266_667L;
+			};
+			q.observePresent(t += dt, 240);
+			assertTrue(q.isFixedRefreshLocked());
+		}
+		q.observePresent(t += 100_000_000L, 240);
+		assertFalse(q.isFixedRefreshLocked());
+		for (int i = 0; i < 24; i++) q.observePresent(t += 4_166_667L, 240);
+		assertTrue(q.isFixedRefreshLocked());
+	}
+
+	@Test
+	void switchingFromLockedVsyncToVrrDoesNotDumpResidualIntoOneFrame() {
+		for (int cap : new int[] {225, 231, 255}) {
+			var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+			long t = 1_000_000_000L;
+			for (int i = 0; i < 130; i++) q.observePresent(t += 4_166_667L, 240);
+			assertTrue(q.isFixedRefreshLocked());
+			double raw = 1000.0 / cap;
+			double advanced = 0;
+			double worst = 0;
+			for (int i = 1; i <= 60; i++) {
+				q.observePresent(t += Math.round(raw * 1e6), 240);
+				double step = q.quantizeElapsedMs(raw, 240);
+				worst = Math.max(worst, Math.abs(step - raw));
+				advanced += step;
+				assertEquals(i * raw, advanced + q.errorNs() * 1e-6, 1e-7);
+			}
+			assertTrue(worst < 0.32, cap + " cap, largest step error (ms) " + worst);
+			assertFalse(q.isFixedRefreshLocked());
+			assertEquals(60 * raw, advanced, 1e-7);
+		}
 	}
 
 	@Test

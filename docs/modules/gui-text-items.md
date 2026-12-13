@@ -16,6 +16,17 @@ Minecraft 26.2 (unobfuscated, Mojang names). Targets the GUI hot spots measured 
 | `ArrayList.hashCodeRange` 1.15% (model-identity `ArrayList` hashed/compared by `HashSet.add`, `Sets.union`, `HashMap.get` for every item every frame) | `ModelIdentityKey`: same equality, hash cached; plus a per-key atlas-slot memo that skips the map probe |
 | Background-window FPS | Optional unfocused FPS cap |
 
+### Cached HUD drawing
+
+Text and image draws share exact matrix snapshots, including the formatted-text and
+texture-view overloads. Each cache set holds two snapshots or texture setups so
+alternating HUD elements can reuse their entries. Resource reloads clear texture setups.
+
+A font provider that emits a temporary bitmap can call the optional Fabric ObjectShare
+`Runnable` at `ephemera:defer_text_cache` on the render thread while preparing the
+glyph. Existing entries remain readable. New prepared lines stay out of the cache
+for the rest of the frame so the next draw can retry after font or shader warmup.
+
 ## Mixin classes
 
 All names are relative to `com.ephemera.mixin.client`; register them in `ephemera.client.mixins.json`

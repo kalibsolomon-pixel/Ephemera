@@ -9,6 +9,7 @@ import com.ephemera.mixin.client.terrain.TerrainFogRendererAccessor;
 import com.ephemera.mixin.client.terrain.TerrainRenderSectionFadeAccessor;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.terrain.gl.GlSingleMdiTerrain;
+import com.ephemera.render.terrain.vulkan.MeshVisibilityBatch;
 import com.ephemera.render.terrain.vulkan.VulkanMeshSectionHandle;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.ephemera.visuals.VisualsRuntime;
@@ -227,8 +228,7 @@ public final class ChunkRenderBatcher {
 	private int meshSectionCount;
 	private long meshTaskVersion;
 	private int meshActiveLayerMask;
-	private int[] meshVisUpdateSlots = new int[128];
-	private float[] meshVisUpdateValues = new float[128];
+	private final MeshVisibilityBatch visibilityBatch = new MeshVisibilityBatch();
 	private SectionRenderDispatcher.RenderSection[] meshFadingSections = new SectionRenderDispatcher.RenderSection[64];
 	private VulkanMeshSectionHandle[] meshFadingHandles = new VulkanMeshSectionHandle[64];
 	private int meshFadingCount;
@@ -641,15 +641,12 @@ public final class ChunkRenderBatcher {
 			planValid = false;
 		}
 		if (meshActive && (meshSolidTaskCount + meshCutoutTaskCount) > 0) {
-			int visUpdateCount = 0;
+			visibilityBatch.clear();
 			int i = 0;
 			while (i < meshFadingCount) {
 				float vis = visibility(meshFadingSections[i], now);
 				VulkanMeshSectionHandle h = meshFadingHandles[i];
-				if (vis != h.lastVisibility) {
-					visUpdateCount = addMeshVisUpdate(visUpdateCount, h.slot, vis);
-					h.lastVisibility = vis;
-				}
+				visibilityBatch.add(h, vis);
 				if (vis == 1.0f) {
 					int last = --meshFadingCount;
 					meshFadingSections[i] = meshFadingSections[last];
@@ -664,7 +661,7 @@ public final class ChunkRenderBatcher {
 				meshSolidTasks, meshSolidTaskCount,
 				meshCutoutTasks, meshCutoutTaskCount,
 				meshTaskVersion, meshActiveLayerMask,
-				meshVisUpdateSlots, meshVisUpdateValues, visUpdateCount,
+				visibilityBatch,
 				frameModelView, camProjection, camBlockX, camBlockY, camBlockZ,
 				camOffX, camOffY, camOffZ, atlasWidth, atlasHeight,
 				fogCull, envEnd, rdEnd, dirCull)) {
@@ -692,6 +689,7 @@ public final class ChunkRenderBatcher {
 	}
 
 	private void clearMeshFading() {
+		visibilityBatch.clear();
 		if (meshFadingCount > 0) {
 			java.util.Arrays.fill(meshFadingSections, 0, meshFadingCount, null);
 			java.util.Arrays.fill(meshFadingHandles, 0, meshFadingCount, null);
@@ -709,17 +707,6 @@ public final class ChunkRenderBatcher {
 		meshFadingSections[n] = section;
 		meshFadingHandles[n] = handle;
 		meshFadingCount = n + 1;
-	}
-
-	private int addMeshVisUpdate(int count, int slot, float vis) {
-		if (count == meshVisUpdateSlots.length) {
-			int next = count * 2;
-			meshVisUpdateSlots = java.util.Arrays.copyOf(meshVisUpdateSlots, next);
-			meshVisUpdateValues = java.util.Arrays.copyOf(meshVisUpdateValues, next);
-		}
-		meshVisUpdateSlots[count] = slot;
-		meshVisUpdateValues[count] = vis;
-		return count + 1;
 	}
 
 	private void clearFading() {
@@ -798,7 +785,7 @@ public final class ChunkRenderBatcher {
 		fadingCount = 0;
 		int prevMeshFadingCount = meshFadingCount;
 		meshFadingCount = 0;
-		int meshVisUpdates = 0;
+		visibilityBatch.clear();
 		VulkanMeshTerrainEngine meshEngine = meshActive ? VulkanMeshTerrainEngine.get() : null;
 		boolean meshTaskMode = meshEngine != null && meshEngine.usesTaskShader();
 		int meshEpoch = meshEngine != null ? meshEngine.arenaEpoch() : -1;
@@ -1073,10 +1060,7 @@ public final class ChunkRenderBatcher {
 								}
 							}
 							activeMeshMask |= handledLayers;
-							if (visibility != h.lastVisibility) {
-								meshVisUpdates = addMeshVisUpdate(meshVisUpdates, h.slot, visibility);
-								h.lastVisibility = visibility;
-							}
+							visibilityBatch.add(h, visibility);
 							if (visibility < 1.0f) {
 								trackMeshFading(section, h);
 							}
@@ -1258,7 +1242,7 @@ public final class ChunkRenderBatcher {
 				meshSolidTasks, meshSolidTaskCount,
 				meshCutoutTasks, meshCutoutTaskCount,
 				meshTaskVersion, meshActiveLayerMask,
-				meshVisUpdateSlots, meshVisUpdateValues, meshVisUpdates,
+				visibilityBatch,
 				frameModelView, camProjection, camBlockX, camBlockY, camBlockZ,
 				camOffX, camOffY, camOffZ, atlasWidth, atlasHeight,
 				fogCull, envEnd, rdEnd, dirCull)) {

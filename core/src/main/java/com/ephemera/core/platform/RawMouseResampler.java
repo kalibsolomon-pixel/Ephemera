@@ -30,7 +30,17 @@ public final class RawMouseResampler {
 		pendingY += y;
 		long interval = (nowNs - lastNs) / reports;
 		// Direct response for starts, reversals, sparse input and bursts after a stall.
-		boolean steady = started && interval >= 60_000 && interval <= 1_250_000
+		// At 1 kHz a single delayed wake can cross the sparse-input cutoff. Allow
+		// half a period of lateness only after establishing a fast report cadence.
+		boolean lateReport = reports == 1 && periodNs <= 1_100_000 && interval <= periodNs * 3 / 2;
+		// At 4–8 kHz a single delayed wake can leave less than 60 us until the next
+		// packet. Keep the established clock only while both gaps and phase agree
+		// within one report. A sustained rate change moves outside that window.
+		long phaseError = nowNs - reportNs - periodNs;
+		boolean fastJitter = reports == 1 && periodNs >= 100_000 && periodNs <= 250_000
+			&& interval > 0 && interval < periodNs * 2
+			&& Math.abs(phaseError) < periodNs;
+		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
 			&& x * lastX + y * lastY > 0;
 		lastX = (double) x / reports;
 		lastY = (double) y / reports;
@@ -43,13 +53,18 @@ public final class RawMouseResampler {
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
 		// separately from arrival jitter and only backdate motion that has already arrived.
-		if (periodNs == 0 || Math.abs(interval - periodNs) > periodNs / 2 || reports > 1) {
+		// Two half-period gaps in a row put us almost a full report ahead of the
+		// old clock. A short gap compensating for a late wake lands near zero.
+		boolean fasterRate = interval * 4 <= periodNs * 3 && phaseError <= -periodNs * 3 / 4;
+		if (periodNs == 0 || reports > 1 || fasterRate || (!fastJitter && Math.abs(interval - periodNs) > periodNs / 2)) {
 			periodNs = interval;
 			reportNs = nowNs;
 		} else {
-			periodNs += (interval - periodNs) / 8;
+			// Track the report rate more slowly than its phase. A late/early pair
+			// should change neither the apparent speed nor the next frame's step.
+			periodNs += (interval - periodNs) / 16;
 			long expected = reportNs + periodNs;
-			reportNs = nowNs - Math.clamp(nowNs - expected, -periodNs / 3, periodNs / 3) * 3 / 4;
+			reportNs = nowNs - Math.clamp(nowNs - expected, -periodNs / 2, periodNs / 2) * 7 / 8;
 		}
 		// A frame target can fall inside a batch. Only reconstruct its recent tail.
 		long latest = Math.min(nowNs, reportNs);

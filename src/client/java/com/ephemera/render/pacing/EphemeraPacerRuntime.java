@@ -104,6 +104,7 @@ public final class EphemeraPacerRuntime {
 	private static long visualClockNs;
 	private static long visualClockWallNs;
 	private static boolean visualClockValid;
+	private static boolean vsyncMouseClockReady;
 	/**
 	 * Whether this frame's diagnostics timestamp was recorded. Starts {@code true} so frames whose
 	 * {@code runTick} HEAD hook never ran are left to {@code GuiFrameMetricsMixin}'s fallback.
@@ -279,20 +280,23 @@ public final class EphemeraPacerRuntime {
 		runPollInputNs = System.nanoTime();
 	}
 
-	/** Only the independent Win32 reader collects motion during both tick pacing and
-	 * surface acquisition. Keep GLFW events and menu input at their vanilla positions. */
-	public static boolean prepareBufferedMouse(Minecraft mc) {
-		if (!Win32BufferedRawMouse.isActive() || !RenderPlatform.isVulkanFifoLatestReadyActive()) {
+	/** Only defer if the platform can collect movement across the surface wait. */
+	public static boolean prepareLateMouse(Minecraft mc) {
+		if (!RenderPlatform.isVulkanFifoLatestReadyActive()) {
 			return false;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
-		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency && cfg.windowsBufferedRawMouseInput
-			&& canSampleInGame(mc);
+		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
+			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
 		if (defer && frameHadGameTick && prePresentTarget >= 120 && !prePresentCapture
 				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
 		}
 		return defer;
+	}
+
+	public static void refreshLateMouse(Minecraft mc) {
+		if (canSampleInGame(mc)) RenderPlatform.refreshLateMouse(mc);
 	}
 
 	private static boolean canSampleInGame(Minecraft mc) {
@@ -371,6 +375,7 @@ public final class EphemeraPacerRuntime {
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
 		vsyncQuantizeActive = false;
+		vsyncMouseClockReady = false;
 		diagnosticsSampledThisFrame = false;
 
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
@@ -557,16 +562,18 @@ public final class EphemeraPacerRuntime {
 		return prePresentTarget > 0 ? PACER.stableSampleNs(nowNs) : nowNs;
 	}
 
-	/** At Unlimited FPS the tick runs after the game clock sample. Use its actual
-	 * duration for this render only, without changing the timer's tick accumulator. */
-	public static void sampleAfterTick(SubMsDeltaTrackerBridge timer, float residual, long elapsedNs) {
-		if (!uncappedTickSampling || !frameHadGameTick) return;
+	public static boolean canSampleRenderDelay(SubMsDeltaTrackerBridge timer, boolean tick) {
+		if (!uncappedTickSampling || frameHadGameTick != tick) return false;
 		// FIFO Latest Ready can tear above refresh with VSync off on Windows.
 		// Skip a measured refresh lock and any remaining quantizer correction.
-		if (vsyncQuantizeActive && (VSYNC_QUANTIZER.isFixedRefreshLocked() || VSYNC_QUANTIZER.errorNs() != 0)) return;
+		if (vsyncQuantizeActive && (VSYNC_QUANTIZER.isFixedRefreshLocked() || VSYNC_QUANTIZER.errorNs() != 0)) return false;
 		Minecraft mc = Minecraft.getInstance();
-		if (mc.getDeltaTracker() != timer || !canSampleInGame(mc)) return;
-		renderOffsetNs = SubMsTimerMath.tickRenderOffsetNs(residual, elapsedNs);
+		return mc.getDeltaTracker() == timer && canSampleInGame(mc);
+	}
+
+	/** Compensate extra acquisition or tick work only for this render, leaving simulation time unchanged. */
+	public static void applyRenderDelay(SubMsDeltaTrackerBridge timer, long offsetNs) {
+		renderOffsetNs = offsetNs;
 		renderOffsetTicks = renderOffsetNs / 50_000_000f;
 		renderTimer = timer;
 	}
@@ -584,9 +591,10 @@ public final class EphemeraPacerRuntime {
 		renderOffsetNs = 0L;
 	}
 
-	/** Input follows the spacing between stable samples. Zero means the frame is unpaced. */
+	/** Follow the same sample spacing as world interpolation. Zero selects real input time. */
 	public static long mouseFrameDeadlineNs() {
-		return prePresentTarget > 0 ? PACER.latchedStableSampleNs() : 0L;
+		if (prePresentTarget > 0) return PACER.mouseSampleNs();
+		return vsyncMouseClockReady && VSYNC_QUANTIZER.isFixedRefreshLocked() ? visualClockNs : 0L;
 	}
 
 	/**
@@ -614,8 +622,10 @@ public final class EphemeraPacerRuntime {
 	public static void advanceVisualClock(long wallNs, double elapsedMs, boolean wallAligned) {
 		if (!visualClockValid || !wallAligned || !Double.isFinite(elapsedMs) || elapsedMs < 0.0 || elapsedMs > 5_000.0) {
 			visualClockNs = wallNs;
+			vsyncMouseClockReady = false;
 		} else {
 			visualClockNs += Math.round(elapsedMs * 1_000_000.0);
+			vsyncMouseClockReady = vsyncQuantizeActive;
 			VisualsDiagnostics.onMotionStep(elapsedMs);
 		}
 		visualClockWallNs = wallNs;
@@ -625,6 +635,7 @@ public final class EphemeraPacerRuntime {
 	/** Clears the stabilized visual clock when the sub-ms timer is disabled. */
 	public static void clearVisualClock() {
 		visualClockValid = false;
+		vsyncMouseClockReady = false;
 	}
 
 	/**

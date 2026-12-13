@@ -2,11 +2,132 @@ package com.ephemera.render.terrain.vulkan;
 
 import com.ephemera.core.terrain.MeshletBaker;
 import org.junit.jupiter.api.Test;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferCopy;
+
+import java.lang.ref.Reference;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 final class VulkanMeshArenaTest {
 	private static final long MIB = 1L << 20;
+
+	@Test
+	void stagingUsageIncludesTheRetiredBufferEvenWhenOnlyTheLastPacketOverflowed() {
+		var staging = new VulkanMeshArena.StagingCursor();
+		assertEquals(0, staging.replacementBytes(8 * MIB, 8 * MIB));
+		assertEquals(0, staging.reserve(8 * MIB));
+		staging.replaced();
+		assertEquals(0, staging.reserve(16));
+		assertEquals(8 * MIB + 16, staging.finishFrame());
+		assertEquals(0, staging.finishFrame());
+	}
+
+	@Test
+	void stagingGrowthCoversTheBurstWithoutDoublingBytesAlreadySubmitted() {
+		var staging = new VulkanMeshArena.StagingCursor();
+		staging.reserve(8 * MIB);
+		assertEquals(16 * MIB, staging.replacementBytes(8 * MIB, MIB));
+		staging.replaced();
+		staging.reserve(16 * MIB);
+		assertEquals(36 * MIB, staging.replacementBytes(16 * MIB, 12 * MIB));
+		staging.replaced();
+		assertEquals(0, staging.reserve(12 * MIB));
+		assertEquals(36 * MIB, staging.finishFrame());
+		assertEquals(0, staging.replacementBytes(36 * MIB, 36 * MIB));
+	}
+
+	private static VulkanMeshSectionHandle section(int slot) {
+		return new VulkanMeshSectionHandle(1, slot, 0, 0, 1, 1, 0, 0, 0, 0, 0.25f);
+	}
+
+	@Test
+	void rejectedFrameRetriesFinalVisibilityAndOnlyCommitsAfterUpload() {
+		var batch = new MeshVisibilityBatch();
+		var handle = section(17);
+		batch.add(handle, 1f);
+		batch.clear(); // Frame rejected before upload.
+		assertEquals(0.25f, handle.lastVisibility);
+		batch.add(handle, 0.75f);
+		batch.add(handle, 1f);
+		assertEquals(1, batch.size());
+		assertEquals(1f, batch.value(0));
+		batch.uploaded();
+		assertEquals(1f, handle.lastVisibility);
+		batch.add(handle, 1f);
+		assertEquals(0, batch.size());
+	}
+
+	@Test
+	void fallbackVisibilityCopiesReuseScratchAndKeepAbsoluteStagingOffsets() {
+		var batch = new MeshVisibilityBatch();
+		int capacity = VulkanMeshArena.VIS_COPY_BATCH;
+		for (int i = 0; i < capacity + 7; i++) batch.add(section(i * 3 + 2), 1f);
+		try (var copies = VkBufferCopy.calloc(capacity)) {
+			long base = 1L << 33;
+			for (int offset : new int[]{0, capacity}) {
+				int n = VulkanMeshArena.writeVisibilityCopies(copies.address(), base, batch, offset);
+				assertEquals(offset == 0 ? capacity : 7, n);
+				for (int i = 0; i < n; i++) {
+					var copy = copies.get(i);
+					assertEquals(base + (offset + i) * 4L, copy.srcOffset());
+					assertEquals(((offset + i) * 3L + 2) * 64 + 16, copy.dstOffset());
+					assertEquals(4, copy.size());
+				}
+			}
+		}
+	}
+
+	@Test
+	void fadingSectionsWriteOncePerRingSlotWithTheLatestValue() {
+		var updates = new VulkanMeshArena.VisibilityUpdates();
+		float[] shadow = new float[32768];
+		var mapped = ByteBuffer.allocateDirect(shadow.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+		long address = MemoryUtil.memAddress(mapped);
+		Arrays.fill(shadow, 1f);
+		assertEquals(shadow.length, updates.write(address, shadow));
+		for (int frame = 1; frame <= 3; frame++) {
+			for (int i = 699; i >= 0; i--) {
+				int slot = 16 + i * 40;
+				shadow[slot] = frame * 0.25f;
+				updates.mark(slot);
+			}
+		}
+		assertEquals(700, updates.write(address, shadow));
+		assertEquals(16, updates.first);
+		assertEquals(16 + 699 * 40, updates.last);
+		assertEquals(0, updates.write(address, shadow));
+		for (int i = 0; i < shadow.length; i++) assertEquals(shadow[i], mapped.get(i));
+	}
+
+	@Test
+	void visibilityOverflowAndResetRefreshTheWholeMappedBuffer() {
+		var updates = new VulkanMeshArena.VisibilityUpdates();
+		float[] shadow = new float[4096];
+		var mapped = ByteBuffer.allocateDirect(shadow.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+		long address = MemoryUtil.memAddress(mapped);
+		assertEquals(shadow.length, updates.write(address, shadow));
+		for (int i = 0; i < 2049; i++) {
+			shadow[i] = 0.5f;
+			updates.mark(i);
+		}
+		assertEquals(shadow.length, updates.write(address, shadow));
+		assertEquals(0, updates.first);
+		assertEquals(shadow.length - 1, updates.last);
+		assertEquals(0.5f, mapped.get(2048));
+		updates.mark(4095);
+		updates.invalidate();
+		assertEquals(16, updates.write(address, new float[16]));
+		assertEquals(0f, mapped.get(0));
+		updates.mark(4);
+		assertEquals(1, updates.write(address, new float[16]));
+		assertEquals(4, updates.first);
+		assertEquals(4, updates.last);
+		Reference.reachabilityFence(mapped);
+	}
 
 	private static long bytes(int distance, boolean discrete, long available, long limit) {
 		return (long) VulkanMeshArena.worldQuadCapacity(distance, discrete, available, limit) * MeshletBaker.BYTES_PER_QUAD;
@@ -19,8 +140,17 @@ final class VulkanMeshArenaTest {
 	}
 
 	@Test
+	void reserveOneGrowthStepAtTheDefaultWorldDistanceWithHeadroom() {
+		assertEquals(128 * MIB, bytes(16, true, 8192 * MIB, 512 * MIB));
+		assertEquals(128 * MIB, bytes(19, true, 4096 * MIB, 128 * MIB));
+		assertEquals(64 * MIB, bytes(16, true, 4096 * MIB - 1, 512 * MIB));
+		assertEquals(64 * MIB, bytes(16, true, 8192 * MIB, 128 * MIB - 1));
+		assertEquals(64 * MIB, bytes(16, false, 8192 * MIB, 512 * MIB));
+	}
+
+	@Test
 	void keepTheSmallPoolWithLimitedMemoryOrShortViews() {
-		assertEquals(64 * MIB, bytes(16, true, 8192 * MIB, 512 * MIB));
+		assertEquals(64 * MIB, bytes(15, true, 8192 * MIB, 512 * MIB));
 		assertEquals(64 * MIB, bytes(20, false, 8192 * MIB, 512 * MIB));
 		assertEquals(64 * MIB, bytes(20, true, 4096 * MIB - 1, 512 * MIB));
 		assertEquals(64 * MIB, bytes(20, true, 8192 * MIB, 128 * MIB));

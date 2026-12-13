@@ -8,6 +8,90 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class RawMouseResamplerTest {
 	@Test
+	void doublingThePollingRateDoesNotLeaveOldReportsInTheTail() {
+		for (long period : new long[]{1_000_000, 500_000, 250_000}) {
+			var mouse = new RawMouseResampler();
+			long now = 0;
+			for (int i = 0; i < 20; i++) mouse.add(1, 0, 1, now += period);
+			for (int i = 0; i < 6; i++) mouse.add(1, 0, 1, now += period / 2);
+			mouse.sample(now);
+			// Only the newest report should remain, released over one new period.
+			assertEquals(25, mouse.dx(), 1e-8);
+			mouse.sample(now + period / 2);
+			assertEquals(1, mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
+	void closelySpacedReportsAfterALateWakePreserveEightKilohertzMotion() {
+		for (int fps : new int[]{240, 1800}) {
+			var mouse = new RawMouseResampler();
+			long packet = 125_000;
+			int sent = 0;
+			double travel = 0;
+			for (int frame = 1; frame <= fps; frame++) {
+				long now = Math.round(frame * 1e9 / fps);
+				while (packet <= now) {
+					mouse.add(1, -2, 1, packet);
+					sent++;
+					// One 205 us gap followed by 45 us, with no change in polling rate.
+					packet = (sent + 1) * 125_000L + (sent % 17 == 0 ? 80_000 : 0);
+				}
+				mouse.sample(now, fps == 240 ? now + 800_000 : 0);
+				travel += mouse.dx();
+				assertTrue(mouse.dx() >= 0 && travel <= sent + 1e-8);
+				assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
+				if (frame > 1) {
+					assertEquals(8000.0 / fps, mouse.dx(), 0.65, fps + " FPS, frame " + frame);
+				}
+			}
+			mouse.sample(1_001_000_000L);
+			assertEquals(sent, travel + mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
+	void aDelayedOneKilohertzReportDoesNotRestartASteadyTurn() {
+		for (int fps : new int[]{240, 1800}) {
+			var mouse = new RawMouseResampler();
+			long packet = 1_000_000;
+			int sent = 0;
+			double travel = 0, error = 0;
+			for (int frame = 1; frame <= fps * 5; frame++) {
+				long now = Math.round(frame * 1e9 / fps);
+				while (packet <= now) {
+					mouse.add(1, -2, 1, packet);
+					sent++;
+					// A late report followed by an on-time one, with no change in device speed.
+					packet = (sent + 1) * 1_000_000L + (sent % 17 == 0 ? 400_000 : 0);
+				}
+				mouse.sample(now);
+				travel += mouse.dx();
+				assertTrue(mouse.dx() >= 0 && travel <= sent + 1e-8);
+				assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
+				if (frame > 10) error += Math.abs(mouse.dx() - 1000.0 / fps);
+			}
+			assertTrue(error / (fps * 5 - 10) < 0.025, fps + " FPS, total step error " + error);
+			mouse.sample(5_001_000_000L);
+			assertEquals(sent, travel + mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
+	void switchingToFiveHundredHertzImmediatelyDrainsThePreviousTail() {
+		var mouse = new RawMouseResampler();
+		for (int i = 1; i <= 20; i++) mouse.add(1, 0, 1, i * 1_000_000L);
+		mouse.sample(20_000_000);
+		double travel = mouse.dx();
+		mouse.add(2, 0, 1, 22_000_000);
+		mouse.sample(22_000_000);
+		assertEquals(22, travel + mouse.dx(), 1e-8);
+		mouse.add(2, 0, 1, 24_000_000);
+		mouse.sample(24_000_000);
+		assertEquals(2, mouse.dx());
+	}
+
+	@Test
 	void variableArrivalTimesAtOneKilohertzDoNotSetTheSpeedOfTheTurn() {
 		var mouse = new RawMouseResampler();
 		var random = new Random(144);

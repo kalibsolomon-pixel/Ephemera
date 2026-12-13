@@ -126,7 +126,9 @@ public final class VisualsDiagnostics {
 
 		private static GarbageCollectorMXBean[] findCollectors() {
 			try {
-				return ManagementFactory.getGarbageCollectorMXBeans().toArray(GarbageCollectorMXBean[]::new);
+				return ManagementFactory.getGarbageCollectorMXBeans().stream()
+					.filter(bean -> !FrameHitches.isConcurrentCycle(bean.getName()))
+					.toArray(GarbageCollectorMXBean[]::new);
 			} catch (SecurityException | LinkageError unavailable) {
 				return new GarbageCollectorMXBean[0];
 			}

@@ -26,9 +26,34 @@ public final class SubMsTimerMath {
 	 * push movement from a slow tick into the next, often very short, frame.
 	 */
 	public static long tickRenderOffsetNs(float residual, long elapsedNs) {
-		if (elapsedNs <= 0 || !(residual >= 0 && residual < 1)) return 0;
+		return tickRenderOffsetNs(residual, elapsedNs, 0L);
+	}
+
+	/** Track the last two ordinary delays. A single slow acquisition must not mask
+	 * the following tick's work. Never feed simulation work into the baseline. */
+	public static final class RenderDelay {
+		private long recent, older;
+
+		public void reset() {
+			recent = older = 0;
+		}
+
+		public long offsetNs(float residual, long delayNs, boolean tick) {
+			long baseline = older == 0 ? recent : Math.min(recent, older);
+			older = tick ? 0 : recent;
+			recent = tick ? baseline : Math.max(0, delayNs);
+			if (!tick && baseline == 0) return 0;
+			return tickRenderOffsetNs(residual, delayNs, baseline);
+		}
+	}
+
+	/** Only the extra time relative to ordinary frames belongs to this render.
+	 * A recurring wait for the next swapchain image is already in the frame cadence. */
+	public static long tickRenderOffsetNs(float residual, long elapsedNs, long previousDelayNs) {
+		long baselineNs = Math.max(0L, previousDelayNs);
+		if (elapsedNs <= baselineNs || !(residual >= 0 && residual < 1)) return 0;
 		long remainingNs = (long) ((1.0 - residual) * 50_000_000.0);
-		return Math.min(remainingNs, elapsedNs);
+		return Math.min(remainingNs, elapsedNs - baselineNs);
 	}
 
 	/**
@@ -97,10 +122,9 @@ public final class SubMsTimerMath {
 	 * {@code n * P} with a bounded residual accumulator {@code err in [-P/2, +P/2]} removes
 	 * camera/entity micro-judder while keeping game time within half a frame of wall time.
 	 *
-	 * <p>Automatically detects Variable Refresh Rate (G-Sync / FreeSync): requires at least
-	 * {@value #VRR_LOCK_MIN_SAMPLES} recent present intervals with at least 90% falling within
-	 * +/-12% of a whole multiple of {@code P} before engaging, and passes deltas through unchanged
-	 * whenever VRR or irregular cadence is detected.
+	 * <p>To avoid snapping variable refresh rates, require at least {@value #VRR_LOCK_MIN_SAMPLES}
+	 * recent present intervals with at least 90% close to a whole multiple of {@code P}.
+	 * The usual 12% tolerance widens at high refresh rates to accommodate driver wakeup jitter.
 	 */
 	public static final class VsyncDeltaQuantizer {
 		private static final int WINDOW = 120;
@@ -112,6 +136,9 @@ public final class SubMsTimerMath {
 		private static final double HIGH_REFRESH_VRR_MAX_FRAC = 0.22;
 		private static final double HIGH_REFRESH_VRR_JITTER_NS = 750_000.0;
 		private static final double VRR_MAX_MEAN_BIAS_FRAC = 0.02;
+		private static final int BIAS_RUN_LIMIT = 4;
+		private static final double BIAS_RUN_MIN_DRIFT_FRAC = 0.15;
+		private static final double UNLOCKED_CORRECTION_FRAC = 0.06;
 		private static final double VRR_LOCK_RATIO = 0.90;
 		private static final double SNAP_TOLERANCE_FRAC = 0.25;
 		private static final int MAX_QUANTIZED_PERIODS = 4;
@@ -120,24 +147,33 @@ public final class SubMsTimerMath {
 
 		private final long[] intervalNs = new long[WINDOW];
 		private final byte[] periods = new byte[WINDOW];
+		private final boolean[] aligned = new boolean[WINDOW];
 		private int ringHead;
 		private int ringCount;
 		private int alignedCount;
-		private long alignedNs;
-		private int alignedPeriods;
+		private int biasRun;
+		private long biasNs;
+		private long measuredNs;
+		private int measuredPeriods;
 		private long lastPresentNs;
 		private double errorNs;
 		private int lastRefreshHz;
 
 		public void reset() {
+			clearCadence();
+			lastPresentNs = 0L;
+			errorNs = 0.0;
+			lastRefreshHz = 0;
+		}
+
+		private void clearCadence() {
 			ringHead = 0;
 			ringCount = 0;
 			alignedCount = 0;
-			lastPresentNs = 0L;
-			alignedNs = 0L;
-			alignedPeriods = 0;
-			errorNs = 0.0;
-			lastRefreshHz = 0;
+			biasRun = 0;
+			biasNs = 0;
+			measuredNs = 0L;
+			measuredPeriods = 0;
 		}
 
 		/** Clears only the quantization residual (e.g. on synthetic clock fallback or mode exit). */
@@ -169,51 +205,75 @@ public final class SubMsTimerMath {
 					int n = (int) Math.max(1L, (dt + nominalNs / 2) / nominalNs);
 					double toleranceNs = Math.max(VRR_TOLERANCE_FRAC * nominalNs,
 						Math.min(HIGH_REFRESH_VRR_MAX_FRAC * nominalNs, HIGH_REFRESH_VRR_JITTER_NS));
-					boolean aligned = n <= MAX_QUANTIZED_PERIODS && Math.abs(dt - n * nominalNs) <= toleranceNs;
-					recordInterval(dt, aligned ? n : 0);
+					long deviation = Math.abs(dt - n * nominalNs);
+					boolean measurable = n <= MAX_QUANTIZED_PERIODS && deviation <= SNAP_TOLERANCE_FRAC * nominalNs;
+					// The 120-frame mean reacts too slowly to a new near-refresh cap.
+					// Require consecutive one-period misses in the same direction:
+					// alternating driver wakes and whole missed VBlanks break the run.
+					if (n == 1 && deviation <= toleranceNs && deviation > VRR_MAX_MEAN_BIAS_FRAC * nominalNs
+							&& isFixedRefreshLocked()) {
+						long offset = dt - nominalNs;
+						if ((biasNs > 0) != (offset > 0)) {
+							biasRun = 0;
+							biasNs = 0;
+						}
+						biasNs += offset;
+						biasRun++;
+						if (biasRun >= BIAS_RUN_LIMIT && Math.abs(biasNs) >= BIAS_RUN_MIN_DRIFT_FRAC * nominalNs) {
+							clearCadence();
+						}
+					} else {
+						biasRun = 0;
+						biasNs = 0;
+					}
+					recordInterval(dt, measurable ? n : 0, measurable && deviation <= toleranceNs);
+				} else {
+					clearCadence();
 				}
 			}
 			lastPresentNs = presentNs;
 		}
 
-		// Measure over the same window used for lock. A late return lengthens one interval
-		// and shortens the next. Filtering just one side biases the inferred refresh rate.
-		private void recordInterval(long dt, int count) {
+		// A late return can be offset by several smaller early returns. Include the
+		// entire snap range in the period estimate, but only count close matches
+		// toward lock. Otherwise the early returns alone bias the clock fast.
+		private void recordInterval(long dt, int count, boolean closeMatch) {
 			if (ringCount == WINDOW) {
 				if (periods[ringHead] != 0) {
-					alignedNs -= intervalNs[ringHead];
-					alignedPeriods -= periods[ringHead];
-					alignedCount--;
+					measuredNs -= intervalNs[ringHead];
+					measuredPeriods -= periods[ringHead];
 				}
+				if (aligned[ringHead]) alignedCount--;
 			} else {
 				ringCount++;
 			}
 			intervalNs[ringHead] = dt;
 			periods[ringHead] = (byte) count;
+			aligned[ringHead] = closeMatch;
+			if (closeMatch) alignedCount++;
 			if (count != 0) {
-				alignedNs += dt;
-				alignedPeriods += count;
-				alignedCount++;
+				measuredNs += dt;
+				measuredPeriods += count;
 			}
 			ringHead = (ringHead + 1) % WINDOW;
 		}
 
 		/**
 		 * True when recent present intervals match a fixed-refresh VBlank cadence (non-VRR):
-		 * at least 90% within +/-12% of an integer refresh multiple AND mean signed offset within
-		 * +/-2% so steady sub-refresh VRR caps (e.g. Reflex 225 fps on 240 Hz) never falsely lock.
+		 * at least 90% close matches and a measured period within 2% of nominal, so a
+		 * steady sub-refresh cap such as 225 fps on 240 Hz does not engage quantization.
 		 */
 		public boolean isFixedRefreshLocked() {
 			return ringCount >= VRR_LOCK_MIN_SAMPLES
 				&& (double) alignedCount / ringCount >= VRR_LOCK_RATIO
-				&& Math.abs(alignedNs * (double) lastRefreshHz - alignedPeriods * 1e9)
-					<= VRR_MAX_MEAN_BIAS_FRAC * alignedPeriods * 1e9;
+				&& Math.abs(measuredNs * (double) lastRefreshHz - measuredPeriods * 1e9)
+					<= VRR_MAX_MEAN_BIAS_FRAC * measuredPeriods * 1e9;
 		}
 
 		/** Measured display period in nanoseconds, or the nominal period for {@code refreshHz}. */
 		public double effectivePeriodNs(int refreshHz) {
-			if (alignedPeriods > 0 && refreshHz == lastRefreshHz) {
-				return (double) alignedNs / alignedPeriods;
+			if (measuredPeriods > 0 && refreshHz == lastRefreshHz) {
+				return (double) measuredNs / measuredPeriods;
 			}
 			return refreshHz > 0 ? 1_000_000_000.0 / refreshHz : 0.0;
 		}
@@ -234,31 +294,32 @@ public final class SubMsTimerMath {
 			}
 			double dtNs = rawElapsedMs * 1_000_000.0;
 			if (!isFixedRefreshLocked()) {
-				return flushPassThroughMs(dtNs);
+				// Spread the remaining phase correction across unlocked frames.
+				return settleElapsedMs(dtNs, UNLOCKED_CORRECTION_FRAC);
 			}
 			double p = effectivePeriodNs(refreshHz);
 			if (p < MIN_VALID_PERIOD_NS || p > MAX_VALID_PERIOD_NS) {
-				return flushPassThroughMs(dtNs);
+				return settleElapsedMs(dtNs, 0.5);
 			}
 			long n = Math.max(1L, Math.round((dtNs + errorNs) / p));
 			double quantizedNs = n * p;
 			if (n > MAX_QUANTIZED_PERIODS || Math.abs(dtNs - quantizedNs) > SNAP_TOLERANCE_FRAC * p) {
-				return flushPassThroughMs(dtNs);
+				return settleElapsedMs(dtNs, 0.5);
 			}
 			// n is at least one. Several early wakes can otherwise clip a negative
 			// residual and permanently advance the simulation ahead of wall time.
 			double residual = errorNs + dtNs - quantizedNs;
 			if (Math.abs(residual) > 0.5 * p) {
-				return flushPassThroughMs(dtNs);
+				return settleElapsedMs(dtNs, 0.5);
 			}
 			errorNs = residual;
 			return quantizedNs * 1.0e-6;
 		}
 
-		private double flushPassThroughMs(double dtNs) {
+		private double settleElapsedMs(double dtNs, double correctionFraction) {
 			// After several early (or late) wakes the correction can exceed a whole short
 			// frame. Apply at most half its elapsed time and carry the balance forward.
-			double limit = 0.5 * dtNs;
+			double limit = correctionFraction * dtNs;
 			double correction = Math.clamp(errorNs, -limit, limit);
 			errorNs -= correction;
 			return (dtNs + correction) * 1.0e-6;

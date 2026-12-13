@@ -401,6 +401,86 @@ def parse_vkdiag_log(log_path: Path | None) -> dict[str, Any]:
     }
 
 
+def _late_motion_context(events: list[dict], rows: list[dict], start_ms: float, period_ms: float) -> list[dict]:
+    """CPU-start timestamps give a neighbourhood, not an exact mapping to scanout."""
+    context = []
+    for event in events:
+        end = event["endMs"]
+        begin = end - event["intervalMs"]
+        nearby = [r for r in rows if begin - period_ms <= r["epochMs"] - start_ms <= end + period_ms]
+        changes = 0
+        for a, b in zip(nearby, nearby[1:]):
+            if (a["swapchain"] and a["swapchain"] == b["swapchain"]
+                    and "Unknown" not in (a["presentMode"], b["presentMode"])
+                    and a["presentMode"] != b["presentMode"]):
+                changes += 1
+        durations = [r["msBetweenDisplayChange"] for r in nearby
+                     if r["dropped"] is False and r["msBetweenDisplayChange"]]
+        context.append({**event, "nearbyPresents": len(nearby), "modeChanges": changes,
+                        "maxDisplayIntervalMs": max(durations, default=None)})
+    return context
+
+
+def _refresh_frame_age(rows: list[dict[str, Any]], hz: int) -> dict[str, Any]:
+    """Sample PresentMon v2 CPU frame age at eight fixed-refresh phases, independent of game FPS."""
+    if not 1 <= hz <= 2000:
+        return {}
+    visible = [r for r in rows if r["dropped"] is False and r["msBetweenDisplayChange"] is not None]
+    if not visible or not visible[0]["swapchain"] or any(r["dropped"] is None for r in rows):
+        return {}
+    modes_known = all(r["presentMode"] != "Unknown" for r in visible)
+    events = []
+    switches = 0
+    end = 0.0
+    for position, r in enumerate(visible):
+        latency = r["msUntilDisplayed"]
+        duration = r["msBetweenDisplayChange"]
+        if (not r["forwardDisplayInterval"] or r["swapchain"] != visible[0]["swapchain"]
+                or latency is None or latency < 0 or duration <= 0 or r["epochMs"] is None):
+            return {}
+        cpu = r["epochMs"] - visible[0]["epochMs"]
+        start = cpu + latency
+        if not math.isfinite(start + duration):
+            return {}
+        if events:
+            # CPUStartDateTime + DisplayLatency should agree with the preceding
+            # DisplayedTime endpoint. Reject gaps instead of inventing held frames.
+            if abs(start - end) > 0.01 or cpu < events[-1][1]:
+                return {}
+            switches += int(r["presentMode"] != visible[position - 1]["presentMode"])
+        events.append((start, cpu, switches))
+        end = start + duration
+
+    period = 1000.0 / hz
+    intervals = math.floor((end - events[0][0]) / period) - 1
+    if not 1 <= intervals <= 1_000_000:
+        return {}
+    ages, changes, steady, switched = [], [], [], []
+    latency_changes, hold_changes = [], []
+    repeats = 0
+    for phase in range(8):
+        index = 0
+        for i in range(intervals + 1):
+            sample = events[0][0] + (i + (phase + 0.5) / 8) * period
+            prior = index
+            while index + 1 < len(events) and events[index + 1][0] <= sample:
+                index += 1
+            ages.append(sample - events[index][1])
+            if i:
+                repeats += int(prior == index)
+                delta = ages[-1] - ages[-2]
+                changes.append(delta)
+                latency_delta = visible[index]["msUntilDisplayed"] - visible[prior]["msUntilDisplayed"]
+                latency_changes.append(latency_delta)
+                hold_changes.append(delta - latency_delta)
+                if modes_known:
+                    (steady if events[prior][2] == events[index][2] else switched).append(delta)
+    return {"hz": hz, "phases": 8, "repeatedFrames": repeats, "frameAgeMs": _absolute_ms(ages),
+            "ageChangeMs": _absolute_ms(changes), "latencyChangeMs": _absolute_ms(latency_changes),
+            "holdChangeMs": _absolute_ms(hold_changes), "sameModeAgeChangeMs": _absolute_ms(steady),
+            "modeSwitchAgeChangeMs": _absolute_ms(switched)}
+
+
 def correlate_run(
     bench_json: Path,
     presentmon_csv: Path | None,
@@ -465,6 +545,14 @@ def correlate_run(
             },
             "presentation": summarize_present_rows(window, target_fps, valid_capture=status != "frame-count-mismatch"),
         }
+        if status == "ok" and refresh_hz:
+            model = _refresh_frame_age(window, refresh_hz)
+            if model:
+                correlated_scenes[scene_name]["simulatedDisplayAge"] = model
+        events = sc.get("lateMotion", {}).get("events", [])
+        if status == "ok" and events and fps_cap > 0:
+            correlated_scenes[scene_name]["lateMotionContext"] = _late_motion_context(
+                events, window, start_ms - clock_offset_ms, 1000 / fps_cap)
 
     report: dict[str, Any] = {
         "label": bench.get("label", ""),

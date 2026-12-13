@@ -315,7 +315,7 @@ public final class VulkanMeshTerrainEngine {
 	public boolean prepareFrame(int[] solidTasks, int solidTaskCount,
 							 int[] cutoutTasks, int cutoutTaskCount,
 							 long taskListVersion, int activeLayerMask,
-							 int[] visUpdateSlots, float[] visUpdateValues, int visUpdateCount,
+							 MeshVisibilityBatch visibilityBatch,
 							 Matrix4fc modelView, Matrix4fc projection,
 							 int camBlockX, int camBlockY, int camBlockZ,
 							 float camOffX, float camOffY, float camOffZ,
@@ -334,8 +334,8 @@ public final class VulkanMeshTerrainEngine {
 			VulkanEncoderBridge bridge = frameBridge;
 			VulkanCommandEncoder encoder = (VulkanCommandEncoder) bridge;
 
-			if (visUpdateCount > 0) {
-				arena.uploadVisibilityUpdates(encoder, bridge, visUpdateSlots, visUpdateValues, visUpdateCount);
+			if (visibilityBatch.size() > 0) {
+				arena.uploadVisibilityUpdates(encoder, bridge, visibilityBatch);
 			}
 			arena.syncVisibilityRing(encoder);
 			arena.writeTaskLists(encoder, solidTasks, solidTaskCount, cutoutTasks, cutoutTaskCount, taskListVersion);

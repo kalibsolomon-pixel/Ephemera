@@ -228,16 +228,30 @@ reach the display. With FIFO Latest Ready on Minecraft 26.2, **Low-Latency Pacin
 Windows mouse motion after the wait for a swapchain image and before the camera update. This applies
 only to focused gameplay with the mouse grabbed. It adds no delay for interpolation.
 
+On Windows with Minecraft 26.3, **Low-Latency Pacing** can pick up new SDL mouse movement
+after the same Vulkan wait. It checks the queue at the same point on every gameplay frame.
+The check stops at the first other event, so a turn after a click
+stays behind that click. Menus and unfocused windows keep Minecraft's normal input timing.
+
+On either version, when VSync and the cap match at 120 Hz or higher, two consecutive
+expensive game ticks can prompt **Low-Latency Pacing** to start the next tick earlier.
+If simulation then finishes early, the game can sleep for the spare time before reading
+mouse movement. This keeps the usual input timing without extending the spin limit.
+This adjustment requires the sub-millisecond timer and precise waits. Capture skips it.
+
 On Windows with Minecraft 26.2, **Frame Pacing → Mouse Input → Smooth Mouse Motion** is off by default.
 It requires Raw Input in Minecraft and Windows Off-Thread Raw Mouse in Ephemera. At 240 FPS a 1 kHz mouse
 usually sends four reports per frame and sometimes five. During a steady turn, smoothing divides that
 movement more evenly across frames. On wide screens the help panel illustrates the difference using a
 simulated 1 kHz mouse and a frame rate matching the display refresh rate.
 
-The sampler uses up to 1 ms of recent input, including reports Windows delivers together. When Low-Latency
-Pacing supplies frame targets, it can adjust the sampling time back by up to 0.75 ms to compensate for
-late ticks. Without a target it uses the actual sample time. Remaining movement is applied on the first
-frame after the 1 ms window. Starts, sparse reports and direction reversals pass through immediately.
+The sampler uses up to 1 ms of recent input, including reports Windows delivers together. It follows
+the world movement clock during low-latency frame pacing and fixed-refresh VSync. At a cap matching
+the display refresh rate with Vulkan FIFO Latest Ready, the camera and mouse recover together after
+a late frame while the GPU keeps its original submission schedule. The sampler can adjust the input
+time back by up to 0.75 ms after a late tick. Without a target it uses the actual sample time.
+Remaining movement is applied on the first frame after the 1 ms window. Starts, sparse reports and
+direction reversals pass through immediately.
 Releasing the cursor clears the session. Minecraft 26.3 uses SDL and leaves this control disabled.
 
 - **Fullscreen Mode** (Windowed / Borderless / Exclusive) maps onto vanilla Fullscreen + Exclusive Fullscreen. Borderless is

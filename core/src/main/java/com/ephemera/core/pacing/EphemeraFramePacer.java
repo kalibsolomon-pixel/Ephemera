@@ -97,6 +97,7 @@ public final class EphemeraFramePacer {
 	private double nonTickWorkHighNs;
 	private double tickWorkHighNs;
 	private long bufferedTickNs;
+	private long previousTickWorkNs;
 	private long bufferedTickTargetNs;
 	private long bufferedInputWakeNs;
 	private double presentBlockHighNs;
@@ -123,6 +124,7 @@ public final class EphemeraFramePacer {
 		interpolationNs = 0L;
 		interpolationTargetNs = 0L;
 		bufferedTickNs = 0L;
+		previousTickWorkNs = 0L;
 		bufferedInputWakeNs = 0L;
 		lastPresentStartNs = 0L;
 	}
@@ -133,12 +135,17 @@ public final class EphemeraFramePacer {
 	}
 
 	/**
-	 * Unadjusted deadline shared by mouse sampling and Vulkan submission. 0 when
+	 * Unadjusted deadline for Vulkan submission. 0 when
 	 * uncapped, arming, re-anchoring after a hitch, without low-latency Stage 1 or sub-ms timer,
 	 * or once Stage 2 has run.
 	 */
 	public long latchedStableSampleNs() {
 		return stage1StableSampleNs;
+	}
+
+	/** Match camera interpolation during recovery without shifting the GPU deadline. */
+	public long mouseSampleNs() {
+		return stage1StableSampleNs == 0L ? 0L : interpolationNs;
 	}
 
 	/**
@@ -217,13 +224,7 @@ public final class EphemeraFramePacer {
 		// so tick decay uses a faster per-sample factor to match the non-tick wall-clock half-life.
 		double sample = Math.min(workNs, Math.max(periodNs * 0.90, 2_500_000.0));
 		if (hadGameTick) {
-			if (tickWorkHighNs <= 0.0) {
-				tickWorkHighNs = sample;
-			} else if (sample > tickWorkHighNs) {
-				tickWorkHighNs = tickWorkHighNs * 0.78 + sample * 0.22;
-			} else {
-				tickWorkHighNs = tickWorkHighNs * 0.90 + sample * 0.10;
-			}
+			tickWorkHighNs = estimateTickWork(tickWorkHighNs, sample);
 		} else {
 			if (nonTickWorkHighNs <= 0.0) {
 				nonTickWorkHighNs = sample;
@@ -233,6 +234,11 @@ public final class EphemeraFramePacer {
 				nonTickWorkHighNs = nonTickWorkHighNs * 0.985 + sample * 0.015;
 			}
 		}
+	}
+
+	private static double estimateTickWork(double previous, double sample) {
+		if (previous <= 0.0) return sample;
+		return previous + (sample - previous) * (sample > previous ? 0.22 : 0.10);
 	}
 
 	/**
@@ -321,6 +327,7 @@ public final class EphemeraFramePacer {
 			tickBase = Math.max(tickBase, nonTickBase + bufferedTickNs);
 		} else {
 			bufferedTickNs = 0L;
+			previousTickWorkNs = 0L;
 		}
 		// Include observed driver present-block latency (e.g. GL glfwSwapBuffers) capped to 25% of period
 		// so blocking swaps do not eat into Stage 2 slack on the following frame.
@@ -406,6 +413,9 @@ public final class EphemeraFramePacer {
 		}
 		long nowNs = ops.nanoTime();
 		double periodNs = 1_000_000_000.0 / targetFps;
+		// Even the first present after arming or a hitch can block. Use this timestamp
+		// for every immediate return and replace it after a scheduled wait below.
+		lastPresentStartNs = nowNs;
 		if (activeOwner != HookPoint.PRE_PRESENT || activeFps != targetFps || originNs == 0L || nextDeadlineNs == 0.0) {
 			activeOwner = HookPoint.PRE_PRESENT;
 			activeFps = targetFps;
@@ -428,7 +438,6 @@ public final class EphemeraFramePacer {
 			// short-after-long sawtooth compression while preserving average frame rate.
 			double lateness = relNowNs - nextDeadlineNs;
 			nextDeadlineNs = nextDeadlineNs + periodNs + lateness * 0.85;
-			lastPresentStartNs = nowNs;
 			return true;
 		}
 		waitUntil(target, configuredSpinTailMicros, captureMode, Math.round(periodNs), !captureMode);
@@ -476,15 +485,28 @@ public final class EphemeraFramePacer {
 		long now = ops.nanoTime();
 		long periodNs = 1_000_000_000L / activeFps;
 		long workNs = now - frameWorkStartNs;
-		if (workNs <= 0L || workNs >= periodNs) return 0L;
-		// Limit the influence of an isolated slow tick. Full-frame work still sets the safety margin.
+		if (workNs <= 0L || workNs >= periodNs) {
+			previousTickWorkNs = 0L;
+			return 0L;
+		}
+		// Match the full tick estimate's decay. Only the unused simulation budget
+		// can fund a longer park. Expensive rendering also raises tickWorkHighNs.
+		long spareNs = bufferedTickNs - workNs;
 		bufferedTickNs = bufferedTickNs == 0L ? Math.min(workNs, 1_000_000L)
-			: bufferedTickNs + Math.clamp(workNs - bufferedTickNs, -400_000L, 400_000L) / 4;
+			: Math.round(estimateTickWork(bufferedTickNs, workNs));
+		// Two consecutive expensive simulations justify waking earlier on the
+		// next tick. The smaller cost keeps a single stall out of this fast path.
+		bufferedTickNs = Math.max(bufferedTickNs, Math.min(previousTickWorkNs, workNs));
+		previousTickWorkNs = workNs;
 		bufferedTickTargetNs = stage1StableSampleNs;
-		long limit = Math.min(inputTailLimit(periodNs), configuredSpinTailMicros * 1_000L);
-		long deadline = Math.min(bufferedInputWakeNs, now + limit);
+		long limit = inputSpinBudget(periodNs, configuredSpinTailMicros);
+		long wake = bufferedInputWakeNs;
 		bufferedInputWakeNs = 0L;
-		return waitUntil(deadline, configuredSpinTailMicros, false, periodNs);
+		if (spareNs > limit && wake - now > limit && limit == inputTailLimit(periodNs)
+				&& overshootEstimateNs < limit) {
+			return waitForInput(Math.min(wake, now + spareNs), configuredSpinTailMicros, false, periodNs);
+		}
+		return waitUntil(Math.min(wake, now + limit), configuredSpinTailMicros, false, periodNs);
 	}
 
 	public double predictedTickWorkMs() {
@@ -651,7 +673,7 @@ public final class EphemeraFramePacer {
 		long now = parkPhase(startNs, deadlineNs, configuredSpinTailMicros, captureMode, periodNs, true);
 		if (now > startNs && now < deadlineNs && !captureMode && periodNs <= HIGH_REFRESH_PERIOD_NS
 				&& ops.preciseWakeSource() && !ops.isInterrupted()) {
-			long limit = Math.min(inputTailLimit(periodNs), configuredSpinTailMicros * 1_000L);
+			long limit = inputSpinBudget(periodNs, configuredSpinTailMicros);
 			if (deadlineNs - now <= limit) {
 				while (now < deadlineNs) {
 					ops.onSpinWait();
@@ -666,6 +688,10 @@ public final class EphemeraFramePacer {
 		return Math.min(periodNs / 8, MAX_INPUT_TAIL_NS);
 	}
 
+	private static long inputSpinBudget(long periodNs, int configuredSpinTailMicros) {
+		return Math.min(inputTailLimit(periodNs), Math.max(0, configuredSpinTailMicros) * 1_000L);
+	}
+
 	/**
 	 * Adaptive park with bounded retries. Input and presentation have separate wake margins.
 	 */
@@ -674,7 +700,12 @@ public final class EphemeraFramePacer {
 		long remaining = deadlineNs - startNs;
 		long minReserve = captureMode ? CAPTURE_MIN_RESERVE_NS : MIN_RESERVE_NS;
 		long baseSpinNs = Math.max(minReserve, configuredSpinTailMicros * 1_000L);
-		long reserveNs = parkReserveNs(baseSpinNs, captureMode, periodNs, inputWait);
+		// waitForInput can only finish a wake inside the configured spin budget.
+		// A larger adaptive present reserve would turn clean wakes into early mouse polls.
+		boolean preciseInput = inputWait && !captureMode && periodNs <= HIGH_REFRESH_PERIOD_NS && ops.preciseWakeSource();
+		long reserveNs = preciseInput
+			? inputSpinBudget(periodNs, configuredSpinTailMicros)
+			: parkReserveNs(baseSpinNs, captureMode, periodNs, inputWait);
 		long reparkMargin = captureMode ? CAPTURE_REPARK_EXTRA_MARGIN_NS : REPARK_EXTRA_MARGIN_NS;
 
 		int parks = 0;
@@ -694,7 +725,7 @@ public final class EphemeraFramePacer {
 			observeParkOvershoot(parkRequest, actualPark);
 			parks++;
 			remaining = deadlineNs - now;
-			reserveNs = parkReserveNs(baseSpinNs, captureMode, periodNs, inputWait);
+			if (!preciseInput) reserveNs = parkReserveNs(baseSpinNs, captureMode, periodNs, inputWait);
 		}
 		return now;
 	}
@@ -703,9 +734,6 @@ public final class EphemeraFramePacer {
 		long reserveNs = effectiveReserveNs(baseSpinNs, captureMode, periodNs);
 		if (!inputWait) {
 			return reserveNs;
-		}
-		if (!captureMode && periodNs <= HIGH_REFRESH_PERIOD_NS && ops.preciseWakeSource()) {
-			return Math.min(reserveNs, inputTailLimit(periodNs));
 		}
 		return Math.min(reserveNs, Math.max(CAPTURE_MIN_RESERVE_NS, Math.round(overshootEstimateNs)));
 	}

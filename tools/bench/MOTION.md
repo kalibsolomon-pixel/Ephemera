@@ -21,6 +21,39 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
 - In the benchmark JSON, check for repeated and reversed camera steps. At 240 FPS
   a steady pan should advance about 0.15 degrees per frame. Unlimited uses the mean
   step as its reference, so compare those errors only at similar frame rates.
+- For capped runs, `lateMotion` counts render-end intervals over 115% of the
+  target period. The GC counter can change during concurrent collection.
+  A tick or collection in the interval does not establish the cause of a delay.
+  `withBoth` counts the overlap. The 32 longest intervals include the ending
+  render duration, completion interval after pacing, interpolation step, and
+  camera steps on that frame and the next. The script applies each turn when
+  Minecraft consumes input and samples yaw at the end of rendering. Check that
+  `scriptedTurns` and `pairedTurns` both equal `cameraSteps + 1`, then check
+  `maxYawErrorDegrees` for any mismatch between requested and rendered yaw.
+  Older captures without these fields applied the turn one frame later.
+  Missing or empty late-motion data means the frame streams could not be
+  aligned or there was no cap. A measured run with no late frames reports zero.
+- Check `gcBeans` before interpreting `gcCount`, `gcTimeMs` or `withGc`.
+  The probe separates known concurrent cycles into `concurrentGcBeans`,
+  `concurrentGcCount` and `concurrentGcTimeMs`. A cycle can span many frames
+  while rendering continues. Older runs without these fields summed all beans.
+  ZGC pause counters have millisecond precision, so a zero duration can include
+  short pauses. For a diagnostic run, add
+  `--extra-jvm="-Xlog:gc,safepoint:file=gc-pause.log:timemillis,level,tags"`.
+  Compare the logged safepoint totals and timestamps in the benchmark game
+  directory with the scene's `startEpochMs` plus each event's `endMs`. JVM
+  timestamps already use epoch time. Apply any PresentMon offset only to its CSV.
+- When PresentMon coverage passes, `lateMotionContext` uses CPU start times
+  within each late interval plus one target period on each side. It counts
+  adjacent mode changes on a known common swapchain and reports the longest
+  available display interval nearby. These windows can overlap. They do not
+  identify the exact image displayed or establish why a frame was late.
+- `interpolation` checks the 20 TPS clock used to draw moving entities. It adds
+  whole client ticks to the partial tick read at render start, then compares each
+  step with the interval between the corresponding frame completions. Compare
+  `tickP99ErrorMs` with `normalP99ErrorMs` to spot uneven steps when simulation
+  runs. An empty object means the sample counts did not line up. Frame completion
+  is measured inside Minecraft and does not include monitor scanout.
 - `mouseSampleInterval` measures time between calls that consume movement. Check
   whether frames containing a game tick deviate from the others. The in-game
   Diagnostics HUD instead measures changes in the delay between consuming input
@@ -34,6 +67,15 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   display latency and intervals longer than 1.5 target periods. Intervals crossing
   the scene boundary are excluded when the trace provides display latency.
   Multiple presents can affect a single refresh when tearing is allowed.
+- With `--refresh-hz`, `simulatedDisplayAge` samples PresentMon v2 display events
+  at eight fixed-refresh phases. Frame age runs from CPUStartDateTime to the
+  sample. `ageChangeMs` measures absolute changes between consecutive samples
+  in each phase. The signed change combines variation in DisplayLatency
+  (`latencyChangeMs`) and time already visible at sampling (`holdChangeMs`).
+  Their absolute percentiles do not add. A mode switch anywhere between the
+  two events counts, even if the endpoint modes match. Discontinuous traces
+  and mixed swapchains are excluded. This models timing at a fixed point on
+  the display. It cannot measure mouse latency, physical scanout or tearing.
 - Compare `sameModeAdjacentDeltaMs` and `modeSwitchAdjacentDeltaMs` with the full
   `adjacentDisplayDeltaMs`. The split uses three consecutive visible events on
   one swapchain. Both intervals must have known endpoint modes. The first or
@@ -41,6 +83,13 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   limited to mode switches warrants checking the driver scan cadence before
   changing frame pacing. PresentMon timestamps alone cannot establish which
   image was visible at a given scan line.
+- If a borderless pan looks uneven at steady FPS, search Video Settings for
+  `judder` and try turning off **Borderless Flip Optimization** on Windows.
+  Repeat the same pan with the same cap and VSync setting. Check the display
+  intervals, mode changes and display latency together. A steadier cadence can
+  come at the cost of higher latency. For the benchmark's fresh profile, add
+  `--no-borderless-flip` to the capped command and use a separate output
+  directory such as `--out build/bench/pan-capped-flip-off`.
 - If the clocks disagree, verify the offset against the game log and the trace
   before using `--clock-offset-ms`. Reprocess an existing capture with
   `present_trace.py --bench <json> --presentmon-csv <csv> --clock-offset-ms <offset>`.
