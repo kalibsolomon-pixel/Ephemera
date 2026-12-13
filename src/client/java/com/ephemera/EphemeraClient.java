@@ -11,10 +11,12 @@ import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.culling.EphemeraVisibilityService;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.IrisCompatService;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.color.ColorLerper;
 import net.minecraft.client.resources.sounds.BeeAggressiveSoundInstance;
 import net.minecraft.client.resources.sounds.BeeFlyingSoundInstance;
 import net.minecraft.client.resources.sounds.MinecartSoundInstance;
@@ -91,7 +93,7 @@ public final class EphemeraClient implements ClientModInitializer {
 		GuiFeatures.init();
 		Win32DisplayRuntime.init();
 		CaptureOptimizationService.init();
-		prepareEntitySounds();
+		prepareEntityRendering(cfg);
 
 		if (cfg.engineWorkerPriorityIsolation) {
 			try {
@@ -103,16 +105,19 @@ public final class EphemeraClient implements ClientModInitializer {
 		LOGGER.info("Ephemera {} initialized ({})", version, MixinHealth.summary());
 	}
 
-	// ClientPacketListener constructs these on the render thread as entities arrive.
-	// Initialize the concrete classes during loading without creating or playing sounds.
-	private static void prepareEntitySounds() {
+	// Link the dye palette and optional light probe while loading. Their first use
+	// otherwise builds lambdas during a visible frame as entities enter view.
+	private static void prepareEntityRendering(EphemeraConfig cfg) {
 		var lookup = MethodHandles.lookup();
 		try {
+			lookup.ensureInitialized(ColorLerper.Type.class);
+			if (cfg.visualHeldWorldLight) lookup.ensureInitialized(HeldWorldLightTracker.class);
+			// ClientPacketListener constructs these on the render thread as entities arrive.
 			lookup.ensureInitialized(MinecartSoundInstance.class);
 			lookup.ensureInitialized(BeeFlyingSoundInstance.class);
 			lookup.ensureInitialized(BeeAggressiveSoundInstance.class);
 		} catch (IllegalAccessException unavailable) {
-			LOGGER.debug("Deferring entity sound initialization to first use", unavailable);
+			LOGGER.debug("Deferring entity initialization to first use", unavailable);
 		}
 	}
 

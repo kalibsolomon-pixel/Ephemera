@@ -127,14 +127,13 @@ public final class ChunkRenderBatcher {
 
 	// Decoupled, O(1) two-tier (nearby <= 48 blocks vs distant) pending Vulkan mesh upload queue
 	// drained under the shared frame streaming budget without rebuilding the draw plan every frame.
-	private static final int DISTANT_PROMOTE_BATCH = 32;
+	private final MeshUploadPromotions promotions = new MeshUploadPromotions();
 	private SectionMeshRenderCache[] nearPendingCaches = new SectionMeshRenderCache[32];
 	private float[] nearPendingVis = new float[32];
 	private int nearPendingCount;
 	private SectionMeshRenderCache[] farPendingCaches = new SectionMeshRenderCache[64];
 	private float[] farPendingVis = new float[64];
 	private int farPendingCount;
-	private int pendingPromotedCount;
 
 	private int lastSectionCount;
 	private long reusedFrames;
@@ -169,8 +168,7 @@ public final class ChunkRenderBatcher {
 	private long planFadeMs;
 	private boolean planSmoothFade;
 	private long lastSpriteStamp = Long.MIN_VALUE / 4;
-	private long lastMeshScanTopology = Long.MIN_VALUE;
-	private int lastMeshScanEpoch = Integer.MIN_VALUE;
+	private int uploadArenaEpoch = Integer.MIN_VALUE;
 
 	// Per-frame camera, fog, and fade state.
 	private boolean fogCull;
@@ -230,8 +228,7 @@ public final class ChunkRenderBatcher {
 		com.ephemera.render.fastwrite.FrameSubmitMatrixPool.release();
 		planValid = false;
 		planCamIndependent = false;
-		lastMeshScanTopology = Long.MIN_VALUE;
-		lastMeshScanEpoch = Integer.MIN_VALUE;
+		uploadArenaEpoch = Integer.MIN_VALUE;
 		planDispatcher = null;
 		java.util.Arrays.fill(planSections, null);
 		if (planSections.length > 4096) {
@@ -329,13 +326,17 @@ public final class ChunkRenderBatcher {
 
 		boolean trackSprites = VisibleSpriteTracker.trackingFrame();
 		boolean meshActive = !wireframe && VulkanMeshTerrainEngine.get().beginFrame();
-		if (meshActive && (nearPendingCount | farPendingCount) != 0) {
+		int arenaEpoch = meshActive ? VulkanMeshTerrainEngine.get().arenaEpoch() : -1;
+		if (arenaEpoch != uploadArenaEpoch) {
+			clearPendingMeshUploads(false);
+			uploadArenaEpoch = arenaEpoch;
+			planValid = false;
+		} else if (meshActive && (nearPendingCount | farPendingCount) != 0) {
 			VulkanMeshTerrainEngine engine = VulkanMeshTerrainEngine.get();
-			if (drainPendingMeshUploads(engine, engine.arenaEpoch())) {
-				planValid = false;
-			}
+			drainPendingMeshUploads(engine, arenaEpoch, now);
 			meshActive = engine.isFrameReady();
 		}
+		if (promotions.due(now)) planValid = false;
 		if (canReusePlan(dispatcher, epoch, visibleSections, trackSprites, cullMask, meshActive, sortTranslucent)) {
 			ChunkSectionsToRender reused = reuseRegional(trackSprites, now, meshActive, cull);
 			if (reused != null) {
@@ -564,9 +565,6 @@ public final class ChunkRenderBatcher {
 		VulkanMeshTerrainEngine meshEngine = meshActive ? VulkanMeshTerrainEngine.get() : null;
 		boolean meshTaskMode = meshEngine != null && meshEngine.usesTaskShader();
 		int meshEpoch = meshEngine != null ? meshEngine.arenaEpoch() : -1;
-		if (meshEpoch != lastMeshScanEpoch) {
-			clearPendingMeshUploads(false);
-		}
 
 		instCount = 0;
 		plan.begin(sortTranslucent);
@@ -618,9 +616,6 @@ public final class ChunkRenderBatcher {
 		int computeMeshletLimit = meshEngine != null ? meshEngine.computeMeshletLimit() : 0;
 		int computeSolidMeshlets = 0;
 		int computeCutoutMeshlets = 0;
-		FrameBudgetPacer budgetPacer = EphemeraPacerRuntime.budget();
-		boolean streamingBudgetChecked = false;
-		boolean streamingBudgetActive = false;
 		int spriteGeneration = trackSprites ? VisibleSpriteTracker.generation().id : 0;
 		boolean useSwapHook = SWAP_HOOK;
 		long effectiveFadeMs = frameEffectiveFadeMs;
@@ -628,77 +623,8 @@ public final class ChunkRenderBatcher {
 		boolean smoothFade = frameSmoothFade;
 		boolean usedCpuDirCull = false;
 
-		// Pre-upload newly compiled Vulkan mesh sections OUTSIDE dispatcher.lock() so chunk builder
-		// worker threads never block on VMA / staging-buffer copies (eliminates lock inversion spikes).
-		if (meshEngine != null && (topology != lastMeshScanTopology || meshEpoch != lastMeshScanEpoch)) {
-			lastMeshScanTopology = topology;
-			lastMeshScanEpoch = meshEpoch;
-			// A failed upload can retire the arena and invalidate the frame bridge mid-scan.
-			boolean meshAvailable = meshEngine.isFrameReady();
-			for (int i = 0; i < size && meshAvailable && !meshEngine.isFailed(); i++) {
-				SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
-				SectionMeshRenderCache cache = useSwapHook
-					? ((SectionMeshSwapHook) section).ephemera$compiledCache()
-					: (section.getSectionMesh() instanceof SectionMeshRenderCache c ? c : null);
-				if (cache == null || cache.ephemera$isClosed()) {
-					continue;
-				}
-				VulkanMeshSectionHandle existing = cache.ephemera$meshHandle();
-				if (existing != null && !existing.released && existing.arenaEpoch == meshEpoch) {
-					continue;
-				}
-				SectionLayout preLayout = cache.ephemera$layout();
-				if (preLayout == null || !preLayout.hasCpuMeshlets()) {
-					continue;
-				}
-				if (doFog) {
-					double fMinX = preLayout.sectionX - cxMin, fMaxX = preLayout.sectionX - cxMax;
-					double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
-					double fMinZ = preLayout.sectionZ - czMin, fMaxZ = preLayout.sectionZ - czMax;
-					double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
-					double horizSq = dx * dx + dz * dz;
-					if (checkRdFog && horizSq >= rdSq) {
-						continue;
-					}
-					double fMinY = preLayout.sectionY - cyMin, fMaxY = preLayout.sectionY - cyMax;
-					double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
-					if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
-						continue;
-					}
-				}
-				if (!streamingBudgetChecked) {
-					streamingBudgetActive = EphemeraPacerRuntime.beginFrameStreamingBudget();
-					streamingBudgetChecked = true;
-				}
-				float vis = fadeEnabled
-					? (useSwapHook
-						? ((SectionMeshSwapHook) section).ephemera$visibility(now, effectiveFadeMs, smoothFade)
-						: visibility(section, now))
-					: 1.0f;
-				double sdx = (preLayout.sectionX + 8.0) - cx;
-				double sdy = (preLayout.sectionY + 8.0) - cy;
-				double sdz = (preLayout.sectionZ + 8.0) - cz;
-				boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
-				int priorityFloor = near ? 2 : 1;
-				if (!streamingBudgetActive || budgetPacer.allowStreamingWork(priorityFloor)) {
-					long tUp = streamingBudgetActive ? System.nanoTime() : 0L;
-					VulkanMeshSectionHandle uploaded = meshEngine.uploadSection(preLayout, vis);
-					if (streamingBudgetActive) {
-						budgetPacer.recordStreamingWork(System.nanoTime() - tUp);
-					}
-					if (uploaded != null) {
-						cache.ephemera$setMeshHandle(uploaded);
-					}
-				} else {
-					enqueuePendingMeshUpload(cache, vis, near);
-				}
-			}
-			if (!meshEngine.isFrameReady()) {
-				meshEngine = null;
-				meshActive = false;
-			}
-		}
-
+		// Discover missing meshes in the draw traversal. The indexed plan covers them
+		// immediately, and the next frame drains uploads outside the dispatcher lock.
 		dispatcher.lock();
 		try {
 			for (int i = 0; i < size; i++) {
@@ -1014,6 +940,7 @@ public final class ChunkRenderBatcher {
 		planSmoothFade = frameSmoothFade;
 		// Deferred mesh sections already have valid indexed draws in this plan; pending uploads
 		// drain separately at frame head without forcing a full draw-plan rebuild every frame.
+		promotions.reset();
 		planValid = true;
 		return result;
 	}
@@ -1053,7 +980,7 @@ public final class ChunkRenderBatcher {
 			}
 		}
 		farPendingCount = 0;
-		pendingPromotedCount = 0;
+		promotions.reset();
 		if (trim) {
 			if (nearPendingCaches.length > 2048) {
 				nearPendingCaches = new SectionMeshRenderCache[32];
@@ -1094,9 +1021,9 @@ public final class ChunkRenderBatcher {
 		}
 	}
 
-	private boolean drainPendingMeshUploads(VulkanMeshTerrainEngine meshEngine, int meshEpoch) {
+	private void drainPendingMeshUploads(VulkanMeshTerrainEngine meshEngine, int meshEpoch, long now) {
 		if (!meshEngine.isFrameReady()) {
-			return false;
+			return;
 		}
 		boolean budgetActive = EphemeraPacerRuntime.beginFrameStreamingBudget();
 		FrameBudgetPacer budgetPacer = EphemeraPacerRuntime.budget();
@@ -1139,7 +1066,7 @@ public final class ChunkRenderBatcher {
 			long tUp = budgetActive ? System.nanoTime() : 0L;
 			VulkanMeshSectionHandle h = meshEngine.uploadSection(layout, vis);
 			if (budgetActive) {
-				budgetPacer.recordStreamingWork(System.nanoTime() - tUp);
+				budgetPacer.recordStreamingWork(tUp, System.nanoTime());
 			}
 			if (h != null) {
 				cache.ephemera$setMeshHandle(h);
@@ -1149,15 +1076,7 @@ public final class ChunkRenderBatcher {
 				}
 			}
 		}
-		if (uploaded <= 0) {
-			return false;
-		}
-		pendingPromotedCount += uploaded;
-		if (promotedNear || (nearPendingCount | farPendingCount) == 0 || pendingPromotedCount >= DISTANT_PROMOTE_BATCH) {
-			pendingPromotedCount = 0;
-			return true;
-		}
-		return false;
+		promotions.record(uploaded, promotedNear, now);
 	}
 
 	private int findOrAddRegionInstance(long key, int originX, int originY, int originZ) {

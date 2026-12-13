@@ -64,15 +64,9 @@ public final class FrameBudgetPacer {
 	private long lastCadenceRefNs;
 	private int frameStreamingItemsDone;
 	private int frameStreamingThrottled;
-	// Cached wall clock for the per-item budget gates: re-reads System.nanoTime() only after >= 8
-	// further admitted items or >= 250 us of recorded streaming work since the last read (delta
-	// based — denied items do not move the admission counter, so a modulo test here would
-	// re-read the clock on every denied item in a throttled pass), so a ~2000-section extract
-	// pass costs a handful of timer reads instead of ~2000 on capped frames. The cache is seeded
-	// from the caller-supplied nowNs in resolveStreamingDeadlineNs (both the initial latch and
-	// Stage 2 re-entry), which keeps the value fresh across the stage boundary without any extra
-	// timer reads. Deadline error is bounded to that same quantum (all gates still enforce the
-	// spent-work budget with plain field reads).
+	// Snapshot and upload timers already read the clock at completion. Reuse that
+	// timestamp so even a short task crossing the cutoff stops the next admission.
+	// The counters bound clock reads for callers without completion timestamps.
 	private static final long CLOCK_UNSET = Long.MIN_VALUE;
 	private long frameStreamingClockNs = CLOCK_UNSET;
 	private long frameStreamingSpentAtClockNs;
@@ -372,13 +366,10 @@ public final class FrameBudgetPacer {
 		if (!adaptiveEnabled) {
 			return Long.MAX_VALUE;
 		}
+		// Refresh on stage re-entry too, after any intervening draw work.
+		refreshStreamingClock(nowNs);
 		if (!frameStreamingDeadlineSet) {
-			// Seed the cached wall clock from the caller-supplied timestamp (free — no timer read)
-			// so Stage 1's gates start from this frame's real time instead of a stale value.
 			firstStreamingStartNs = nowNs;
-			frameStreamingClockNs = nowNs;
-			frameStreamingItemsAtClock = frameStreamingItemsDone;
-			frameStreamingSpentAtClockNs = frameStreamingSpentNs;
 			int targetFps = effectiveTargetFps;
 			long computed;
 			if (targetFps > 0) {
@@ -416,14 +407,14 @@ public final class FrameBudgetPacer {
 				frameStreamingBudgetNs = Math.min(clamped, Math.max(0L, remaining));
 			}
 			frameStreamingDeadlineSet = true;
-		} else {
-			// Stage 2 re-entry (Vulkan mesh upload drain): re-seed from the caller's fresh
-			// timestamp so gates never admit from a clock left over before the frame's render work.
-			frameStreamingClockNs = nowNs;
-			frameStreamingItemsAtClock = frameStreamingItemsDone;
-			frameStreamingSpentAtClockNs = frameStreamingSpentNs;
 		}
 		return frameStreamingDeadlineNs;
+	}
+
+	private void refreshStreamingClock(long nowNs) {
+		frameStreamingClockNs = nowNs;
+		frameStreamingItemsAtClock = frameStreamingItemsDone;
+		frameStreamingSpentAtClockNs = frameStreamingSpentNs;
 	}
 
 	/**
@@ -454,13 +445,9 @@ public final class FrameBudgetPacer {
 	}
 
 	/**
-	 * Cached wall-clock check against the frame's hard streaming deadline. Re-reads
-	 * {@code System.nanoTime()} only after >= 8 further admissions or >= 250 us of recorded
-	 * streaming work since the last read, so a ~2000-section extract pass on a capped frame costs
-	 * a handful of timer reads instead of ~2000, with admission error bounded to that same
-	 * quantum. The deadline is frame-fixed and the clock monotonic, so an expired cached read
-	 * short-circuits as expired. Always returns {@code false} when no hard deadline is set
-	 * (uncapped frames: zero timer reads).
+	 * Capped frames use the latest completion time. If only durations are available,
+	 * the work since that reading is a lower bound on elapsed time. Refresh after
+	 * eight untimed items or 250 us to also account for gaps between those items.
 	 */
 	private boolean pastHardDeadline() {
 		long hardDeadline = frameStreamingDeadlineNs;
@@ -468,17 +455,17 @@ public final class FrameBudgetPacer {
 			return false;
 		}
 		long clock = frameStreamingClockNs;
-		if (clock != CLOCK_UNSET && clock >= hardDeadline) {
+		// Normal render path: every completed item supplied its own timestamp.
+		if (frameStreamingItemsAtClock == frameStreamingItemsDone) return clock >= hardDeadline;
+		long spentSinceClock = frameStreamingSpentNs - frameStreamingSpentAtClockNs;
+		if (clock != CLOCK_UNSET && (clock >= hardDeadline || spentSinceClock >= hardDeadline - clock)) {
 			return true;
 		}
-		long spent = frameStreamingSpentNs;
 		if (clock == CLOCK_UNSET
 			|| frameStreamingItemsDone - frameStreamingItemsAtClock >= 8
-			|| spent - frameStreamingSpentAtClockNs >= 250_000L) {
+			|| spentSinceClock >= 250_000L) {
 			clock = System.nanoTime();
-			frameStreamingClockNs = clock;
-			frameStreamingItemsAtClock = frameStreamingItemsDone;
-			frameStreamingSpentAtClockNs = spent;
+			refreshStreamingClock(clock);
 		}
 		return clock >= hardDeadline;
 	}
@@ -614,7 +601,13 @@ public final class FrameBudgetPacer {
 		frameStreamingThrottled++;
 	}
 
-	/** Records one completed non-urgent chunk-streaming item and its actual CPU/upload duration. */
+	/** Keep elapsed work separate from the wall clock, including any gaps between tasks. */
+	public void recordStreamingWork(long startNs, long endNs) {
+		recordStreamingWork(endNs - startNs);
+		if (frameStreamingDeadlineNs != Long.MAX_VALUE) refreshStreamingClock(endNs);
+	}
+
+	/** Duration-only fallback for callers without an absolute completion timestamp. */
 	public void recordStreamingWork(long elapsedNs) {
 		frameStreamingItemsDone++;
 		if (elapsedNs > 0L) {

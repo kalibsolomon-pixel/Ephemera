@@ -50,6 +50,12 @@ abstract class MinecraftTaskPacingMixin {
 	@Unique private boolean ephemera$escalatedThisFrame;
 	@Unique private long ephemera$taskDeadlineNs;
 	@Unique private final BooleanSupplier ephemera$keepBudgeting = this::ephemera$canBudgetClientQueue;
+	@Unique private final BooleanSupplier ephemera$pollNextTask = this::ephemera$pollOneTask;
+
+	@Unique
+	private boolean ephemera$pollOneTask() {
+		return ((BlockableEventLoopInvoker) (Object) this).ephemera$pollTask();
+	}
 
 	@ModifyExpressionValue(
 		method = "runTick",
@@ -160,70 +166,9 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		BlockableEventLoopInvoker loop = (BlockableEventLoopInvoker) (Object) instance;
-		long deadlineNs = this.ephemera$taskDeadlineNs;
-		if (deadlineNs == Long.MAX_VALUE) {
-			// Quiet packet queue: always invoke pollTask() first so vanilla's delayed-crash check
-			// runs every frame and empty queues return in O(1) without reading System.nanoTime().
-			if (!loop.ephemera$pollTask()) {
-				packetBudget.clearBacklog();
-				return;
-			}
-			if (!ephemera$canBudgetClientQueue()) {
-				packetBudget.clearBacklog();
-				original.call(instance);
-				return;
-			}
-			long nowNs = System.nanoTime();
-			long budgetNs = packetBudget.computeBudgetNs(frameBudget, nowNs);
-			if (budgetNs == Long.MAX_VALUE) {
-				packetBudget.recordEscalationDrain();
-				original.call(instance);
-				return;
-			}
-			deadlineNs = nowNs + budgetNs;
-		} else {
-			// Packets drained completely on this frame (!packetsDeferredThisFrame), so guarantee
-			// at least one pollTask() for forward progress and vanilla's delayed-crash check
-			// before enforcing the shared packet+task deadline.
-			if (!loop.ephemera$pollTask()) {
-				packetBudget.observeDrainResult(false, 0L);
-				return;
-			}
-			if (!ephemera$canBudgetClientQueue()) {
-				packetBudget.clearBacklog();
-				original.call(instance);
-				return;
-			}
-			long nowNs = System.nanoTime();
-			if (nowNs >= deadlineNs) {
-				if (!loop.ephemera$pendingRunnables().isEmpty()) {
-					packetBudget.observeDrainResult(true, nowNs);
-				} else {
-					packetBudget.observeDrainResult(false, 0L);
-				}
-				return;
-			}
+		if (packetBudget.drainTasks(frameBudget, this.ephemera$taskDeadlineNs,
+				loop.ephemera$pendingRunnables(), this.ephemera$pollNextTask, this.ephemera$keepBudgeting)) {
+			original.call(instance);
 		}
-
-		int polled = 0;
-		while (loop.ephemera$pollTask()) {
-			if (!ephemera$canBudgetClientQueue()) {
-				packetBudget.clearBacklog();
-				original.call(instance);
-				return;
-			}
-			if ((++polled & 3) == 0) {
-				long nowNs = System.nanoTime();
-				if (nowNs >= deadlineNs) {
-					if (!loop.ephemera$pendingRunnables().isEmpty()) {
-						packetBudget.observeDrainResult(true, nowNs);
-					} else {
-						packetBudget.observeDrainResult(false, 0L);
-					}
-					return;
-				}
-			}
-		}
-		packetBudget.observeDrainResult(false, 0L);
 	}
 }

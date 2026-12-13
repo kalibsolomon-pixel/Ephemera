@@ -226,6 +226,14 @@ public final class EphemeraPacerRuntime {
 		return RenderPlatform.isVulkanAsyncPresentActive();
 	}
 
+	/** Only foreground, uncapped gameplay may move Latest Ready acquisition off-thread. */
+	public static int latestReadyOverlapRefreshHz() {
+		if (!uncappedTickSampling || !vsyncQuantizeActive || RenderPlatform.isVulkanNativeLowLatencyActive()
+				|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA
+				|| !canSampleInGame(Minecraft.getInstance())) return 0;
+		return lastRefreshHz;
+	}
+
 	/** Exposed to Aurora's {@code FramePacer} so HYBRID/adaptive paths can reuse measured OS overshoot. */
 	public static int recommendedOvershootMicros() {
 		return PACER.adaptiveOvershootMicros();
@@ -564,11 +572,14 @@ public final class EphemeraPacerRuntime {
 
 	public static boolean canSampleRenderDelay(SubMsDeltaTrackerBridge timer, boolean tick) {
 		if (!uncappedTickSampling || frameHadGameTick != tick) return false;
-		// FIFO Latest Ready can tear above refresh with VSync off on Windows.
-		// Skip a measured refresh lock and any remaining quantizer correction.
-		if (vsyncQuantizeActive && (VSYNC_QUANTIZER.isFixedRefreshLocked() || VSYNC_QUANTIZER.errorNs() != 0)) return false;
 		Minecraft mc = Minecraft.getInstance();
 		return mc.getDeltaTracker() == timer && canSampleInGame(mc);
+	}
+
+	public static long uncappedRenderOffsetNs(SubMsTimerMath.RenderDelay delay, float residual, long elapsedNs, boolean tick) {
+		return vsyncQuantizeActive
+			? VSYNC_QUANTIZER.uncappedRenderOffsetNs(delay, residual, elapsedNs, tick)
+			: delay.offsetNs(residual, elapsedNs, tick);
 	}
 
 	/** Compensate extra acquisition or tick work only for this render, leaving simulation time unchanged. */

@@ -32,16 +32,39 @@ public final class Win32RawMouseParser {
 
 	/** Reusable zero-allocation output container for {@link #parseBuffer}. */
 	public static final class BatchResult {
+		// Store the part that can straddle a render sample. The common
+		// one-packet read only needs the totals.
+		static final int TAIL_SIZE = 16;
+		private final int[] xs = new int[TAIL_SIZE];
+		private final int[] ys = new int[TAIL_SIZE];
 		public long dx;
 		public long dy;
 		public int mousePackets;
 		public boolean sawAbsolute;
+		private int motions;
+
+		public boolean hasMotion() {
+			return motions > 0 || dx != 0 || dy != 0;
+		}
+
+		int motionCount() {
+			return motions;
+		}
+
+		int xFromEnd(int index) {
+			return xs[(motions - 1 - index) & (TAIL_SIZE - 1)];
+		}
+
+		int yFromEnd(int index) {
+			return ys[(motions - 1 - index) & (TAIL_SIZE - 1)];
+		}
 
 		public void reset() {
 			this.dx = 0L;
 			this.dy = 0L;
 			this.mousePackets = 0;
 			this.sawAbsolute = false;
+			this.motions = 0;
 		}
 	}
 
@@ -55,6 +78,12 @@ public final class Win32RawMouseParser {
 	 * @param out         reusable destination populated with summed deltas and flags
 	 */
 	public static void parseBuffer(ByteBuffer buf, int byteLength, int recordCount, BatchResult out) {
+		parseBuffer(buf, byteLength, recordCount, out, true);
+	}
+
+	/** Direct input needs only the sums. Retain the motion tail only for resampling. */
+	public static void parseBuffer(ByteBuffer buf, int byteLength, int recordCount, BatchResult out,
+								   boolean retainMotion) {
 		out.reset();
 		if (buf == null || recordCount <= 0 || byteLength < HEADER_SIZE_X64) {
 			return;
@@ -83,6 +112,14 @@ public final class Win32RawMouseParser {
 					}
 					int lLastX = buf.getInt(offset + OFF_LAST_X);
 					int lLastY = buf.getInt(offset + OFF_LAST_Y);
+					if (retainMotion && (lLastX | lLastY) != 0) {
+						if (recordCount > 1) {
+							int slot = out.motions & (BatchResult.TAIL_SIZE - 1);
+							out.xs[slot] = lLastX;
+							out.ys[slot] = lLastY;
+						}
+						out.motions++;
+					}
 					out.dx += lLastX;
 					out.dy += lLastY;
 					out.mousePackets++;

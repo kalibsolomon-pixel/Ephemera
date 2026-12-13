@@ -110,10 +110,16 @@ public final class HeldWorldLightMath {
 		if (clampedCurrent == clampedTarget || !Float.isFinite(dtSeconds) || dtSeconds <= 0.0f) {
 			return clampedCurrent;
 		}
-		if (dtSeconds >= 0.5f) {
-			return clampedTarget;
-		}
-		float alpha = 1.0f - (float) Math.exp(-dtSeconds / FADE_TAU_SECONDS);
+		return blendLevel(clampedCurrent, clampedTarget, fadeFactor(dtSeconds));
+	}
+
+	static float fadeFactor(float dtSeconds) {
+		if (!(dtSeconds > 0.0f)) return 0.0f;
+		return dtSeconds >= 0.5f ? 1.0f : 1.0f - (float) Math.exp(-dtSeconds / FADE_TAU_SECONDS);
+	}
+
+	static float blendLevel(float clampedCurrent, float clampedTarget, float alpha) {
+		if (alpha == 1.0f) return clampedTarget;
 		float next = clampedCurrent + (clampedTarget - clampedCurrent) * alpha;
 		return Math.abs(next - clampedTarget) < EPSILON ? clampedTarget : next;
 	}

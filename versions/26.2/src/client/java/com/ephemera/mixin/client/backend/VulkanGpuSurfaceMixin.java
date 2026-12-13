@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.pacing.CapturePacingPolicy;
+import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
@@ -94,6 +95,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique private long ephemera$t0;
 	@Unique private boolean ephemera$uncappedMode;
+	@Unique private final LatestReadyOverlap ephemera$overlap = new LatestReadyOverlap();
 	@Unique private boolean ephemera$preAcquirePending;
 	@Unique private boolean ephemera$deferredAcquire;
 	@Unique private boolean ephemera$skipPresent;
@@ -101,6 +103,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private int ephemera$lastSurfaceMaxImages;
 	@Unique private int ephemera$lastVanillaRequestedImages;
 	@Unique private int ephemera$lastRequestedImageCount;
+	@Unique private boolean ephemera$requestedUncapped;
 	@Unique private boolean ephemera$lastCaptureActive;
 	@Unique private long ephemera$lastSuboptimalReconfigNs;
 	@Unique private boolean ephemera$surfaceSupportsFifoLatestReady;
@@ -169,6 +172,8 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$deferredAcquire = false;
 		ephemera$skipPresent = false;
 		ephemera$lastRequestedImageCount = 0;
+		ephemera$overlap.reset();
+		ephemera$uncappedMode = false;
 		ephemera$effectiveFifoLatestReady = false;
 		VulkanModernCapabilities.setPresentMode(VulkanModernCapabilities.PresentMode.UNKNOWN);
 		VulkanAsyncPresenter.setSurfaceActive(false, false);
@@ -198,6 +203,7 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$lastSurfaceMinImages = caps.minImageCount();
 		ephemera$lastSurfaceMaxImages = caps.maxImageCount();
 		ephemera$lastVanillaRequestedImages = count;
+		ephemera$requestedUncapped = uncapped;
 		ephemera$lastRequestedImageCount = desired;
 		ephemera$lastCaptureActive = captureActive;
 		return original.call(info, desired);
@@ -233,7 +239,8 @@ abstract class VulkanGpuSurfaceMixin {
 		int effectiveMode = requestedMode;
 		if (canFifoLatestReady) {
 			if (requestedMode == KHRSurface.VK_PRESENT_MODE_FIFO_KHR) {
-				// Strict upgrade over standard FIFO: tear-free VBlank scanout with zero multi-frame backlog.
+				// Prefer the newest ready frame at VBlank. The driver or compositor
+				// can still hold a frame for more than one refresh.
 				effectiveMode = KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
 			} else if (requestedMode == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR
 				&& EphemeraCommon.config().backendVulkanMailboxUncapped
@@ -279,7 +286,10 @@ abstract class VulkanGpuSurfaceMixin {
 			if (res == VK12.VK_SUCCESS) {
 				var configuredMode = VulkanModernCapabilities.PresentMode.fromVulkan(effectiveMode);
 				ephemera$effectiveFifoLatestReady = configuredMode == VulkanModernCapabilities.PresentMode.FIFO_LATEST_READY;
-				VulkanModernCapabilities.setPresentMode(configuredMode);
+				VulkanModernCapabilities.setPresentMode(configuredMode, VulkanModernCapabilities.mailboxChoiceApplies(
+					VulkanModernCapabilities.PresentMode.fromVulkan(requestedMode),
+					supportedPresentModes.contains(GpuSurface.PresentMode.IMMEDIATE),
+					supportedPresentModes.contains(GpuSurface.PresentMode.MAILBOX), canFifoLatestReady));
 				VulkanModernCapabilities.LOGGER.info(
 					"Vulkan swapchain configured: {}x{}, minImages={}, presentMode={}({}), supported={}, fifoLatestReadySurface={}, fseDisallowed={}, nvReflex={}, borderless={}, capture={}",
 					createInfo.imageExtent().width(), createInfo.imageExtent().height(),
@@ -307,15 +317,16 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "configure", at = @At("RETURN"))
 	private void ephemera$noteConfigure(GpuSurface.Configuration config, CallbackInfo ci) {
 		GpuSurface.PresentMode mode = config.presentMode();
-		// FIFO_LATEST_READY blocks vkAcquireNextImageKHR at VBlank once queued images fill;
-		// keep it on synchronous pre-render acquire so VulkanAsyncPresenter never stalls post-input.
+		// Start Latest Ready synchronously until presents demonstrate an uncapped cadence.
+		ephemera$overlap.reset();
 		ephemera$uncappedMode = !ephemera$effectiveFifoLatestReady
 			&& (mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX);
 		VulkanAsyncPresenter.setSurfaceActive(ephemera$uncappedMode, swapchain != 0L && !swapchainOutOfDate);
 		VulkanLowLatencyRuntime.reset();
 		EphemeraPacerRuntime.onSurfaceConfigured();
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.notePresentMode(String.valueOf(mode), swapchainImages.size(), "supported=" + supportedPresentModes);
+			VulkanDiagTracker.notePresentMode(VulkanModernCapabilities.presentMode().name(), swapchainImages.size(),
+				"requested=" + mode + ", supported=" + supportedPresentModes);
 		}
 	}
 
@@ -329,7 +340,7 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$lastCaptureActive = captureNow;
 			int desired = CapturePacingPolicy.preferredVulkanSwapchainImages(
 				ephemera$lastSurfaceMinImages, ephemera$lastSurfaceMaxImages,
-				ephemera$lastVanillaRequestedImages, ephemera$uncappedMode,
+				ephemera$lastVanillaRequestedImages, ephemera$requestedUncapped,
 				Win32DisplayRuntime.isBorderlessActive(), captureNow);
 			if (desired != ephemera$lastRequestedImageCount) {
 				Minecraft mc = Minecraft.getInstance();
@@ -464,6 +475,18 @@ abstract class VulkanGpuSurfaceMixin {
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;
+		}
+		// The preceding pre-acquire has been consumed by blit. Switching here
+		// leaves that image and its semaphore alone. A synchronous present below
+		// always drains this frame's queued submit before touching the queue.
+		if (ephemera$effectiveFifoLatestReady && ephemera$requestedUncapped && VulkanAsyncPresenter.isEnabled()) {
+			boolean ready = !swapchainOutOfDate && !swapchainSuboptimal && swapchain != 0L;
+			int hz = ready ? EphemeraPacerRuntime.latestReadyOverlapRefreshHz() : 0;
+			boolean overlap = ephemera$overlap.onPresent(hz > 0 ? System.nanoTime() : 0L, hz);
+			if (overlap != ephemera$uncappedMode) {
+				ephemera$uncappedMode = overlap;
+				VulkanAsyncPresenter.setSurfaceActive(overlap, ready);
+			}
 		}
 		if (ephemera$uncappedMode && VulkanAsyncPresenter.isEnabled()
 			&& !swapchainOutOfDate && !swapchainSuboptimal

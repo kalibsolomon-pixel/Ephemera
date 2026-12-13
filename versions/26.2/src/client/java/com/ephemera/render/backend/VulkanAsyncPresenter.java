@@ -141,7 +141,7 @@ public final class VulkanAsyncPresenter {
 		return !DISABLED && VulkanModernCapabilities.modernSyncActive();
 	}
 
-	/** Active runtime state: true only when an uncapped (IMMEDIATE/MAILBOX) swapchain is ready. */
+	/** True while a ready surface uses async presentation, including free-running Latest Ready. */
 	public static boolean isActive() {
 		return isEnabled() && uncappedPresent && surfaceReady;
 	}

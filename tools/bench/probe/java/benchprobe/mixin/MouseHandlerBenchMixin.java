@@ -14,4 +14,9 @@ public final class MouseHandlerBenchMixin {
 	private void ephemeraBench$onMouseSample(CallbackInfo ci) {
 		BenchProbeClient.onMouseSample();
 	}
+
+	@Inject(method = "handleAccumulatedMovement", at = @At("RETURN"), require = 0)
+	private void ephemeraBench$onMouseEnd(CallbackInfo ci) {
+		BenchProbeClient.markFramePhase(6);
+	}
 }

@@ -677,6 +677,12 @@ public final class Win32DisplayRuntime {
 		return runtimeEnabled && WAIT_TIMER.isActive();
 	}
 
+	/** Test in desktop screen coordinates. A minimized or spanning window needs normal monitor selection. */
+	static boolean containsWindow(int left, int top, int width, int height, int x, int y, int w, int h) {
+		return w > 0 && h > 0 && x >= left && y >= top
+			&& (long) x + w <= (long) left + width && (long) y + h <= (long) top + height;
+	}
+
 	public static boolean isBorderlessActive() {
 		return borderlessActive;
 	}

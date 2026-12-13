@@ -12,6 +12,79 @@ final class CameraPan {
 	private static final double DEGREES_PER_SECOND = 36.0;
 	private final float[] steps = new float[200_000];
 	private final long[] inputIntervals = new long[steps.length];
+	private final long[] inputAge = new long[steps.length + 1];
+	private int completions;
+	private long lastCompletion;
+	private static final int ACQUIRE_MARKS = 6;
+	private static final int MARKS = ACQUIRE_MARKS + 5;
+	private final int[] offsets = new int[MARKS * steps.length];
+	private static final int TAIL_MARKS = 4;
+	private final int[] tailOffsets = new int[TAIL_MARKS * inputAge.length];
+
+	// Offsets are relative to the preceding frame completion. Only report complete,
+	// ordered sequences. Duplicate or missing hooks must not shift subsequent frames.
+	void mark(int phase, long nowNs) {
+		if (completions <= 0 || completions > steps.length) return;
+		long offset = nowNs - lastCompletion;
+		int slot = (completions - 1) * MARKS + phase;
+		offsets[slot] = offsets[slot] == 0 && offset > 0 && offset <= Integer.MAX_VALUE ? (int) offset : -1;
+	}
+
+	void markTail(int phase, long nowNs) {
+		// The first frame has no preceding completion. Use its own input timestamp.
+		if (completions < 0 || completions >= inputAge.length || renderEnds != completions + 1) return;
+		long offset = nowNs - lastInput;
+		int slot = completions * TAIL_MARKS + phase;
+		tailOffsets[slot] = tailOffsets[slot] == 0 && offset > 0 && offset <= Integer.MAX_VALUE ? (int) offset : -1;
+	}
+
+	private void addTail(Map<String, Object> row, String key, int frame, long duration) {
+		int base = frame * TAIL_MARKS;
+		long renderEnd = inputAge[frame] - duration;
+		int submit = tailOffsets[base], submitted = tailOffsets[base + 1];
+		int present = tailOffsets[base + 2], presented = tailOffsets[base + 3];
+		if (submit <= 0 || submit < renderEnd || submitted < submit || present < submitted
+				|| presented < present || presented > inputAge[frame]) return;
+		row.put(key, Map.of("beforeSubmitMs", (submit - renderEnd) / 1e6,
+			"submitMs", (submitted - submit) / 1e6, "submitToPresentMs", (present - submitted) / 1e6,
+			"presentMs", (presented - present) / 1e6, "afterPresentMs", (inputAge[frame] - presented) / 1e6));
+	}
+
+	private void addFramePhases(Map<String, Object> row, int i, long input, long render) {
+		int base = i * MARKS;
+		// Mouse handling can precede or follow acquisition. Validate the two
+		// timelines independently so one unavailable hook cannot hide the other.
+		addInputPreparation(row, base + ACQUIRE_MARKS, input, render);
+		int previous = 0;
+		for (int j = 0; j < ACQUIRE_MARKS; j++) {
+			int mark = offsets[base + j];
+			if (mark <= 0 || mark < previous || mark > render) return;
+			previous = mark;
+		}
+		int poll = offsets[base], tick = offsets[base + 1], clock = offsets[base + 2];
+		int sound = offsets[base + 3], acquire = offsets[base + 4], ready = offsets[base + 5];
+		if (input < sound || (input > acquire && input < ready)) return;
+		row.put("completionToPollMs", poll / 1e6);
+		row.put("pollToTickHeadMs", (tick - poll) / 1e6);
+		row.put("tickHeadToGameClockMs", (clock - tick) / 1e6);
+		row.put("gameClockToSoundEndMs", (sound - clock) / 1e6);
+		row.put("soundEndToAcquireMs", (acquire - sound) / 1e6);
+		row.put("acquireMs", (ready - acquire) / 1e6);
+		row.put("acquireEndToRenderMs", (render - ready) / 1e6);
+		row.put("inputAfterAcquire", input >= ready);
+	}
+
+	private void addInputPreparation(Map<String, Object> row, int base, long input, long render) {
+		int mouseEnd = offsets[base], extract = offsets[base + 1], level = offsets[base + 2];
+		int levelEnd = offsets[base + 3], extracted = offsets[base + 4];
+		if (mouseEnd <= 0 || mouseEnd < input || extract < mouseEnd || level < extract
+				|| levelEnd < level || extracted < levelEnd || extracted > render) return;
+		row.put("inputPreparation", Map.of("mouseMs", (mouseEnd - input) / 1e6,
+			"mouseToExtractMs", (extract - mouseEnd) / 1e6, "extractToLevelMs", (level - extract) / 1e6,
+			"levelMs", (levelEnd - level) / 1e6, "levelToExtractEndMs", (extracted - levelEnd) / 1e6,
+			"extractEndToRenderMs", (render - extracted) / 1e6));
+	}
+
 	private final long[] sampleToRender = new long[steps.length];
 	private int renderSamples;
 	private boolean pendingSample;
@@ -75,6 +148,25 @@ final class CameraPan {
 			row.put("intervalMs", frames[i] / 1e6);
 			row.put("renderMs", render[i + 1] / 1e6);
 			row.put("completionIntervalMs", complete[i] / 1e6);
+			if (inputCount == n && completions == n + 1 && renderSamples == completions) {
+				// A render-end interval starts before the preceding frame's present.
+				// Require both measured intervals to close exactly before assigning time.
+				long previousTail = inputAge[i] - sampleToRender[i] - render[i];
+				long beforeInput = inputIntervals[i] - inputAge[i];
+				long beforeRender = sampleToRender[i + 1];
+				long tail = inputAge[i + 1] - beforeRender - render[i + 1];
+				if (previousTail >= 0 && beforeInput >= 0 && tail >= 0
+						&& previousTail + beforeInput + beforeRender + render[i + 1] == frames[i]
+						&& beforeInput + inputAge[i + 1] == complete[i]) {
+					row.put("previousRenderEndToCompletionMs", previousTail / 1e6);
+					row.put("completionToInputMs", beforeInput / 1e6);
+					row.put("inputToRenderMs", beforeRender / 1e6);
+					row.put("renderEndToCompletionMs", tail / 1e6);
+					addTail(row, "previousFrameTail", i, previousTail);
+					addTail(row, "frameTail", i + 1, tail);
+					addFramePhases(row, i, beforeInput, beforeInput + beforeRender);
+				}
+			}
 			row.put("interpolationMs", interpolationNs[i] / 1e6);
 			row.put("gc", gcIntervals[i]);
 			row.put("tick", crossedTick[i]);
@@ -171,6 +263,37 @@ final class CameraPan {
 		pendingSample = false;
 	}
 
+	/** Require exactly one mouse read per completed frame. Never pair across a missing read. */
+	void frameComplete(long nowNs) {
+		if (completions < 0 || completions != inputCount || lastInput == 0 || nowNs < lastInput) {
+			completions = -1;
+			return;
+		}
+		inputAge[completions++] = nowNs - lastInput;
+		lastCompletion = nowNs;
+	}
+
+	private Map<String, Object> inputAgeSummary() {
+		long[] tick = new long[inputCount], normal = new long[inputCount], changes = new long[inputCount];
+		int t = 0, n = 0;
+		for (int i = 0; i < inputCount; i++) {
+			long age = inputAge[i + 1];
+			if (tickFrames[i]) tick[t++] = age;
+			else normal[n++] = age;
+			changes[i] = Math.abs(age - inputAge[i]);
+		}
+		Arrays.sort(tick, 0, t);
+		Arrays.sort(normal, 0, n);
+		Arrays.sort(changes);
+		Map<String, Object> out = new LinkedHashMap<>();
+		out.put("tickSamples", t);
+		out.put("normalSamples", n);
+		if (t > 0) out.put("tickMedianMs", tick[t / 2] / 1e6);
+		if (n > 0) out.put("normalMedianMs", normal[n / 2] / 1e6);
+		out.put("p99ChangeMs", changes[(int) Math.ceil(inputCount * .99) - 1] / 1e6);
+		return out;
+	}
+
 	private Map<String, Object> inputTiming(int fpsCap) {
 		long[] tick = new long[inputCount];
 		long[] normal = new long[inputCount];
@@ -241,11 +364,15 @@ final class CameraPan {
 		if (matchedTurns > 0) out.put("maxYawErrorDegrees", worstYawError);
 		out.put("cameraTruncated", truncated);
 		out.put("mouseSampleInterval", inputTiming(fpsCap));
+		if (inputCount > 0 && completions == inputCount + 1 && renderSamples == completions) {
+			out.put("mouseSampleToCompletion", inputAgeSummary());
+		}
 		if (renderSamples > 0) {
-			Arrays.sort(sampleToRender, 0, renderSamples);
+			long[] sorted = Arrays.copyOf(sampleToRender, renderSamples);
+			Arrays.sort(sorted);
 			out.put("mouseSampleToRender", Map.of("samples", renderSamples,
-				"medianMs", sampleToRender[renderSamples / 2] / 1e6,
-				"p99Ms", sampleToRender[(int) Math.ceil(renderSamples * 0.99) - 1] / 1e6));
+				"medianMs", sorted[renderSamples / 2] / 1e6,
+				"p99Ms", sorted[(int) Math.ceil(renderSamples * 0.99) - 1] / 1e6));
 		}
 		if (count == 0) return out;
 		double sum = 0;

@@ -1,9 +1,9 @@
 package com.ephemera.visuals;
 
+import com.ephemera.core.visuals.DynamicLightFades;
 import com.ephemera.core.visuals.DynamicLightGrid;
 import com.ephemera.core.visuals.HeldWorldLightMath;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
-import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
@@ -43,10 +43,7 @@ import java.util.IdentityHashMap;
 public final class DynamicLightTracker {
 	private static final int[] emitterIds = new int[256];
 	private static final DynamicLightGrid GRID = new DynamicLightGrid(emitterIds.length);
-	/** Per-entity smoothed light levels (0..15) so non-local emitters fade cleanly instead of popping. */
-	private static Int2FloatOpenHashMap smoothedLevels = new Int2FloatOpenHashMap(64);
-	private static Int2FloatOpenHashMap nextSmoothedLevels = new Int2FloatOpenHashMap(64);
-	private static final int MAX_TRACKED_SMOOTHED = 512;
+	private static final DynamicLightFades FADES = new DynamicLightFades(emitterIds.length);
 	private static final IdentityHashMap<Item, Integer> ITEM_LIGHT_FALLBACK = new IdentityHashMap<>();
 	private static final long MIN_REBUILD_NS = 1_000_000L;
 	private static final double TRACK_RADIUS = 128.0;
@@ -80,7 +77,6 @@ public final class DynamicLightTracker {
 	private static double lastCamZ;
 	private static boolean frameTicked;
 	private static boolean frameActiveWithEmitters;
-	private static boolean anyEmitterFading;
 	/** The local player while it emits this frame (kept out of the grid), else null. */
 	private static LocalPlayer localEmitter;
 	private static int localEmission;
@@ -97,7 +93,7 @@ public final class DynamicLightTracker {
 			return;
 		}
 		refreshAt(level, nowNs);
-		frameActiveWithEmitters = !GRID.isEmpty() || localEmission > 0 || HeldWorldLightTracker.isEmitting();
+		frameActiveWithEmitters = hasEmitters();
 	}
 
 	/**
@@ -140,7 +136,14 @@ public final class DynamicLightTracker {
 			return false;
 		}
 		refreshAt(level, System.nanoTime());
-		return !GRID.isEmpty() || localEmission > 0 || HeldWorldLightTracker.isEmitting();
+		return hasEmitters();
+	}
+
+	private static boolean hasEmitters() {
+		// The global uniform skips sampling while disabled. Ignore the previous
+		// sample in that case and avoid loading the optional terrain probe.
+		return !GRID.isEmpty() || localEmission > 0
+			|| (VisualsRuntime.heldWorldLight() && HeldWorldLightTracker.isEmitting());
 	}
 
 	private static int samplePackedLight(double x, double y, double z, int packedLight, float partialTick) {
@@ -215,9 +218,7 @@ public final class DynamicLightTracker {
 		localEmitter = null;
 		localEmission = 0;
 		localFireEmission = 0;
-		smoothedLevels.clear();
-		nextSmoothedLevels.clear();
-		anyEmitterFading = false;
+		FADES.clear();
 		GRID.clear();
 	}
 
@@ -244,7 +245,8 @@ public final class DynamicLightTracker {
 		localFireEmission = validPlayer && !player.isSpectator() && player.isOnFire() ? 12 : 0;
 		localEmitter = localEmission > 0 ? player : null;
 
-		boolean levelOrCameraChanged = level != lastLevel || useCutoff != lastUseCutoff;
+		boolean newLevel = level != lastLevel;
+		boolean levelOrCameraChanged = newLevel || useCutoff != lastUseCutoff;
 		if (!levelOrCameraChanged && useCutoff) {
 			double dx = camX - lastCamX;
 			double dy = camY - lastCamY;
@@ -254,27 +256,21 @@ public final class DynamicLightTracker {
 			}
 		}
 
-		if (level != lastLevel) {
-			smoothedLevels.clear();
-			nextSmoothedLevels.clear();
-			anyEmitterFading = false;
-		}
+		if (newLevel) FADES.clear();
 		long interval = Math.max(MIN_REBUILD_NS, VisualsRuntime.cfg().visualDynamicLightsUpdateIntervalMs * 1_000_000L);
-		// Synchronize to game ticks only when configured for default/faster refresh (<= 50 ms); slower user intervals stay respected.
 		boolean ticked = EphemeraPacerRuntime.frameHadGameTick();
 		boolean tickSync = interval <= 50_000_000L && ticked;
-		if (hasRebuilt && !levelOrCameraChanged && !tickSync) {
-			// While an emitter is actively mid-fade, refresh at ~60 Hz so transitions glide smoothly.
-			if (now - lastRebuildNs < (anyEmitterFading ? Math.min(interval, 16_000_000L) : interval)) {
-				// Partial ticks wrap to zero on a game tick. Refresh just the retained positions
-				// so a slow discovery interval never replays the previous tick's movement.
-				if (!ticked || refreshPositions(level)) return;
+		long elapsed = now - lastRebuildNs;
+		if (hasRebuilt && !levelOrCameraChanged && !tickSync && elapsed < interval) {
+			// Partial ticks wrap on a game tick. Keep retained positions current
+			// even when the user chose a longer discovery interval.
+			if (!ticked || refreshPositions(level)) {
+				FADES.sample(GRID, elapsed * 1.0e-9f);
+				return;
 			}
 		}
 
-		float dtSec = hasRebuilt && lastRebuildNs != 0L
-			? Math.max(0.0f, Math.min(0.5f, (now - lastRebuildNs) / 1_000_000_000.0f))
-			: 1.0f;
+		FADES.beginScan(hasRebuilt && !newLevel ? Math.max(0L, elapsed) * 1.0e-9f : 1.0f);
 		lastLevel = level;
 		lastRebuildNs = now;
 		hasRebuilt = true;
@@ -284,9 +280,7 @@ public final class DynamicLightTracker {
 		lastCamZ = camZ;
 
 		GRID.clear();
-		nextSmoothedLevels.clear();
-		boolean hadSmoothed = !smoothedLevels.isEmpty();
-		boolean stillFading = false;
+
 		for (Entity entity : level.entitiesForRendering()) {
 			if (entity == player) {
 				continue;
@@ -301,37 +295,10 @@ public final class DynamicLightTracker {
 					continue;
 				}
 			}
-			int targetEmission = emission(entity);
-			int id = entity.getId();
-			float prev = hadSmoothed ? smoothedLevels.getOrDefault(id, -1.0f) : -1.0f;
-			if (targetEmission <= 0 && prev <= 0.001f) {
-				continue;
-			}
-			float levelNow;
-			boolean tracked = nextSmoothedLevels.size() < MAX_TRACKED_SMOOTHED;
-			if (prev < 0.0f) {
-				// First observation (e.g. world load, entering range, or beyond smooth tracking cap):
-				// snap when untracked or after a long gap so stillFading cannot pin 60 Hz forever.
-				levelNow = (!tracked || dtSec >= 0.5f) ? (float) targetEmission
-					: HeldWorldLightMath.smoothLevel(0.0f, targetEmission, dtSec);
-			} else {
-				levelNow = HeldWorldLightMath.smoothLevel(prev, targetEmission, dtSec);
-			}
-			if (tracked && Math.abs(levelNow - targetEmission) > 0.001f) {
-				stillFading = true;
-			}
-			if (levelNow > 0.001f) {
-				if (tracked) {
-					nextSmoothedLevels.put(id, levelNow);
-				}
-				updateEmitter(entity, -1, levelNow, distSq);
-			}
+			float peak = FADES.track(entity.getId(), emission(entity));
+			if (peak > 0.001f) updateEmitter(entity, -1, peak, distSq);
 		}
-		anyEmitterFading = stillFading;
-		Int2FloatOpenHashMap swap = smoothedLevels;
-		smoothedLevels = nextSmoothedLevels;
-		nextSmoothedLevels = swap;
-		nextSmoothedLevels.clear();
+		FADES.bind(GRID, emitterIds);
 	}
 
 	private static boolean refreshPositions(ClientLevel level) {

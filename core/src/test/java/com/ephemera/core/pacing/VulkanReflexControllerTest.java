@@ -78,6 +78,28 @@ final class VulkanReflexControllerTest {
 	}
 
 	@Test
+	void workerTimestampReplacementPreservesGpuFeedbackReceivedSinceEnqueue() {
+		var measured = new VulkanReflexController();
+		var async = new VulkanReflexController();
+		long now = 1_000_000_000L;
+		for (int frame = 1; frame <= 32; frame++) {
+			long enqueue = now + 400_000L;
+			long actual = enqueue + 20_000L;
+			async.observeSubmitArrival(frame, async.provisionalArrivalNs(enqueue), true, now, false, 0, false);
+			// The GPU timestamp for a retired frame can land before the worker publishes arrival.
+			long idle = frame == 12 ? 25_000L : 0L;
+			measured.observeHardwareGpuSample(700_000L, idle, true, actual);
+			async.observeHardwareGpuSample(700_000L, idle, true, actual);
+			measured.observeSubmitArrival(frame, actual, false, now, false, 0, false);
+			async.observeSubmitArrival(frame, actual, false, now, false, 0, false);
+			assertEquals(measured.marginNs(), async.marginNs(), "frame " + frame);
+			assertEquals(measured.computePreInputWaitNs(actual, false, false),
+				async.computePreInputWaitNs(actual, false, false));
+			now += 700_000L;
+		}
+	}
+
+	@Test
 	void estimateFollowedByRealArrivalMatchesSingleRealObservation() {
 		// Both cases: worker arrives later than estimate (real > est) and earlier than estimate (real < est).
 		for (long realOffsetNs : new long[] { +40_000L, -35_000L }) {

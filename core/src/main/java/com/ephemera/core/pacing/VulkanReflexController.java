@@ -51,7 +51,6 @@ public final class VulkanReflexController {
 	private long preStepAwaitBlockReturnNs;
 	private long preStepPredictedGpuEndNs;
 	private long preStepFallbackDelayNs;
-	private int preStepNoIdleStreak;
 	private long emaGpuBusyNs;
 	private long emaCpuLeadNonTickNs = 500_000L;
 	private long emaCpuLeadTickNs = 900_000L;
@@ -86,7 +85,6 @@ public final class VulkanReflexController {
 		preStepAwaitBlockReturnNs = 0L;
 		preStepPredictedGpuEndNs = 0L;
 		preStepFallbackDelayNs = 0L;
-		preStepNoIdleStreak = 0;
 		emaGpuBusyNs = 0L;
 		emaCpuLeadNonTickNs = 500_000L;
 		emaCpuLeadTickNs = 900_000L;
@@ -202,13 +200,11 @@ public final class VulkanReflexController {
 			lastAwaitBlockReturnNs = preStepAwaitBlockReturnNs;
 			predictedGpuEndNs = preStepPredictedGpuEndNs;
 			fallbackDelayNs = preStepFallbackDelayNs;
-			noIdleStreak = preStepNoIdleStreak;
 		} else {
 			preStepArriveNs = lastArriveNs;
 			preStepAwaitBlockReturnNs = lastAwaitBlockReturnNs;
 			preStepPredictedGpuEndNs = predictedGpuEndNs;
 			preStepFallbackDelayNs = fallbackDelayNs;
-			preStepNoIdleStreak = noIdleStreak;
 			lastObservedSubmitId = submitIndex;
 		}
 		lastObservedEstimated = estimated;
@@ -220,7 +216,9 @@ public final class VulkanReflexController {
 				lastAwaitBlockReturnNs = 0L;
 				predictedGpuEndNs = hasGpuTiming ? (arriveNs + emaGpuBusyNs) : 0L;
 				fallbackDelayNs = 0L;
-				noIdleStreak = 0;
+				// GPU retirement can update this streak between the provisional and
+				// measured arrivals. Only a confirmed discontinuity can reset it here.
+				if (!estimated) noIdleStreak = 0;
 				return;
 			}
 		}

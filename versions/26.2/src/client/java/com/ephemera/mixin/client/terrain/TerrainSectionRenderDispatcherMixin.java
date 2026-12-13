@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.pacing.FrameBudgetPacer;
+import com.ephemera.core.terrain.StagingUploadBudget;
 import com.ephemera.mixin.client.backend.StagingBufferUsageAccessor;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.StagingFlushState;
@@ -194,22 +195,9 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		long stagingCap = (writeBuf != null && writeBuf.capacity() > 0)
 			? (long) writeBuf.capacity()
 			: EPHEMERA$DEFAULT_STAGING_CAPACITY;
-		int softBytes = (int) (stagingCap * 35L / 100L);
-		int highBytes = (int) (stagingCap * 50L / 100L);
-		int watermarkBytes = (int) (stagingCap * 65L / 100L);
-		// Graduated staging pressure: ramp admission smoothly at 35% (2x) and 50% (4x) before
-		// falling back to an emergency unbounded drain at 65% or worker-side append failure.
-		boolean emergency = StagingFlushState.isEmergencyFlush()
-			|| stagingOffset >= watermarkBytes;
-		if (!emergency) {
-			int softCap = capped ? 16 : 36;
-			int highCap = capped ? 24 : 64;
-			if (stagingOffset >= highBytes) {
-				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 4, highCap));
-			} else if (stagingOffset >= softBytes) {
-				remainingBudget = Math.max(remainingBudget, Math.min(remainingBudget * 2, softCap));
-			}
-		}
+		remainingBudget = StagingUploadBudget.limit(remainingBudget, capped, stagingOffset, stagingCap,
+			StagingFlushState.isEmergencyFlush());
+		boolean emergency = remainingBudget == Integer.MAX_VALUE;
 		// Cross-layer fairness: a section only swaps its compiled mesh once EVERY layer with
 		// staged draws has uploaded, so rotate which layer is admitted first each frame instead
 		// of always draining SOLID first (which would pin staging handles on CUTOUT/TRANSLUCENT).
@@ -275,7 +263,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					// vertex buffer's result — count it so heap-creation bursts stay capped at
 					// one per frame.
 					createdNewHeap |= iBuf.uploadStagedAllocations(device, uploader);
-					budget.recordStreamingWork(System.nanoTime() - t0);
+					budget.recordStreamingWork(t0, System.nanoTime());
 				} finally {
 					if (deferred) {
 						vCtrl.ephemera$restoreDeferred();

@@ -8,6 +8,7 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.mixin.client.ui.OptionsStartupAccessor;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -758,7 +759,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		if (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped) {
 			lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
-			RenderPlatform.invalidateSurfaceConfiguration(minecraft);
+			if (VulkanModernCapabilities.canSwitchMailbox()) {
+				RenderPlatform.invalidateSurfaceConfiguration(minecraft);
+			}
 		}
 	}
 

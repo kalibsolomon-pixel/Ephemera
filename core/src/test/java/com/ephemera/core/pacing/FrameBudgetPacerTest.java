@@ -6,6 +6,70 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void shortUploadFinishingAtThePresentCushionStopsTheNextTerrainTask() {
+		var budget = new FrameBudgetPacer();
+		long start = 1_000_000_000L;
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		budget.beginFrameWork(start);
+		budget.setLatchedPresentTargetNs(start + 450_000L);
+		long deadline = budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, start);
+		assertTrue(deadline > start && deadline - start < 250_000L);
+		budget.recordStreamingWork(deadline - start);
+		assertFalse(budget.allowStreamingWork(1));
+		assertFalse(budget.allowStreamingWork(2));
+		assertFalse(budget.hasSnapshotStreamingHeadroom(true));
+		assertTrue(budget.isSnapshotBudgetExhausted(2, true));
+	}
+
+	@Test
+	void measuredCompletionTimeGatesSnapshotsAndUploadsWithoutChargingGapsAsWork() {
+		for (var owner : FrameBudgetPacer.PacerOwner.values()) {
+			for (int fps : new int[]{60, 144, 240, 360, 500, 0}) {
+				var budget = new FrameBudgetPacer();
+				long start = 1_000_000_000L;
+				budget.setActiveOwner(owner, fps);
+				budget.beginFrameWork(start);
+				long deadline = budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, start);
+				long finish = fps == 0 ? start + 10_000_000L : deadline;
+				budget.recordStreamingWork(finish - 20_000, finish - 10_000);
+				assertTrue(budget.hasSnapshotStreamingHeadroom(true));
+				assertTrue(budget.allowStreamingWork(1));
+				budget.recordStreamingWork(finish - 5_000, finish);
+				assertEquals(15_000L, budget.frameStreamingSpentNs());
+				assertEquals(2, budget.frameStreamingItemsDone());
+				assertEquals(fps == 0, budget.allowSnapshotStreamingWork(4, true));
+				assertEquals(fps == 0, budget.allowStreamingWork(1));
+				assertEquals(fps != 0, budget.isSnapshotBudgetExhausted(4, true));
+				assertEquals(fps == 0 ? 0 : 2, budget.frameStreamingThrottled());
+			}
+		}
+	}
+
+	@Test
+	void measuredBurstFollowsTheSuppliedClockThroughFrameAndStageChanges() {
+		var budget = new FrameBudgetPacer();
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		// Simulate a past capture. Mixing in the current system clock would
+		// prematurely stop the replay at the old eight-item refresh boundary.
+		long start = System.nanoTime() - 5_000_000_000L;
+		for (int frame = 0; frame < 240; frame++, start += 4_166_667L) {
+			budget.beginFrameWork(start);
+			long deadline = budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, start);
+			long now = start;
+			for (int i = 0; i < 32; i++) {
+				assertTrue(budget.hasSnapshotStreamingHeadroom(true));
+				budget.recordStreamingWork(now, now + 10_000);
+				now += 15_000;
+			}
+			assertEquals(deadline, budget.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, deadline - 1));
+			assertTrue(budget.allowStreamingWork(1));
+			budget.recordStreamingWork(deadline - 1, deadline + frame);
+			assertFalse(budget.allowStreamingWork(1));
+			assertEquals(320_001L + frame, budget.frameStreamingSpentNs());
+		}
+	}
+
+	@Test
 	void bufferedInputWaitIsExcludedFromCpuCostButStillConsumesThisFramesTime() {
 		var budget = new FrameBudgetPacer();
 		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);

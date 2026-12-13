@@ -140,7 +140,7 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		// advanceRealTime follows acquisition, including on frames without a tick.
 		if ((ephemera$sampleTick || ephemera$sampleOrdinaryFrame) && !paused && !frozen
 				&& EphemeraPacerRuntime.canSampleRenderDelay(this, ephemera$sampleTick)) {
-			long offset = ephemera$renderDelay.offsetNs(deltaTickResidual,
+			long offset = EphemeraPacerRuntime.uncappedRenderOffsetNs(ephemera$renderDelay, deltaTickResidual,
 				nowNs - ephemera$lastGameWallNs, ephemera$sampleTick);
 			if (offset > 0) EphemeraPacerRuntime.applyRenderDelay(this, offset);
 		} else {

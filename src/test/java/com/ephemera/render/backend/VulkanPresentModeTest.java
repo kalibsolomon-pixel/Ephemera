@@ -11,15 +11,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanPresentModeTest {
 	@Test
+	void mailboxChangesOnlyRebuildSurfacesWithTwoUsableChoicesAndVsyncOff() {
+		assertFalse(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.FIFO, true, true, true));
+		assertFalse(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.FIFO_RELAXED, true, true, true));
+		assertFalse(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.IMMEDIATE, true, false, false));
+		assertFalse(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.MAILBOX, false, true, true));
+		assertTrue(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.IMMEDIATE, true, false, true));
+		assertTrue(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.IMMEDIATE, true, true, false));
+		assertTrue(VulkanModernCapabilities.mailboxChoiceApplies(PresentMode.MAILBOX, true, true, false));
+	}
+
+	@Test
 	void reportsTheCreatedModeAndReleasesTheLatestReadyFlagOnReconfiguration() {
 		PresentMode original = VulkanModernCapabilities.presentMode();
+		boolean switchable = VulkanModernCapabilities.canSwitchMailbox();
 		try {
 			var latest = PresentMode.fromVulkan(KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR);
-			VulkanModernCapabilities.setPresentMode(latest);
+			VulkanModernCapabilities.setPresentMode(latest, true);
+			assertTrue(VulkanModernCapabilities.canSwitchMailbox());
 			assertEquals(PresentMode.FIFO_LATEST_READY, VulkanModernCapabilities.presentMode());
 			assertTrue(VulkanModernCapabilities.isFifoLatestReadyActive());
 
 			VulkanModernCapabilities.setPresentMode(PresentMode.fromVulkan(KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR));
+			assertFalse(VulkanModernCapabilities.canSwitchMailbox());
 			assertEquals(PresentMode.IMMEDIATE, VulkanModernCapabilities.presentMode());
 			assertFalse(VulkanModernCapabilities.isFifoLatestReadyActive());
 			assertEquals(PresentMode.FIFO, PresentMode.fromVulkan(KHRSurface.VK_PRESENT_MODE_FIFO_KHR));
@@ -27,7 +41,7 @@ final class VulkanPresentModeTest {
 			assertEquals(PresentMode.FIFO_RELAXED, PresentMode.fromVulkan(KHRSurface.VK_PRESENT_MODE_FIFO_RELAXED_KHR));
 			assertEquals(PresentMode.UNKNOWN, PresentMode.fromVulkan(-1));
 		} finally {
-			VulkanModernCapabilities.setPresentMode(original);
+			VulkanModernCapabilities.setPresentMode(original, switchable);
 		}
 	}
 }

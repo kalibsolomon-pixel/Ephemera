@@ -32,14 +32,18 @@ public final class SubMsTimerMath {
 	/** Track the last two ordinary delays. A single slow acquisition must not mask
 	 * the following tick's work. Never feed simulation work into the baseline. */
 	public static final class RenderDelay {
-		private long recent, older;
+		private long recent, older, baseline;
 
 		public void reset() {
-			recent = older = 0;
+			recent = older = baseline = 0;
 		}
 
 		public long offsetNs(float residual, long delayNs, boolean tick) {
-			long baseline = older == 0 ? recent : Math.min(recent, older);
+			long shared = older == 0 ? recent : Math.min(recent, older);
+			// Removing all of a new shared wait on the third frame would
+			// shorten that camera step by the entire increase. Retire at most
+			// 5% of the shared wait per frame. A shorter wait takes effect now.
+			baseline = baseline == 0 ? shared : Math.min(shared, baseline + Math.max(1, shared / 20));
 			older = tick ? 0 : recent;
 			recent = tick ? baseline : Math.max(0, delayNs);
 			if (!tick && baseline == 0) return 0;
@@ -137,6 +141,7 @@ public final class SubMsTimerMath {
 		private static final double HIGH_REFRESH_VRR_JITTER_NS = 750_000.0;
 		private static final double VRR_MAX_MEAN_BIAS_FRAC = 0.02;
 		private static final int BIAS_RUN_LIMIT = 4;
+		private static final int FAST_RETURN_LIMIT = 3;
 		private static final double BIAS_RUN_MIN_DRIFT_FRAC = 0.15;
 		private static final double UNLOCKED_CORRECTION_FRAC = 0.06;
 		private static final double VRR_LOCK_RATIO = 0.90;
@@ -152,17 +157,19 @@ public final class SubMsTimerMath {
 		private int ringCount;
 		private int alignedCount;
 		private int biasRun;
+		private int fastReturns;
 		private long biasNs;
 		private long measuredNs;
 		private int measuredPeriods;
 		private long lastPresentNs;
 		private double errorNs;
+		private boolean repaying;
 		private int lastRefreshHz;
 
 		public void reset() {
 			clearCadence();
 			lastPresentNs = 0L;
-			errorNs = 0.0;
+			resetError();
 			lastRefreshHz = 0;
 		}
 
@@ -171,6 +178,7 @@ public final class SubMsTimerMath {
 			ringCount = 0;
 			alignedCount = 0;
 			biasRun = 0;
+			fastReturns = 0;
 			biasNs = 0;
 			measuredNs = 0L;
 			measuredPeriods = 0;
@@ -179,6 +187,7 @@ public final class SubMsTimerMath {
 		/** Clears only the quantization residual (e.g. on synthetic clock fallback or mode exit). */
 		public void resetError() {
 			errorNs = 0.0;
+			repaying = false;
 		}
 
 		/**
@@ -202,6 +211,14 @@ public final class SubMsTimerMath {
 			if (lastPresentNs != 0L) {
 				long dt = presentNs - lastPresentNs;
 				if (dt > 0L && dt <= nominalNs * 6L) {
+					// FIFO Latest Ready can stop blocking while the swapchain stays
+					// unchanged. Several frames faster than twice refresh cannot be
+					// ordinary wake jitter. Preserve the residual for gradual repayment.
+					if (dt < nominalNs / 2 && isFixedRefreshLocked()) {
+						if (++fastReturns >= FAST_RETURN_LIMIT) clearCadence();
+					} else {
+						fastReturns = 0;
+					}
 					int n = (int) Math.max(1L, (dt + nominalNs / 2) / nominalNs);
 					double toleranceNs = Math.max(VRR_TOLERANCE_FRAC * nominalNs,
 						Math.min(HIGH_REFRESH_VRR_MAX_FRAC * nominalNs, HIGH_REFRESH_VRR_JITTER_NS));
@@ -270,6 +287,30 @@ public final class SubMsTimerMath {
 					<= VRR_MAX_MEAN_BIAS_FRAC * measuredPeriods * 1e9;
 		}
 
+		/** Render-only adjustment when an uncapped FIFO Latest Ready surface can lock to refresh. */
+		public long uncappedRenderOffsetNs(RenderDelay delay, float residual, long elapsedNs, boolean tick) {
+			if (isFixedRefreshLocked()) {
+				delay.reset();
+				// The lock check keeps the period within 2% of nominal. Ordinary
+				// sub-period waits never need the exact cadence calculation below.
+				if (elapsedNs * (double) lastRefreshHz <= 1e9) return 0L;
+				// A normal surface wait and its wake jitter are already covered by the
+				// quantized cadence. Include slower cadences such as every second refresh.
+				long period = Math.round((double) measuredNs / measuredPeriods);
+				long ordinary = Math.max(period, measuredNs / ringCount);
+				long allowance = ordinary + (long) (SNAP_TOLERANCE_FRAC * period);
+				if (elapsedNs <= allowance) return 0L;
+				// The next timer step covers at least half its raw interval, even
+				// when settling an early wake. Never borrow more from that step.
+				return tickRenderOffsetNs(residual, elapsedNs, Math.max(allowance, elapsedNs - elapsedNs / 2));
+			}
+			if (errorNs != 0) {
+				delay.reset();
+				return 0L;
+			}
+			return delay.offsetNs(residual, elapsedNs, tick);
+		}
+
 		/** Measured display period in nanoseconds, or the nominal period for {@code refreshHz}. */
 		public double effectivePeriodNs(int refreshHz) {
 			if (measuredPeriods > 0 && refreshHz == lastRefreshHz) {
@@ -286,14 +327,14 @@ public final class SubMsTimerMath {
 		 */
 		public double quantizeElapsedMs(double rawElapsedMs, int refreshHz) {
 			if (!Double.isFinite(rawElapsedMs) || rawElapsedMs < 0.0) {
-				errorNs = 0.0;
+				resetError();
 				return rawElapsedMs;
 			}
 			if (rawElapsedMs == 0.0) {
 				return 0.0;
 			}
 			double dtNs = rawElapsedMs * 1_000_000.0;
-			if (!isFixedRefreshLocked()) {
+			if (repaying || !isFixedRefreshLocked()) {
 				// Spread the remaining phase correction across unlocked frames.
 				return settleElapsedMs(dtNs, UNLOCKED_CORRECTION_FRAC);
 			}
@@ -301,16 +342,36 @@ public final class SubMsTimerMath {
 			if (p < MIN_VALID_PERIOD_NS || p > MAX_VALID_PERIOD_NS) {
 				return settleElapsedMs(dtNs, 0.5);
 			}
-			long n = Math.max(1L, Math.round((dtNs + errorNs) / p));
+			// Below the two-refresh window only a single refresh can match.
+			// Spread the correction on both short returns and the off-cadence
+			// frames that follow, even before the present history loses lock.
+			if (dtNs < (2.0 - SNAP_TOLERANCE_FRAC) * p && Math.abs(dtNs - p) > SNAP_TOLERANCE_FRAC * p) {
+				return settleElapsedMs(dtNs, UNLOCKED_CORRECTION_FRAC);
+			}
+			// Choose the refresh count from the interval itself. Carrying the
+			// clock error into rounding can turn a late single return into two.
+			long n = Math.max(1L, Math.round(dtNs / p));
 			double quantizedNs = n * p;
 			if (n > MAX_QUANTIZED_PERIODS || Math.abs(dtNs - quantizedNs) > SNAP_TOLERANCE_FRAC * p) {
 				return settleElapsedMs(dtNs, 0.5);
 			}
-			// n is at least one. Several early wakes can otherwise clip a negative
-			// residual and permanently advance the simulation ahead of wall time.
 			double residual = errorNs + dtNs - quantizedNs;
-			if (Math.abs(residual) > 0.5 * p) {
-				return settleElapsedMs(dtNs, 0.5);
+			// Repeated early or late wakes can exhaust the half-refresh margin.
+			// Blend into gradual repayment before reaching it. Preserve an opposite
+			// wake that already brings the clock back toward wall time.
+			double excess = Math.abs(residual) - SNAP_TOLERANCE_FRAC * p;
+			if (excess > 0 && Math.abs(residual) >= Math.abs(errorNs)) {
+				// Above 3/8 of a refresh, finish repaying the existing error before
+				// snapping again. Alternating snap and repayment makes turns pulse.
+				if (excess >= p / 8) {
+					repaying = true;
+					return settleElapsedMs(dtNs, UNLOCKED_CORRECTION_FRAC);
+				}
+				double weight = excess / (p / 8);
+				double limit = UNLOCKED_CORRECTION_FRAC * dtNs;
+				double settled = dtNs + Math.clamp(errorNs, -limit, limit);
+				quantizedNs += (settled - quantizedNs) * weight;
+				residual = errorNs + dtNs - quantizedNs;
 			}
 			errorNs = residual;
 			return quantizedNs * 1.0e-6;
@@ -322,6 +383,7 @@ public final class SubMsTimerMath {
 			double limit = correctionFraction * dtNs;
 			double correction = Math.clamp(errorNs, -limit, limit);
 			errorNs -= correction;
+			if (errorNs == 0.0) repaying = false;
 			return (dtNs + correction) * 1.0e-6;
 		}
 

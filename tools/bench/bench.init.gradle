@@ -27,6 +27,15 @@ gradle.projectsEvaluated {
 		options.release = 25
 		options.encoding = 'UTF-8'
 	}
+	// Keep the additional timing hooks out of throughput and gameplay suites.
+	p.tasks.named('processBenchprobeResources') {
+		inputs.property('motionPhases', benchSuite == 'motion')
+		if (benchSuite != 'motion') {
+			filesMatching('benchprobe.mixins.json') {
+				filter { String line -> line.contains('PhaseBenchMixin"') || line.contains('"MouseHandlerBenchMixin"') ? null : line }
+			}
+		}
+	}
 	def probeJar = p.tasks.register('benchProbeJar', Jar) {
 		from probe.output
 		archiveFileName = 'ephemera-bench-probe.jar'

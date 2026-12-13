@@ -404,6 +404,9 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
             data["borderlessFlipOptimization"] = False
             result_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         for sc_name, sc in data.get("scenes", {}).items():
+            if sc.get("unfocusedFrames", 0):
+                print(f"  Warning: {sc_name} included {sc['unfocusedFrames']} unfocused frames. "
+                      "Exclude this run from foreground motion comparisons.", flush=True)
             print(
                 f"  {sc_name:20s}: {sc['avgFps']:7.1f} FPS | med {sc['medianMs']:6.3f} ms | "
                 f"p99 {sc['p99Ms']:6.3f} ms | 1%L {sc['onePercentLowFps']:6.1f} | "
@@ -432,7 +435,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
                 f"  [PresentMon] {disp['samples']} complete display intervals | med {disp['medianMs']:.2f} ms | "
                 f"p99 {disp['p99Ms']:.2f} ms | max {disp['maxMs']:.2f} ms | "
                 f"{variation}dropped {ov['droppedCount']}/{ov['droppedCount'] + ov['displayedCount']} ({ov['droppedPct']:.2f}%) | "
-                f"mode changes {ov['presentModeChangeCount']} | modes {ov['presentModes']}",
+                f"unknown {ov['unknownCount']} | mode changes {ov['presentModeChangeCount']} | modes {ov['presentModes']}",
                 flush=True,
             )
         return data

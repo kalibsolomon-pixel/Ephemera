@@ -2,12 +2,15 @@ package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.terrain.RotatingGridMath;
+import com.ephemera.core.terrain.SectionNeighborChecks;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
+import com.ephemera.render.terrain.DirtySectionCandidates;
 import com.ephemera.render.terrain.RotatingSectionStorageFastAccess;
 import com.ephemera.render.terrain.SectionDirtyBitSink;
 import com.ephemera.render.terrain.SectionDirtyStateBinding;
 import com.ephemera.render.terrain.SectionUpdateTrackerFrameCache;
+import com.ephemera.render.terrain.TerrainTopology;
 import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.util.Arrays;
@@ -39,6 +42,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFrameCache, SectionDirtyBitSink {
 	@Unique private static final int EPHEMERA$COL_CACHE_SIZE = 1024;
 	@Unique private static final int EPHEMERA$STAMP_LIMIT = 0x40000000;
+	// With very few visible sections, a direct bit scan costs less than copying the subset.
+	@Unique private static final int EPHEMERA$MIN_CACHED_SECTIONS = 64;
 
 	@Shadow @Final private RotatingSectionStorage<SectionUpdateTracker.SectionDirtyState> storage;
 
@@ -54,11 +59,15 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 	@Unique private final int[] ephemera$colStamps = new int[EPHEMERA$COL_CACHE_SIZE];
 	@Unique private final long[] ephemera$unitKeys = new long[EPHEMERA$COL_CACHE_SIZE];
 	@Unique private final int[] ephemera$unitStamps = new int[EPHEMERA$COL_CACHE_SIZE];
+	@Unique private final SectionNeighborChecks<ClientChunkStorageFastLookup, LevelLightEngine> ephemera$neighbors =
+		new SectionNeighborChecks<>(EPHEMERA$COL_CACHE_SIZE, this::ephemera$cachedNeighborReady);
 	// Compact L1-resident mirror of SectionDirtyState.isDirty (5 KB at RD 20) avoiding per-section
 	// pointer chases into 40,000+ scattered SectionDirtyState heap objects during visible scans.
 	@Unique private long[] ephemera$dirtyBits;
 	@Unique private int ephemera$dirtyCount;
 	@Unique private volatile boolean ephemera$dirtyBitsTainted;
+	@Unique private final DirtySectionCandidates<SectionRenderDispatcher.RenderSection> ephemera$candidates =
+		new DirtySectionCandidates<>();
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initDirtyBits(CallbackInfo ci) {
@@ -102,10 +111,13 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		long prev = bits[word];
 		if (dirty) {
 			if ((prev & mask) == 0L) {
+				this.ephemera$candidates.invalidate();
 				bits[word] = prev | mask;
 				this.ephemera$dirtyCount++;
 			}
 		} else if ((prev & mask) != 0L) {
+			// Clearing a slot does not advance TerrainTopology.dirtySections().
+			this.ephemera$candidates.invalidate();
 			bits[word] = prev & ~mask;
 			this.ephemera$dirtyCount--;
 		}
@@ -164,6 +176,14 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 		// Dirty candidates still go through the bounds checks in case the two windows differ.
 		boolean sharedSlots = dirtyBits != null && viewArea != null && viewArea.size() == vals.length
 			&& viewArea.minSectionY() == minY && viewArea.maxSectionY() == minY + gridY - 1;
+		// Waiting for a neighbor can keep the same sections dirty for many frames.
+		// Reuse only the list. Extraction still checks lighting and budgets every time.
+		boolean cacheable = sharedSlots && size >= EPHEMERA$MIN_CACHED_SECTIONS;
+		long visibleEpoch = cacheable ? TerrainTopology.visibleSections() : 0L;
+		long dirtyEpoch = cacheable ? TerrainTopology.dirtySections() : 0L;
+		if (cacheable && this.ephemera$candidates.restore(visibleElements, size, w, visibleEpoch, dirtyEpoch, out)) {
+			return true;
+		}
 		for (int i = 0; i < size; i++) {
 			SectionRenderDispatcher.RenderSection section =
 				(SectionRenderDispatcher.RenderSection) visibleElements[i];
@@ -199,6 +219,11 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 			} else if (vals[slot] instanceof SectionUpdateTracker.SectionDirtyState state && state.isDirty()) {
 				out.add(section);
 			}
+		}
+		if (cacheable) {
+			this.ephemera$candidates.save(visibleElements, size, w, visibleEpoch, dirtyEpoch, out);
+		} else {
+			this.ephemera$candidates.invalidate();
 		}
 		return true;
 	}
@@ -268,14 +293,7 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 				return (st & 1) != 0;
 			}
 			LevelLightEngine light = level.getLightEngine();
-			boolean ok = ephemera$cachedNeighborReady(storage, light, cx - 1, cz, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx, cz - 1, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx, cz + 1, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx - 1, cz - 1, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx - 1, cz + 1, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz - 1, stamp)
-				&& ephemera$cachedNeighborReady(storage, light, cx + 1, cz + 1, stamp);
+			boolean ok = this.ephemera$neighbors.allReady(slot, cx, cz, storage, light, stamp);
 			this.ephemera$colKeys[slot] = key;
 			this.ephemera$colStamps[slot] = (stamp << 1) | (ok ? 1 : 0);
 			return ok;

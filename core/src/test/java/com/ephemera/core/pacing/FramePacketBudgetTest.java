@@ -1,10 +1,106 @@
 package com.ephemera.core.pacing;
 
+import java.util.ArrayDeque;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 final class FramePacketBudgetTest {
+	@Test
+	void expensiveFirstTaskUsesTheFrameSliceEvenWhenThereWereNoPackets() {
+		var budget = new FramePacketBudget();
+		var frame = new FrameBudgetPacer();
+		long[] now = {1_000_000_000L};
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		frame.beginFrameWork(now[0]);
+		assertTrue(budget.computeBudgetNs(frame, now[0]) < 2_000_000L);
+		var tasks = new ArrayDeque<>(List.of(2_000_000L, 1_000_000L));
+		assertFalse(budget.drainTasks(frame, Long.MAX_VALUE, tasks, () -> {
+			if (tasks.isEmpty()) return false;
+			now[0] += tasks.remove();
+			return true;
+		}, () -> true, () -> now[0]));
+		assertEquals(1, tasks.size());
+		assertEquals(1, budget.deferredFrames());
+	}
+
+	@Test
+	void taskAfterTheSharedPacketDeadlineWaitsUntilTheNextFrame() {
+		var budget = new FramePacketBudget();
+		long[] now = {1_000_000_000L};
+		var tasks = new ArrayDeque<>(List.of(100_000L, 300_000L, 1_000_000L));
+		assertFalse(budget.drainTasks(new FrameBudgetPacer(), now[0] + 400_000, tasks, () -> {
+			if (tasks.isEmpty()) return false;
+			now[0] += tasks.remove();
+			return true;
+		}, () -> true, () -> now[0]));
+		assertEquals(1, tasks.size());
+		assertEquals(1_000_000L, tasks.peek());
+	}
+
+	@Test
+	void idleFramesStillPollForDelayedCrashesWithoutReadingTheClock() {
+		var budget = new FramePacketBudget();
+		budget.observeDrainResult(true, 100L);
+		int[] polls = {0};
+		assertFalse(budget.drainTasks(new FrameBudgetPacer(), Long.MAX_VALUE, new ArrayDeque<>(), () -> {
+			polls[0]++;
+			return false;
+		}, () -> fail("No task ran"), () -> fail("Idle clock read")));
+		assertEquals(1, polls[0]);
+		assertEquals(0, budget.backlogAgeNs(200L));
+	}
+
+	@Test
+	void expiredPacketDeadlineStillAllowsOneTaskPerFrame() {
+		var budget = new FramePacketBudget();
+		var tasks = new ArrayDeque<>(List.of(1, 2));
+		for (long deadline : new long[]{100L, 200L}) {
+			assertFalse(budget.drainTasks(new FrameBudgetPacer(), deadline, tasks,
+				() -> tasks.poll() != null, () -> true, () -> deadline + 1));
+			if (deadline == 100L) assertEquals(2, tasks.peek());
+		}
+		assertTrue(tasks.isEmpty());
+		assertEquals(1, budget.deferredFrames());
+		assertEquals(0, budget.backlogAgeNs(300L));
+	}
+
+	@Test
+	void pauseDuringTaskHandsRemainingQueueBackToVanilla() {
+		var budget = new FramePacketBudget();
+		budget.observeDrainResult(true, 100L);
+		var tasks = new ArrayDeque<>(List.of(1, 2));
+		assertTrue(budget.drainTasks(new FrameBudgetPacer(), Long.MAX_VALUE, tasks,
+			() -> tasks.poll() != null, () -> false, () -> 200L));
+		assertEquals(2, tasks.peek());
+		assertEquals(0, budget.backlogAgeNs(300L));
+	}
+
+	@Test
+	void standaloneBacklogEscalatesBeforeTheFirstTask() {
+		var budget = new FramePacketBudget();
+		budget.observeDrainResult(true, 100L);
+		var tasks = new ArrayDeque<>(List.of(1, 2));
+		assertTrue(budget.drainTasks(new FrameBudgetPacer(), Long.MAX_VALUE, tasks,
+			() -> fail("Vanilla handles all tasks"), () -> true, () -> 100L + FramePacketBudget.BACKLOG_DRAIN_AGE_NS));
+		assertEquals(1, budget.escalationDrains());
+		assertEquals(0, budget.backlogAgeNs(100_000_000L));
+	}
+
+	@Test
+	void concurrentArrivalAfterEmptyCheckCannotStartAnUntimedBurst() {
+		var budget = new FramePacketBudget();
+		var tasks = new ArrayDeque<Integer>();
+		assertFalse(budget.drainTasks(new FrameBudgetPacer(), Long.MAX_VALUE, tasks, () -> {
+			if (tasks.isEmpty()) tasks.addAll(List.of(1, 2));
+			assertEquals(1, tasks.remove());
+			return true;
+		}, () -> true, () -> 200L));
+		assertEquals(2, tasks.peek());
+		assertEquals(1, budget.deferredFrames());
+	}
+
 	@Test
 	void uncappedBudgetEscalatesByWallClockAgeAndTracksEscalationDrain() {
 		FramePacketBudget budget = new FramePacketBudget();

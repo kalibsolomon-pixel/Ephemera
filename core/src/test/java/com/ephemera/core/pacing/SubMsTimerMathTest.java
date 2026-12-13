@@ -8,6 +8,100 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SubMsTimerMathTest {
 	@Test
+	void lockedAcquisitionStallDoesNotLeaveTheWholeCatchUpForTheNextFrame() {
+		var clock = new SubMsTimerMath.VsyncDeltaQuantizer();
+		var delay = new SubMsTimerMath.RenderDelay();
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 130; i++) clock.observePresent(t += 4_155_592L, 240);
+		assertTrue(clock.isFixedRefreshLocked());
+		// 26.2 Vulkan pan. An image took 7.14 ms to acquire while the timer
+		// advanced only one 4.16 ms step. The large step arrived one frame late.
+		double first = clock.quantizeElapsedMs(4.155592, 240);
+		double residual = clock.errorNs();
+		long offset = clock.uncappedRenderOffsetNs(delay, .25f, 7_140_200L, false);
+		assertEquals(residual, clock.errorNs());
+		clock.observePresent(t + 10_727_700L, 240);
+		double next = clock.quantizeElapsedMs(11.0631, 240);
+		double firstRendered = first + offset * 1e-6;
+		double nextRendered = next - offset * 1e-6;
+		assertTrue(firstRendered > 6.0 && firstRendered <= 8.5159, "delayed frame " + firstRendered);
+		assertTrue(nextRendered > 0 && nextRendered < 9.25);
+		assertEquals(first + next, firstRendered + nextRendered, 1e-9);
+	}
+
+	@Test
+	void lockedDelayIgnoresNormalWakeJitterAndNeverExtrapolatesOrReverses() {
+		for (int hz : new int[]{144, 240, 360}) {
+			for (int multiple : new int[]{1, 2}) {
+				var clock = new SubMsTimerMath.VsyncDeltaQuantizer();
+				var delay = new SubMsTimerMath.RenderDelay();
+				long period = Math.round(1e9 / hz);
+				long t = 1_000_000_000L;
+				for (int i = 0; i < 130; i++) clock.observePresent(t += multiple * period, hz);
+				assertTrue(clock.isFixedRefreshLocked());
+				assertEquals(0, clock.uncappedRenderOffsetNs(delay, .3f, multiple * period + period / 5, false));
+				assertEquals(390_625, clock.uncappedRenderOffsetNs(delay, .9921875f, 4 * period, true));
+				for (int i = 1; i <= 12; i++) {
+					long wait = (long) i * period;
+					long offset = clock.uncappedRenderOffsetNs(delay, 0, wait, false);
+					assertTrue(offset <= wait / 2);
+					assertTrue(offset <= 50_000_000);
+					assertTrue(clock.quantizeElapsedMs(wait * 1e-6, hz) >= offset * 1e-6);
+				}
+			}
+		}
+	}
+
+	@Test
+	void leavingRefreshLockSettlesClockDebtBeforeResumingOrdinaryDelaySampling() {
+		var clock = new SubMsTimerMath.VsyncDeltaQuantizer();
+		var delay = new SubMsTimerMath.RenderDelay();
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 130; i++) clock.observePresent(t += 4_166_667L, 240);
+		clock.quantizeElapsedMs(3.6, 240);
+		for (int i = 0; i < 3; i++) clock.observePresent(t += 550_000L, 240);
+		assertFalse(clock.isFixedRefreshLocked());
+		assertTrue(clock.errorNs() < 0);
+		assertEquals(0, clock.uncappedRenderOffsetNs(delay, .1f, 7_000_000, true));
+		clock.quantizeElapsedMs(12.0, 240);
+		assertEquals(0, clock.errorNs());
+		assertEquals(0, clock.uncappedRenderOffsetNs(delay, .2f, 25_000, false));
+		assertEquals(600_000, clock.uncappedRenderOffsetNs(delay, .3f, 625_000, true));
+	}
+
+	@Test
+	void repeatedImageWaitsDoNotStopAnOtherwiseSteadyTurnOnTheThirdFrame() {
+		var delay = new SubMsTimerMath.RenderDelay();
+		delay.offsetNs(.1f, 20_000, false);
+		long previous = delay.offsetNs(.2f, 3_600_000, false);
+		for (int frame = 2; frame <= 4; frame++) {
+			long offset = delay.offsetNs(.2f + .08f * (frame - 1), 3_600_000, false);
+			// Both the timer and renderer advance 4 ms between these calls.
+			long step = 4_000_000 + offset - previous;
+			assertEquals(4_000_000, step, 200_000, "motion step at frame " + frame);
+			previous = offset;
+		}
+		for (int i = 0; i < 20; i++) delay.offsetNs(.5f, 3_600_000, false);
+		assertEquals(0, delay.offsetNs(.5f, 3_600_000, false));
+		assertEquals(0, delay.offsetNs(.5f, 20_000, false));
+		assertEquals(500_000, delay.offsetNs(.01f, 520_000, true));
+	}
+
+	@Test
+	void aTickDuringTheWaitTransitionKeepsItsOwnExtraWork() {
+		var delay = new SubMsTimerMath.RenderDelay();
+		delay.offsetNs(.8f, 20_000, false);
+		delay.offsetNs(.88f, 3_600_000, false);
+		delay.offsetNs(.96f, 3_600_000, false);
+		long tickOffset = delay.offsetNs(.04f, 4_100_000, true);
+		assertTrue(tickOffset >= 3_880_000 && tickOffset <= 4_080_000);
+		assertEquals(tickOffset - 500_000, delay.offsetNs(.12f, 3_600_000, false));
+		delay.reset();
+		assertEquals(0, delay.offsetNs(.44f, 3_600_000, false));
+		assertEquals(0, delay.offsetNs(.52f, 3_600_000, false));
+	}
+
+	@Test
 	void aSlowAcquisitionDoesNotTransferMotionIntoTheNextTick() {
 		var delay = new SubMsTimerMath.RenderDelay();
 		assertEquals(0, delay.offsetNs(.98f, 19_000, false));
@@ -338,6 +432,71 @@ final class SubMsTimerMathTest {
 	}
 
 	@Test
+	void unlockedBurstAfterAnImageWaitDoesNotRunTheCameraAtHalfSpeed() {
+		for (int hz : new int[]{144, 240, 360}) {
+			long period = Math.round(1e9 / hz);
+			for (int sign : new int[]{-1, 1}) {
+				var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+				long time = 1_000_000_000L;
+				for (int i = 0; i < 130; i++) q.observePresent(time += period, hz);
+				assertTrue(q.isFixedRefreshLocked());
+				// The driver returns early or late, then stops blocking for a refresh.
+				long jittered = period + sign * (period / 8);
+				q.observePresent(time += jittered, hz);
+				double advanced = q.quantizeElapsedMs(jittered * 1e-6, hz);
+				double elapsed = jittered * 1e-6;
+				for (int i = 0; i < 64; i++) {
+					q.observePresent(time += 550_000, hz);
+					double step = q.quantizeElapsedMs(0.55, hz);
+					assertEquals(0.55, step, 0.034, hz + " Hz, fast frame " + i);
+					if (i >= 2) assertFalse(q.isFixedRefreshLocked());
+					advanced += step;
+					elapsed += 0.55;
+					assertEquals(elapsed, advanced + q.errorNs() * 1e-6, 1e-8);
+				}
+				assertEquals(elapsed, advanced, 1e-8);
+			}
+		}
+	}
+
+	@Test
+	void offCadenceReturnAfterAShortFrameDoesNotDumpTheRemainingCorrection() {
+		for (int sign : new int[]{-1, 1}) {
+			var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+			long time = 1_000_000_000L;
+			for (int i = 0; i < 130; i++) q.observePresent(time += 4_166_667L, 240);
+			double elapsed = 0.0;
+			double advanced = 0.0;
+			// Build a residual, then replay short and intermediate frame lengths
+			// seen during a 240 Hz pan while the present history still looks stable.
+			long initial = 4_166_667L + sign * 700_000L;
+			for (long dt : new long[]{initial, initial, 1_493_100L, 5_508_100L, 5_508_100L, 5_508_100L, 5_508_100L}) {
+				q.observePresent(time += dt, 240);
+				assertTrue(q.isFixedRefreshLocked());
+				double raw = dt * 1e-6;
+				double step = q.quantizeElapsedMs(raw, 240);
+				if (dt != initial) assertEquals(raw, step, 0.06 * raw + 1e-9);
+				elapsed += raw;
+				advanced += step;
+				assertEquals(elapsed, advanced + q.errorNs() * 1e-6, 1e-8);
+			}
+			assertEquals(elapsed, advanced, 1e-8);
+		}
+	}
+
+	@Test
+	void aSingleShortDriverReturnDoesNotDiscardTheDisplayCadence() {
+		var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+		long time = 1_000_000_000L;
+		for (int i = 0; i < 130; i++) q.observePresent(time += 4_166_667L, 240);
+		for (int i = 0; i < 8; i++) {
+			q.observePresent(time += 600_000L, 240);
+			q.observePresent(time += 4_166_667L, 240);
+			assertTrue(q.isFixedRefreshLocked());
+		}
+	}
+
+	@Test
 	void shortFrameAfterEarlyWakesStillAdvancesAndSettlesWithoutDrift() {
 		SubMsTimerMath.VsyncDeltaQuantizer q = new SubMsTimerMath.VsyncDeltaQuantizer();
 		for (int i = 0; i < 50; i++) {
@@ -357,6 +516,54 @@ final class SubMsTimerMathTest {
 			}
 			assertEquals(elapsed, advanced, 1e-9);
 			assertEquals(0.0, q.errorNs());
+		}
+	}
+
+	@Test
+	void consecutiveEarlyOrLateReturnsDoNotPutHalfARefreshIntoOneCameraStep() {
+		for (int hz : new int[]{144, 240, 360}) {
+			for (int sign : new int[]{-1, 1}) {
+				var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+				long period = Math.round(1e9 / hz);
+				long time = 1_000_000_000L;
+				for (int i = 0; i < 130; i++) q.observePresent(time += period, hz);
+				double elapsed = 0;
+				double moved = 0;
+				boolean repaid = false;
+				for (int i = 0; i < 180; i++) {
+					long interval = i < 3 ? period + sign * (period / 5) : period;
+					q.observePresent(time += interval, hz);
+					assertTrue(q.isFixedRefreshLocked());
+					double raw = interval * 1e-6;
+					double step = q.quantizeElapsedMs(raw, hz);
+					if (i >= 2 && i < 10 && q.errorNs() == 0) repaid = true;
+					if (i >= 2) assertEquals(raw, step, raw * .061, hz + " Hz, frame " + i);
+					elapsed += raw;
+					moved += step;
+					assertEquals(elapsed, moved + q.errorNs() * 1e-6, 1e-8);
+					assertTrue(Math.abs(q.errorNs()) <= period * .51);
+				}
+				assertTrue(repaid, "initial burst must settle within the next few frames");
+				// The three returns also affect the measured period for 120 frames.
+				// Settle that separate clock bias with a pass-through interval.
+				assertEquals(elapsed + 50, moved + q.quantizeElapsedMs(50, hz), 1e-8);
+				assertEquals(0, q.errorNs());
+			}
+		}
+	}
+
+	@Test
+	void resettingTheClockDuringRepaymentRestoresNormalSnapping() {
+		for (boolean synthetic : new boolean[]{false, true}) {
+			var q = new SubMsTimerMath.VsyncDeltaQuantizer();
+			for (int i = 0; i < 130; i++) q.observePresent(1_000_000_000L + i * 4_166_667L, 240);
+			for (int i = 0; i < 3; i++) q.quantizeElapsedMs(3.33, 240);
+			assertTrue(q.errorNs() < 0);
+			if (synthetic) q.resetError();
+			else q.quantizeElapsedMs(-1, 240);
+			assertEquals(0, q.errorNs());
+			assertTrue(q.isFixedRefreshLocked());
+			assertEquals(4.166667, q.quantizeElapsedMs(4.4, 240), 1e-9);
 		}
 	}
 

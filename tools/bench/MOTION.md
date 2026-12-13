@@ -18,11 +18,15 @@ Set `--refresh-hz` to the display's actual rate. This supplies a reference for
 analysis and does not change the display mode. The motion suite keeps the game's
 normal presentation policy. Verify the selected Vulkan mode in the game log.
 
+- Check that `unfocusedFrames` is zero before using a run to judge foreground
+  motion. This counts render starts where Minecraft reported an inactive window.
+  Older runs without this field have unknown focus status.
 - In the benchmark JSON, check for repeated and reversed camera steps. At 240 FPS
   a steady pan should advance about 0.15 degrees per frame. Unlimited uses the mean
   step as its reference, so compare those errors only at similar frame rates.
-- For capped runs, `lateMotion` counts render-end intervals over 115% of the
-  target period. The GC counter can change during concurrent collection.
+- `lateMotion` counts render-end intervals over 115% of the period at
+  `lateMotionReferenceHz`, using the FPS cap or the display refresh rate
+  when unlimited. The GC counter can change during concurrent collection.
   A tick or collection in the interval does not establish the cause of a delay.
   `withBoth` counts the overlap. The 32 longest intervals include the ending
   render duration, completion interval after pacing, interpolation step, and
@@ -32,7 +36,45 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   `maxYawErrorDegrees` for any mismatch between requested and rendered yaw.
   Older captures without these fields applied the turn one frame later.
   Missing or empty late-motion data means the frame streams could not be
-  aligned or there was no cap. A measured run with no late frames reports zero.
+  aligned or no reference was available. A measured run with no late frames reports zero.
+- For aligned events, `previousRenderEndToCompletionMs`, `completionToInputMs`,
+  `inputToRenderMs`, and `renderMs` add up to the render-end interval.
+  Replace the first part with `renderEndToCompletionMs` to get the completion
+  interval instead. These fields are omitted if either sum fails to match the
+  recorded interval. This helps separate time finishing the previous frame
+  from a slow tick or a wait for a Vulkan image in the current frame.
+- For a delay after rendering, check `previousFrameTail` first. The previous
+  frame's submission and presentation are part of the current render-end
+  interval. The current frame's corresponding work appears in `frameTail`
+  and affects its completion interval. Each breakdown sums to its own
+  render-end-to-completion time. `beforeSubmitMs` includes the benchmark
+  callback, surface blit and Ephemera's optional pre-submit wait. `submitMs`
+  and `presentMs` bracket the calls on the CPU, including any other hooks
+  between the markers. `submitToPresentMs` includes Ephemera's pre-present
+  wait when active. `afterPresentMs` includes frame cleanup and any
+  remaining limiter wait. These durations do not measure physical scanout.
+  Missing, duplicate or out-of-order markers omit just that frame's breakdown.
+- When all phase markers are present, `acquireMs` measures the call to
+  obtain the next surface texture. `inputAfterAcquire` tells you whether the
+  wait is part of `completionToInputMs` or `inputToRenderMs`. Do not add
+  those overlapping totals together. For a separate breakdown of the time
+  before rendering, sum `completionToPollMs`, `pollToTickHeadMs`,
+  `tickHeadToGameClockMs`, `gameClockToSoundEndMs`, `soundEndToAcquireMs`,
+  `acquireMs` and `acquireEndToRenderMs`. The first interval can include
+  pre-input latency control. The game clock to sound interval includes
+  queued work and simulation. A missing or repeated marker omits this breakdown.
+- For long `inputToRenderMs` intervals, the six entries in `inputPreparation`
+  sum to that interval. `mouseMs` includes the scripted turn and mouse handler.
+  `mouseToExtractMs` covers updates and picking, plus surface acquisition when
+  input comes first. `extractToLevelMs`, `levelMs` and `levelToExtractEndMs`
+  split extraction into camera setup, world extraction and remaining work
+  including the HUD. `extractEndToRenderMs` includes pending render tasks.
+  These are elapsed times on the client thread, so a pause or preemption can
+  inflate any one of them. Missing or inconsistent markers omit this group.
+- To investigate a stall, omit `--no-jfr` on a separate motion run. Inspect
+  execution and native samples, parks, monitor waits, sleeps, and file I/O
+  on the render thread. The duration events have a 1 ms threshold. A gap
+  between samples alone cannot tell you which function caused a stall.
 - Check `gcBeans` before interpreting `gcCount`, `gcTimeMs` or `withGc`.
   The probe separates known concurrent cycles into `concurrentGcBeans`,
   `concurrentGcCount` and `concurrentGcTimeMs`. A cycle can span many frames
@@ -61,12 +103,58 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
 - `mouseSampleToRender` measures the time from the mouse handler to the start
   of rendering. It includes any intervening wait for a Vulkan image. It excludes
   device polling time, GPU work and monitor scanout.
+- `mouseSampleToCompletion` measures from the same handler until Minecraft
+  finishes the frame, including any pre-present wait. Compare the tick and
+  ordinary medians with `mouseSampleInterval`. A longer interval between reads
+  can still deliver equally fresh input. `p99ChangeMs` measures the absolute
+  change in sample age between consecutive frames. The first frame provides
+  the starting point. Missing or duplicate reads invalidate this measurement.
+  Frame completion does not measure physical display time.
 - `simulatedRefresh` samples completed frames at eight possible refresh phases.
   It cannot observe monitor scanout, variable refresh, tearing or driver queues.
 - In the presentation JSON, require `captureStatus` of `ok`. Check animation error,
   display latency and intervals longer than 1.5 target periods. Intervals crossing
   the scene boundary are excluded when the trace provides display latency.
+  A frame that starts during the scene but reaches the display after it ends
+  still counts toward trace coverage. Its latency and animation error are excluded.
   Multiple presents can affect a single refresh when tearing is allowed.
+- A `trace-gap` status means that consecutive PresentMon v2 CPU timestamps on
+  the same swapchain leave more than 2 ms unexplained after accounting for
+  `FrameTime`. Inspect `captureGaps` for the scene-relative start and duration
+  in milliseconds. The tool withholds display statistics for that scene and
+  the combined run. A long frame fully covered by the trace remains measurable.
+- The probe requests disabled command feedback and admin command logging in
+  the benchmark world copy. This keeps scripted teleports and block edits from
+  generating repeated chat messages and log writes. Use the same probe for all
+  configurations when comparing runs. Check `commandFeedbackRequested` in
+  the benchmark JSON and verify that the player reached the expected location.
+- `displayHolds` lists up to 32 of the longest PresentMon v2 intervals over
+  1.5 periods of the cap or, when unlimited, the specified refresh rate. Times
+  are relative to scene start. `nextPresent` appears only if the next row on
+  the same swapchain ends that interval within 0.01 ms. Use `gpuBusyMs` for
+  active work and `gpuWaitMs` for idle time within `gpuTimeMs`. A long wait
+  alone cannot identify the cause. Missing measurements remain null.
+  For matched endpoints, `cpuStartGapMs` plus `displayLatencyChangeMs`
+  accounts for the visible interval. `estimatedPresentGapMs` compares the
+  two CPU start times plus each frame's CPU busy duration when available.
+  A normal gap here with a long visible interval points to a delay after
+  presentation began. The estimate does not measure physical scanout.
+  `cpuWaitMs` records the reported wait until the next frame. Only explicit
+  Present API measurements contribute to `presentApiMs`.
+- `steadyPresentPairs` checks for short and long display intervals even when
+  both estimated present gaps are within 2.5% of the target period.
+  `checked` counts adjacent pairs with three verified display timestamps
+  on one swapchain. `uneven` counts pairs at least 10% short and 10% long,
+  in either order. `unevenWithModeChange` counts the subset with a known
+  presentation mode change. Pairs can overlap. A mode change alone does
+  not establish what caused the variation or what the panel displayed.
+- For capped runs, `longDisplayContext` checks PresentMon v2 images held longer
+  than 1.5 target periods. `checked` requires five increasing CPU start times
+  on one swapchain, beginning one frame before the image. `steadyCpuStarts`
+  counts windows with all four gaps within 15% of the target period.
+  `nextDisplayUnknown` counts cases where the next CPU frame lacks display
+  status. `steadyWithUnknown` counts the overlap. An unknown frame is not
+  proof of a drop. CPU starts measure neither GPU completion nor scanout.
 - With `--refresh-hz`, `simulatedDisplayAge` samples PresentMon v2 display events
   at eight fixed-refresh phases. Frame age runs from CPUStartDateTime to the
   sample. `ageChangeMs` measures absolute changes between consecutive samples

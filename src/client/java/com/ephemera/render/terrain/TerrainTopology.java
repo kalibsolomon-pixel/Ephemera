@@ -79,15 +79,22 @@ public final class TerrainTopology {
 		return BLOCK_ENTITY_MESHES.get();
 	}
 
-	public static void bumpBlockEntityMeshes() {
-		BLOCK_ENTITY_MESHES.incrementAndGet();
-	}
-
-	public static void beginBlockEntityPublish() {
+	/**
+	 * The extractor caches sections, then reads each section's current mesh. Only a
+	 * change in membership requires a live scan. Compare under the section lock
+	 * before swapping the mesh and pass the result to endBlockEntityPublish.
+	 */
+	public static boolean beginBlockEntityPublish(boolean before, boolean after) {
+		if (before == after) return false;
 		BLOCK_ENTITY_PUBLISH_IN_FLIGHT.incrementAndGet();
+		return true;
 	}
 
-	public static void endBlockEntityPublish() {
+	public static void endBlockEntityPublish(boolean tracked) {
+		if (!tracked) return;
+		// Readers check the in-flight count before the epoch. Publish the new
+		// epoch first so observing zero also observes the membership change.
+		BLOCK_ENTITY_MESHES.incrementAndGet();
 		BLOCK_ENTITY_PUBLISH_IN_FLIGHT.decrementAndGet();
 	}
 

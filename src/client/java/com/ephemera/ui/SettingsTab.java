@@ -148,7 +148,8 @@ enum SettingsTab {
 			case ULTRA -> text(RenderPlatform.isVulkanNativeLowLatencyActive()
 				? "ephemera.latency.ultraBoost" : "ephemera.latency.ultra");
 		}));
-		toggles(r, c, "backendVulkanMailboxUncapped");
+		r.add(choice(c, "backendVulkanMailboxUncapped", List.of(true, false),
+			latest -> text(latest ? "ephemera.present.latest" : "ephemera.present.immediate")));
 		if (VulkanModernCapabilities.presentMode() != VulkanModernCapabilities.PresentMode.UNKNOWN) {
 			r.add(new SettingRow.Stat("ephemera.stat.presentMode",
 				() -> text(presentModeKey()), () -> UiTheme.ACCENT_TEXT)

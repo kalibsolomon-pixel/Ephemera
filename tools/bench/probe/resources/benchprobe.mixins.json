@@ -4,9 +4,11 @@
   "package": "benchprobe.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
+    "FramePhaseBenchMixin",
+    "ExtractionPhaseBenchMixin",
+    "MouseHandlerBenchMixin",
     "GameRendererBenchMixin",
-    "MinecraftBenchMixin",
-    "MouseHandlerBenchMixin"
+    "MinecraftBenchMixin"
   ],
   "injectors": {
     "defaultRequire": 1

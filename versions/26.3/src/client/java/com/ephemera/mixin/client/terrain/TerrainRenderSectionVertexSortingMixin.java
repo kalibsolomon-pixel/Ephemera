@@ -59,8 +59,8 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	 * Serializes {@code sectionMesh.getAndSet(...)} with mirror publication across both
 	 * {@code setSectionMesh} (compile workers) and {@code reset} (render thread) so a stale
 	 * reset can never overwrite a newer block-entity flag, while bracketing the publish with
-	 * {@link TerrainTopology#beginBlockEntityPublish()} so concurrent extractors fall back to
-	 * live mesh scans until the epoch bump completes.
+	 * {@link TerrainTopology#beginBlockEntityPublish(boolean, boolean)} so concurrent extractors
+	 * fall back to live mesh scans only during changes in section membership.
 	 */
 	@WrapOperation(
 		method = {"setSectionMesh", "reset"},
@@ -80,30 +80,26 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 		SectionMesh newMesh = (SectionMesh) newMeshObj;
 		SectionMeshRenderCache newCache = newMesh instanceof SectionMeshRenderCache cache ? cache : null;
 		boolean newHasBe = newMesh != null && !newMesh.getRenderableBlockEntities().isEmpty();
-		TerrainTopology.beginBlockEntityPublish();
-		try {
-			SectionMesh prev;
-			synchronized (this.sectionMesh) {
-				long id = newMesh instanceof SectionBuildOrder.Tagged tagged ? tagged.ephemera$buildId() : 0;
-				if (SectionBuildOrder.stale(ephemera$publishedThrough, id)) {
-					// The caller releases the returned mesh. Retire the late upload
-					// without disturbing the live draw list or its block entities.
-					return newMesh;
-				}
+		SectionMesh prev;
+		synchronized (this.sectionMesh) {
+			long id = newMesh instanceof SectionBuildOrder.Tagged tagged ? tagged.ephemera$buildId() : 0;
+			if (SectionBuildOrder.stale(ephemera$publishedThrough, id)) {
+				// The caller releases the returned mesh. Retire the late upload
+				// without disturbing the live draw list or its block entities.
+				return newMesh;
+			}
+			boolean changed = TerrainTopology.beginBlockEntityPublish(this.ephemera$hasBlockEntities, newHasBe);
+			try {
 				prev = (SectionMesh) original.call(ref, newMeshObj);
 				ephemera$publishedThrough = id != 0 ? id : SectionBuildOrder.resetThrough();
 				this.ephemera$compiledCache = newCache;
-				this.ephemera$hasBlockEntities = newHasBe;
+				if (changed) this.ephemera$hasBlockEntities = newHasBe;
+			} finally {
+				TerrainTopology.endBlockEntityPublish(changed);
 			}
-			boolean prevHasBe = prev != null && !prev.getRenderableBlockEntities().isEmpty();
-			if (prevHasBe || newHasBe) {
-				TerrainTopology.bumpBlockEntityMeshes();
-			}
-			TerrainTopology.bumpTopology();
-			return prev;
-		} finally {
-			TerrainTopology.endBlockEntityPublish();
 		}
+		TerrainTopology.bumpTopology();
+		return prev;
 	}
 
 	@Override

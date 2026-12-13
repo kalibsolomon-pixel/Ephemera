@@ -1,5 +1,9 @@
 package com.ephemera.core.pacing;
 
+import java.util.Queue;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
+
 /**
  * Pure-Java wall-clock frame budget policy for client packet and task draining inside
  * {@code Minecraft.runTick}.
@@ -55,6 +59,44 @@ public final class FramePacketBudget {
 	private long backlogSinceNs;
 	private long deferredFrames;
 	private long escalationDrains;
+
+	/**
+	 * Drain at least one poll for forward progress and vanilla's delayed-crash check.
+	 * A deadline of {@link Long#MAX_VALUE} means no packets started the timer this frame.
+	 * Return true if vanilla should finish draining without a budget.
+	 */
+	public boolean drainTasks(FrameBudgetPacer frame, long deadline, Queue<?> pending,
+							  BooleanSupplier poll, BooleanSupplier keepBudgeting) {
+		return drainTasks(frame, deadline, pending, poll, keepBudgeting, System::nanoTime);
+	}
+
+	boolean drainTasks(FrameBudgetPacer frame, long deadline, Queue<?> pending,
+					   BooleanSupplier poll, BooleanSupplier keepBudgeting, LongSupplier clock) {
+		// Charge the first task to the slice, but avoid reading the clock on idle frames.
+		if (deadline == Long.MAX_VALUE && !pending.isEmpty()) {
+			long now = clock.getAsLong();
+			long budget = computeBudgetNs(frame, now);
+			if (budget == Long.MAX_VALUE) {
+				recordEscalationDrain();
+				return true;
+			}
+			deadline = now + budget;
+		}
+		while (poll.getAsBoolean()) {
+			if (!keepBudgeting.getAsBoolean()) {
+				clearBacklog();
+				return true;
+			}
+			long now = clock.getAsLong();
+			// A task arriving after the empty check has no start time. Defer any more work.
+			if (deadline == Long.MAX_VALUE || now >= deadline) {
+				observeDrainResult(!pending.isEmpty(), now);
+				return false;
+			}
+		}
+		clearBacklog();
+		return false;
+	}
 
 	public void reset() {
 		backlogSinceNs = 0L;

@@ -295,7 +295,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		long t0 = System.nanoTime();
 		RenderSectionRegion region = original.call(cache, level, sectionNode);
 		FrameBudgetPacer pacer = this.ephemera$frameBudget;
-		(pacer != null ? pacer : EphemeraPacerRuntime.budget()).recordStreamingWork(System.nanoTime() - t0);
+		(pacer != null ? pacer : EphemeraPacerRuntime.budget()).recordStreamingWork(t0, System.nanoTime());
 		return region;
 	}
 

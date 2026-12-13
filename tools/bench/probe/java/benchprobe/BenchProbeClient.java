@@ -105,6 +105,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static int completedIntervals;
 	private static boolean ticked;
 	private static int motionTicks;
+	private static int unfocusedFrames;
 	private static int fluidStep = 0;
 	private static int startLoadedChunks = 0;
 	private static int maxLoadedChunks = 0;
@@ -151,8 +152,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 		currentRenderStartNs = System.nanoTime();
 		if (MOTION) {
+			Minecraft mc = Minecraft.getInstance();
+			if (!mc.isWindowActive()) unfocusedFrames++;
 			CAMERA_PAN.renderStarted(currentRenderStartNs);
-			CAMERA_PAN.interpolation(motionTicks, Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false));
+			CAMERA_PAN.interpolation(motionTicks, mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
 		}
 	}
 
@@ -230,6 +233,14 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 	}
 
+	public static void markFramePhase(int phase) {
+		if (MOTION && measuringFrames) CAMERA_PAN.mark(phase, System.nanoTime());
+	}
+
+	public static void markFrameTail(int phase) {
+		if (MOTION && measuringFrames) CAMERA_PAN.markTail(phase, System.nanoTime());
+	}
+
 	public static void onMouseSample() {
 		if (!MOTION || !measuringFrames) return;
 		CAMERA_PAN.mouseSample(System.nanoTime(), ticked);
@@ -246,6 +257,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 	public static void onFrameComplete() {
 		if (!MOTION || !measuringFrames) return;
 		long now = System.nanoTime();
+		CAMERA_PAN.frameComplete(now);
 		if (lastCompletionNs != 0 && completedIntervals < COMPLETION_DELTAS.length) {
 			COMPLETION_DELTAS[completedIntervals++] = now - lastCompletionNs;
 		}
@@ -287,6 +299,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 					mc.options.guiScale().set(3);
 					mc.options.renderDistance().set(VISTA_RD);
 					mc.gui.setScreen(null);
+					// The copied benchmark world uses commands to drive the workload. Logging
+					// every teleport, fill and summon can block the render thread on file I/O.
+					send(mc, "gamerule minecraft:log_admin_commands false");
+					send(mc, "gamerule minecraft:send_command_feedback false");
 					send(mc, "gamemode creative");
 					send(mc, "difficulty peaceful");
 					send(mc, "time set 6000");
@@ -674,6 +690,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 	}
 
 	private static void beginMeasure(String sceneName, long now) {
+		unfocusedFrames = 0;
 		frameCount = 0;
 		renderCount = 0;
 		lastFrameNs = 0L;
@@ -698,6 +715,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 				activeRecording.setName("bench-" + sceneName);
 				activeRecording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(1));
 				activeRecording.enable("jdk.GarbageCollection");
+				if (MOTION) {
+					// A blocked render thread disappears from Java execution samples.
+					Duration millisecond = Duration.ofMillis(1);
+					activeRecording.enable("jdk.NativeMethodSample").withPeriod(millisecond);
+					for (String event : new String[]{"jdk.ThreadPark", "jdk.JavaMonitorEnter",
+							"jdk.JavaMonitorWait", "jdk.ThreadSleep", "jdk.FileRead", "jdk.FileWrite"}) {
+						activeRecording.enable(event).withThreshold(millisecond).withStackTrace();
+					}
+				}
 				if (JFR_ALLOC_ENABLED) {
 					// Diagnostic only: per-TLAB allocation attribution adds real overhead.
 					activeRecording.enable("jdk.ObjectAllocationInNewTLAB").withStackTrace();
@@ -713,6 +739,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 	private static void endMeasure(String sceneName, long now, Map<String, Object> extra) {
 		measuringFrames = false;
+		// End the PresentMon window before stopping or writing the recording.
+		long endEpochMs = System.currentTimeMillis();
 		if (activeRecording != null) {
 			try {
 				Files.createDirectories(OUT_DIR);
@@ -737,7 +765,6 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 		int n = frameCount;
 		int rn = renderCount;
-		long endEpochMs = System.currentTimeMillis();
 		Map<String, Object> row = new LinkedHashMap<>();
 		row.put("samples", n);
 		row.put("startEpochMs", sceneMeasureStartEpochMs);
@@ -818,9 +845,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("concurrentGcTimeMs", cycleMs);
 		row.put("usedHeapMb", round2(usedHeapMb));
 		if (MOTION) {
+			row.put("unfocusedFrames", unfocusedFrames);
 			row.putAll(CAMERA_PAN.summary(FPS_CAP));
-			if (FPS_CAP > 0 && completedIntervals == n && renderCount == n + 1) {
-				row.put("lateMotion", CAMERA_PAN.lateMotion(FPS_CAP, FRAME_DELTAS, RENDER_DURATIONS, COMPLETION_DELTAS, n));
+			int motionReference = FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ;
+			if (motionReference > 0 && completedIntervals == n && renderCount == n + 1) {
+				row.put("lateMotionReferenceHz", motionReference);
+				row.put("lateMotion", CAMERA_PAN.lateMotion(motionReference, FRAME_DELTAS, RENDER_DURATIONS, COMPLETION_DELTAS, n));
 			}
 			row.put("interpolation", CAMERA_PAN.interpolationSummary(COMPLETION_DELTAS, completedIntervals));
 			if (REFRESH_HZ > 0 && completedIntervals == n && CAMERA_PAN.matchesFrames(n)) {
@@ -851,6 +881,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			Files.createDirectories(OUT_DIR);
 			Map<String, Object> root = new LinkedHashMap<>();
 			root.put("label", LABEL);
+			root.put("commandFeedbackRequested", false);
 			root.put("requestedBackend", BACKEND.toUpperCase());
 			root.put("fpsCap", FPS_CAP);
 			if (REFRESH_HZ > 0) root.put("refreshHz", REFRESH_HZ);

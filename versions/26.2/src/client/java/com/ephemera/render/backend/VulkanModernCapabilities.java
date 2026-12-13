@@ -63,6 +63,7 @@ public final class VulkanModernCapabilities {
 	private static volatile boolean surfaceCapabilities2Enabled;
 	private static volatile boolean meshEngineActive;
 	private static volatile PresentMode presentMode = PresentMode.UNKNOWN;
+	private static volatile boolean canSwitchMailbox;
 
 	/** Mode used to create the current swapchain. The compositor can still change scanout. */
 	public enum PresentMode {
@@ -159,7 +160,22 @@ public final class VulkanModernCapabilities {
 	}
 
 	public static void setPresentMode(PresentMode mode) {
+		setPresentMode(mode, false);
+	}
+
+	public static void setPresentMode(PresentMode mode, boolean switchable) {
+		canSwitchMailbox = switchable;
 		presentMode = mode;
+	}
+
+	public static boolean canSwitchMailbox() {
+		return canSwitchMailbox;
+	}
+
+	/** The same latest-ready swapchain can come from either VSync or an Immediate fallback. */
+	public static boolean mailboxChoiceApplies(PresentMode requested, boolean immediate, boolean mailbox, boolean latestReady) {
+		return (requested == PresentMode.IMMEDIATE || requested == PresentMode.MAILBOX)
+			&& immediate && (mailbox || latestReady);
 	}
 
 	public static void noteCheckpointsBypassed(String extensionName) {
@@ -363,7 +379,7 @@ public final class VulkanModernCapabilities {
 		);
 		current = snap;
 		meshEngineActive = false;
-		presentMode = PresentMode.UNKNOWN;
+		setPresentMode(PresentMode.UNKNOWN);
 
 		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, nvLowLatency2={}, subgroups={}, taskBallot={}",
 			snap.vendorLabel(), deviceName, snap.modernSyncEnabled(), snap.checkpointsBypassed(),
@@ -395,7 +411,7 @@ public final class VulkanModernCapabilities {
 			0, 0, 0, 0, 0, old.maxComputeWorkGroupCountX(), old.maxDrawIndirectCount()
 		);
 		meshEngineActive = false;
-		presentMode = PresentMode.UNKNOWN;
+		setPresentMode(PresentMode.UNKNOWN);
 	}
 
 	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount,

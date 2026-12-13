@@ -494,7 +494,8 @@ public final class Win32BufferedRawMouse {
 			}
 			int bytesRead = cbSizeBuf.get(0);
 			int limit = (bytesRead > 0 && bytesRead <= RAW_BUFFER_BYTES) ? bytesRead : RAW_BUFFER_BYTES;
-			Win32RawMouseParser.parseBuffer(rawBuf, limit, count, batch);
+			RawMouseResampler active = resampler;
+			Win32RawMouseParser.parseBuffer(rawBuf, limit, count, batch, active != null);
 			if (batch.sawAbsolute) {
 				LOGGER.info("Detected absolute pointer input (tablet/remote desktop); reverting to vanilla mouse input");
 				sawAbsolutePointer = true;
@@ -504,11 +505,10 @@ public final class Win32BufferedRawMouse {
 				PENDING_XY.set(0L);
 				return;
 			}
-			if (registered && desiredRegistered && appliedGen >= activationGen && (batch.dx != 0L || batch.dy != 0L)) {
-				RawMouseResampler active = resampler;
+			if (registered && desiredRegistered && appliedGen >= activationGen) {
 				if (active != null) {
-					active.add(batch.dx, batch.dy, batch.mousePackets, System.nanoTime());
-				} else {
+					if (batch.hasMotion()) active.add(batch, System.nanoTime());
+				} else if (batch.dx != 0L || batch.dy != 0L) {
 					addPendingXY(batch.dx, batch.dy);
 				}
 			}

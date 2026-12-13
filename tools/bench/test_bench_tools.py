@@ -96,11 +96,138 @@ class CompareVersionsTest(unittest.TestCase):
 
 
 class PresentTraceTest(unittest.TestCase):
+    def test_trace_gap_with_matching_frame_count_invalidates_display_summary(self):
+        # PresentMon can restart after a pause and omit the hold while losing only one row.
+        for duration, chain, expected in [(4, "A", "trace-gap"), (400, "A", "ok"), (4, "B", "ok")]:
+            with self.subTest(duration=duration, chain=chain), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trace.csv"
+                path.write_text(
+                    "CPUStartDateTime,FrameTime,DisplayedTime,DisplayLatency,SwapChainAddress\n"
+                    f"2026-11-23T12:00:01.000Z,{duration},{duration},3,A\n"
+                    f"2026-11-23T12:00:01.400Z,4,4,3,{chain}\n"
+                    f"2026-11-23T12:00:01.404Z,4,4,3,{chain}\n")
+                start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+                bench = Path(tmp) / "run.json"
+                bench.write_text(json.dumps({"fpsCap": 240, "scenes": {"flight": {
+                    "samples": 3, "startEpochMs": start, "endEpochMs": start + 420,
+                }}}))
+                report = present_trace.correlate_run(bench, path)
+                scene = report["scenes"]["flight"]
+                self.assertEqual(scene["captureStatus"], expected)
+                if expected == "trace-gap":
+                    self.assertEqual(scene["captureGaps"], [{"startMs": 4, "durationMs": 396}])
+                    self.assertEqual(scene["presentation"]["displayInterval"]["samples"], 0)
+                    self.assertEqual(report["overallPresentation"]["displayInterval"]["samples"], 0)
+                    self.assertNotIn("displayHolds", scene)
+                elif duration == 400:
+                    self.assertEqual(scene["displayHolds"][0]["durationMs"], 400)
+
     @staticmethod
     def age_rows():
         return [dict(epochMs=1000 + i, msUntilDisplayed=2, msBetweenDisplayChange=1,
                      dropped=False, swapchain="A", presentMode="Flip", forwardDisplayInterval=True)
                 for i in range(16)]
+
+    def test_uncapped_hold_reports_gpu_wait_separately_from_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,DisplayedTime,DisplayLatency,SwapChainAddress,GPUTime,GPUBusy,GPUWait\n"
+                "2026-11-23T12:00:01.000Z,117,2,A,NA,NA,NA\n"
+                "2026-11-23T12:00:01.001Z,4,118,A,117,1,116\n")
+            start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+            bench = root / "run.json"
+            bench.write_text(json.dumps({"refreshHz": 240, "scenes": {"pan": {
+                "samples": 1, "startEpochMs": start, "endEpochMs": start + 150, "unfocusedFrames": 0,
+            }}}))
+            scene = present_trace.correlate_run(bench, path)["scenes"]["pan"]
+            self.assertNotIn("longDisplayContext", scene)
+            self.assertEqual(scene["unfocusedFrames"], 0)
+            self.assertIsNone(scene["presentation"]["gpuRenderCompleteMs"]["median"])
+            self.assertEqual(scene["presentation"]["gpuBusyMs"]["samples"], 1)
+            hold, = scene["displayHolds"]
+            self.assertEqual(hold["startMs"], 2)
+            self.assertEqual(hold["durationMs"], 117)
+            self.assertEqual(hold["nextPresent"]["gpuBusyMs"], 1)
+            self.assertEqual(hold["nextPresent"]["gpuWaitMs"], 116)
+
+    def test_hold_never_attaches_an_unrelated_present(self):
+        for patch in (dict(dropped=None), dict(swapchain="B"), dict(msUntilDisplayed=3),
+                      dict(sceneStart=True), dict(forwardDisplayInterval=False)):
+            rows = self.age_rows()
+            rows[1].update(patch)
+            holds = present_trace._display_holds(rows[:2], 0.5, 1000)
+            self.assertNotIn("nextPresent", holds[0], patch)
+            self.assertNotIn("nextPresent", holds[-1])
+
+    def test_hold_separates_late_present_from_late_display(self):
+        for prefix in ("", "Ms"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trace.csv"
+                path.write_text(
+                    f"CPUStartDateTime,DisplayedTime,DisplayLatency,SwapChainAddress,{prefix}CPUBusy,{prefix}CPUWait\n"
+                    "2026-11-23T12:00:01.000Z,8,5,A,3.7,0.3\n"
+                    "2026-11-23T12:00:01.004Z,4,9,A,3.7,0.3\n"
+                    "2026-11-23T12:00:01.008Z,8,9,A,3.7,0.3\n"
+                    "2026-11-23T12:00:01.012Z,4,13,A,7.7,0.3\n")
+                rows = present_trace.parse_presentmon_csv(path)
+                first, second = present_trace._display_holds(rows, 4, rows[0]["epochMs"])
+                self.assertEqual(first["cpuStartGapMs"], 4)
+                self.assertEqual(first["displayLatencyChangeMs"], 4)
+                self.assertEqual(first["estimatedPresentGapMs"], 4)
+                self.assertEqual(second["estimatedPresentGapMs"], 8)
+                self.assertIsNone(rows[0]["msInPresentApi"])
+                summary = present_trace.summarize_present_rows(rows)
+                self.assertEqual(summary["cpuWaitMs"]["samples"], 4)
+                self.assertIsNone(summary["presentApiMs"]["median"])
+
+    def test_hold_skips_present_estimate_with_missing_or_invalid_cpu_work(self):
+        for busy in (None, -1, 10):
+            rows = self.age_rows()[:2]
+            rows[0]["cpuBusyMs"] = busy
+            rows[1]["cpuBusyMs"] = 0.8
+            hold = present_trace._display_holds(rows, 0.5, 1000)[0]
+            self.assertEqual(hold["cpuStartGapMs"], 1)
+            self.assertNotIn("estimatedPresentGapMs", hold)
+
+    def test_short_long_display_pairs_require_two_confirmed_steady_present_gaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,DisplayedTime,DisplayLatency,SwapChainAddress,CPUBusy,PresentMode\n"
+                "2026-11-23T12:00:01.000Z,3.55,5,A,3.7,Composed\n"
+                "2026-11-23T12:00:01.004Z,4.45,4.55,A,3.7,Independent\n"
+                "2026-11-23T12:00:01.008Z,4,5,A,3.7,Composed\n")
+            rows = present_trace.parse_presentmon_csv(path)
+            def pairs(rows):
+                return present_trace.summarize_present_rows(rows, 250)["steadyPresentPairs"]
+            self.assertEqual(pairs(rows), dict(checked=1, uneven=1, unevenWithModeChange=1))
+            for i, patch in [(0, dict(cpuBusyMs=None)), (1, dict(cpuBusyMs=3.4)),
+                             (2, dict(msUntilDisplayed=6)), (1, dict(sceneStart=True)),
+                             (1, dict(swapchain=None)), (2, dict(dropped=True))]:
+                changed = [r.copy() for r in rows]
+                changed[i].update(patch)
+                self.assertEqual(pairs(changed)["checked"], 0, patch)
+
+    def test_long_display_context_separates_missing_display_data_from_cpu_stalls(self):
+        rows = self.age_rows()
+        rows[4]["msBetweenDisplayChange"] = 2
+        rows[5].update(msBetweenDisplayChange=None, dropped=None)
+        rows[10]["msBetweenDisplayChange"] = 2
+        rows[11]["epochMs"] += 0.3
+        self.assertEqual(present_trace._long_display_context(rows, 1),
+                         dict(checked=2, steadyCpuStarts=1, nextDisplayUnknown=1, steadyWithUnknown=1))
+        rows[5]["dropped"] = True
+        self.assertEqual(present_trace._long_display_context(rows, 1)["nextDisplayUnknown"], 0)
+
+    def test_long_display_context_requires_an_unbroken_window_around_a_v2_interval(self):
+        for i, patch in [(4, dict(forwardDisplayInterval=False)), (3, dict(swapchain="B")),
+                         (5, dict(epochMs=None)), (6, dict(sceneStart=True)), (7, dict(epochMs=1006))]:
+            rows = self.age_rows()
+            rows[4]["msBetweenDisplayChange"] = 2
+            rows[i].update(patch)
+            self.assertEqual(present_trace._long_display_context(rows, 1)["checked"], 0, patch)
 
     def test_refresh_sampling_tracks_multiple_presents_per_period_and_intermediate_mode_changes(self):
         rows = self.age_rows()
@@ -170,33 +297,68 @@ class PresentTraceTest(unittest.TestCase):
                 self.assertEqual(data["displayInterval"]["samples"], 1)
                 self.assertEqual(data["displayInterval"]["maxMs"], expected)
 
+    def test_scene_end_excludes_teardown_latency_but_keeps_the_last_visible_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "trace.csv"
+            path.write_text(
+                "CPUStartDateTime,FrameTime,DisplayLatency,DisplayedTime,AnimationError\n"
+                "2026-11-23T12:00:00.000Z,4,4,5,0.1\n"
+                "2026-11-23T12:00:00.004Z,4,5,17,0.2\n"
+                "2026-11-23T12:00:00.008Z,4,18,3,13\n"
+            )
+            start = present_trace.parse_presentmon_csv(path)[0]["epochMs"]
+            bench = root / "run.json"
+            bench.write_text(json.dumps({"scenes": {"pan": {
+                "samples": 3, "startEpochMs": start, "endEpochMs": start + 10,
+            }}}))
+            result = present_trace.correlate_run(bench, path)["overallPresentation"]
+            self.assertEqual(result["displayedCount"], 3)
+            self.assertEqual(result["displayInterval"]["samples"], 1)
+            self.assertEqual(result["displayLatencyMs"]["p99"], 5)
+            self.assertEqual(result["absoluteAnimationErrorMs"]["samples"], 2)
+
     def test_late_motion_uses_nearby_present_rows_only_with_verified_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / "trace.csv"
             path.write_text(
                 "CPUStartDateTime,FrameTime,DisplayedTime,PresentMode,SwapChainAddress\n"
-                "2026-11-23T12:00:01.000Z,4,12,Flip,A\n"
+                "2026-11-23T12:00:01.000Z,12,12,Flip,A\n"
                 "2026-11-23T12:00:01.012Z,4,4,Flip,A\n"
                 "2026-11-23T12:00:01.016Z,4,6,Composed,A\n"
-                "2026-11-23T12:00:01.020Z,4,4,Composed,B\n"
+                "2026-11-23T12:00:01.020Z,10,4,Composed,B\n"
                 "2026-11-23T12:00:01.030Z,4,11,Flip,B\n"
             )
             start = present_trace.parse_presentmon_csv(path)[0]["epochMs"] + 3_600_000
             bench = root / "run.json"
             for samples in (4, 200):
                 bench.write_text(json.dumps({"fpsCap": 250, "scenes": {"pan": {
-                    "samples": samples, "startEpochMs": start, "endEpochMs": start + 40,
+                    "samples": samples, "unfocusedFrames": 2, "startEpochMs": start, "endEpochMs": start + 40,
                     "lateMotion": {"events": [{"intervalMs": 6, "endMs": 20}]},
                 }}}))
                 scene = present_trace.correlate_run(bench, path, clock_offset_ms=3_600_000)["scenes"]["pan"]
+                self.assertEqual(scene["unfocusedFrames"], 2)
                 if samples == 200:
                     self.assertNotIn("lateMotionContext", scene)
+                    self.assertNotIn("longDisplayContext", scene)
                 else:
+                    self.assertEqual(scene["longDisplayContext"]["checked"], 0)
                     event = scene["lateMotionContext"][0]
                     self.assertEqual(event["nearbyPresents"], 3)
                     self.assertEqual(event["modeChanges"], 1)
                     self.assertEqual(event["maxDisplayIntervalMs"], 6)
+
+            # Unlimited runs can supply an explicit display reference for late motion.
+            bench.write_text(json.dumps({"fpsCap": 0, "refreshHz": 250, "scenes": {"pan": {
+                "samples": 4, "startEpochMs": start, "endEpochMs": start + 40,
+                "lateMotionReferenceHz": 250,
+                "lateMotion": {"events": [{"intervalMs": 6, "endMs": 20, "completionToInputMs": 4}]},
+            }}}))
+            scene = present_trace.correlate_run(bench, path, clock_offset_ms=3_600_000)["scenes"]["pan"]
+            event, = scene["lateMotionContext"]
+            self.assertEqual(event["nearbyPresents"], 3)
+            self.assertEqual(event["completionToInputMs"], 4)
 
     def test_only_measured_frames_contribute_after_clock_correction(self):
         with tempfile.TemporaryDirectory() as tmp:

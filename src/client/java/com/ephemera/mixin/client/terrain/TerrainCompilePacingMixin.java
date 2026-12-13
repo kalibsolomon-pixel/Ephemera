@@ -79,7 +79,7 @@ abstract class TerrainCompilePacingMixin {
             ephemera$syncCompilesThisFrame++;
             original.call(section, region);
             // Still record the work so later streaming stages see this frame's real cost.
-            EphemeraPacerRuntime.budget().recordStreamingWork(System.nanoTime() - now);
+            EphemeraPacerRuntime.budget().recordStreamingWork(now, System.nanoTime());
         } else {
             section.compileAsync(region);
         }

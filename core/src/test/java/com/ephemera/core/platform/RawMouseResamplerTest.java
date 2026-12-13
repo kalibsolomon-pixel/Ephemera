@@ -8,6 +8,44 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class RawMouseResamplerTest {
 	@Test
+	void shorterRenderLeadAfterCapChangeDoesNotRepeatAnExpiredCorrection() {
+		for (long period : new long[]{1_000_000, 500_000, 250_000, 125_000}) {
+			for (long phase = 0; phase < period; phase += 10_000) {
+				checkCapChange(period, phase);
+			}
+		}
+	}
+
+	private static void checkCapChange(long period, long phase) {
+		var mouse = new RawMouseResampler();
+		long packet = period;
+		double travel = 0;
+		// During a steady turn, the cap rises from 60 to 240 FPS
+		// and the input read moves 750 us closer to presentation.
+		for (int frame = -1; frame <= 24; frame++) {
+			long deadline = 20_000_000 + phase + Math.round(frame * 1e9 / (frame < 0 ? 60 : 240));
+			long now = deadline - (frame <= 0 ? 2_000_000 : 1_250_000);
+			while (packet <= now) {
+				mouse.add(1, -2, 1, packet);
+				packet += period;
+			}
+			mouse.sample(now, deadline);
+			travel += mouse.dx();
+			assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
+			if (frame > 0) {
+				// Catching up can lengthen a step. No later step should
+				// slow down to compensate for counts already released.
+				assertTrue(mouse.dx() * period >= 4_166_666 - 1e-6,
+					"period " + period + ", phase " + phase + ", frame " + frame);
+			}
+		}
+		mouse.add(-3, 6, 1, packet);
+		mouse.sample(packet);
+		assertEquals(packet / period - 1 - 3, travel + mouse.dx(), 1e-8);
+		assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
+	}
+
+	@Test
 	void doublingThePollingRateDoesNotLeaveOldReportsInTheTail() {
 		for (long period : new long[]{1_000_000, 500_000, 250_000}) {
 			var mouse = new RawMouseResampler();

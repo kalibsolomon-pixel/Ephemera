@@ -175,6 +175,15 @@ public final class DynamicLightGrid {
 		return idx;
 	}
 
+	/** Brightness changes do not move the emitter between cells. Keep bounds conservative. */
+	void updateLevel(int idx, float level) {
+		if (level > levels[idx] && !spatialDirty) {
+			expandBounds(xs[idx], ys[idx], zs[idx], vxs[idx], vys[idx], vzs[idx], level);
+		}
+		levels[idx] = level;
+		reachSqs[idx] = (double) level * level;
+	}
+
 	/** Advance a retained emitter to the next tick without rescanning for light sources. */
 	public void updateMotion(int idx, double x, double y, double z, double vx, double vy, double vz) {
 		if (idx < 0 || idx >= count) throw new IndexOutOfBoundsException(idx);

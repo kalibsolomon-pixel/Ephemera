@@ -69,11 +69,13 @@ public final class EphemeraFramePacer {
 	private static final long CAPTURE_REPARK_EXTRA_MARGIN_NS = 150_000L;
 	private static final int MAX_REPARK_RETRIES = 2;
 	private static final long MAX_INPUT_TAIL_NS = 500_000L;
+	private static final double MAX_WORK_FRACTION = 0.85;
 	private static final long HIGH_REFRESH_PERIOD_NS = 8_333_333L; // 120 Hz
 	private static final int VULKAN_SUBMIT_LEAD_US = 450;
 	// A Stage 1 wake may trail the stable sample point by this much (park overshoot the Stage 2
 	// slack absorbs) and still sample at it; later wakes are real lateness and sample wall time.
 	private static final long STABLE_SAMPLE_LATE_TOLERANCE_NS = 250_000L;
+	private static final double PRESENT_RECOVERY_START = 0.65;
 	// Sub-ms tick-boundary rounding guard: if the next 20 Hz tick falls within 50 us past
 	// targetPresent, wake early at tickWake so floating-point rounding never causes a missed tick.
 	private static final long STABLE_TICK_TRIGGER_GUARD_NS = 50_000L;
@@ -88,13 +90,18 @@ public final class EphemeraFramePacer {
 	private double nextDeadlineNs;
 	private boolean headWaitedThisFrame;
 	private long stage2TargetDeadlineNs;
+	private boolean smoothRenderRecovery;
 	private long stage1StableSampleNs;
+	private long plannedInterpolationNs;
 	private long interpolationNs;
 	private long interpolationTargetNs;
 	private long lastPresentStartNs;
+	private boolean smoothPresentRecovery;
 
 	// Fast-attack / slow-decay CPU work & present-block estimators (nanoseconds) for two-stage predictive pacing.
 	private double nonTickWorkHighNs;
+	private double preSpikeWorkNs;
+	private long lastSpikeTargetNs;
 	private double tickWorkHighNs;
 	private long bufferedTickNs;
 	private long previousTickWorkNs;
@@ -120,13 +127,18 @@ public final class EphemeraFramePacer {
 		nextDeadlineNs = 0.0;
 		headWaitedThisFrame = false;
 		stage2TargetDeadlineNs = 0L;
+		smoothRenderRecovery = false;
+		preSpikeWorkNs = 0.0;
+		lastSpikeTargetNs = 0L;
 		stage1StableSampleNs = 0L;
+		plannedInterpolationNs = 0L;
 		interpolationNs = 0L;
 		interpolationTargetNs = 0L;
 		bufferedTickNs = 0L;
 		previousTickWorkNs = 0L;
 		bufferedInputWakeNs = 0L;
 		lastPresentStartNs = 0L;
+		smoothPresentRecovery = false;
 	}
 
 	/** Latched Stage 2 present deadline in {@code nanoTime()} ticks for the active frame, or 0 if uncapped/arming. */
@@ -152,8 +164,8 @@ public final class EphemeraFramePacer {
 	 * Timestamp to sample interpolated game time at for this frame. Anchoring to the latched
 	 * Stage 2 {@code targetPresent} makes {@code partialTick} immune to both 20 Hz early wakes and
 	 * sudden CPU-work EWMA jumps during high-speed combat/lunges, while evaluating interpolation
-	 * near presentation time. Returns the interpolation sample when the presentation deadline lies within
-	 * 1.25 periods ahead of {@code nowNs} (or a few hundred microseconds behind it), else {@code nowNs}.
+	 * near presentation time. Fall back to wall time on implausibly early queries and late wakes.
+	 * At matching high refresh, ease out of the planned sample as lateness grows.
 	 */
 	public long stableSampleNs(long nowNs) {
 		long stable = stage1StableSampleNs;
@@ -164,7 +176,18 @@ public final class EphemeraFramePacer {
 		long periodNs = 1_000_000_000L / fps;
 		long maxLead = periodNs + (periodNs >> 2);
 		long lead = stable - nowNs;
-		if (lead > maxLead || lead < -Math.min(STABLE_SAMPLE_LATE_TOLERANCE_NS, periodNs / 8L)) {
+		long tolerance = Math.min(STABLE_SAMPLE_LATE_TOLERANCE_NS, periodNs / 8L);
+		if (smoothRenderRecovery && lead < -tolerance) {
+			// Returning wall time at the cutoff would release both the late
+			// tolerance and any unfinished render correction in one jump.
+			// Retire one ns of lag per additional ns late. Always start from
+			// the frame plan so repeated reads cannot apply recovery twice.
+			long lagAtCutoff = stable - plannedInterpolationNs + tolerance;
+			long lateBeyondCutoff = -lead - tolerance;
+			interpolationNs = nowNs - Math.max(0L, lagAtCutoff - lateBeyondCutoff);
+			return interpolationNs;
+		}
+		if (lead > maxLead || lead < -tolerance) {
 			// A late wake has already advanced game time past this deadline. Recover
 			// from the sample the camera consumed or the next step will be too short.
 			// An implausibly early query still leaves a valid target for this frame.
@@ -199,10 +222,16 @@ public final class EphemeraFramePacer {
 			&& originNs != 0L && nextDeadlineNs > 0.0) {
 			double periodD = 1_000_000_000.0 / targetFps;
 			double relPost = postPresentNs - originNs;
-			// nextDeadlineNs was already advanced by one period before present() ran, so the
-			// current frame's target present was (nextDeadlineNs - periodD). Re-anchor if present()
-			// blocked past 65% of a frame period instead of waiting for 1.5 full periods.
-			if (relPost > (nextDeadlineNs - periodD) + periodD * 0.65) {
+			// Stage 2 already advanced one period and accounted for any late render.
+			double late = relPost - (nextDeadlineNs - periodD);
+			double threshold = periodD * PRESENT_RECOVERY_START;
+			if (late <= threshold) return;
+			if (smoothPresentRecovery && late < periodD) {
+				// At matched high refresh, grow the time available after present returns
+				// continuously from 35% to a full period. A hard reset here would turn
+				// a tiny delay across the cutoff into a large camera and mouse step.
+				nextDeadlineNs += (late - threshold) / (1.0 - PRESENT_RECOVERY_START);
+			} else {
 				originNs = postPresentNs;
 				nextDeadlineNs = periodD;
 			}
@@ -226,10 +255,27 @@ public final class EphemeraFramePacer {
 		if (hadGameTick) {
 			tickWorkHighNs = estimateTickWork(tickWorkHighNs, sample);
 		} else {
+			// Keep the full early wake after a spike. Only unwind it faster if
+			// rendering returns to the previous budget within the wake margin.
+			if (!smoothRenderRecovery || sample > preSpikeWorkNs + periodNs * 0.08) preSpikeWorkNs = 0.0;
 			if (nonTickWorkHighNs <= 0.0) {
 				nonTickWorkHighNs = sample;
 			} else if (sample > nonTickWorkHighNs) {
+				if (smoothRenderRecovery && sample - nonTickWorkHighNs > periodNs / 3.0) {
+					// Recurring work needs the normal slow decay, even when several
+					// cheap frames separate bursts. Look back three simulation ticks.
+					if (lastSpikeTargetNs == 0 || stage1StableSampleNs - lastSpikeTargetNs > 150_000_000L) {
+						preSpikeWorkNs = nonTickWorkHighNs;
+					}
+					lastSpikeTargetNs = stage1StableSampleNs;
+				}
 				nonTickWorkHighNs = nonTickWorkHighNs * 0.70 + sample * 0.30;
+			} else if (preSpikeWorkNs > 0.0) {
+				// A large step here would make the next turn longer. Limit the
+				// change in input lead while preserving the normal work estimate.
+				double floor = Math.max(sample, preSpikeWorkNs);
+				nonTickWorkHighNs = Math.max(floor, nonTickWorkHighNs - periodNs / 32.0);
+				if (nonTickWorkHighNs == floor) preSpikeWorkNs = 0.0;
 			} else {
 				nonTickWorkHighNs = nonTickWorkHighNs * 0.985 + sample * 0.015;
 			}
@@ -275,11 +321,12 @@ public final class EphemeraFramePacer {
 			subMsStableSample, false);
 	}
 
-	/** At matching high-refresh VSync, smooth small corrections to interpolation only. */
+	/** At matching high-refresh VSync, ease late renders back onto cadence and limit interpolation jumps. */
 	public long paceTwoStageHead(int targetFps, boolean lowLatency, long nsUntilNextTick,
 								 int configuredSpinTailMicros, boolean captureMode, boolean subMsStableSample,
 								 boolean smoothRecovery) {
 		long previous = interpolationNs;
+		smoothRenderRecovery = false;
 		bufferedInputWakeNs = 0L;
 		interpolationNs = 0L;
 		headWaitedThisFrame = false;
@@ -291,12 +338,33 @@ public final class EphemeraFramePacer {
 			return 0L;
 		}
 		if (activeOwner != HookPoint.PRE_PRESENT || activeFps != targetFps) {
+			preSpikeWorkNs = 0.0;
+			lastSpikeTargetNs = 0L;
+			// A slow cap or a blocking swap in a menu can leave estimates larger than
+			// the entire new frame. Relearn those at the new cadence while
+			// retaining useful estimates across nearby cap changes.
+			long period = 1_000_000_000L / targetFps;
+			if (nonTickWorkHighNs >= period) nonTickWorkHighNs = 0.0;
+			if (tickWorkHighNs >= period) tickWorkHighNs = 0.0;
+			if (bufferedTickNs >= period || previousTickWorkNs >= period) {
+				bufferedTickNs = previousTickWorkNs = 0L;
+			}
+			presentBlockHighNs = 0.0;
+			// An active two-stage schedule already knows when the previous frame was due.
+			// Replace just its next period. Starting over would present one frame immediately
+			// with no mouse deadline and leave interpolation on wall time for that frame.
+			boolean retime = activeOwner == HookPoint.PRE_PRESENT && activeFps > 0
+				&& originNs != 0L && nextDeadlineNs != 0.0 && stage2TargetDeadlineNs == 0L;
+			if (retime) {
+				nextDeadlineNs += 1e9 / targetFps - 1e9 / activeFps;
+				previous = 0L;
+			} else {
+				originNs = 0L;
+				nextDeadlineNs = 0.0;
+				stage2TargetDeadlineNs = 0L;
+			}
 			activeOwner = HookPoint.PRE_PRESENT;
 			activeFps = targetFps;
-			originNs = 0L;
-			nextDeadlineNs = 0.0;
-			stage2TargetDeadlineNs = 0L;
-			return 0L;
 		}
 		if (originNs == 0L || nextDeadlineNs == 0.0) {
 			stage2TargetDeadlineNs = 0L;
@@ -322,6 +390,7 @@ public final class EphemeraFramePacer {
 		// A recent render spike can raise the non-tick estimate above the entire
 		// tick frame estimate. The simulation still has to run before reading input.
 		boolean highRefreshSync = smoothRecovery && subMsStableSample && !captureMode && targetFps >= 120;
+		smoothRenderRecovery = highRefreshSync;
 		// Forget the estimate after three missing 20 Hz ticks (pause, menus, focus loss).
 		if (highRefreshSync && targetPresent - bufferedTickTargetNs <= 150_000_000L) {
 			tickBase = Math.max(tickBase, nonTickBase + bufferedTickNs);
@@ -335,7 +404,7 @@ public final class EphemeraFramePacer {
 		long marginNs = captureMode
 			? 150_000L
 			: Math.min(350_000L, Math.max(150_000L, Math.round(periodNs * 0.08)));
-		long maxPredictedNs = Math.round(periodNs * 0.85);
+		long maxPredictedNs = Math.round(periodNs * MAX_WORK_FRACTION);
 		long normalPredictedNs = Math.min(maxPredictedNs, Math.round(nonTickBase) + presentPadNs + marginNs);
 		long tickPredictedNs = Math.min(maxPredictedNs, Math.round(tickBase) + presentPadNs + marginNs);
 
@@ -344,19 +413,10 @@ public final class EphemeraFramePacer {
 		long tickWake = targetPresent - tickPredictedNs;
 		stage1StableSampleNs = subMsStableSample ? targetPresent : 0L;
 		interpolationNs = stage1StableSampleNs;
-		// Compare actual deadlines here. Including an outstanding correction in the hitch
-		// check would turn two small delays into a single large step on the second frame.
 		if (highRefreshSync && previous != 0L) {
-			if (targetPresent - interpolationTargetNs <= periodNs * 1.5) {
-				interpolationNs = recoverInterpolation(previous, targetPresent, Math.round(periodNs));
-			} else {
-				// Advance by the full missed interval. Releasing the previous offset here
-				// would add it to an already long camera step. Resume recovery next frame.
-				// Only carry time still owed. A wall-time fallback may be ahead of
-				// its deadline and must never push a later frame into the future.
-				interpolationNs = targetPresent - Math.max(0L, interpolationTargetNs - previous);
-			}
+			interpolationNs = recoverInterpolation(previous, interpolationTargetNs, targetPresent, Math.round(periodNs));
 		}
+		plannedInterpolationNs = interpolationNs;
 		interpolationTargetNs = targetPresent;
 		long stage1Deadline = normalWake;
 		if (nsUntilNextTick <= 0L) {
@@ -387,13 +447,21 @@ public final class EphemeraFramePacer {
 	 * A late submit shifts the presentation schedule after this frame's camera has already been
 	 * sampled. Applying the entire shift on the next frame makes steady motion jump. Repay small
 	 * shifts at 5% of a period per frame. Never hold more than a third of a period or 1.5 ms.
-	 * A missed refresh or clock discontinuity follows the new timeline immediately.
+	 * A single missed refresh can leave the next image on screen for only a normal
+	 * period. Keep the same bound there and taper it away for longer stalls.
 	 */
-	private static long recoverInterpolation(long previous, long target, long period) {
+	private static long recoverInterpolation(long previous, long previousTarget, long target, long period) {
 		long shift = target - previous - period;
 		long allowance = period / 20;
 		if (shift <= allowance) return target;
-		return target - Math.min(shift - allowance, Math.min(period / 3, 1_500_000L));
+		// A gap of two periods includes the normal frame plus one missed refresh.
+		// Taper continuously beyond it. Carry any previous correction without
+		// adding it to an already long step.
+		long gap = target - previousTarget;
+		long carried = Math.max(0L, previousTarget - previous);
+		long limit = Math.min(period / 3, 1_500_000L);
+		long available = Math.max(carried, 2 * period + period / 2 - gap);
+		return target - Math.min(shift - allowance, Math.min(limit, available));
 	}
 
 	/**
@@ -404,6 +472,8 @@ public final class EphemeraFramePacer {
 	 * @return {@code true} if Ephemera handled this frame's pacing
 	 */
 	public boolean paceTwoStagePrePresent(int targetFps, int configuredSpinTailMicros, boolean captureMode) {
+		boolean syncRecovery = smoothRenderRecovery && !captureMode;
+		smoothRenderRecovery = false;
 		stage1StableSampleNs = 0L;
 		if (targetFps <= 0) {
 			if (activeOwner == HookPoint.PRE_PRESENT) {
@@ -416,6 +486,7 @@ public final class EphemeraFramePacer {
 		// Even the first present after arming or a hitch can block. Use this timestamp
 		// for every immediate return and replace it after a scheduled wait below.
 		lastPresentStartNs = nowNs;
+		smoothPresentRecovery = false;
 		if (activeOwner != HookPoint.PRE_PRESENT || activeFps != targetFps || originNs == 0L || nextDeadlineNs == 0.0) {
 			activeOwner = HookPoint.PRE_PRESENT;
 			activeFps = targetFps;
@@ -427,33 +498,47 @@ public final class EphemeraFramePacer {
 		long target = stage2TargetDeadlineNs != 0L ? stage2TargetDeadlineNs : (originNs + Math.round(nextDeadlineNs));
 		stage2TargetDeadlineNs = 0L;
 		double relNowNs = nowNs - originNs;
-		if (relNowNs > nextDeadlineNs + periodNs * 0.75) {
+		if (relNowNs > nextDeadlineNs + periodNs * (syncRecovery ? 1.0 : 0.75)) {
 			// Genuine hitch during tick/render: re-anchor cleanly at present without burst catch-up.
 			originNs = nowNs;
 			nextDeadlineNs = periodNs;
 			return true;
 		}
+		smoothPresentRecovery = syncRecovery;
 		if (nowNs > target) {
-			// Mildly late frame: shift next deadline forward by 85% of lateness to eliminate
-			// short-after-long sawtooth compression while preserving average frame rate.
 			double lateness = relNowNs - nextDeadlineNs;
-			nextDeadlineNs = nextDeadlineNs + periodNs + lateness * 0.85;
+			// At matching high refresh, taper through the last fifth of a period.
+			// Cutting off earlier amplifies a partial miss in the next camera sample.
+			// Leave at least 90% of a frame for the following submit.
+			double shift = syncRecovery
+				? lateness - Math.min(lateness * 0.15, Math.min(periodNs * 0.10, (periodNs - lateness) * 0.5))
+				: phaseShift(lateness, periodNs, lateness * 0.15);
+			nextDeadlineNs += periodNs + shift;
 			return true;
 		}
 		waitUntil(target, configuredSpinTailMicros, captureMode, Math.round(periodNs), !captureMode);
 		long afterWaitNs = ops.nanoTime();
 		lastPresentStartNs = afterWaitNs;
 		long wakeOvershoot = afterWaitNs - target;
-		if (wakeOvershoot > 200_000L && wakeOvershoot < periodNs * 0.75) {
-			// Damp mild OS timer wake overshoot so the next interval is not artificially compressed.
-			nextDeadlineNs = nextDeadlineNs + periodNs + wakeOvershoot * 0.50;
-		} else if (wakeOvershoot >= periodNs * 0.75) {
+		if (wakeOvershoot >= periodNs * 0.75) {
+			smoothPresentRecovery = false;
 			originNs = afterWaitNs;
 			nextDeadlineNs = periodNs;
+		} else if (wakeOvershoot > Math.min(200_000.0, periodNs * 0.2)) {
+			// Keep ordinary wake jitter on the original schedule. Above that margin,
+			// ease into half recovery without a 100 us jump at the boundary.
+			double catchUp = Math.max(200_000.0, wakeOvershoot * 0.5);
+			nextDeadlineNs += periodNs + phaseShift(wakeOvershoot, periodNs, catchUp);
 		} else {
 			nextDeadlineNs += periodNs;
 		}
 		return true;
+	}
+
+	// Limit how much a late frame can shorten its successor. Taper catch-up to
+	// zero at the same 3/4-period boundary where a hitch resets the schedule.
+	private static double phaseShift(double late, double period, double catchUp) {
+		return late - Math.min(catchUp, Math.min(period * 0.2, period * 0.75 - late));
 	}
 
 	/**
@@ -473,8 +558,12 @@ public final class EphemeraFramePacer {
 		if (periodNs > HIGH_REFRESH_PERIOD_NS || periodNs / 5L < leadNs) {
 			return 0L;
 		}
-		return waitUntil(target - leadNs, configuredSpinTailMicros - VULKAN_SUBMIT_LEAD_US,
-			false, periodNs, false);
+		// Apply the same one-fifth-period cap as effectiveReserveNs before
+		// splitting the budget. Otherwise a large setting can spin through the
+		// entire cap here and again for the remaining lead before present.
+		// waitUntil still protects the submit with its adaptive wake margin.
+		int spinBudgetUs = Math.min(configuredSpinTailMicros, (int) (periodNs / 5_000L));
+		return waitUntil(target - leadNs, spinBudgetUs - VULKAN_SUBMIT_LEAD_US, false, periodNs, false);
 	}
 
 	/** Measure simulation before surface acquisition and rendering. A quick tick can
@@ -485,23 +574,27 @@ public final class EphemeraFramePacer {
 		long now = ops.nanoTime();
 		long periodNs = 1_000_000_000L / activeFps;
 		long workNs = now - frameWorkStartNs;
-		if (workNs <= 0L || workNs >= periodNs) {
+		long wake = bufferedInputWakeNs;
+		bufferedInputWakeNs = 0L;
+		if (workNs <= 0L) {
 			previousTickWorkNs = 0L;
 			return 0L;
 		}
+		// A simulation that missed its refresh still predicts the next tick. Bound
+		// its contribution to the maximum lead Stage 1 can actually schedule.
+		long sample = Math.min(workNs, Math.round(periodNs * MAX_WORK_FRACTION));
 		// Match the full tick estimate's decay. Only the unused simulation budget
 		// can fund a longer park. Expensive rendering also raises tickWorkHighNs.
 		long spareNs = bufferedTickNs - workNs;
-		bufferedTickNs = bufferedTickNs == 0L ? Math.min(workNs, 1_000_000L)
-			: Math.round(estimateTickWork(bufferedTickNs, workNs));
+		bufferedTickNs = bufferedTickNs == 0L ? Math.min(sample, 1_000_000L)
+			: Math.round(estimateTickWork(bufferedTickNs, sample));
 		// Two consecutive expensive simulations justify waking earlier on the
 		// next tick. The smaller cost keeps a single stall out of this fast path.
-		bufferedTickNs = Math.max(bufferedTickNs, Math.min(previousTickWorkNs, workNs));
-		previousTickWorkNs = workNs;
+		bufferedTickNs = Math.max(bufferedTickNs, Math.min(previousTickWorkNs, sample));
+		previousTickWorkNs = sample;
 		bufferedTickTargetNs = stage1StableSampleNs;
+		if (now >= wake) return 0L;
 		long limit = inputSpinBudget(periodNs, configuredSpinTailMicros);
-		long wake = bufferedInputWakeNs;
-		bufferedInputWakeNs = 0L;
 		if (spareNs > limit && wake - now > limit && limit == inputTailLimit(periodNs)
 				&& overshootEstimateNs < limit) {
 			return waitForInput(Math.min(wake, now + spareNs), configuredSpinTailMicros, false, periodNs);
@@ -613,7 +706,7 @@ public final class EphemeraFramePacer {
 			// Mildly late frame (0 < lateness <= 0.75 * period): damp phase smoothly to prevent
 			// long-short sawtooth oscillation while keeping average framerate steady.
 			double lateness = relNowNs - nextDeadlineNs;
-			nextDeadlineNs = nextDeadlineNs + periodNs + lateness * 0.5;
+			nextDeadlineNs += periodNs + phaseShift(lateness, periodNs, lateness * 0.5);
 		} else {
 			nextDeadlineNs += periodNs;
 		}
@@ -740,8 +833,8 @@ public final class EphemeraFramePacer {
 
 	/**
 	 * Fast-attack / slow-decay overshoot estimator:
-	 * positive overshoot (OS woke us late) attacks at 35% so jitter spikes adapt in 1-2 frames;
-	 * clean/early wakes decay slowly at 3% so we don't oscillate back into oversleeping.
+	 * Larger overshoots raise the estimate by 40% of the difference. Smaller ones
+	 * reduce it by 6%, while exact and early wakes decay it by 0.8%.
 	 */
 	public void observeParkOvershoot(long requestedNanos, long actualNanos) {
 		if (requestedNanos <= 0L || actualNanos < 0L) {
@@ -761,8 +854,10 @@ public final class EphemeraFramePacer {
 			}
 		} else {
 			// Early or exact wake: relax slowly so one quiet burst never drops below OS wake jitter.
-			overshootEstimateNs = Math.max(floorNs, overshootEstimateNs * 0.992);
+			overshootEstimateNs *= 0.992;
 		}
+		// A small positive overshoot must not leave less margin than an exact wake.
+		overshootEstimateNs = Math.max(floorNs, overshootEstimateNs);
 	}
 
 	public long effectiveReserveNs(long baseSpinNs) {

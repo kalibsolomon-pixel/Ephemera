@@ -41,6 +41,7 @@ import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWVidMode;
+import org.lwjgl.system.MemoryStack;
 
 /**
  * Minecraft 26.2 side of the version seam: everything shared code needs from the Blaze3D GPU
@@ -198,6 +199,24 @@ public final class RenderPlatform {
 		Window win = mc.getWindow();
 		if (win == null) {
 			return 0;
+		}
+		// The primary display wins ties when it contains the entire window. Avoid
+		// scanning and formatting every monitor on each refresh-rate poll.
+		if (Win32DisplayRuntime.IS_WINDOWS && RenderSystem.isOnRenderThread() && win.handle() != 0L
+				&& GLFW.glfwGetWindowMonitor(win.handle()) == 0L) {
+			long primary = GLFW.glfwGetPrimaryMonitor();
+			GLFWVidMode mode = primary == 0L ? null : GLFW.glfwGetVideoMode(primary);
+			if (mode != null && mode.refreshRate() > 0) {
+				try (MemoryStack stack = MemoryStack.stackPush()) {
+					var x = stack.mallocInt(1);
+					var y = stack.mallocInt(1);
+					GLFW.glfwGetMonitorPos(primary, x, y);
+					if (Win32DisplayRuntime.containsWindow(x.get(0), y.get(0), mode.width(), mode.height(),
+							win.getX(), win.getY(), win.getScreenWidth(), win.getScreenHeight())) {
+						return mode.refreshRate();
+					}
+				}
+			}
 		}
 		Monitor monitor = win.findBestMonitor();
 		if (monitor != null) {
