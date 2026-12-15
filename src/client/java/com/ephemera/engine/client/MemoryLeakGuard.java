@@ -4,12 +4,16 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.engine.StateInterning;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.backend.ReusableSubListView;
 import com.ephemera.render.culling.DormantBlockEntityFilter;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.culling.ParticleCullingManager;
+import com.ephemera.render.culling.ShadowPiecesListPool;
 import com.ephemera.render.engine.RenderTypesEntityCache;
+import com.ephemera.render.gui.GuiBlitCache;
 import com.ephemera.render.gui.GuiItemStateCache;
+import com.ephemera.render.gui.GuiTooltipCache;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.render.terrain.UberGpuBufferHysteresis;
 import com.ephemera.visuals.DynamicLightTracker;
@@ -51,8 +55,12 @@ public final class MemoryLeakGuard {
 
 	/** Called right after resource-pack model baking completes. */
 	public static void onResourceReloadComplete() {
-		// Model dedup tables are filled during every bake; clear them whether or not the guard is on.
+		// Model dedup tables and cross-tick item model render states must be cleared on every
+		// resource reload regardless of whether the full memory-leak sweep is enabled.
 		ModelInterning.onReloadComplete();
+		GuiItemStateCache.clear();
+		GuiBlitCache.clearAll();
+		GuiTooltipCache.clear();
 		if (!EphemeraCommon.config().memoryLeakGuard) {
 			return;
 		}
@@ -61,7 +69,6 @@ public final class MemoryLeakGuard {
 		DormantBlockEntityFilter.invalidate();
 		WorldPreparedTextCache.invalidate();
 		RenderTypesEntityCache.clear();
-		GuiItemStateCache.clear();
 		RenderPlatform.onResourceReloadComplete();
 		MemoryPressurePolicy.recordResourceReloadSweep();
 	}
@@ -69,8 +76,13 @@ public final class MemoryLeakGuard {
 	/** Drops static references that would otherwise keep the previous {@code ClientLevel} and player reachable. */
 	private static void releaseLevelReferences() {
 		GuiItemStateCache.clear();
+		GuiBlitCache.clearAll();
+		GuiTooltipCache.clear();
+		ReusableSubListView.clearRing();
 		DynamicLightTracker.clear();
+		HeldWorldLightTracker.clear();
 		FastShadowCache.releaseLevel();
 		ParticleCullingManager.releaseLevel();
+		ShadowPiecesListPool.clear();
 	}
 }

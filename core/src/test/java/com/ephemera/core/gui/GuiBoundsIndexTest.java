@@ -206,4 +206,118 @@ class GuiBoundsIndexTest {
 			}
 		}
 	}
+
+	@Test
+	void disjoint54SlotContainerGridMatchesVanillaWithTileMask() {
+		// 9x6 double chest grid (54 slots, 16x16 icons on an 18x18 stride) exercises the 256-bit
+		// 16x16-pixel coarse tile occupancy mask built once size > 8.
+		GuiBoundsIndex index = new GuiBoundsIndex();
+		List<int[]> reference = new ArrayList<>(54);
+		int originX = 120;
+		int originY = 60;
+		for (int row = 0; row < 6; row++) {
+			for (int col = 0; col < 9; col++) {
+				int x = originX + col * 18;
+				int y = originY + row * 18;
+				int[] slot = rect(x, y, 16, 16);
+				assertFalse(index.intersectsAny(slot[0], slot[1], slot[2], slot[3]),
+					"disjoint slot (" + col + "," + row + ") must not intersect prior slots");
+				index.add(slot[0], slot[1], slot[2], slot[3]);
+				reference.add(slot);
+			}
+		}
+		assertEquals(54, index.size());
+		// Verify hits on every slot and misses in the 2px gutters between slots.
+		for (int row = 0; row < 6; row++) {
+			for (int col = 0; col < 9; col++) {
+				int x = originX + col * 18;
+				int y = originY + row * 18;
+				assertTrue(index.intersectsAny(x + 2, y + 2, x + 14, y + 14));
+				assertFalse(index.intersectsAny(x + 16, y, x + 18, y + 16));
+			}
+		}
+		// Adversarial: add a negative/degenerate rect into the populated index and re-verify parity.
+		int[] degen = rect(originX + 40, originY + 40, -8, -8);
+		index.add(degen[0], degen[1], degen[2], degen[3]);
+		reference.add(degen);
+		for (int x = originX - 20; x <= originX + 180; x += 7) {
+			for (int y = originY - 20; y <= originY + 130; y += 7) {
+				int[] q = rect(x, y, 16, 16);
+				assertEquals(naive(reference, q), index.intersectsAny(q[0], q[1], q[2], q[3]));
+			}
+		}
+	}
+
+	@Test
+	void toroidalTileMaskStaysExactAtHigh1440pAndNegativeCoordinates() {
+		// Reproduces a 1440p GUI where top-left HUD elements sit at (0,0) while a 54-slot chest
+		// sits past x=330, y=170 (beyond a single 256px window) plus negative/wide wrapping rects.
+		GuiBoundsIndex index = new GuiBoundsIndex();
+		List<int[]> reference = new ArrayList<>();
+		int[][] anchors = {
+			rect(0, 0, 16, 16),
+			rect(-32, -20, 20, 18),
+			rect(800, 440, 48, 24),
+			rect(248, 248, 20, 20), // straddles 256px wrap boundary
+		};
+		for (int[] a : anchors) {
+			index.add(a[0], a[1], a[2], a[3]);
+			reference.add(a);
+		}
+		for (int row = 0; row < 6; row++) {
+			for (int col = 0; col < 9; col++) {
+				int[] slot = rect(330 + col * 18, 170 + row * 18, 16, 16);
+				assertFalse(index.intersectsAny(slot[0], slot[1], slot[2], slot[3]));
+				index.add(slot[0], slot[1], slot[2], slot[3]);
+				reference.add(slot);
+			}
+		}
+		Random rng = new Random(0x70801DAL);
+		for (int i = 0; i < 400; i++) {
+			int[] q = rect(rng.nextInt(1000) - 60, rng.nextInt(600) - 40, rng.nextInt(320) - 4, rng.nextInt(320) - 4);
+			assertEquals(naive(reference, q), index.intersectsAny(q[0], q[1], q[2], q[3]),
+				"query=" + java.util.Arrays.toString(q));
+		}
+		// Extreme integer-range coordinates must never overflow tile span calculations.
+		index.add(Integer.MIN_VALUE + 10, Integer.MIN_VALUE + 10, Integer.MAX_VALUE - 10, Integer.MAX_VALUE - 10);
+		assertTrue(index.intersectsAny(350, 200, 366, 216));
+	}
+
+	@Test
+	void mruLastHitMatchesBackgroundPanelAndClearsCleanly() {
+		GuiBoundsIndex index = new GuiBoundsIndex();
+		// Large background panel at index 0 followed by 20 small HUD elements
+		index.add(100, 50, 400, 300);
+		for (int i = 0; i < 20; i++) {
+			index.add(i * 10, 0, i * 10 + 8, 8);
+		}
+		// Repeated queries over the background panel exercise the MRU last-hit cache
+		for (int col = 0; col < 9; col++) {
+			assertTrue(index.intersectsAny(120 + col * 18, 80, 136 + col * 18, 96));
+		}
+		assertFalse(index.intersectsAny(450, 50, 480, 80));
+		assertTrue(index.intersectsAny(52, 2, 56, 6));
+		// Clearing must drop the cached hit rect so stale background bounds cannot leak
+		index.clear();
+		index.add(0, 0, 10, 10);
+		index.add(20, 0, 30, 10);
+		assertFalse(index.intersectsAny(150, 100, 166, 116));
+		assertTrue(index.intersectsAny(22, 2, 26, 6));
+	}
+
+	@Test
+	void indexedRectListDirectBoundsAddMatchesSinkAdd() {
+		IndexedRectList<int[]> list = new IndexedRectList<>((r, idx) -> {
+			if (r != null) idx.add(r[0], r[1], r[2], r[3]);
+		});
+		int[] a = rect(10, 10, 20, 20);
+		int[] b = rect(100, 100, 16, 16);
+		assertTrue(list.addWithBounds(a, a[0], a[1], a[2], a[3]));
+		assertTrue(list.addNoBounds(null));
+		assertTrue(list.addWithBounds(b, b[0], b[1], b[2], b[3]));
+		assertEquals(3, list.size());
+		assertTrue(list.intersectsAny(15, 15, 25, 25));
+		assertTrue(list.intersectsAny(105, 105, 110, 110));
+		assertFalse(list.intersectsAny(50, 50, 60, 60));
+	}
 }

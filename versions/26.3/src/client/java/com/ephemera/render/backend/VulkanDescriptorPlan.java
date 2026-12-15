@@ -217,6 +217,7 @@ public final class VulkanDescriptorPlan {
 
 	private void pushFast(VkCommandBuffer commands, long pipelineLayout, VulkanDevice device, VulkanCommandEncoder encoder,
 			ReferenceList<Object> uniforms) {
+		VulkanEncoderBridge bridge = (Object) encoder instanceof VulkanEncoderBridge b ? b : null;
 		int count = bindingCount;
 		byte[] typeArr = types;
 		long[] addrs = infoAddrs;
@@ -238,22 +239,31 @@ public final class VulkanDescriptorPlan {
 					throw new IllegalStateException("Missing uniform " + names[i] + " (should be " + uniformType + ")");
 				}
 				if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-					memPutLong(target + VkDescriptorBufferInfo.BUFFER, ((VulkanGpuBuffer) slice.buffer()).vkBuffer());
-					memPutLong(target + VkDescriptorBufferInfo.OFFSET, slice.offset());
-					memPutLong(target + VkDescriptorBufferInfo.RANGE, slice.length());
+					long vkBuf = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
+					long offset = slice.offset();
+					long range = slice.length();
+					if (bridge != null) {
+						bridge.ephemera$recordGraphicsBufferRead(vkBuf, offset, range);
+					}
+					memPutLong(target + VkDescriptorBufferInfo.BUFFER, vkBuf);
+					memPutLong(target + VkDescriptorBufferInfo.OFFSET, offset);
+					memPutLong(target + VkDescriptorBufferInfo.RANGE, range);
 				} else {
-					writeTexelViewNative(device, encoder, slice, texelFormats[i], texelInfoAddr, target);
+					writeTexelViewNative(device, encoder, bridge, slice, texelFormats[i], texelInfoAddr, target);
 				}
 			}
 		}
 		nvkCmdPushDescriptorSetKHR(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, count, writesAddr);
 	}
 
-	private static void writeTexelViewNative(VulkanDevice device, VulkanCommandEncoder encoder, GpuBufferSlice slice,
-			int format, long infoAddr, long outViewAddr) {
+	private static void writeTexelViewNative(VulkanDevice device, VulkanCommandEncoder encoder,
+			VulkanEncoderBridge bridge, GpuBufferSlice slice, int format, long infoAddr, long outViewAddr) {
 		long buffer = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
 		long offset = slice.offset();
 		long range = slice.length();
+		if (bridge != null) {
+			bridge.ephemera$recordGraphicsBufferRead(buffer, offset, range);
+		}
 		BufferViewCache cache = VulkanBufferViews.cacheFor(slice, buffer);
 		long cachedView = cache == null ? 0L : cache.find(offset, range, format);
 		if (cachedView != 0L) {
@@ -276,6 +286,7 @@ public final class VulkanDescriptorPlan {
 
 	private void pushStack(VkCommandBuffer commands, long pipelineLayout, VulkanDevice device, VulkanCommandEncoder encoder,
 			ReferenceList<Object> uniforms) {
+		VulkanEncoderBridge bridge = (Object) encoder instanceof VulkanEncoderBridge b ? b : null;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(bindingCount, stack);
 			VkDescriptorBufferInfo.Buffer buffers = uniformCount == 0 ? null : VkDescriptorBufferInfo.calloc(uniformCount, stack);
@@ -307,12 +318,18 @@ public final class VulkanDescriptorPlan {
 					throw new IllegalStateException("Missing uniform " + names[i] + " (should be " + uniformType + ")");
 				}
 				if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-					buffers.position(bufferIndex++).buffer(((VulkanGpuBuffer) slice.buffer()).vkBuffer())
-						.offset(slice.offset()).range(slice.length());
+					long vkBuf = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
+					long offset = slice.offset();
+					long range = slice.length();
+					if (bridge != null) {
+						bridge.ephemera$recordGraphicsBufferRead(vkBuf, offset, range);
+					}
+					buffers.position(bufferIndex++).buffer(vkBuf)
+						.offset(offset).range(range);
 					memPutAddress(write.address() + VkWriteDescriptorSet.PBUFFERINFO, buffers.address());
 				} else {
 					texelViews.position(texelIndex++);
-					writeTexelView(device, encoder, slice, texelFormats[i], texelInfo, texelViews);
+					writeTexelView(device, encoder, bridge, slice, texelFormats[i], texelInfo, texelViews);
 					memPutAddress(write.address() + VkWriteDescriptorSet.PTEXELBUFFERVIEW, memAddress(texelViews));
 				}
 			}
@@ -320,11 +337,14 @@ public final class VulkanDescriptorPlan {
 		}
 	}
 
-	private static void writeTexelView(VulkanDevice device, VulkanCommandEncoder encoder, GpuBufferSlice slice,
-			int format, VkBufferViewCreateInfo info, LongBuffer result) {
+	private static void writeTexelView(VulkanDevice device, VulkanCommandEncoder encoder, VulkanEncoderBridge bridge,
+			GpuBufferSlice slice, int format, VkBufferViewCreateInfo info, LongBuffer result) {
 		long buffer = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
 		long offset = slice.offset();
 		long range = slice.length();
+		if (bridge != null) {
+			bridge.ephemera$recordGraphicsBufferRead(buffer, offset, range);
+		}
 		BufferViewCache cache = VulkanBufferViews.cacheFor(slice, buffer);
 		long cachedView = cache == null ? 0 : cache.find(offset, range, format);
 		int index = result.position();

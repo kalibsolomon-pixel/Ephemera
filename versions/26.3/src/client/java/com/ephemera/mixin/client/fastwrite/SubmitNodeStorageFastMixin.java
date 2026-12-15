@@ -80,20 +80,21 @@ abstract class SubmitNodeStorageFastMixin {
 	 */
 	@Overwrite
 	public void drainPhases(Consumer<FeatureRenderPhase<?>> consumer) {
-		if (!this.submitsPerOrder.isEmpty()) {
+		int size = this.submitsPerOrder.size();
+		if (size == 1) {
+			int key = this.submitsPerOrder.firstIntKey();
+			SubmitNodeCollection collection = this.submitsPerOrder.get(key);
+			if (ephemera$drainCollection(collection, consumer)) {
+				this.submitsPerOrder.remove(key);
+				if (this.ephemera$poolSize < EPHEMERA$MAX_POOLED_COLLECTIONS) {
+					this.ephemera$collectionPool[this.ephemera$poolSize++] = collection;
+				}
+			}
+		} else if (size > 1) {
 			ObjectIterator<SubmitNodeCollection> it = this.submitsPerOrder.values().iterator();
 			while (it.hasNext()) {
 				SubmitNodeCollection collection = it.next();
-				List<FeatureRenderPhase<?>> phases = collection.allPhases();
-				boolean allEmpty = true;
-				for (int i = 0, n = phases.size(); i < n; i++) {
-					FeatureRenderPhase<?> phase = phases.get(i);
-					if (!phase.isEmpty()) {
-						consumer.accept(phase);
-						allEmpty = false;
-					}
-				}
-				if (allEmpty) {
+				if (ephemera$drainCollection(collection, consumer)) {
 					it.remove();
 					if (this.ephemera$poolSize < EPHEMERA$MAX_POOLED_COLLECTIONS) {
 						this.ephemera$collectionPool[this.ephemera$poolSize++] = collection;
@@ -104,5 +105,22 @@ abstract class SubmitNodeStorageFastMixin {
 		if (!this.seeThrough.isEmpty()) {
 			consumer.accept(this.seeThrough);
 		}
+	}
+
+	@Unique
+	private static boolean ephemera$drainCollection(
+		SubmitNodeCollection collection,
+		Consumer<FeatureRenderPhase<?>> consumer
+	) {
+		List<FeatureRenderPhase<?>> phases = collection.allPhases();
+		boolean allEmpty = true;
+		for (int i = 0, n = phases.size(); i < n; i++) {
+			FeatureRenderPhase<?> phase = phases.get(i);
+			if (!phase.isEmpty()) {
+				consumer.accept(phase);
+				allEmpty = false;
+			}
+		}
+		return allEmpty;
 	}
 }

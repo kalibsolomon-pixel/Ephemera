@@ -1,6 +1,5 @@
 package com.ephemera.mixin.client.terrain;
 
-import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.render.terrain.FastVertexSorting;
 import com.ephemera.render.terrain.SectionBuildOrder;
 import com.ephemera.render.terrain.SectionMeshRenderCache;
@@ -20,6 +19,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -77,7 +77,7 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	 * {@link TerrainTopology#beginBlockEntityPublish(boolean, boolean)} so concurrent extractors
 	 * fall back to live mesh scans only during changes in section membership.
 	 */
-	@WrapOperation(
+	@Redirect(
 		method = {"setSectionMesh", "reset"},
 		at = @At(
 			value = "INVOKE",
@@ -86,11 +86,10 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 	)
 	private Object ephemera$publishSectionMesh(
 		AtomicReference<SectionMesh> ref,
-		Object newMeshObj,
-		Operation<Object> original
+		Object newMeshObj
 	) {
 		if (ref != this.sectionMesh) {
-			return original.call(ref, newMeshObj);
+			return ref.getAndSet((SectionMesh) newMeshObj);
 		}
 		SectionMesh newMesh = (SectionMesh) newMeshObj;
 		SectionMeshRenderCache newCache = newMesh instanceof SectionMeshRenderCache cache ? cache : null;
@@ -105,7 +104,7 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 			}
 			boolean changed = TerrainTopology.beginBlockEntityPublish(this.ephemera$hasBlockEntities, newHasBe);
 			try {
-				prev = (SectionMesh) original.call(ref, newMeshObj);
+				prev = ref.getAndSet(newMesh);
 				ephemera$publishedThrough = id != 0 ? id : SectionBuildOrder.resetThrough();
 				this.ephemera$compiledCache = newCache;
 				if (changed) this.ephemera$hasBlockEntities = newHasBe;
@@ -134,6 +133,9 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 
 	@Override
 	public float ephemera$visibility(long now, boolean smoothChunkFade) {
+		if (now >= this.ephemera$fadeEndMs) {
+			return 1.0f;
+		}
 		long duration = this.fadeDuration;
 		if (duration <= 0L) {
 			return 1.0f;
@@ -147,7 +149,8 @@ public abstract class TerrainRenderSectionVertexSortingMixin implements SectionM
 		}
 		float linear = (float) elapsed / (float) duration;
 		if (smoothChunkFade && linear > 0.0f && linear < 1.0f) {
-			return ChunkFadeMath.easeOutCubic(linear);
+			float inv = 1.0f - linear;
+			return 1.0f - inv * inv * inv;
 		}
 		return linear;
 	}

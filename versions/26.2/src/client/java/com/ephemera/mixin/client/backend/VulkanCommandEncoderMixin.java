@@ -14,12 +14,15 @@ import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
+import com.ephemera.render.backend.VulkanSharedFence;
+import com.ephemera.render.backend.VulkanTransientMemoryFastAccess;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.buffers.GpuFence;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderPassBackend;
 import com.mojang.blaze3d.systems.RenderPassDescriptor;
@@ -34,11 +37,13 @@ import com.mojang.blaze3d.vulkan.VulkanQueue;
 import com.mojang.blaze3d.vulkan.VulkanRenderPass;
 import com.mojang.blaze3d.vulkan.VulkanTransientMemory;
 import com.mojang.blaze3d.vulkan.VulkanUtils;
+import com.mojang.blaze3d.vulkan.checkpoints.CheckpointExtension;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Supplier;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTMeshShader;
@@ -62,6 +67,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -138,9 +144,16 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
 	@Shadow protected abstract void memoryBarrier(MemoryStack stack);
 
+	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
+
 	@Unique private boolean ephemera$pendingGraphics;
+	@Unique private boolean ephemera$pendingImageTransfer;
 	@Unique private final TransferRangeTracker ephemera$transfers = new TransferRangeTracker();
+	@Unique private final TransferRangeTracker ephemera$graphicsReads = new TransferRangeTracker();
 	@Unique private long ephemera$zeroPollSubmitIndex = -1L;
+	@Unique private long ephemera$zeroPollNs;
+	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
+	@Unique private VulkanSharedFence ephemera$cachedFence;
 	@Unique private long ephemera$submitStartNs;
 	@Unique private long ephemera$waitStartNs;
 	@Unique private long ephemera$scratch;
@@ -164,6 +177,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private final long[] ephemera$awaitBlockReturnNs = new long[4];
 	// Lazy dynamic render-pass coalescing (defers vkCmdEndRenderingKHR across identical attachment passes).
 	@Unique private VulkanRenderPass ephemera$suspendedPass;
+	@Unique private VulkanRenderPass ephemera$pooledPass;
 	@Unique private GpuTextureView ephemera$suspendedColorView;
 	@Unique private GpuTextureView ephemera$suspendedDepthView;
 	@Unique private RenderPass.RenderArea ephemera$suspendedRenderArea;
@@ -180,12 +194,23 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Override
 	public VkCommandBuffer ephemera$commandBuffer() {
 		ephemera$finishSuspendedPass();
+		ephemera$graphicsReads.markUntracked();
 		return commandBuffer();
 	}
 
 	@Override
 	public void ephemera$markTransferWrite() {
 		ephemera$markUntrackedTransfer();
+	}
+
+	@Override
+	public void ephemera$recordGraphicsBufferRead(long bufferHandle, long offset, long length) {
+		ephemera$graphicsReads.recordRead(bufferHandle, offset, length);
+	}
+
+	@Override
+	public void ephemera$markUntrackedGraphicsRead() {
+		ephemera$graphicsReads.markUntracked();
 	}
 
 	/**
@@ -195,37 +220,44 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique
 	private void ephemera$markUntrackedTransfer() {
 		ephemera$transfers.markUntracked();
+		ephemera$pendingImageTransfer = true;
 	}
 
 	@Override
 	public void ephemera$flushBarriers() {
 		boolean hadTransfer = ephemera$transfers.pending();
 		if (!hadTransfer && !ephemera$pendingGraphics) {
+			ephemera$pendingImageTransfer = false;
 			return;
 		}
 		if (currentCommandBuffer == null) {
 			ephemera$transfers.clear();
+			ephemera$graphicsReads.clear();
 			ephemera$pendingGraphics = false;
+			ephemera$pendingImageTransfer = false;
 			return;
 		}
 		long srcStage = 0L;
 		long srcAccess = 0L;
 		boolean hadGraphics = ephemera$pendingGraphics;
+		boolean hadImageTransfer = ephemera$pendingImageTransfer;
 		if (hadTransfer) {
 			srcStage |= EPHEMERA$STAGE_TRANSFER;
 			srcAccess |= EPHEMERA$ACCESS_TRANSFER_WRITE;
 			ephemera$transfers.clear();
+			ephemera$pendingImageTransfer = false;
 		}
 		if (hadGraphics) {
 			srcStage |= EPHEMERA$STAGE_ALL_GRAPHICS;
 			srcAccess |= EPHEMERA$ACCESS_GRAPHICS_WRITE;
 			ephemera$pendingGraphics = false;
+			ephemera$graphicsReads.clear();
 		}
 		long dstStage = EPHEMERA$STAGE_ALL_GRAPHICS | EPHEMERA$STAGE_DRAW_INDIRECT | EPHEMERA$STAGE_COMPUTE | EPHEMERA$STAGE_TRANSFER;
 		if (VulkanModernCapabilities.get().meshShaderEnabled()) {
 			dstStage |= EPHEMERA$STAGE_MESH | (VulkanModernCapabilities.get().taskShaderEnabled() ? EPHEMERA$STAGE_TASK : 0L);
 		}
-		long dstAccess = hadGraphics ? EPHEMERA$ACCESS_ALL_CONSUMERS : EPHEMERA$ACCESS_TRANSFER_CONSUMERS;
+		long dstAccess = (hadGraphics || hadImageTransfer) ? EPHEMERA$ACCESS_ALL_CONSUMERS : EPHEMERA$ACCESS_TRANSFER_CONSUMERS;
 		ephemera$emitBarrier(currentCommandBuffer, srcStage, srcAccess, dstStage, dstAccess);
 	}
 
@@ -244,10 +276,15 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private void ephemera$flushGraphicsOnly() {
 		if (!ephemera$pendingGraphics || currentCommandBuffer == null) {
 			ephemera$pendingGraphics = false;
+			ephemera$graphicsReads.clear();
 			return;
 		}
 		ephemera$pendingGraphics = false;
-		long dstStage = EPHEMERA$STAGE_ALL_GRAPHICS | EPHEMERA$STAGE_TRANSFER | EPHEMERA$STAGE_COMPUTE;
+		ephemera$graphicsReads.clear();
+		long dstStage = EPHEMERA$STAGE_ALL_GRAPHICS | EPHEMERA$STAGE_DRAW_INDIRECT | EPHEMERA$STAGE_TRANSFER | EPHEMERA$STAGE_COMPUTE;
+		if (VulkanModernCapabilities.get().meshShaderEnabled()) {
+			dstStage |= EPHEMERA$STAGE_MESH | (VulkanModernCapabilities.get().taskShaderEnabled() ? EPHEMERA$STAGE_TASK : 0L);
+		}
 		ephemera$emitBarrier(currentCommandBuffer, EPHEMERA$STAGE_ALL_GRAPHICS, EPHEMERA$ACCESS_GRAPHICS_WRITE,
 			dstStage, EPHEMERA$ACCESS_ALL_CONSUMERS);
 	}
@@ -325,14 +362,48 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$suspendedColorView = null;
 		ephemera$suspendedDepthView = null;
 		ephemera$suspendedRenderArea = null;
-		if (suspended instanceof VulkanRenderPassBridge bridge) {
-			bridge.ephemera$releaseBindings();
-		}
 		if (currentCommandBuffer != null) {
 			KHRDynamicRendering.vkCmdEndRenderingKHR(currentCommandBuffer);
 			device.instance().debug().endDebugGroup(currentCommandBuffer);
 		}
+		if (suspended instanceof VulkanRenderPassBridge bridge) {
+			if (ephemera$pooledPass == null && RenderSystem.isOnRenderThread() && bridge.ephemera$canPool()) {
+				bridge.ephemera$parkForPool();
+				ephemera$pooledPass = suspended;
+			} else {
+				bridge.ephemera$releaseBindings();
+			}
+		}
 		ephemera$pendingGraphics = true;
+	}
+
+	@Redirect(
+		method = "createRenderPass",
+		at = @At(value = "NEW", target = "com/mojang/blaze3d/vulkan/VulkanRenderPass")
+	)
+	private VulkanRenderPass ephemera$reusePooledPass(
+		VulkanDevice dev,
+		VulkanCommandEncoder enc,
+		VkCommandBuffer cmdBuf,
+		CheckpointExtension.CheckpointStorage cpStorage,
+		RenderPass.RenderArea area,
+		int outWidth,
+		int outHeight,
+		boolean depth,
+		Supplier<String> label
+	) {
+		VulkanRenderPass pooled = ephemera$pooledPass;
+		if (pooled != null && RenderSystem.isOnRenderThread()) {
+			ephemera$pooledPass = null;
+			if (pooled instanceof VulkanRenderPassBridge bridge
+				&& bridge.ephemera$tryReinit(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, depth, label)) {
+				return pooled;
+			}
+			if (pooled instanceof VulkanRenderPassBridge bridge) {
+				bridge.ephemera$releaseBindings();
+			}
+		}
+		return new VulkanRenderPass(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, depth, label);
 	}
 
 	// Keep the wrappers small so HotSpot can inline the continuation. Resuming a pass
@@ -340,7 +411,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@WrapMethod(method = "createRenderPass")
 	private RenderPassBackend ephemera$openPass(RenderPassDescriptor descriptor, Operation<RenderPassBackend> original) {
 		VulkanRenderPass resumed = ephemera$coalesceOrFlushBeforeRenderPass(descriptor);
-		return resumed != null ? resumed : original.call(descriptor);
+		if (resumed != null) {
+			return resumed;
+		}
+		RenderPassBackend pass = original.call(descriptor);
+		if (!(pass instanceof VulkanRenderPassBridge)) {
+			ephemera$graphicsReads.markUntracked();
+		}
+		return pass;
 	}
 
 	@Unique
@@ -400,6 +478,17 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = {"waitSemaphore", "signalSemaphore", "execute", "writeTimestamp"}, at = @At("HEAD"))
 	private void ephemera$finishSuspendedBeforeQueueOp(CallbackInfo ci) {
+		ephemera$finishSuspendedPass();
+	}
+
+	/**
+	 * MC 26.2 {@code VulkanGpuTexture.<init>} records an {@code UNDEFINED -> GENERAL} image layout
+	 * barrier directly onto {@code textureInitCommandBuffer()} (which delegates to {@code commandBuffer()}).
+	 * End any lazily suspended dynamic render pass first so the barrier is never recorded illegally
+	 * inside an open {@code vkCmdBeginRenderingKHR} (VUID-vkCmdPipelineBarrier-renderPass-06189).
+	 */
+	@Inject(method = "textureInitCommandBuffer", at = @At("HEAD"), require = 0)
+	private void ephemera$finishSuspendedBeforeTextureInit(CallbackInfoReturnable<VkCommandBuffer> cir) {
 		ephemera$finishSuspendedPass();
 	}
 
@@ -758,6 +847,15 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "destroy", at = @At("TAIL"))
 	private void ephemera$freeScratch(CallbackInfo ci) {
+		VulkanRenderPass pooled = ephemera$pooledPass;
+		if (pooled != null) {
+			ephemera$pooledPass = null;
+			if (pooled instanceof VulkanRenderPassBridge bridge) {
+				bridge.ephemera$releaseBindings();
+			}
+		}
+		ephemera$cachedFence = null;
+		ephemera$cachedFenceSubmitIndex = -1L;
 		long pool = ephemera$tsPool;
 		if (pool != 0L) {
 			ephemera$tsPool = 0L;
@@ -771,6 +869,33 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (RenderSystem.isOnRenderThread()) {
 			VulkanDescriptorPlan.clearRenderThreadCache();
 		}
+	}
+
+	@Override
+	public boolean ephemera$awaitSubmitCompletion(long submitIndex, long timeoutNs) {
+		return awaitSubmitCompletion(submitIndex, timeoutNs);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Shares one {@link VulkanSharedFence} per {@code currentSubmitIndex} on the render
+	 *         thread across all {@code StagedVertexBuffer$GpuBufferPool.endFrame()} calls within a
+	 *         frame (~2.1 MB / 6 s saved).
+	 */
+	@Overwrite
+	public GpuFence createFence() {
+		long idx = this.currentSubmitIndex;
+		if (RenderSystem.isOnRenderThread()) {
+			VulkanSharedFence cached = this.ephemera$cachedFence;
+			if (cached != null && this.ephemera$cachedFenceSubmitIndex == idx) {
+				return cached;
+			}
+			VulkanSharedFence fresh = new VulkanSharedFence(this, idx);
+			this.ephemera$cachedFence = fresh;
+			this.ephemera$cachedFenceSubmitIndex = idx;
+			return fresh;
+		}
+		return new VulkanSharedFence(this, idx);
 	}
 
 	/**
@@ -810,15 +935,19 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				return false;
 			}
 			if (VulkanModernCapabilities.modernSyncActive()) {
-				// Coalesce StagedVertexBuffer$GpuBufferPool's 50-150x/frame zero-timeout fence polls into
-				// at most ONE vkGetSemaphoreCounterValue query per submit, eliminating ~6% Render thread JNI overhead.
-				if (ephemera$zeroPollSubmitIndex != currentSubmitIndex) {
+				// Coalesce StagedVertexBuffer$GpuBufferPool's 50-150x/frame zero-timeout fence polls
+				// over a 50 us window (matching GlCommandEncoderMixin), so JNI overhead drops without
+				// latching a stale "incomplete" result for the entire rest of the frame.
+				long nowNs = System.nanoTime();
+				if (ephemera$zeroPollSubmitIndex != currentSubmitIndex
+						|| nowNs - ephemera$zeroPollNs >= EPHEMERA$ZERO_POLL_COALESCE_NS) {
 					long completed = ephemera$querySubmitCounter();
 					if (completed >= 0L) {
 						if (completed > completedSubmitIndex) {
 							completedSubmitIndex = completed;
 						}
 						ephemera$zeroPollSubmitIndex = currentSubmitIndex;
+						ephemera$zeroPollNs = nowNs;
 						return completedSubmitIndex >= submitIndex;
 					}
 				} else {
@@ -856,11 +985,23 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@WrapMethod(method = "submitRenderPass")
 	private void ephemera$closePass(Operation<Void> original) {
-		if (!ephemera$suspendOrReleasePass()) original.call();
+		if (ephemera$trySuspendPass()) {
+			return;
+		}
+		VulkanRenderPass closing = currentRenderPass;
+		original.call();
+		if (closing instanceof VulkanRenderPassBridge bridge) {
+			if (ephemera$pooledPass == null && RenderSystem.isOnRenderThread() && bridge.ephemera$canPool()) {
+				bridge.ephemera$parkForPool();
+				ephemera$pooledPass = closing;
+			} else {
+				bridge.ephemera$releaseBindings();
+			}
+		}
 	}
 
 	@Unique
-	private boolean ephemera$suspendOrReleasePass() {
+	private boolean ephemera$trySuspendPass() {
 		if (currentRenderPass != null
 			&& ephemera$activeSingleColor
 			&& currentCommandBuffer != null
@@ -874,9 +1015,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			ephemera$suspendedRenderArea = ephemera$activeRenderArea;
 			currentRenderPass = null;
 			return true;
-		}
-		if (currentRenderPass instanceof VulkanRenderPassBridge bridge) {
-			bridge.ephemera$releaseBindings();
 		}
 		return false;
 	}
@@ -897,18 +1035,24 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	/**
 	 * Makes pending transfers visible first when this access overlaps one of them (RAW/WAW/WAR,
-	 * unknown target, or a full table), otherwise only drains render-pass writes, then records it.
+	 * unknown target, or a full table). For buffer transfers ({@code !isImage}), pending render-pass
+	 * barriers are only flushed early when the written buffer range overlaps a buffer read recorded
+	 * by a prior render pass (WAR) or an untracked graphics access; disjoint uniform ring slices
+	 * (e.g., multi-pass blur rings) defer and coalesce into one combined barrier at the next pass.
 	 * {@code readHandle == -1} means the transfer reads only fresh staging memory.
 	 */
 	@Unique
 	private void ephemera$syncBeforeTransfer(long readHandle, long readOffset, long writeHandle, long writeOffset,
-		long length) {
+		long length, boolean isImage) {
 		TransferRangeTracker transfers = ephemera$transfers;
 		boolean reads = readHandle != -1L;
-		if ((reads && transfers.conflicts(readHandle, readOffset, length, false))
-			|| transfers.conflicts(writeHandle, writeOffset, length, true)) {
+		boolean transferConflict = (reads && transfers.conflicts(readHandle, readOffset, length, false))
+			|| transfers.conflicts(writeHandle, writeOffset, length, true);
+		if (transferConflict) {
 			ephemera$flushBarriers();
-		} else {
+		} else if (ephemera$pendingGraphics && (isImage
+				|| ephemera$graphicsReads.conflicts(writeHandle, writeOffset, length, true)
+				|| (reads && ephemera$graphicsReads.conflicts(readHandle, readOffset, length, false)))) {
 			ephemera$flushGraphicsOnly();
 		}
 		if (reads) {
@@ -927,11 +1071,18 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		long dstHandle = dst != null ? dst.vkBuffer() : 0L;
 		long dstOffset = slice != null ? slice.offset() : 0L;
 		long length = data != null ? data.remaining() : slice != null ? slice.length() : TransferRangeTracker.WHOLE;
-		ephemera$syncBeforeTransfer(-1L, 0L, dstHandle, dstOffset, length);
-		if (dst != null && data != null) {
+		if (dst != null && data != null && length == 0L && slice.length() >= 0L) {
+			// VUID-VkBufferCopy-size-01988 forbids size == 0 in vkCmdCopyBuffer; a zero-byte write is a no-op.
+			ci.cancel();
+			return;
+		}
+		ephemera$syncBeforeTransfer(-1L, 0L, dstHandle, dstOffset, length, false);
+		if (dst != null && data != null && length > 0L) {
 			long scratch = ephemera$scratch();
 			if (scratch != 0L) {
-				GpuBufferSlice staged = transientMemory.uploadStaging(data, 1L, 16);
+				GpuBufferSlice staged = ((Object) transientMemory instanceof VulkanTransientMemoryFastAccess fast)
+					? fast.ephemera$uploadStagingSingle(data, 1L, 16)
+					: transientMemory.uploadStaging(data, 1L, 16);
 				long copy = scratch + EPHEMERA$COPY_OFFSET;
 				MemoryUtil.memPutLong(copy + VkBufferCopy.SRCOFFSET, staged.offset());
 				MemoryUtil.memPutLong(copy + VkBufferCopy.DSTOFFSET, dstOffset);
@@ -966,7 +1117,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (VulkanModernCapabilities.modernSyncActive()) {
 			// Whole image: sub-rectangle writes share one layout and are not split by range.
 			long handle = texture instanceof VulkanGpuTexture vk ? vk.vkImage() : 0L;
-			ephemera$syncBeforeTransfer(-1L, 0L, handle, 0L, TransferRangeTracker.WHOLE);
+			ephemera$syncBeforeTransfer(-1L, 0L, handle, 0L, TransferRangeTracker.WHOLE, true);
+			ephemera$pendingImageTransfer = true;
 		}
 	}
 
@@ -984,17 +1136,35 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	 * Buffer-to-buffer copy: flushes only when the source overlaps a pending write (RAW) or the
 	 * destination overlaps a pending access, so heap compaction / growth copies coalesce.
 	 */
-	@Inject(method = "copyToBuffer", at = @At("HEAD"))
+	@Inject(method = "copyToBuffer", at = @At("HEAD"), cancellable = true)
 	private void ephemera$syncBeforeCopyBuffer(GpuBufferSlice src, GpuBufferSlice dst, CallbackInfo ci) {
 		ephemera$finishSuspendedPass();
 		if (!VulkanModernCapabilities.modernSyncActive()) {
 			return;
 		}
-		long srcHandle = src != null && src.buffer() instanceof VulkanGpuBuffer vk ? vk.vkBuffer() : 0L;
-		long dstHandle = dst != null && dst.buffer() instanceof VulkanGpuBuffer vk ? vk.vkBuffer() : 0L;
+		VulkanGpuBuffer vkSrc = src != null && src.buffer() instanceof VulkanGpuBuffer vk ? vk : null;
+		VulkanGpuBuffer vkDst = dst != null && dst.buffer() instanceof VulkanGpuBuffer vk ? vk : null;
+		long srcHandle = vkSrc != null ? vkSrc.vkBuffer() : 0L;
+		long dstHandle = vkDst != null ? vkDst.vkBuffer() : 0L;
+		long srcOffset = src != null ? src.offset() : 0L;
+		long dstOffset = dst != null ? dst.offset() : 0L;
 		long length = src != null ? src.length() : TransferRangeTracker.WHOLE;
-		ephemera$syncBeforeTransfer(srcHandle, src != null ? src.offset() : 0L,
-			dstHandle, dst != null ? dst.offset() : 0L, length);
+		if (vkSrc != null && vkDst != null && length == 0L) {
+			ci.cancel();
+			return;
+		}
+		ephemera$syncBeforeTransfer(srcHandle, srcOffset, dstHandle, dstOffset, length, false);
+		if (vkSrc != null && vkDst != null && length > 0L) {
+			long scratch = ephemera$scratch();
+			if (scratch != 0L) {
+				long copy = scratch + EPHEMERA$COPY_OFFSET;
+				MemoryUtil.memPutLong(copy + VkBufferCopy.SRCOFFSET, srcOffset);
+				MemoryUtil.memPutLong(copy + VkBufferCopy.DSTOFFSET, dstOffset);
+				MemoryUtil.memPutLong(copy + VkBufferCopy.SIZE, length);
+				VK12.nvkCmdCopyBuffer(commandBuffer(), srcHandle, dstHandle, 1, copy);
+				ci.cancel();
+			}
+		}
 	}
 
 	@WrapOperation(
@@ -1019,6 +1189,16 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (VulkanModernCapabilities.modernSyncActive()) {
 			ephemera$flushBarriers();
 		}
+	}
+
+	/**
+	 * Sub-rectangle {@code clearColorAndDepthTextures} opens a pass on temporary {@code GpuTextureView}s
+	 * and closes those views before returning; finish any suspended pass immediately so closed views
+	 * are never kept alive inside an open {@code vkCmdBeginRenderingKHR}.
+	 */
+	@Inject(method = "clearColorAndDepthTextures", at = @At("RETURN"))
+	private void ephemera$finishSuspendedAfterRectClear(CallbackInfo ci) {
+		ephemera$finishSuspendedPass();
 	}
 
 	@WrapOperation(

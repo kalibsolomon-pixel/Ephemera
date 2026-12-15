@@ -11,6 +11,11 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import it.unimi.dsi.fastutil.longs.LongCollection;
+import it.unimi.dsi.fastutil.longs.LongConsumer;
+import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectIterators;
 import it.unimi.dsi.fastutil.objects.ObjectListIterator;
@@ -22,6 +27,8 @@ import net.minecraft.client.renderer.chunk.RenderRegionCache;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.extract.LevelExtractor;
+import net.minecraft.client.renderer.state.level.ChunkLoadingRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import org.jspecify.annotations.Nullable;
@@ -59,7 +66,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private static final RenderRegionCache EPHEMERA$EMPTY_CACHE = new RenderRegionCache();
 
 	@Shadow @Final private LevelRenderer levelRenderer;
+	@Shadow @Final private LevelRenderState levelRenderState;
 	@Shadow private @Nullable SectionUpdateTracker sectionUpdateTracker;
+
+	@Unique private @Nullable LongCollection ephemera$lastExpected;
+	@Unique private int ephemera$lastExpectedSize = -1;
+	@Unique private @Nullable LongOpenHashSet ephemera$lastAddedA;
+	@Unique private @Nullable LongOpenHashSet ephemera$lastAddedB;
+	@Unique private boolean ephemera$lastExpectedClean;
 
 	@Unique private @Nullable SectionUpdateTracker ephemera$lastCleanTracker;
 	@Unique private long ephemera$lastCleanDirtyEpoch = Long.MIN_VALUE;
@@ -111,6 +125,80 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		this.ephemera$lastCleanTracker = null;
 		this.ephemera$prevCamNs = 0L;
 		this.ephemera$fastFlightActive = false;
+		this.ephemera$lastExpected = null;
+		this.ephemera$lastExpectedSize = -1;
+		this.ephemera$lastAddedA = null;
+		this.ephemera$lastAddedB = null;
+		this.ephemera$lastExpectedClean = false;
+	}
+
+	/**
+	 * Avoids scanning every frontier chunk in {@code SectionOcclusionGraph.sectionsWaitingForChunkLoads}
+	 * on steady frames when no new chunks loaded and the graph/storage have not changed (particularly
+	 * heavy on multiplayer servers where server view-distance is smaller than client render distance).
+	 * When a few chunks just loaded, probes only {@code addedLoadedChunks} against {@code expected}.
+	 */
+	@WrapOperation(
+		method = "extract",
+		at = @At(
+			value = "INVOKE",
+			target = "Lit/unimi/dsi/fastutil/longs/LongCollection;forEach(Lit/unimi/dsi/fastutil/longs/LongConsumer;)V"
+		),
+		require = 1
+	)
+	private void ephemera$skipCleanExpectedChunksScan(
+		LongCollection expected,
+		LongConsumer action,
+		Operation<Void> original
+	) {
+		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
+			original.call(expected, action);
+			return;
+		}
+		int size = expected.size();
+		if (size == 0) {
+			this.ephemera$lastExpected = expected;
+			this.ephemera$lastExpectedSize = 0;
+			this.ephemera$lastExpectedClean = true;
+			return;
+		}
+		ChunkLoadingRenderState loading = this.levelRenderState.chunkLoadingRenderState;
+		LongOpenHashSet added = loading.addedLoadedChunks;
+		boolean sameStorage = added == this.ephemera$lastAddedA || added == this.ephemera$lastAddedB;
+		if (this.ephemera$lastExpectedClean
+			&& expected == this.ephemera$lastExpected
+			&& size == this.ephemera$lastExpectedSize
+			&& sameStorage) {
+			if (added.isEmpty()) {
+				return;
+			}
+			if (expected instanceof LongSet expectedSet && added.size() < size) {
+				LongIterator it = added.iterator();
+				while (it.hasNext()) {
+					long chunkPos = it.nextLong();
+					if (expectedSet.contains(chunkPos)) {
+						action.accept(chunkPos);
+					}
+				}
+				this.ephemera$lastExpectedClean = loading.loadedExpectedChunks.isEmpty();
+				return;
+			}
+		}
+		original.call(expected, action);
+		this.ephemera$lastExpected = expected;
+		this.ephemera$lastExpectedSize = size;
+		if (!sameStorage) {
+			if (this.ephemera$lastAddedA == null) {
+				this.ephemera$lastAddedA = added;
+			} else if (this.ephemera$lastAddedB == null) {
+				this.ephemera$lastAddedB = added;
+			} else {
+				// Storage was replaced (e.g. updateViewRadius): reset both double-buffer slots.
+				this.ephemera$lastAddedA = added;
+				this.ephemera$lastAddedB = null;
+			}
+		}
+		this.ephemera$lastExpectedClean = loading.loadedExpectedChunks.isEmpty();
 	}
 
 	@Unique private static volatile boolean ephemera$digestConfirmed;

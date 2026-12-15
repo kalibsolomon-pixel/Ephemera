@@ -310,5 +310,6 @@ public final class VulkanReflexController {
 	}
 
 	public long marginNs() { return marginNs; }
+	public long estimatedGpuBusyNs() { return hasGpuTiming ? emaGpuBusyNs : 0L; }
 	public boolean isGovernorSuspended(long nowNs) { return governorSuspendUntilNs != 0L && nowNs < governorSuspendUntilNs; }
 }

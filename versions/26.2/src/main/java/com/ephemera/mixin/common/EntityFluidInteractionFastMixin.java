@@ -26,19 +26,20 @@ import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Eliminates per-entity-tick iterator/lambda churn, {@code MutableBlockPos} allocations,
- * duplicate chunk lookups, and tag-entry scans in {@link EntityFluidInteraction#update}.
+ * Eliminates per-entity-tick {@code CallbackInfo}, iterator/lambda churn, {@code MutableBlockPos}
+ * allocations, duplicate chunk lookups, and tag-entry scans in {@link EntityFluidInteraction#update}.
  */
 @Mixin(EntityFluidInteraction.class)
 abstract class EntityFluidInteractionFastMixin {
 	@Shadow @Final private Map<TagKey<Fluid>, ?> trackerByFluid;
+	@Shadow private static boolean hasFluidAndLoaded(Level level, int x0, int y0, int z0, int x1, int y1, int z1) {
+		throw new AssertionError();
+	}
 
 	@Unique
 	private static final ThreadLocal<BlockPos.MutableBlockPos> EPHEMERA$POS =
@@ -88,9 +89,84 @@ abstract class EntityFluidInteractionFastMixin {
 		this.ephemera$cacheReady = true;
 	}
 
-	@Inject(method = "update", at = @At("HEAD"), cancellable = true)
-	private void ephemera$fastUpdate(Entity entity, boolean ignoreCurrent, CallbackInfo ci) {
+	@Unique
+	private void ephemera$vanillaUpdate(Entity entity, boolean ignoreCurrent) {
+		for (Object v : this.trackerByFluid.values()) {
+			if (v instanceof FluidTrackerAccess acc) {
+				acc.ephemera$reset();
+			}
+		}
+		AABB box = entity.getFluidInteractionBox();
+		if (box == null) {
+			return;
+		}
+		int x0 = Mth.floor(box.minX);
+		int y0 = Mth.floor(box.minY);
+		int z0 = Mth.floor(box.minZ);
+		int x1 = Mth.ceil(box.maxX) - 1;
+		int y1 = Mth.ceil(box.maxY) - 1;
+		int z1 = Mth.ceil(box.maxZ) - 1;
+		Level level = entity.level();
+		if (!hasFluidAndLoaded(level, x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1)) {
+			return;
+		}
+		double bbMinY = entity.getBoundingBox().minY;
+		int eyeBlockX = entity.getBlockX();
+		double eyeY = entity.getEyeY();
+		int eyeBlockZ = entity.getBlockZ();
+		Fluid lastFluid = null;
+		Object lastTrackerObj = null;
+		BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+		for (int x = x0; x <= x1; x++) {
+			for (int y = y0; y <= y1; y++) {
+				for (int z = z0; z <= z1; z++) {
+					mpos.set(x, y, z);
+					FluidState fs = level.getFluidState(mpos);
+					if (fs.isEmpty()) {
+						continue;
+					}
+					double blockY = (double) mpos.getY();
+					double surfaceY = blockY + (double) fs.getHeight(level, mpos);
+					if (surfaceY < box.minY) {
+						continue;
+					}
+					Fluid fluidType = fs.getType();
+					if (fluidType != lastFluid) {
+						lastFluid = fluidType;
+						lastTrackerObj = ephemera$lookupTracker(fluidType);
+					}
+					if (!(lastTrackerObj instanceof FluidTrackerAccess acc)) {
+						continue;
+					}
+					if (x == eyeBlockX && z == eyeBlockZ && eyeY >= blockY && eyeY <= surfaceY) {
+						acc.ephemera$setEyesInside(true);
+					}
+					double newH = Math.max(surfaceY - bbMinY, acc.ephemera$height());
+					acc.ephemera$setHeight(newH);
+					if (!ignoreCurrent && EPHEMERA$ACCUMULATE != null) {
+						Vec3 flow = fs.getFlow(level, mpos);
+						if (newH < 0.4) {
+							flow = flow.scale(newH);
+						}
+						try {
+							EPHEMERA$ACCUMULATE.invokeExact(lastTrackerObj, flow);
+						} catch (Throwable ignored) {
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Direct overwrite eliminates per-entity-tick {@code CallbackInfo} allocations (~3.1 MB / 6 s)
+	 *         and matches vanilla's {@code tracker.height < 0.4} current-scaling semantics exactly.
+	 */
+	@Overwrite
+	public void update(Entity entity, boolean ignoreCurrent) {
 		if (!EphemeraCommon.config().engineFastChunkLookup || EPHEMERA$ACCUMULATE == null) {
+			ephemera$vanillaUpdate(entity, ignoreCurrent);
 			return;
 		}
 		if (!this.ephemera$cacheReady) {
@@ -98,6 +174,7 @@ abstract class EntityFluidInteractionFastMixin {
 		}
 		FluidTrackerAccess[] trackers = this.ephemera$allTrackers;
 		if (trackers == null) {
+			ephemera$vanillaUpdate(entity, ignoreCurrent);
 			return;
 		}
 		for (int i = 0; i < trackers.length; i++) {
@@ -106,11 +183,11 @@ abstract class EntityFluidInteractionFastMixin {
 
 		AABB box = entity.getFluidInteractionBox();
 		if (box == null) {
-			ci.cancel();
 			return;
 		}
 		Level level = entity.level();
 		if (level.isDebug()) {
+			ephemera$vanillaUpdate(entity, ignoreCurrent);
 			return;
 		}
 
@@ -139,7 +216,6 @@ abstract class EntityFluidInteractionFastMixin {
 		if (cxPad0 == cxPad1 && czPad0 == czPad1) {
 			singleChunk = ephemera$getChunk(level, fast, cxPad0, czPad0);
 			if (singleChunk == null) {
-				ci.cancel();
 				return;
 			}
 			singleSections = singleChunk.getSections();
@@ -153,7 +229,6 @@ abstract class EntityFluidInteractionFastMixin {
 				}
 			}
 			if (!hasFluid) {
-				ci.cancel();
 				return;
 			}
 		} else {
@@ -162,7 +237,6 @@ abstract class EntityFluidInteractionFastMixin {
 				for (int cx = cxPad0; cx <= cxPad1; cx++) {
 					LevelChunk lc = ephemera$getChunk(level, fast, cx, cz);
 					if (lc == null) {
-						ci.cancel();
 						return;
 					}
 					if (!hasFluid) {
@@ -179,7 +253,6 @@ abstract class EntityFluidInteractionFastMixin {
 				}
 			}
 			if (!hasFluid) {
-				ci.cancel();
 				return;
 			}
 		}
@@ -250,8 +323,8 @@ abstract class EntityFluidInteractionFastMixin {
 					acc.ephemera$setHeight(newH);
 					if (!ignoreCurrent) {
 						Vec3 flow = fs.getFlow(level, mpos);
-						if (cellDepth < 0.4) {
-							flow = flow.scale(cellDepth);
+						if (newH < 0.4) {
+							flow = flow.scale(newH);
 						}
 						try {
 							EPHEMERA$ACCUMULATE.invokeExact(lastTrackerObj, flow);
@@ -261,7 +334,6 @@ abstract class EntityFluidInteractionFastMixin {
 				}
 			}
 		}
-		ci.cancel();
 	}
 
 	@Unique

@@ -126,14 +126,18 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long chunkBurstStartNs = 0L;
 	private static long chunkBurstDoneNs = 0L;
 
+	// Opening the inventory happens before the steady-state GUI sample window.
+	private static long inventoryOpenStartNs, inventorySetupNs, inventoryFirstRenderNs;
+
 	// Particle spawn toggle for Scene 2
 	private static boolean spawnStressParticles = false;
 
-	// GC-frame attribution: separates the worst frame into "a GC pause landed inside it" vs
-	// "the render phase itself did the work" — the pacing-vs-GC discriminator.
+	// These buckets only indicate changes to the selected collector counters. G1 remark
+	// pauses can still occur in the noGc bucket. Correlate the endpoint with GCPhasePause.
 	private static long frameLastGcCount = 0L;
 	private static long gcFrameMaxNs = 0L;
 	private static long noGcFrameMaxNs = 0L;
+	private static long noGcFrameMaxEndNs;
 	private static long gcFrameRenderMaxNs = 0L;
 	private static long noGcFrameRenderMaxNs = 0L;
 
@@ -161,6 +165,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 	public static void onRenderFrameEnd() {
 		if (!measuringFrames) {
+			if (phase == Phase.SCENE4_SETTLE && inventoryOpenStartNs != 0L && inventoryFirstRenderNs == 0L) {
+				inventoryFirstRenderNs = System.nanoTime() - inventoryOpenStartNs;
+			}
 			return;
 		}
 		long now = System.nanoTime();
@@ -190,6 +197,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 				}
 				if (!gcDuringFrame && dt > noGcFrameMaxNs) {
 					noGcFrameMaxNs = dt;
+					noGcFrameMaxEndNs = now;
 				}
 			}
 		}
@@ -454,7 +462,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case SCENE4_SETUP -> {
 				mc.options.renderDistance().set(16);
 				if (mc.player != null) {
+					inventoryOpenStartNs = System.nanoTime();
 					mc.gui.setScreen(new InventoryScreen(mc.player));
+					inventorySetupNs = System.nanoTime() - inventoryOpenStartNs;
 				}
 				enter(Phase.SCENE4_SETTLE, now);
 			}
@@ -466,7 +476,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 			case SCENE4_MEASURE -> {
 				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
-					endMeasure("gui_pvp_hud", now, null);
+					endMeasure("gui_pvp_hud", now, inventoryFirstRenderNs == 0L ? null : Map.of(
+						"inventorySetupMs", round3(inventorySetupNs / 1e6),
+						"inventoryFirstRenderMs", round3(inventoryFirstRenderNs / 1e6)));
 					mc.gui.setScreen(null);
 					enter("all".equals(SUITE) ? Phase.G1_MOUSE_SETUP : Phase.FINISH, now);
 				}
@@ -707,6 +719,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		frameLastGcCount = sceneStartGcCount;
 		gcFrameMaxNs = 0L;
 		noGcFrameMaxNs = 0L;
+		noGcFrameMaxEndNs = 0L;
 		gcFrameRenderMaxNs = 0L;
 		noGcFrameRenderMaxNs = 0L;
 		if (JFR_ENABLED) {
@@ -715,6 +728,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 				activeRecording.setName("bench-" + sceneName);
 				activeRecording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(1));
 				activeRecording.enable("jdk.GarbageCollection");
+				activeRecording.enable("jdk.GCPhasePause").withoutThreshold();
 				if (MOTION) {
 					// A blocked render thread disappears from Java execution samples.
 					Duration millisecond = Duration.ofMillis(1);
@@ -835,6 +849,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 		row.put("gcFrameMaxMs", round3(gcFrameMaxNs / 1e6));
 		row.put("noGcFrameMaxMs", round3(noGcFrameMaxNs / 1e6));
+		if (noGcFrameMaxNs > 0L) {
+			row.put("noGcFrameMaxEndEpochMs", endEpochMs - Math.round((now - noGcFrameMaxEndNs) / 1e6));
+		}
 		row.put("gcFrameRenderMaxMs", round3(gcFrameRenderMaxNs / 1e6));
 		row.put("noGcFrameRenderMaxMs", round3(noGcFrameRenderMaxNs / 1e6));
 		row.put("gcCount", gcCount);

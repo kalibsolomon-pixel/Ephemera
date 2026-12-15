@@ -15,6 +15,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import org.jspecify.annotations.Nullable;
@@ -41,26 +42,28 @@ public final class RegionalChunkBatchPlan {
 	private static final int MAX_POOLED = 1024;
 
 	static final class Batch {
+		static final int INDIRECT_SLICE_SLOTS = 4;
 		GpuBuffer vertexBuffer;
 		GpuBufferSlice vertexSlice;
 		@Nullable GpuBuffer indexBuffer;
 		@Nullable IndexType indexType;
 		final IndirectCommandList commands = new IndirectCommandList(16);
 		int firstCommand;
-		/** Lazily built single-draw indirect slice; valid until the next {@code finish} or reset. */
-		@Nullable GpuBufferSlice indirectSlice;
+		/**
+		 * Ring-keyed cache of single-draw indirect slices across {@link IndirectBufferRing} buffers;
+		 * retained across frames until {@link #clearIndirectCache} on plan release.
+		 */
+		final GpuBufferSlice[] indirectSlices = new GpuBufferSlice[INDIRECT_SLICE_SLOTS];
+		int indirectSliceNext;
 		GpuBufferSlice @Nullable [] indirectChunks;
 		int indirectChunkLimit;
 
 		void drawIndirect(RenderPass pass, GpuBuffer buffer, int count, int limit) {
 			int stride = IndirectCommandList.BYTES_PER_COMMAND;
 			if (count <= limit) {
-				GpuBufferSlice slice = indirectSlice;
-				if (slice == null || slice.buffer() != buffer) {
-					slice = buffer.slice((long) firstCommand * stride, (long) count * stride);
-					indirectSlice = slice;
-				}
-				pass.drawIndexedIndirect(slice, count);
+				long offset = (long) firstCommand * stride;
+				long length = (long) count * stride;
+				pass.drawIndexedIndirect(findOrCreateIndirectSlice(buffer, offset, length), count);
 				return;
 			}
 			GpuBufferSlice[] chunks = indirectChunks;
@@ -82,13 +85,54 @@ public final class RegionalChunkBatchPlan {
 			}
 		}
 
+		GpuBufferSlice findOrCreateIndirectSlice(GpuBuffer buffer, long offset, long length) {
+			GpuBufferSlice[] ring = indirectSlices;
+			int emptySlot = -1;
+			for (int i = 0; i < INDIRECT_SLICE_SLOTS; i++) {
+				GpuBufferSlice s = ring[i];
+				if (s == null) {
+					if (emptySlot < 0) {
+						emptySlot = i;
+					}
+				} else if (s.buffer() == buffer) {
+					if (s.offset() == offset && s.length() == length) {
+						return s;
+					}
+					GpuBufferSlice created = buffer.slice(offset, length);
+					ring[i] = created;
+					return created;
+				} else if (s.buffer().isClosed()) {
+					ring[i] = null;
+					if (emptySlot < 0) {
+						emptySlot = i;
+					}
+				}
+			}
+			GpuBufferSlice created = buffer.slice(offset, length);
+			int slot;
+			if (emptySlot >= 0) {
+				slot = emptySlot;
+			} else {
+				slot = indirectSliceNext;
+				indirectSliceNext = (slot + 1) & (INDIRECT_SLICE_SLOTS - 1);
+			}
+			ring[slot] = created;
+			return created;
+		}
+
+		void clearIndirectCache() {
+			Arrays.fill(indirectSlices, null);
+			indirectSliceNext = 0;
+			indirectChunks = null;
+			indirectChunkLimit = 0;
+		}
+
 		void reset(GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 				   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
 			this.vertexBuffer = vertexBuffer;
 			this.vertexSlice = vertexSlice;
 			this.indexBuffer = indexBuffer;
 			this.indexType = indexType;
-			this.indirectSlice = null;
 			this.indirectChunks = null;
 			commands.clear();
 		}
@@ -102,6 +146,7 @@ public final class RegionalChunkBatchPlan {
 		boolean ordered;
 		final ObjectArrayList<Batch> batches = new ObjectArrayList<>();
 		final ObjectArrayList<Batch> pool = new ObjectArrayList<>();
+		int poolCursor;
 		final Batch[] fast = new Batch[FAST_HEAPS];
 		int[] touched = new int[16];
 		int touchedCount;
@@ -123,11 +168,9 @@ public final class RegionalChunkBatchPlan {
 				b.vertexBuffer = null;
 				b.vertexSlice = null;
 				b.indexBuffer = null;
-				if (pool.size() < MAX_POOLED) {
-					pool.add(b);
-				}
 			}
 			batches.clear();
+			poolCursor = 0;
 			for (int i = 0; i < touchedCount; i++) {
 				fast[touched[i]] = null;
 			}
@@ -147,7 +190,16 @@ public final class RegionalChunkBatchPlan {
 
 		Batch newBatch(GpuBuffer vertexBuffer, GpuBufferSlice vertexSlice,
 					   @Nullable GpuBuffer indexBuffer, @Nullable IndexType indexType) {
-			Batch b = pool.isEmpty() ? new Batch() : pool.pop();
+			Batch b;
+			int idx = poolCursor++;
+			if (idx < pool.size()) {
+				b = pool.get(idx);
+			} else {
+				b = new Batch();
+				if (pool.size() < MAX_POOLED) {
+					pool.add(b);
+				}
+			}
 			b.reset(vertexBuffer, vertexSlice, indexBuffer, indexType);
 			batches.add(b);
 			return b;
@@ -162,9 +214,12 @@ public final class RegionalChunkBatchPlan {
 	}
 
 	private final Layer[] layers = new Layer[LAYERS.length];
+	private static final int VERTEX_SLICE_CACHE_SLOTS = 16;
 	private final IndirectBufferRing ring = new IndirectBufferRing();
 	private GpuBuffer[] bufferIds = new GpuBuffer[16];
 	private GpuBufferSlice[] bufferSlices = new GpuBufferSlice[16];
+	private final GpuBufferSlice[] cachedVertexSlices = new GpuBufferSlice[VERTEX_SLICE_CACHE_SLOTS];
+	private int cachedVertexSliceNext;
 	private int bufferIdCount;
 	private @Nullable GpuBuffer lastBuffer;
 	private int lastBufferId;
@@ -294,7 +349,7 @@ public final class RegionalChunkBatchPlan {
 		if (vertexId < FAST_HEAPS) {
 			b = layer.fast[vertexId];
 			if (b == null) {
-				b = layer.newBatch(vertexBuffer, bufferSlices[vertexId], null, null);
+				b = layer.newBatch(vertexBuffer, vertexSlice(vertexId, vertexBuffer), null, null);
 				layer.fast[vertexId] = b;
 				layer.touch(vertexId);
 			}
@@ -316,7 +371,7 @@ public final class RegionalChunkBatchPlan {
 		}
 		Batch b = layer.byKey.get(key);
 		if (b == null) {
-			b = layer.newBatch(vertexBuffer, bufferSlices[vertexId], indexBuffer, indexType);
+			b = layer.newBatch(vertexBuffer, vertexSlice(vertexId, vertexBuffer), indexBuffer, indexType);
 			layer.byKey.put(key, b);
 		}
 		layer.lastKey = key;
@@ -342,12 +397,47 @@ public final class RegionalChunkBatchPlan {
 				bufferSlices = java.util.Arrays.copyOf(bufferSlices, ids.length);
 			}
 			ids[bufferIdCount] = buffer;
-			bufferSlices[bufferIdCount] = buffer.slice();
+			bufferSlices[bufferIdCount] = null;
 			id = bufferIdCount++;
 		}
 		lastBuffer = buffer;
 		lastBufferId = id;
 		return id;
+	}
+
+	private GpuBufferSlice vertexSlice(int vertexId, GpuBuffer buffer) {
+		GpuBufferSlice slice = bufferSlices[vertexId];
+		if (slice != null) {
+			return slice;
+		}
+		int emptySlot = -1;
+		for (int i = 0; i < VERTEX_SLICE_CACHE_SLOTS; i++) {
+			GpuBufferSlice cached = cachedVertexSlices[i];
+			if (cached == null) {
+				if (emptySlot < 0) {
+					emptySlot = i;
+				}
+			} else if (cached.buffer() == buffer) {
+				bufferSlices[vertexId] = cached;
+				return cached;
+			} else if (cached.buffer().isClosed()) {
+				cachedVertexSlices[i] = null;
+				if (emptySlot < 0) {
+					emptySlot = i;
+				}
+			}
+		}
+		slice = buffer.slice();
+		int slot;
+		if (emptySlot >= 0) {
+			slot = emptySlot;
+		} else {
+			slot = cachedVertexSliceNext;
+			cachedVertexSliceNext = (slot + 1) & (VERTEX_SLICE_CACHE_SLOTS - 1);
+		}
+		cachedVertexSlices[slot] = slice;
+		bufferSlices[vertexId] = slice;
+		return slice;
 	}
 
 	/**
@@ -364,7 +454,7 @@ public final class RegionalChunkBatchPlan {
 				GpuBuffer index = translucent.stagedIndex[i];
 				IndexType type = translucent.stagedType[i];
 				if (run == null || !run.sameState(vertex, index, type)) {
-					run = translucent.newBatch(vertex, bufferSlices[bufferId(vertex)], index, type);
+					run = translucent.newBatch(vertex, vertexSlice(bufferId(vertex), vertex), index, type);
 				}
 				run.commands.add(staged.indexCount(i), 1, staged.firstIndex(i), staged.baseVertex(i), staged.firstInstance(i));
 			}
@@ -376,7 +466,6 @@ public final class RegionalChunkBatchPlan {
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				Batch b = layer.batches.get(i);
 				b.firstCommand = total;
-				b.indirectSlice = null;
 				b.indirectChunks = null;
 				total += b.commands.size();
 			}
@@ -455,8 +544,12 @@ public final class RegionalChunkBatchPlan {
 	void release() {
 		begin(true);
 		for (Layer layer : layers) {
+			for (int i = 0, n = layer.pool.size(); i < n; i++) {
+				layer.pool.get(i).clearIndirectCache();
+			}
 			layer.pool.clear();
 			layer.pool.trim();
+			layer.poolCursor = 0;
 			layer.byKey.trim(64);
 			if (layer.stagedVertex.length > 1024) {
 				layer.stagedVertex = new GpuBuffer[256];
@@ -464,6 +557,8 @@ public final class RegionalChunkBatchPlan {
 				layer.stagedType = new IndexType[256];
 			}
 		}
+		Arrays.fill(cachedVertexSlices, null);
+		cachedVertexSliceNext = 0;
 		ring.close();
 	}
 
@@ -482,7 +577,11 @@ public final class RegionalChunkBatchPlan {
 			return false;
 		}
 		try {
-			executeLayers(groupLayers, sampler, pass, blockAtlas, lightmap, transformUbo, multiDrawOverride);
+			if (!executeLayers(groupLayers, sampler, pass, blockAtlas, lightmap, transformUbo, multiDrawOverride)) {
+				owner = null;
+				built = false;
+				return false;
+			}
 		} catch (Throwable t) {
 			TerrainFeatures.disableMultiDraw(t);
 			owner = null;
@@ -492,9 +591,9 @@ public final class RegionalChunkBatchPlan {
 		return true;
 	}
 
-	private void executeLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
-							   GpuTextureView blockAtlas, GpuTextureView lightmap,
-							   GpuBufferSlice transformUbo, @Nullable RenderPipeline multiDrawOverride) {
+	private boolean executeLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
+								  GpuTextureView blockAtlas, GpuTextureView lightmap,
+								  GpuBufferSlice transformUbo, @Nullable RenderPipeline multiDrawOverride) {
 		RenderSystem.AutoStorageIndexBuffer sequential = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
 		GpuBuffer sequentialBuffer = maxIndicesRequired == 0 ? null : sequential.getBuffer();
 		IndexType sequentialType = maxIndicesRequired == 0 ? null : sequential.type();
@@ -503,17 +602,23 @@ public final class RegionalChunkBatchPlan {
 		GpuBufferSlice instances = this.instanceSlice;
 		int maxDrawCount = RenderSystem.getDevice().getDeviceInfo().limits().maxDrawIndirectDrawCount();
 
-		VulkanMeshTerrainEngine meshEngine = multiDrawOverride == null ? VulkanMeshTerrainEngine.get() : null;
+		VulkanMeshTerrainEngine meshEngine = VulkanMeshTerrainEngine.get();
 		boolean meshDescriptorsPushed = false;
 		boolean uniformsBound = false;
 		boolean instanceBound = false;
 
 		for (ChunkSectionLayer chunkLayer : groupLayers) {
-			if (meshEngine != null && meshEngine.hasLayerDraw(chunkLayer)) {
-				if (meshEngine.drawLayer(pass, chunkLayer, blockAtlas, sampler, lightmap, lightmapSampler, meshDescriptorsPushed)) {
-					meshDescriptorsPushed = true;
-					instanceBound = false;
+			if (meshEngine.hasLayerDraw(chunkLayer)) {
+				if (multiDrawOverride != null) {
+					// Opaque sections were stripped into the mesh engine during prepareRegional;
+					// custom pipeline overrides (e.g. wireframe/debug) must fall back to vanilla draw.
+					return false;
 				}
+				if (!meshEngine.drawLayer(pass, chunkLayer, blockAtlas, sampler, lightmap, lightmapSampler, meshDescriptorsPushed)) {
+					return false;
+				}
+				meshDescriptorsPushed = true;
+				instanceBound = false;
 			}
 			Layer layer = layers[chunkLayer.ordinal()];
 			if (layer.batches.isEmpty() || instances == null) {
@@ -534,6 +639,7 @@ public final class RegionalChunkBatchPlan {
 			}
 			GpuBuffer boundVertex = null;
 			GpuBuffer boundIndex = null;
+			IndexType boundIndexType = null;
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				Batch b = layer.batches.get(i);
 				IndirectCommandList c = b.commands;
@@ -546,9 +652,11 @@ public final class RegionalChunkBatchPlan {
 					boundVertex = b.vertexBuffer;
 				}
 				GpuBuffer indexBuffer = b.indexBuffer != null ? b.indexBuffer : sequentialBuffer;
-				if (indexBuffer != boundIndex) {
-					pass.setIndexBuffer(indexBuffer, b.indexBuffer != null ? b.indexType : sequentialType);
+				IndexType indexType = b.indexBuffer != null ? b.indexType : sequentialType;
+				if (indexBuffer != boundIndex || indexType != boundIndexType) {
+					pass.setIndexBuffer(indexBuffer, indexType);
 					boundIndex = indexBuffer;
+					boundIndexType = indexType;
 				}
 				if (count == 1) {
 					pass.drawIndexed(c.indexCount(0), 1, c.firstIndex(0), c.baseVertex(0), c.firstInstance(0));
@@ -561,5 +669,6 @@ public final class RegionalChunkBatchPlan {
 				}
 			}
 		}
+		return true;
 	}
 }

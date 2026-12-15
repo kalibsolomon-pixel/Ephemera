@@ -9,26 +9,34 @@ public final class MeshVisibilityBatch {
 	private int size;
 
 	public void clear() {
-		if (size == 0) return;
-		Arrays.fill(handles, 0, size, null);
+		int n = size;
+		if (n == 0) return;
+		for (int i = 0; i < n; i++) {
+			handles[i].visibilityIndex = -1;
+			handles[i] = null;
+		}
 		size = 0;
 	}
 
 	public void add(VulkanMeshSectionHandle handle, float visibility) {
-		// A section encountered twice must not produce overlapping Vulkan copy destinations.
+		// Settled sections have visibilityIndex == -1, skipping handles[0] cache misses when other sections are fading.
 		int index = handle.visibilityIndex;
-		if (index < size && handles[index] == handle) {
+		if (index >= 0 && index < size && handles[index] == handle) {
 			values[index] = visibility;
 			return;
 		}
-		if (handle.lastVisibility == visibility) return;
-		if (size == handles.length) {
-			handles = Arrays.copyOf(handles, size * 2);
-			values = Arrays.copyOf(values, size * 2);
+		if (handle.lastVisibility == visibility) {
+			return;
 		}
-		handle.visibilityIndex = size;
-		handles[size] = handle;
-		values[size++] = visibility;
+		int n = size;
+		if (n == handles.length) {
+			handles = Arrays.copyOf(handles, n * 2);
+			values = Arrays.copyOf(values, n * 2);
+		}
+		handle.visibilityIndex = n;
+		handles[n] = handle;
+		values[n] = visibility;
+		size = n + 1;
 	}
 
 	int size() { return size; }
@@ -36,8 +44,11 @@ public final class MeshVisibilityBatch {
 	float value(int index) { return values[index]; }
 
 	void uploaded() {
-		for (int i = 0; i < size; i++) {
-			handles[i].lastVisibility = values[i];
+		int n = size;
+		for (int i = 0; i < n; i++) {
+			VulkanMeshSectionHandle h = handles[i];
+			h.lastVisibility = values[i];
+			h.visibilityIndex = -1;
 			handles[i] = null;
 		}
 		size = 0;

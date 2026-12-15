@@ -62,12 +62,19 @@ public abstract class GlobalSettingsUniformMixin {
 		@Local(argsOnly = true) Vec3 cameraPos
 	) {
 		if (!VisualsRuntime.heldWorldLight()) {
+			HeldWorldLightTracker.clear();
 			builder.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 			builder.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 			return original.call(builder);
 		}
-		float partialTick = deltaTracker != null ? deltaTracker.getGameTimeDeltaPartialTick(false) : 1.0f;
-		HeldWorldLightTracker.sampleForFrame(cameraPos, partialTick);
+		float partialTick = 1.0f;
+		if (deltaTracker != null) {
+			net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+			boolean ignoreFreeze = mc == null || mc.level == null || mc.player == null
+				|| !mc.level.tickRateManager().isEntityFrozen(mc.player);
+			partialTick = deltaTracker.getGameTimeDeltaPartialTick(ignoreFreeze);
+		}
+		HeldWorldLightTracker.syncForUniform(cameraPos, partialTick);
 		builder.putVec4(
 			HeldWorldLightTracker.relX(),
 			HeldWorldLightTracker.relY(),

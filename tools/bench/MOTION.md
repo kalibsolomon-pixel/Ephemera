@@ -85,6 +85,15 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   Compare the logged safepoint totals and timestamps in the benchmark game
   directory with the scene's `startEpochMs` plus each event's `endMs`. JVM
   timestamps already use epoch time. Apply any PresentMon offset only to its CSV.
+- A frame in `noGcFrameMaxMs` had no observed change in the selected collection
+  counters. It can still overlap a G1 remark pause. For each scene, use
+  `noGcFrameMaxEndEpochMs` and subtract `noGcFrameMaxMs` to locate that interval
+  in the GC log or the recording's `jdk.GCPhasePause` events. Allow about a
+  millisecond for clock alignment.
+- The default and full suites record inventory opening separately from steady
+  `gui_pvp_hud` frames. Both timings start just before constructing the screen.
+  `inventorySetupMs` ends when the screen has been set. `inventoryFirstRenderMs`
+  includes setup and runs through the first render call, before presentation.
 - When PresentMon coverage passes, `lateMotionContext` uses CPU start times
   within each late interval plus one target period on each side. It counts
   adjacent mode changes on a known common swapchain and reports the longest

@@ -15,8 +15,11 @@ public final class ModelIdentityKey {
 	private final List<Object> elements;
 	private int hash;
 	private boolean hashed;
+	private int version;
 	private Object memoOwner;
 	private Object memoValue;
+	private ModelIdentityKey memoCanonicalOwner;
+	private int memoCanonicalOwnerVersion;
 
 	public ModelIdentityKey(List<Object> elements) {
 		this.elements = elements;
@@ -24,8 +27,14 @@ public final class ModelIdentityKey {
 
 	public void elementAppended() {
 		hashed = false;
+		version++;
 		memoOwner = null;
 		memoValue = null;
+		memoCanonicalOwner = null;
+	}
+
+	public int version() {
+		return version;
 	}
 
 	/** @return the value remembered for {@code owner}, or null if the memo belongs to someone else */
@@ -36,6 +45,22 @@ public final class ModelIdentityKey {
 	public void remember(Object owner, Object value) {
 		memoOwner = owner;
 		memoValue = value;
+		memoCanonicalOwner = null;
+	}
+
+	/**
+	 * Records a distinct {@link ModelIdentityKey} already proven equal to this key as the slot's
+	 * canonical owner, so repeated revalidation of duplicate stacks (e.g., 30 splash potions in a
+	 * PvP inventory) succeeds via reference identity + version check instead of {@code List.equals}.
+	 */
+	public void rememberCanonicalOwner(ModelIdentityKey canonicalOwner) {
+		memoCanonicalOwner = canonicalOwner;
+		memoCanonicalOwnerVersion = canonicalOwner != null ? canonicalOwner.version : 0;
+	}
+
+	public boolean matchesCanonicalOwner(Object owner) {
+		ModelIdentityKey cached = memoCanonicalOwner;
+		return cached != null && cached == owner && cached.version == memoCanonicalOwnerVersion;
 	}
 
 	@Override
@@ -52,7 +77,10 @@ public final class ModelIdentityKey {
 		if (this == other) {
 			return true;
 		}
-		return other instanceof ModelIdentityKey key && hashCode() == key.hashCode() && elements.equals(key.elements);
+		return other instanceof ModelIdentityKey key
+			&& elements.size() == key.elements.size()
+			&& hashCode() == key.hashCode()
+			&& elements.equals(key.elements);
 	}
 
 	@Override

@@ -87,15 +87,31 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		ephemera$lastVisSize = -1;
 	}
 
+	@Unique private static boolean ephemera$healthResolved;
+	@Unique private static boolean ephemera$canCacheSections;
+	@Unique private static boolean ephemera$digestApplied;
+
+	@Unique
+	private static void ephemera$resolveHealth() {
+		ephemera$canCacheSections = EPHEMERA$SWAP_HOOK && MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin");
+		ephemera$digestApplied = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin");
+		ephemera$healthResolved = true;
+	}
+
 	@Unique
 	private static boolean ephemera$canCacheBeSections() {
-		return EPHEMERA$SWAP_HOOK && MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin");
+		if (!ephemera$healthResolved) {
+			ephemera$resolveHealth();
+		}
+		return ephemera$canCacheSections;
 	}
 
 	@Unique
 	private static boolean ephemera$digestActive() {
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
-			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (!ephemera$healthResolved) {
+			ephemera$resolveHealth();
+		}
+		return ephemera$digestApplied && !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
 	}
 
 	@WrapMethod(method = "extractVisibleBlockEntities")

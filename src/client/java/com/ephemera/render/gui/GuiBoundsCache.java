@@ -75,15 +75,32 @@ public final class GuiBoundsCache {
 		int ny;
 		int nw;
 		int nh;
-		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f && m20 == 0.0f && m21 == 0.0f
+		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f
 			&& w >= 0 && w <= 33_554_432
-			&& h >= 0 && h <= 33_554_432
-			&& l >= -16_777_216 && l <= 16_777_216 - w
-			&& t >= -16_777_216 && t <= 16_777_216 - h) {
-			nx = l;
-			ny = t;
-			nw = w;
-			nh = h;
+			&& h >= 0 && h <= 33_554_432) {
+			int tx = (int) m20;
+			int ty = (int) m21;
+			if ((float) tx == m20 && (float) ty == m21
+				&& tx >= -16_777_216 && tx <= 16_777_216
+				&& ty >= -16_777_216 && ty <= 16_777_216
+				&& l >= -16_777_216 && l <= 16_777_216 - w
+				&& t >= -16_777_216 && t <= 16_777_216 - h
+				&& l + tx >= -16_777_216 && l + tx <= 16_777_216 - w
+				&& t + ty >= -16_777_216 && t + ty <= 16_777_216 - h) {
+				nx = l + tx;
+				ny = t + ty;
+				nw = w;
+				nh = h;
+			} else {
+				float tx0 = (float) l + m20;
+				float tx1 = (float) (l + w) + m20;
+				float ty0 = (float) t + m21;
+				float ty1 = (float) (t + h) + m21;
+				nx = Mth.floor(tx0);
+				ny = Mth.floor(ty0);
+				nw = Mth.ceil(tx1 - tx0);
+				nh = Mth.ceil(ty1 - ty0);
+			}
 		} else {
 			float fl = (float) l;
 			float ft = (float) t;

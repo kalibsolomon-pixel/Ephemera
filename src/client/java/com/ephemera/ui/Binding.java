@@ -53,10 +53,12 @@ abstract class Binding<T> {
 
 		private final EphemeraConfig cfg;
 		private final Field field;
+		private final T defaultValue;
 		private final Function<T, String> format;
 		private final Component label;
 		private final Component description;
 
+		@SuppressWarnings("unchecked")
 		Config(EphemeraConfig cfg, String fieldName, Function<T, String> format) {
 			this.cfg = cfg;
 			try {
@@ -64,6 +66,7 @@ abstract class Binding<T> {
 			} catch (NoSuchFieldException e) {
 				throw new IllegalArgumentException("Unknown config field: " + fieldName, e);
 			}
+			this.defaultValue = (T) read(DEFAULTS);
 			this.format = format;
 			this.label = Component.translatable("ephemera.option." + fieldName);
 			String tooltip = "ephemera.tooltip." + fieldName;
@@ -102,9 +105,8 @@ abstract class Binding<T> {
 		}
 
 		@Override
-		@SuppressWarnings("unchecked")
 		T defaultValue() {
-			return (T) read(DEFAULTS);
+			return defaultValue;
 		}
 
 		@Override

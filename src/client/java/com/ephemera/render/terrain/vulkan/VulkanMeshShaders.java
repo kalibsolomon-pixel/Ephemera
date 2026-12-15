@@ -158,7 +158,7 @@ final class VulkanMeshShaders {
 		        vec3 secRel = vec3(meta.originAndFlags.xyz - camBlockPosAndCount.xyz) + camOffsetAndEnvEnd.xyz;
 		        bool vis = true;
 		        if (fogAndFlags.y > 0.5) {
-		            vec3 cl = clamp(vec3(0.0), secRel - 1.0, secRel + 17.0);
+		            vec3 cl = clamp(vec3(0.0), secRel - 2.0, secRel + 18.0);
 		            float sph = length(cl);
 		            float cyl = max(length(cl.xz), abs(cl.y));
 		            if (sph >= camOffsetAndEnvEnd.w || cyl >= fogAndFlags.x) {
@@ -349,7 +349,7 @@ final class VulkanMeshShaders {
 		        vec3 secRel = vec3(meta.originAndFlags.xyz - camBlockPosAndCount.xyz) + camOffsetAndEnvEnd.xyz;
 		        bool vis = true;
 		        if (fogAndFlags.y > 0.5) {
-		            vec3 cl = clamp(vec3(0.0), secRel - 1.0, secRel + 17.0);
+		            vec3 cl = clamp(vec3(0.0), secRel - 2.0, secRel + 18.0);
 		            float sph = length(cl);
 		            float cyl = max(length(cl.xz), abs(cl.y));
 		            if (sph >= camOffsetAndEnvEnd.w || cyl >= fogAndFlags.x) {
@@ -596,7 +596,7 @@ final class VulkanMeshShaders {
 		                    faceN = -faceN;
 		                }
 		                float ndotl = dot(faceN, toLight * inversesqrt(max(dot(toLight, toLight), 1e-6)));
-		                facing = mix(1.0, smoothstep(-0.20, 0.25, ndotl), smoothstep(0.6, 1.6, centerDist));
+		                facing = mix(1.0, smoothstep(-0.20, 0.12, ndotl), smoothstep(0.6, 1.6, centerDist));
 		            }
 		            heldScale = HeldLightParam.x * facing;
 		        }
@@ -716,7 +716,22 @@ final class VulkanMeshShaders {
 		        barrier();
 		        uint count = sBatchCount;
 		        if (count > 0u) {
-		            if (tid == 0u) sBatchBase = atomicAdd(indirectWords[indirectSlot], count);
+		            if (tid == 0u) {
+		                uint oldVal = indirectWords[indirectSlot];
+		                while (true) {
+		                    if (oldVal >= maxPerLayer) {
+		                        sBatchBase = maxPerLayer;
+		                        break;
+		                    }
+		                    uint nextVal = min(oldVal + count, maxPerLayer);
+		                    uint prev = atomicCompSwap(indirectWords[indirectSlot], oldVal, nextVal);
+		                    if (prev == oldVal) {
+		                        sBatchBase = oldVal;
+		                        break;
+		                    }
+		                    oldVal = prev;
+		                }
+		            }
 		            barrier();
 		            if (tid < count) {
 		                uint dst = sBatchBase + tid;
@@ -737,7 +752,7 @@ final class VulkanMeshShaders {
 		        vec3 secRel = vec3(meta.originAndFlags.xyz - camBlockPosAndCount.xyz) + camOffsetAndEnvEnd.xyz;
 		        bool vis = true;
 		        if (fogAndFlags.y > 0.5) {
-		            vec3 cl = clamp(vec3(0.0), secRel - 1.0, secRel + 17.0);
+		            vec3 cl = clamp(vec3(0.0), secRel - 2.0, secRel + 18.0);
 		            if (length(cl) >= camOffsetAndEnvEnd.w || max(length(cl.xz), abs(cl.y)) >= fogAndFlags.x) vis = false;
 		        }
 		        uint mask = 0x7Fu;
@@ -891,7 +906,7 @@ final class VulkanMeshShaders {
 		                    faceN = -faceN;
 		                }
 		                float ndotl = dot(faceN, toLight * inversesqrt(max(dot(toLight, toLight), 1e-6)));
-		                facing = mix(1.0, smoothstep(-0.20, 0.25, ndotl), smoothstep(0.6, 1.6, centerDist));
+		                facing = mix(1.0, smoothstep(-0.20, 0.12, ndotl), smoothstep(0.6, 1.6, centerDist));
 		            }
 		            heldScale = HeldLightParam.x * facing;
 		        }

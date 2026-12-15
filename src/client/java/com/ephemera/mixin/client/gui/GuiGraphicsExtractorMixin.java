@@ -1,29 +1,47 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.gui.GuiBlitCache;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.GuiFillCache;
 import com.ephemera.render.gui.GuiItemStateCache;
+import com.ephemera.render.gui.GuiItemStateReuseAccess;
 import com.ephemera.render.gui.GuiSharedPoseStack;
+import com.ephemera.render.gui.GuiTooltipCache;
+import com.ephemera.render.item.TickInvariantItemModel;
 import com.mojang.blaze3d.systems.RenderSystem;
+import java.util.List;
+import java.util.Optional;
 import net.minecraft.CrashReport;
 import net.minecraft.CrashReportCategory;
 import net.minecraft.ReportedException;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.render.TextureSetup;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipComponent;
+import net.minecraft.client.gui.screens.inventory.tooltip.ClientTooltipPositioner;
+import net.minecraft.client.gui.screens.inventory.tooltip.DefaultTooltipPositioner;
 import net.minecraft.client.renderer.item.TrackingItemStackRenderState;
+import net.minecraft.client.renderer.state.gui.BlitRenderState;
 import net.minecraft.client.renderer.state.gui.ColoredRectangleRenderState;
 import net.minecraft.client.renderer.state.gui.GuiItemRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
+import net.minecraft.client.renderer.state.gui.TiledBlitRenderState;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.inventory.tooltip.TooltipComponent;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import org.joml.Matrix3x2f;
 import org.joml.Matrix3x2fc;
 import org.joml.Matrix3x2fStack;
+import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -40,11 +58,34 @@ abstract class GuiGraphicsExtractorMixin {
 	// Two immutable snapshots per set. Integer HUD translations share many low float bits.
 	@Unique private static final int EPHEMERA$POSE_SET_BITS = 6;
 	@Unique private static final Matrix3x2f[] EPHEMERA$POSE_CACHE = new Matrix3x2f[2 << EPHEMERA$POSE_SET_BITS];
+	@Unique private static final String[] EPHEMERA$COUNT_STRINGS = ephemera$initCountStrings();
+
+	@Unique
+	private static String[] ephemera$initCountStrings() {
+		String[] arr = new String[100];
+		for (int i = 0; i < arr.length; i++) {
+			arr[i] = Integer.toString(i);
+		}
+		return arr;
+	}
 
 	@Shadow @Final private Minecraft minecraft;
 	@Shadow @Final private Matrix3x2fStack pose;
 	@Shadow @Final public GuiGraphicsExtractor.ScissorStack scissorStack;
 	@Shadow @Final public GuiRenderState guiRenderState;
+
+	@Shadow
+	private void setTooltipForNextFrameInternal(
+		Font font,
+		List<ClientTooltipComponent> components,
+		int x,
+		int y,
+		ClientTooltipPositioner positioner,
+		@Nullable Identifier style,
+		boolean focused
+	) {
+		throw new AssertionError();
+	}
 
 	@Unique private Matrix3x2f ephemera$lastPoseSnapshot;
 
@@ -171,11 +212,32 @@ abstract class GuiGraphicsExtractorMixin {
 			pipeline, texture, pose, x0, y0, x1, y1, top, bottom, clip);
 	}
 
+	@Redirect(method = "innerBlit*",
+		at = @At(value = "NEW", target = "net/minecraft/client/renderer/state/gui/BlitRenderState"),
+		require = 0)
+	private BlitRenderState ephemera$reuseBlit(@Coerce Object pipeline, TextureSetup texture,
+			Matrix3x2f pose, int x0, int y0, int x1, int y1, float u0, float u1, float v0, float v1,
+			int color, ScreenRectangle clip) {
+		return GuiBlitCache.createBlit(ephemera$isRenderThread() ? GuiBlitCache.renderThreadInstance() : null,
+			pipeline, texture, pose, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+	}
+
+	@Redirect(method = "innerTiledBlit",
+		at = @At(value = "NEW", target = "net/minecraft/client/renderer/state/gui/TiledBlitRenderState"),
+		require = 0)
+	private TiledBlitRenderState ephemera$reuseTiledBlit(@Coerce Object pipeline, TextureSetup texture,
+			Matrix3x2f pose, int tileWidth, int tileHeight, int x0, int y0, int x1, int y1,
+			float u0, float u1, float v0, float v1, int color, ScreenRectangle clip) {
+		return GuiBlitCache.createTiledBlit(ephemera$isRenderThread() ? GuiBlitCache.renderThreadInstance() : null,
+			pipeline, texture, pose, tileWidth, tileHeight, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+	}
+
 	/**
 	 * @author Ephemera
 	 * @reason Eliminates per-slot {@code CallbackInfo} and {@code @WrapOperation} allocations
 	 *         (~15 MB / 6s in inventory/HUD scenes) while preserving exact vanilla item resolution,
-	 *         {@link GuiItemStateCache} reuse, and {@link ReportedException} crash details.
+	 *         {@link GuiItemStateCache} reuse, {@link GuiItemRenderState} wrapper reuse, and
+	 *         {@link ReportedException} crash details.
 	 */
 	@Overwrite
 	private void item(LivingEntity owner, Level level, ItemStack stack, int x, int y, int seed) {
@@ -183,18 +245,40 @@ abstract class GuiGraphicsExtractorMixin {
 			return;
 		}
 		boolean cacheEnabled = GuiFeatures.get().itemStateCache;
-		TrackingItemStackRenderState state = cacheEnabled
-			? GuiItemStateCache.find(stack, level, owner, seed)
-			: null;
-		if (state == null) {
-			state = new TrackingItemStackRenderState();
-			this.minecraft.getItemModelResolver().updateForTopItem(state, stack, ItemDisplayContext.GUI, level, owner, seed);
-			if (cacheEnabled) {
-				GuiItemStateCache.store(stack, level, owner, seed, state);
-			}
-		}
 		try {
-			this.guiRenderState.addItem(new GuiItemRenderState(ephemera$snapshotPose(this.pose), state, x, y, this.scissorStack.peek()));
+			TrackingItemStackRenderState state = cacheEnabled
+				? GuiItemStateCache.find(stack, level, owner, seed)
+				: null;
+			boolean cachedHit = state != null;
+			if (state == null) {
+				state = new TrackingItemStackRenderState();
+				this.minecraft.getItemModelResolver().updateForTopItem(state, stack, ItemDisplayContext.GUI, level, owner, seed);
+				if (cacheEnabled) {
+					Identifier modelId = stack.get(DataComponents.ITEM_MODEL);
+					boolean tickInvariant = modelId != null
+						&& this.minecraft.getModelManager().getItemModel(modelId) instanceof TickInvariantItemModel ti
+						&& ti.ephemera$isTickInvariant();
+					GuiItemStateCache.store(stack, level, owner, seed, state, tickInvariant);
+				}
+			}
+			Matrix3x2f poseSnap = ephemera$snapshotPose(this.pose);
+			ScreenRectangle scissor = this.scissorStack.peek();
+			GuiItemRenderState itemRenderState = null;
+			GuiItemStateReuseAccess reuse = cacheEnabled && (Object) state instanceof GuiItemStateReuseAccess acc ? acc : null;
+			if (cachedHit && reuse != null) {
+				GuiItemRenderState prev = reuse.ephemera$cachedGuiItemState();
+				if (prev != null && prev.pose() == poseSnap && prev.x() == x && prev.y() == y
+						&& prev.scissorArea() == scissor) {
+					itemRenderState = prev;
+				}
+			}
+			if (itemRenderState == null) {
+				itemRenderState = new GuiItemRenderState(poseSnap, state, x, y, scissor);
+				if (reuse != null && !state.isOversizedInGui()) {
+					reuse.ephemera$setCachedGuiItemState(itemRenderState);
+				}
+			}
+			this.guiRenderState.addItem(itemRenderState);
 		} catch (Throwable t) {
 			CrashReport report = CrashReport.forThrowable(t, "Rendering item");
 			CrashReportCategory category = report.addCategory("Item being rendered");
@@ -203,5 +287,87 @@ abstract class GuiGraphicsExtractorMixin {
 			category.setDetail("Item Foil", () -> String.valueOf(stack.hasFoil()));
 			throw new ReportedException(report);
 		}
+	}
+
+	@Redirect(
+		method = "itemCount",
+		at = @At(value = "INVOKE", target = "Ljava/lang/String;valueOf(I)Ljava/lang/String;")
+	)
+	private static String ephemera$cachedItemCountString(int count) {
+		return count >= 0 && count < EPHEMERA$COUNT_STRINGS.length
+			? EPHEMERA$COUNT_STRINGS[count]
+			: Integer.toString(count);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Replaces Java {@code Stream}/{@code ReferencePipeline} allocations with a direct loop.
+	 */
+	@Overwrite
+	public void setTooltipForNextFrame(
+		Font font,
+		List<FormattedCharSequence> lines,
+		Optional<TooltipComponent> image,
+		ClientTooltipPositioner positioner,
+		int x,
+		int y,
+		boolean focused,
+		@Nullable Identifier style
+	) {
+		this.setTooltipForNextFrameInternal(
+			font, GuiTooltipCache.convertSequences(lines, image), x, y, positioner, style, focused
+		);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Replaces Java {@code Stream}/{@code ReferencePipeline} allocations with a direct cached lookup.
+	 */
+	@Overwrite
+	public void setComponentTooltipForNextFrame(
+		Font font,
+		List<Component> lines,
+		int x,
+		int y,
+		@Nullable Identifier style
+	) {
+		this.setTooltipForNextFrameInternal(
+			font, GuiTooltipCache.convertComponents(lines, Optional.empty()), x, y, DefaultTooltipPositioner.INSTANCE, style, false
+		);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Replaces Java {@code Stream}/{@code ReferencePipeline} allocations with a direct loop.
+	 */
+	@Overwrite
+	public void setTooltipForNextFrame(
+		Font font,
+		List<? extends FormattedCharSequence> lines,
+		int x,
+		int y,
+		@Nullable Identifier style
+	) {
+		this.setTooltipForNextFrameInternal(
+			font, GuiTooltipCache.convertSequences(lines, null), x, y, DefaultTooltipPositioner.INSTANCE, style, false
+		);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Replaces Java {@code Stream}/{@code ReferencePipeline} allocations with a direct loop.
+	 */
+	@Overwrite
+	public void setTooltipForNextFrame(
+		Font font,
+		List<FormattedCharSequence> lines,
+		ClientTooltipPositioner positioner,
+		int x,
+		int y,
+		boolean focused
+	) {
+		this.setTooltipForNextFrameInternal(
+			font, GuiTooltipCache.convertSequences(lines, null), x, y, positioner, null, focused
+		);
 	}
 }

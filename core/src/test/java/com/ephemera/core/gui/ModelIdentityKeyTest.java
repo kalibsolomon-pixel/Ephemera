@@ -133,4 +133,31 @@ class ModelIdentityKeyTest {
 		assertEquals(a, b);
 		assertEquals(new ArrayList<>().hashCode(), a.hashCode());
 	}
+
+	@Test
+	void canonicalOwnerMemoMatchesUntilMutated() {
+		AtomicInteger calls = new AtomicInteger();
+		List<Object> ownerElems = list(calls, "splash_potion", "healing");
+		List<Object> dupElems = list(calls, "splash_potion", "healing");
+		ModelIdentityKey owner = new ModelIdentityKey(ownerElems);
+		ModelIdentityKey dup = new ModelIdentityKey(dupElems);
+		ModelIdentityKey other = new ModelIdentityKey(list(calls, "splash_potion", "speed"));
+
+		assertFalse(dup.matchesCanonicalOwner(owner));
+		dup.rememberCanonicalOwner(owner);
+		assertTrue(dup.matchesCanonicalOwner(owner));
+		assertFalse(dup.matchesCanonicalOwner(other));
+		assertFalse(dup.matchesCanonicalOwner(null));
+
+		// Mutating the canonical owner bumps its version and immediately invalidates the memo.
+		ownerElems.add(new Counted("foil", calls));
+		owner.elementAppended();
+		assertFalse(dup.matchesCanonicalOwner(owner));
+
+		// Re-binding memo clears previous canonical owner until re-validated.
+		dup.rememberCanonicalOwner(owner);
+		assertTrue(dup.matchesCanonicalOwner(owner));
+		dup.remember(new Object(), "newSlot");
+		assertFalse(dup.matchesCanonicalOwner(owner));
+	}
 }

@@ -60,6 +60,8 @@ abstract class GuiTextRenderStateCacheMixin implements OriginNormalizedText {
 		return this.y;
 	}
 
+	// Keep @WrapOperation (not @Redirect) so third-party font redirectors such as Aurora's
+	// SdfGuiTextMixin can chain cleanly on Font.prepareText without injection conflicts.
 	@WrapOperation(
 		method = "ensurePrepared",
 		at = @At(

@@ -25,6 +25,10 @@ public final class AoContrast {
 		int[] table = lut(strength);
 		for (int corner = 0; corner < 4; corner++) {
 			int argb = quad.getColor(corner);
+			if (argb == 0xFFFFFFFF) {
+				// Unoccluded full-white corner: table[255] == 255, skip 3 LUT lookups and writeback.
+				continue;
+			}
 			int r = table[(argb >> 16) & 0xFF];
 			int g = table[(argb >> 8) & 0xFF];
 			int b = table[argb & 0xFF];

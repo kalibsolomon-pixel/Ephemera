@@ -3,11 +3,11 @@ package com.ephemera.render.culling;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.FastCubeCollision;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.world.phys.AABB;
 
 /**
- * Static helper for {@code ParticleMoveFastMixin} so the cancellable HEAD handler stays 2 lines
- * and HotSpot C2 can inline and scalar-replace the {@code CallbackInfo} allocation per particle tick.
+ * Static zero-allocation collision helper for {@code ParticleMoveFastMixin}. Operates directly on
+ * the particle's lazy primitive bounding-box coordinates so moving particles never allocate
+ * {@code AABB} or {@code Vec3} objects across ticks.
  */
 public final class FastParticleMove {
 	private FastParticleMove() {}
@@ -26,9 +26,13 @@ public final class FastParticleMove {
 		if (lvl == null) {
 			return false;
 		}
-		AABB bb = p.ephemera$getBoundingBox();
+		p.ephemera$ensureBoxSynced();
 		double[] out = FastCubeCollision.scratchOut();
-		if (!FastCubeCollision.tryCollide(lvl, null, bb, dx, dy, dz, out)) {
+		if (!FastCubeCollision.tryCollide(
+				lvl, null,
+				p.ephemera$minX(), p.ephemera$minY(), p.ephemera$minZ(),
+				p.ephemera$maxX(), p.ephemera$maxY(), p.ephemera$maxZ(),
+				dx, dy, dz, out)) {
 			return false;
 		}
 
@@ -36,8 +40,7 @@ public final class FastParticleMove {
 		double ry = out[1];
 		double rz = out[2];
 		if (rx != 0.0 || ry != 0.0 || rz != 0.0) {
-			p.ephemera$setBoundingBox(bb.move(rx, ry, rz));
-			p.ephemera$setLocationFromBoundingbox();
+			p.ephemera$shiftBoundingBox(rx, ry, rz);
 		}
 		if (Math.abs(dy) >= 9.999999747378752E-6 && Math.abs(ry) < 9.999999747378752E-6) {
 			p.ephemera$setStoppedByCollision(true);

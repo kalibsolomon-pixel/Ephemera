@@ -12,9 +12,10 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 
 /**
- * Eliminates per-frame {@code HashMap$ValueIterator} allocations in 26.3
+ * Eliminates per-frame {@code HashMap$ValueIterator} allocations in
  * {@code SimpleFeatureRenderPhase$FeatureSubmits.isEmpty()} and {@code clear()} (~14.5 MB / 8 s)
  * by tracking a dirty flag and a parallel key/list index alongside {@code batches}.
+ * Shared across MC 26.2 and MC 26.3.
  */
 @Mixin(targets = "net.minecraft.client.renderer.feature.phase.SimpleFeatureRenderPhase$FeatureSubmits")
 abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {

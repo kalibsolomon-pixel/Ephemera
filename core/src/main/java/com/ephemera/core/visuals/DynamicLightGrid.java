@@ -341,7 +341,12 @@ public final class DynamicLightGrid {
 	 * {@code L * (1 - d / L)^2}, so it peaks at L on the emitter and fades with zero slope at the edge.
 	 */
 	public static float falloff(double distanceSq, int level) {
-		if (level <= 0) {
+		return falloff(distanceSq, (float) level);
+	}
+
+	/** Smooth quadratic falloff for fractional faded light levels {@code (0..15]}. */
+	public static float falloff(double distanceSq, float level) {
+		if (!(level > 0.0f)) {
 			return 0.0f;
 		}
 		double reachSq = (double) level * level;

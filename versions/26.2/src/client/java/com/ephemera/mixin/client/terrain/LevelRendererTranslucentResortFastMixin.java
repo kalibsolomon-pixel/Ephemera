@@ -55,11 +55,17 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 	@Unique private long ephemera$lastSweptDigest2;
 	@Unique private int ephemera$lastSweptDigestSize = -1;
 
+	@Unique private static boolean ephemera$digestHealthResolved;
+	@Unique private static boolean ephemera$digestHealthActive;
+
 	@Unique
 	private static boolean ephemera$resortDigestActive() {
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
-			&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin")
-			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (!ephemera$digestHealthResolved) {
+			ephemera$digestHealthActive = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
+				&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin");
+			ephemera$digestHealthResolved = true;
+		}
+		return ephemera$digestHealthActive && !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
 	}
 
 	@Inject(method = "scheduleTranslucentSectionResort", at = @At("HEAD"), cancellable = true)

@@ -117,4 +117,27 @@ final class Wave3BackendVulkanBarrierRangeTest {
 		assertTrue(t.conflicts(HEAP, Long.MAX_VALUE - 1L, 1L, true));
 		assertFalse(t.conflicts(HEAP, 0L, 64L, true));
 	}
+
+	@Test
+	void graphicsReadTrackerElidesDisjointUniformRingAndCatchesWarConflict() {
+		TransferRangeTracker graphicsReads = new TransferRangeTracker();
+		// Pass 1 reads slice [0, 256) of a uniform ring (e.g. Aurora multi-pass blur).
+		graphicsReads.recordRead(HEAP, 0L, 256L);
+		// Writing disjoint slice [256, 512) has no WAR conflict -> skips premature graphics barrier.
+		assertFalse(graphicsReads.conflicts(HEAP, 256L, 256L, true));
+		// Another pass reads [256, 512); still no conflict on [512, 768).
+		graphicsReads.recordRead(HEAP, 256L, 256L);
+		assertFalse(graphicsReads.conflicts(HEAP, 512L, 256L, true));
+		// Overwriting slice [0, 256) that Pass 1 read IS a WAR hazard -> must flush graphics first.
+		assertTrue(graphicsReads.conflicts(HEAP, 0L, 256L, true));
+		assertTrue(graphicsReads.conflicts(HEAP, 128L, 256L, true));
+		// Whole-buffer read (vertex/index buffer) conflicts with any write to that buffer.
+		graphicsReads.recordRead(OTHER, 0L, TransferRangeTracker.WHOLE);
+		assertTrue(graphicsReads.conflicts(OTHER, 4096L, 64L, true));
+		// Untracked graphics read fails closed for every buffer until clear().
+		graphicsReads.markUntracked();
+		assertTrue(graphicsReads.conflicts(0x9999L, 0L, 64L, true));
+		graphicsReads.clear();
+		assertFalse(graphicsReads.conflicts(HEAP, 0L, 256L, true));
+	}
 }

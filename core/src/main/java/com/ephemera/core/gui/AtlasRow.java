@@ -10,10 +10,18 @@ public final class AtlasRow<T> {
 	}
 
 	private final Drawer<T> drawer;
-	private final Object[] items = new Object[8];
+	private final Object[] items;
 	private int x, y, size;
 
 	public AtlasRow(Drawer<T> drawer) {
+		this(8, drawer);
+	}
+
+	public AtlasRow(int capacity, Drawer<T> drawer) {
+		if (capacity <= 0) {
+			throw new IllegalArgumentException("capacity must be positive");
+		}
+		this.items = new Object[capacity];
 		this.drawer = drawer;
 	}
 
@@ -29,6 +37,11 @@ public final class AtlasRow<T> {
 			y = row;
 		}
 		items[size++] = item;
+	}
+
+	/** True when no slots are currently queued in this row. */
+	public boolean isEmpty() {
+		return size == 0;
 	}
 
 	/** Outside a batch the atlas still draws one slot with its normal scissor. */

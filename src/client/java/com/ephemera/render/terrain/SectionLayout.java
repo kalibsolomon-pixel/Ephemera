@@ -46,6 +46,11 @@ public final class SectionLayout {
 		return meshlets != null;
 	}
 
+	/** Non-destructive peek used before attempting GPU upload so a transient upload miss preserves CPU meshlets. */
+	public @Nullable BakedSectionMeshlets peekCpuMeshlets() {
+		return meshlets;
+	}
+
 	/** Transfers ownership of the baked arrays to the caller. */
 	public synchronized @Nullable BakedSectionMeshlets claimCpuMeshlets() {
 		BakedSectionMeshlets claimed = this.meshlets;

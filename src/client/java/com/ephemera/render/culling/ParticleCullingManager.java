@@ -34,8 +34,6 @@ import net.minecraft.world.level.BlockAndLightGetter;
 import org.joml.Quaternionf;
 import org.joml.Quaternionfc;
 
-import static org.joml.Math.fma;
-
 /** Primitive coordinates throughout the hot path: no streams, boxed doubles, or temporary boxes. */
 public final class ParticleCullingManager {
     private static final long[] LIGHT_KEYS = new long[4096], LIGHT_EPOCHS = new long[4096];
@@ -207,7 +205,7 @@ public final class ParticleCullingManager {
                 Class<?> layerDeclarer = null;
                 Class<?> lightDeclarer = null;
                 for (Class<?> c = type; c != null && c != SingleQuadParticle.class; c = c.getSuperclass()) {
-                    if (cleanHierarchy && ClientMixinIntrospection.hasForeignMixins(c)) {
+                    if (cleanHierarchy && ClientMixinIntrospection.hasForeignMethodHooks(c)) {
                         cleanHierarchy = false;
                     }
                     for (var method : c.getDeclaredMethods()) {
@@ -342,9 +340,9 @@ public final class ParticleCullingManager {
         boolean ok = !anyModLoaded(
                 "sodium", "iris", "oculus", "vulkanmod", "particle_core", "badoptimizations",
                 "optifabric", "immediatelyfast", "physicsmod", "particular", "subtle_effects", "visuality")
-            && !ClientMixinIntrospection.hasForeignMixins(SingleQuadParticle.class)
-            && !ClientMixinIntrospection.hasForeignMixins(Particle.class)
-            && !ClientMixinIntrospection.hasForeignMixins(QuadParticleRenderState.class);
+            && !ClientMixinIntrospection.hasForeignMethodHooks(SingleQuadParticle.class)
+            && !ClientMixinIntrospection.hasForeignMethodHooks(Particle.class)
+            && !ClientMixinIntrospection.hasForeignMethodHooks(QuadParticleRenderState.class);
         inlineExtractGate = ok ? 1 : 0;
         return ok;
     }
@@ -360,14 +358,14 @@ public final class ParticleCullingManager {
     private static boolean isParticleClassClean() {
         int g = particleClassCleanGate;
         if (g >= 0) return g == 1;
-        boolean ok = !ClientMixinIntrospection.hasForeignMixins(Particle.class);
+        boolean ok = !ClientMixinIntrospection.hasForeignMethodHooks(Particle.class);
         particleClassCleanGate = ok ? 1 : 0;
         return ok;
     }
     private static boolean isFrustumSnapshotAllowed() {
         int g = frustumSnapshotGate;
         if (g >= 0) return g == 1;
-        boolean ok = !ClientMixinIntrospection.hasForeignMixins(Frustum.class);
+        boolean ok = !ClientMixinIntrospection.hasForeignMethodHooks(Frustum.class);
         frustumSnapshotGate = ok ? 1 : 0;
         return ok;
     }
@@ -982,15 +980,17 @@ public final class ParticleCullingManager {
      * Short-circuiting 6-plane frustum cube test reading the L1-resident group plane snapshot.
      * Tests LEFT (5..9), RIGHT (10..14), BOTTOM (15..19), TOP (20..24) before NEAR (0..4) and
      * FAR (25..29) because the preceding {@code depthCheck} already rejected behind-camera and
-     * beyond-far particles.
+     * beyond-far particles. Uses balanced inline FP arithmetic rather than {@code org.joml.Math.fma}
+     * (24 non-intrinsic wrapper calls blew C2's inlining budget at plane 4, causing 12 out-of-line
+     * calls per particle = 7-8% of Render thread time in JFR).
      */
     static boolean intersectsPlanes(float[] p, float fx, float fy, float fz, float fr) {
-        return fma(p[5], fx, fma(p[6], fy, fma(p[7], fz, fma(p[9], fr, p[8])))) >= 0f
-            && fma(p[10], fx, fma(p[11], fy, fma(p[12], fz, fma(p[14], fr, p[13])))) >= 0f
-            && fma(p[15], fx, fma(p[16], fy, fma(p[17], fz, fma(p[19], fr, p[18])))) >= 0f
-            && fma(p[20], fx, fma(p[21], fy, fma(p[22], fz, fma(p[24], fr, p[23])))) >= 0f
-            && fma(p[0], fx, fma(p[1], fy, fma(p[2], fz, fma(p[4], fr, p[3])))) >= 0f
-            && fma(p[25], fx, fma(p[26], fy, fma(p[27], fz, fma(p[29], fr, p[28])))) >= 0f;
+        return (p[5] * fx + p[6] * fy) + ((p[7] * fz + p[9] * fr) + p[8]) >= 0f
+            && (p[10] * fx + p[11] * fy) + ((p[12] * fz + p[14] * fr) + p[13]) >= 0f
+            && (p[15] * fx + p[16] * fy) + ((p[17] * fz + p[19] * fr) + p[18]) >= 0f
+            && (p[20] * fx + p[21] * fy) + ((p[22] * fz + p[24] * fr) + p[23]) >= 0f
+            && (p[0] * fx + p[1] * fy) + ((p[2] * fz + p[4] * fr) + p[3]) >= 0f
+            && (p[25] * fx + p[26] * fy) + ((p[27] * fz + p[29] * fr) + p[28]) >= 0f;
     }
 
     /** Cold fallback when frustum planes could not be snapshotted (foreign frustum mixin or subclass). */

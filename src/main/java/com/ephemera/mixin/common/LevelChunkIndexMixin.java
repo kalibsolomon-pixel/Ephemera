@@ -1,6 +1,9 @@
 package com.ephemera.mixin.common;
 
 import com.ephemera.EphemeraCommon;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.*;
@@ -24,5 +27,23 @@ abstract class LevelChunkIndexMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/chunk/LevelChunk;getSectionIndex(I)I"))
     private int ephemera$sectionIndex(LevelChunk chunk, int y) {
         return ephemera$fixedHeight ? (y >> 4) - ephemera$minSection : chunk.getSectionIndex(y);
+    }
+
+    @Redirect(
+        method = "clearAllBlockEntities",
+        at = @At(value = "INVOKE", target = "Ljava/util/Map;values()Ljava/util/Collection;")
+    )
+    private Collection<?> ephemera$skipEmptyBlockEntityValues(Map<?, ?> map) {
+        return map.isEmpty() ? Collections.emptyList() : map.values();
+    }
+
+    @Redirect(
+        method = "clearAllBlockEntities",
+        at = @At(value = "INVOKE", target = "Ljava/util/Map;clear()V")
+    )
+    private void ephemera$skipEmptyBlockEntityClear(Map<?, ?> map) {
+        if (!map.isEmpty()) {
+            map.clear();
+        }
     }
 }

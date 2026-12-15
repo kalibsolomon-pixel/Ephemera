@@ -27,10 +27,10 @@ abstract class LivingEntityRotationMixin {
 		if (!ephemera$checkedYaw) {
 			ephemera$checkedYaw = true;
 			// A foreign consumer could retain the quaternion past mulPose.
-			if (!ClientMixinIntrospection.hasForeignMixins(LivingEntityRenderer.class)
-					&& !ClientMixinIntrospection.hasForeignMixins(PoseStack.class)
-					&& !ClientMixinIntrospection.hasForeignMixins(PoseStack.Pose.class)
-					&& !ClientMixinIntrospection.hasForeignMixins(Axis.class)) {
+			if (!ClientMixinIntrospection.hasForeignMethodHooks(LivingEntityRenderer.class)
+					&& !ClientMixinIntrospection.hasForeignMethodHooks(PoseStack.class)
+					&& !ClientMixinIntrospection.hasForeignMethodHooks(PoseStack.Pose.class)
+					&& !ClientMixinIntrospection.hasForeignMethodHooks(Axis.class)) {
 				ephemera$yaw = new Quaternionf();
 			}
 		}

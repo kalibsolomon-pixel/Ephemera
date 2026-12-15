@@ -3,8 +3,8 @@ package com.ephemera.mixin.client.backend;
 import com.ephemera.EphemeraCommon;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
-import it.unimi.dsi.fastutil.objects.Reference2LongOpenHashMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import net.minecraft.client.renderer.StagedVertexBuffer;
@@ -40,26 +40,75 @@ abstract class StagedVertexBufferPoolMixin {
 	@Shadow @Final private List<GpuBuffer> available;
 	@Shadow @Final private List<StagedVertexBuffer.GpuBufferPool.PendingRecycle> pendingRecycle;
 
-	@Unique private Reference2LongOpenHashMap<GpuBuffer> ephemera$idleSince;
+	@Unique private GpuBuffer[] ephemera$idleBufs;
+	@Unique private long[] ephemera$idleSince;
+	@Unique private int ephemera$idleCount;
 	@Unique @SuppressWarnings("unchecked")
 	private final ArrayList<GpuBuffer>[] ephemera$recycleListPool = new ArrayList[EPHEMERA$MAX_RECYCLE_LISTS];
 	@Unique private int ephemera$recycleListPoolSize;
 
 	@Unique
-	private Reference2LongOpenHashMap<GpuBuffer> ephemera$idleMap() {
-		Reference2LongOpenHashMap<GpuBuffer> map = this.ephemera$idleSince;
-		if (map == null) {
-			map = new Reference2LongOpenHashMap<>(8);
-			map.defaultReturnValue(Long.MIN_VALUE);
-			this.ephemera$idleSince = map;
+	private long ephemera$getIdleSince(GpuBuffer buf) {
+		int count = this.ephemera$idleCount;
+		GpuBuffer[] bufs = this.ephemera$idleBufs;
+		for (int i = 0; i < count; i++) {
+			if (bufs[i] == buf) {
+				return this.ephemera$idleSince[i];
+			}
 		}
-		return map;
+		return Long.MIN_VALUE;
+	}
+
+	@Unique
+	private void ephemera$putIdleSince(GpuBuffer buf, long since) {
+		GpuBuffer[] bufs = this.ephemera$idleBufs;
+		long[] times = this.ephemera$idleSince;
+		int count = this.ephemera$idleCount;
+		if (bufs == null) {
+			bufs = this.ephemera$idleBufs = new GpuBuffer[EPHEMERA$MAX_IDLE_BUFFERS + 2];
+			times = this.ephemera$idleSince = new long[EPHEMERA$MAX_IDLE_BUFFERS + 2];
+		} else if (count == bufs.length) {
+			int next = bufs.length * 2;
+			bufs = this.ephemera$idleBufs = Arrays.copyOf(bufs, next);
+			times = this.ephemera$idleSince = Arrays.copyOf(times, next);
+		}
+		bufs[count] = buf;
+		times[count] = since;
+		this.ephemera$idleCount = count + 1;
+	}
+
+	@Unique
+	private void ephemera$removeIdle(GpuBuffer buf) {
+		int count = this.ephemera$idleCount;
+		if (count == 0) {
+			return;
+		}
+		GpuBuffer[] bufs = this.ephemera$idleBufs;
+		for (int i = 0; i < count; i++) {
+			if (bufs[i] == buf) {
+				int last = count - 1;
+				bufs[i] = bufs[last];
+				this.ephemera$idleSince[i] = this.ephemera$idleSince[last];
+				bufs[last] = null;
+				this.ephemera$idleCount = last;
+				return;
+			}
+		}
+	}
+
+	@Unique
+	private void ephemera$clearIdle() {
+		int count = this.ephemera$idleCount;
+		if (count > 0) {
+			Arrays.fill(this.ephemera$idleBufs, 0, count, null);
+			this.ephemera$idleCount = 0;
+		}
 	}
 
 	@ModifyReturnValue(method = "takeBestAvailable", at = @At("RETURN"))
 	private GpuBuffer ephemera$clearAgeOnTake(GpuBuffer taken) {
-		if (taken != null && this.ephemera$idleSince != null) {
-			this.ephemera$idleSince.removeLong(taken);
+		if (taken != null && this.ephemera$idleCount > 0) {
+			ephemera$removeIdle(taken);
 		}
 		return taken;
 	}
@@ -136,9 +185,7 @@ abstract class StagedVertexBufferPoolMixin {
 	)
 	private boolean ephemera$skipEagerAvailableDrain(List<GpuBuffer> avail) {
 		if (!EphemeraCommon.config().backendGlDispatchCache && !EphemeraCommon.config().backendVulkanModernGpu) {
-			if (this.ephemera$idleSince != null) {
-				this.ephemera$idleSince.clear();
-			}
+			ephemera$clearIdle();
 			return avail.isEmpty();
 		}
 		// Skip vanilla's eager clear of available; ephemera$trimAvailableAfterRecycle enforces the
@@ -153,22 +200,22 @@ abstract class StagedVertexBufferPoolMixin {
 		}
 		List<GpuBuffer> avail = this.available;
 		if (avail.isEmpty()) {
+			ephemera$clearIdle();
 			return;
 		}
 		long now = System.nanoTime();
 		if (now == Long.MIN_VALUE) {
 			now = Long.MIN_VALUE + 1L;
 		}
-		Reference2LongOpenHashMap<GpuBuffer> idleMap = ephemera$idleMap();
 		long totalBytes = 0L;
 		int bestExpiredIdx = -1;
 		long bestExpiredAge = -1L;
 		for (int i = avail.size() - 1; i >= 0; i--) {
 			GpuBuffer buf = avail.get(i);
-			long since = idleMap.getLong(buf);
+			long since = ephemera$getIdleSince(buf);
 			long size = buf.size();
 			if (since == Long.MIN_VALUE) {
-				idleMap.put(buf, now);
+				ephemera$putIdleSince(buf, now);
 			} else {
 				long age = now - since;
 				if (age >= EPHEMERA$IDLE_EVICT_NS && age > bestExpiredAge) {
@@ -180,18 +227,18 @@ abstract class StagedVertexBufferPoolMixin {
 		}
 		if (bestExpiredIdx >= 0) {
 			GpuBuffer expired = avail.remove(bestExpiredIdx);
-			idleMap.removeLong(expired);
+			ephemera$removeIdle(expired);
 			totalBytes -= expired.size();
 			expired.close();
 		}
 		while (avail.size() > EPHEMERA$MAX_IDLE_BUFFERS || (totalBytes > EPHEMERA$MAX_IDLE_BYTES && !avail.isEmpty())) {
 			int victim = 0;
 			GpuBuffer vBuf = avail.get(0);
-			long vAge = now - idleMap.getLong(vBuf);
+			long vAge = now - ephemera$getIdleSince(vBuf);
 			long vSize = vBuf.size();
 			for (int i = 1, n = avail.size(); i < n; i++) {
 				GpuBuffer c = avail.get(i);
-				long cAge = now - idleMap.getLong(c);
+				long cAge = now - ephemera$getIdleSince(c);
 				long cSize = c.size();
 				if (cAge > vAge || (cAge == vAge && cSize > vSize)) {
 					victim = i;
@@ -201,7 +248,7 @@ abstract class StagedVertexBufferPoolMixin {
 				}
 			}
 			avail.remove(victim);
-			idleMap.removeLong(vBuf);
+			ephemera$removeIdle(vBuf);
 			totalBytes -= vSize;
 			vBuf.close();
 		}
@@ -209,9 +256,7 @@ abstract class StagedVertexBufferPoolMixin {
 
 	@Inject(method = "close", at = @At("TAIL"))
 	private void ephemera$clearIdleMapOnClose(CallbackInfo ci) {
-		if (this.ephemera$idleSince != null) {
-			this.ephemera$idleSince.clear();
-		}
+		ephemera$clearIdle();
 		for (int i = 0; i < this.ephemera$recycleListPoolSize; i++) {
 			this.ephemera$recycleListPool[i] = null;
 		}

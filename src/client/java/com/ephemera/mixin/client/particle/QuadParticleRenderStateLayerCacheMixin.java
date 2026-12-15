@@ -13,13 +13,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Eliminates repeated {@code Map.computeIfAbsent(layer, lambda)} lookups inside
- * {@link QuadParticleRenderState#add} by caching the most recently used layer's storage
- * per {@link QuadParticleRenderState} instance.
+ * {@link QuadParticleRenderState#add} using a 3-slot inline MRU cache (covering all three vanilla
+ * particle layers — {@code TERRAIN}, {@code OPAQUE}, {@code TRANSLUCENT} — without thrashing when
+ * particle layers interleave).
  */
 @Mixin(QuadParticleRenderState.class)
 abstract class QuadParticleRenderStateLayerCacheMixin {
-	@Unique private SingleQuadParticle.Layer ephemera$lastLayer;
-	@Unique private Object ephemera$lastStorage;
+	@Unique private SingleQuadParticle.Layer ephemera$layer0;
+	@Unique private Object ephemera$storage0;
+	@Unique private SingleQuadParticle.Layer ephemera$layer1;
+	@Unique private Object ephemera$storage1;
+	@Unique private SingleQuadParticle.Layer ephemera$layer2;
+	@Unique private Object ephemera$storage2;
 
 	@SuppressWarnings({"rawtypes", "unchecked"})
 	@Redirect(
@@ -31,20 +36,48 @@ abstract class QuadParticleRenderStateLayerCacheMixin {
 		require = 1
 	)
 	private Object ephemera$cacheLayerStorage(Map map, Object key, Function mappingFunction) {
-		if (key == ephemera$lastLayer && ephemera$lastStorage != null) {
-			return ephemera$lastStorage;
+		if (key == ephemera$layer0 && ephemera$storage0 != null) {
+			return ephemera$storage0;
+		}
+		if (key == ephemera$layer1 && ephemera$storage1 != null) {
+			SingleQuadParticle.Layer l = ephemera$layer1;
+			Object s = ephemera$storage1;
+			ephemera$layer1 = ephemera$layer0;
+			ephemera$storage1 = ephemera$storage0;
+			ephemera$layer0 = l;
+			ephemera$storage0 = s;
+			return s;
+		}
+		if (key == ephemera$layer2 && ephemera$storage2 != null) {
+			SingleQuadParticle.Layer l = ephemera$layer2;
+			Object s = ephemera$storage2;
+			ephemera$layer2 = ephemera$layer1;
+			ephemera$storage2 = ephemera$storage1;
+			ephemera$layer1 = ephemera$layer0;
+			ephemera$storage1 = ephemera$storage0;
+			ephemera$layer0 = l;
+			ephemera$storage0 = s;
+			return s;
 		}
 		Object storage = map.computeIfAbsent(key, mappingFunction);
-		if (key instanceof SingleQuadParticle.Layer layer) {
-			ephemera$lastLayer = layer;
-			ephemera$lastStorage = storage;
+		if (key instanceof SingleQuadParticle.Layer layer && storage != null) {
+			ephemera$layer2 = ephemera$layer1;
+			ephemera$storage2 = ephemera$storage1;
+			ephemera$layer1 = ephemera$layer0;
+			ephemera$storage1 = ephemera$storage0;
+			ephemera$layer0 = layer;
+			ephemera$storage0 = storage;
 		}
 		return storage;
 	}
 
 	@Inject(method = "clear", at = @At("HEAD"))
 	private void ephemera$clearLayerCache(CallbackInfo ci) {
-		ephemera$lastLayer = null;
-		ephemera$lastStorage = null;
+		ephemera$layer0 = null;
+		ephemera$storage0 = null;
+		ephemera$layer1 = null;
+		ephemera$storage1 = null;
+		ephemera$layer2 = null;
+		ephemera$storage2 = null;
 	}
 }

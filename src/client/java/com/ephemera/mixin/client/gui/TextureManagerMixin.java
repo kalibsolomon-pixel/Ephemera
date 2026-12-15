@@ -7,6 +7,7 @@ import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -19,24 +20,21 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(TextureManager.class)
 abstract class TextureManagerMixin {
-	// Render-thread-only 4-entry reference-identity cache for TextureManager.getTexture(Identifier).
-	// Eliminates repeated HashMap probing for hot repeated atlases (blocks, entities, particles,
-	// font, GUI) while standing down if any foreign mixin touches TextureManager.
+	// Render-thread-only 2-way x 32-set (64-slot) reference-identity cache for TextureManager.getTexture(Identifier).
+	// Holds all hot atlases plus Aurora's UiLayerCache HUD panels simultaneously with zero conflict thrashing,
+	// while standing down if any foreign mixin touches TextureManager.
+	@Unique private static final int EPHEMERA$CACHE_SETS = 32;
+	@Unique private static final int EPHEMERA$CACHE_SET_MASK = EPHEMERA$CACHE_SETS - 1;
+	@Unique private static final int EPHEMERA$CACHE_SLOTS = EPHEMERA$CACHE_SETS * 2;
 	@Unique private static volatile Thread ephemera$renderThread;
 	@Unique private static int ephemera$mruAllowedState; // 0 = unknown, 1 = allowed, -1 = blocked
 
 	@Unique private final AtomicInteger ephemera$clearEpoch = new AtomicInteger();
 	@Unique private int ephemera$seenEpoch;
 	@Unique private volatile boolean ephemera$closing;
-	@Unique private Object ephemera$k0;
-	@Unique private Object ephemera$k1;
-	@Unique private Object ephemera$k2;
-	@Unique private Object ephemera$k3;
-	@Unique private Object ephemera$v0;
-	@Unique private Object ephemera$v1;
-	@Unique private Object ephemera$v2;
-	@Unique private Object ephemera$v3;
-	@Unique private int ephemera$nextSlot;
+	@Unique private final Object[] ephemera$keys = new Object[EPHEMERA$CACHE_SLOTS];
+	@Unique private final Object[] ephemera$vals = new Object[EPHEMERA$CACHE_SLOTS];
+	@Unique private final byte[] ephemera$victim = new byte[EPHEMERA$CACHE_SETS];
 
 	@Unique
 	private static boolean ephemera$isOnRenderThread() {
@@ -65,15 +63,8 @@ abstract class TextureManagerMixin {
 	@Unique
 	private void ephemera$clearSlotsOnRenderThread(int epoch) {
 		this.ephemera$seenEpoch = epoch;
-		this.ephemera$k0 = null;
-		this.ephemera$k1 = null;
-		this.ephemera$k2 = null;
-		this.ephemera$k3 = null;
-		this.ephemera$v0 = null;
-		this.ephemera$v1 = null;
-		this.ephemera$v2 = null;
-		this.ephemera$v3 = null;
-		this.ephemera$nextSlot = 0;
+		Arrays.fill(this.ephemera$keys, null);
+		Arrays.fill(this.ephemera$vals, null);
 	}
 
 	@WrapOperation(
@@ -85,23 +76,29 @@ abstract class TextureManagerMixin {
 			return original.call(map, key);
 		}
 		int epoch = this.ephemera$clearEpoch.get();
+		int set = ((System.identityHashCode(key) * 0x9E3779B9) >>> 27) & EPHEMERA$CACHE_SET_MASK;
+		int s0 = set << 1;
 		if (epoch != this.ephemera$seenEpoch) {
 			ephemera$clearSlotsOnRenderThread(epoch);
 		} else {
-			if (key == this.ephemera$k0) return this.ephemera$v0;
-			if (key == this.ephemera$k1) return this.ephemera$v1;
-			if (key == this.ephemera$k2) return this.ephemera$v2;
-			if (key == this.ephemera$k3) return this.ephemera$v3;
+			Object[] keys = this.ephemera$keys;
+			if (keys[s0] == key) {
+				this.ephemera$victim[set] = 1;
+				return this.ephemera$vals[s0];
+			}
+			int s1 = s0 + 1;
+			if (keys[s1] == key) {
+				this.ephemera$victim[set] = 0;
+				return this.ephemera$vals[s1];
+			}
 		}
 		Object value = original.call(map, key);
 		if (value != null && !this.ephemera$closing && this.ephemera$clearEpoch.get() == epoch) {
-			switch (this.ephemera$nextSlot) {
-				case 0 -> { this.ephemera$k0 = key; this.ephemera$v0 = value; }
-				case 1 -> { this.ephemera$k1 = key; this.ephemera$v1 = value; }
-				case 2 -> { this.ephemera$k2 = key; this.ephemera$v2 = value; }
-				default -> { this.ephemera$k3 = key; this.ephemera$v3 = value; }
-			}
-			this.ephemera$nextSlot = (this.ephemera$nextSlot + 1) & 3;
+			int victim = this.ephemera$victim[set] & 1;
+			int slot = s0 + victim;
+			this.ephemera$victim[set] = (byte) (victim ^ 1);
+			this.ephemera$keys[slot] = key;
+			this.ephemera$vals[slot] = value;
 		}
 		return value;
 	}

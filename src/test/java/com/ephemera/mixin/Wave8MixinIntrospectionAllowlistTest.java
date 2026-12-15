@@ -14,6 +14,8 @@ import java.lang.constant.MethodTypeDesc;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import org.junit.jupiter.api.Test;
+import org.spongepowered.asm.mixin.gen.Accessor;
+import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.transformer.meta.MixinMerged;
 
 /**
@@ -105,6 +107,37 @@ final class Wave8MixinIntrospectionAllowlistTest {
 	}
 
 	@Test
+	void allowsVerifiedOrthogonalAuroraHooksAndFailsClosedOtherwise() throws Exception {
+		String entityRenderer = "net.minecraft.client.renderer.entity.EntityRenderer";
+		String textureManager = "net.minecraft.client.renderer.texture.TextureManager";
+		String livingRenderer = "net.minecraft.client.renderer.entity.LivingEntityRenderer";
+
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(entityRenderer,
+			"com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin", "handler$zba000$aurora$memory$hidden")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(entityRenderer,
+			"com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin", "handler$zba000$aurora$otherHook")));
+
+		assertFalse(ClientMixinIntrospection.hasForeignMixins(mergedClass(textureManager,
+			"com.aurora.client.mixin.TextureManagerAnimationMixin", "handler$zbb000$aurora$countAnimationStep")));
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(mergedClass(textureManager,
+			"com.aurora.client.mixin.TextureManagerAnimationMixin", "handler$zbb000$aurora$getTexture")));
+
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(livingRenderer,
+			"com.aurora.client.mixin.HitColorFlashLengthMixin", "handler$zbc000$aurora$flashLength",
+			"com.aurora.client.mixin.LivingEntityRendererExtractMixin", "handler$zbd000$aurora$captureHealth",
+			"com.aurora.client.mixin.LivingEntityRendererNameTagMixin", "redirect$zbe000$aurora$allowSelfNameTagInThirdPerson",
+			"com.aurora.client.mixin.PlayerHealthLabelMixin", "handler$zbf000$aurora$drawHealth",
+			"com.aurora.client.mixin.PlayerHealthLabelMixin", "healthColor",
+			"com.aurora.client.mixin.PlayerHealthLabelMixin", "formatHp",
+			"com.aurora.client.mixin.memory.MemoryNametagMixin", "handler$zbg000$aurora$memory$nametag")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(livingRenderer,
+			"com.aurora.client.mixin.HitColorFlashLengthMixin", "handler$zbc000$aurora$setupRotations")));
+		// Wrong target class must still fail closed.
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(textureManager,
+			"com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin", "handler$zba000$aurora$memory$hidden")));
+	}
+
+	@Test
 	void hasForeignMixinsScansMergedMethods() throws Exception {
 		assertTrue(ClientMixinIntrospection.hasForeignMixins(null));
 		// Without a Mixin runtime the real targets carry no merged methods.
@@ -126,6 +159,68 @@ final class Wave8MixinIntrospectionAllowlistTest {
 		// The allowlist is keyed by the exact target class, so Fabric's mixin name alone is not enough.
 		assertTrue(ClientMixinIntrospection.hasForeignMixins(mergedClass("net.minecraft.client.gui.Gui",
 			FABRIC_GUI_MIXIN, "handler$zza000$fabric-rendering-v1$drawStackOverlay")));
+	}
+
+	@Test
+	void distinguishesPureAccessorsAndInvokersFromBehavioralHooks() throws Exception {
+		String particleTarget = "net.minecraft.client.particle.SingleQuadParticle";
+		String auroraAccessor = "com.aurora.client.mixin.ParticleAccessor";
+
+		// Read-only @Accessor getter: ignored by both hasForeignMixins and hasForeignMethodHooks.
+		Class<?> getterOnly = mergedAnnotatedClass(particleTarget, auroraAccessor,
+			"aurora$getScale", MethodTypeDesc.of(ConstantDescs.CD_float), Accessor.class);
+		assertFalse(ClientMixinIntrospection.hasForeignMixins(getterOnly));
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(getterOnly));
+
+		// Mutating @Accessor setter: rejected by strict hasForeignMixins, allowed by hasForeignMethodHooks.
+		Class<?> setterOnly = mergedAnnotatedClass(particleTarget, auroraAccessor,
+			"aurora$setScale", MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_float), Accessor.class);
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(setterOnly));
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(setterOnly));
+
+		// @Invoker proxy: rejected by strict hasForeignMixins, allowed by hasForeignMethodHooks.
+		Class<?> invokerOnly = mergedAnnotatedClass(particleTarget, "com.example.mixin.ParticleInvoker",
+			"callGetLightCoords", MethodTypeDesc.of(ConstantDescs.CD_int, ConstantDescs.CD_float), Invoker.class);
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(invokerOnly));
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(invokerOnly));
+
+		// Non-accessor @MixinMerged handler: rejected by both.
+		Class<?> behavioralHook = mergedClass(particleTarget,
+			"com.example.mixin.ParticleHookMixin", "handler$zza000$example$extract");
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(behavioralHook));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(behavioralHook));
+	}
+
+	private static Class<?> mergedAnnotatedClass(
+		String className, String mixin, String methodName, MethodTypeDesc desc, Class<?> extraAnnotation
+	) {
+		ClassDesc mergedType = ClassDesc.of(MixinMerged.class.getName());
+		ClassDesc extraType = ClassDesc.of(extraAnnotation.getName());
+		byte[] bytes = ClassFile.of().build(ClassDesc.of(className), cb -> {
+			cb.withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
+			cb.withMethod(methodName, desc, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, mb -> mb
+				.with(RuntimeVisibleAnnotationsAttribute.of(
+					Annotation.of(mergedType,
+						AnnotationElement.ofString("mixin", mixin),
+						AnnotationElement.ofInt("priority", 1000)),
+					Annotation.of(extraType)))
+				.withCode(code -> {
+					if (desc.returnType().equals(ConstantDescs.CD_void)) {
+						code.return_();
+					} else if (desc.returnType().equals(ConstantDescs.CD_float)) {
+						code.fconst_0();
+						code.freturn();
+					} else {
+						code.iconst_0();
+						code.ireturn();
+					}
+				}));
+		});
+		return new ClassLoader(Wave8MixinIntrospectionAllowlistTest.class.getClassLoader()) {
+			Class<?> define() {
+				return defineClass(className, bytes, 0, bytes.length);
+			}
+		}.define();
 	}
 
 	/**

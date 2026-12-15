@@ -243,6 +243,10 @@ abstract class SettingRow {
 		private Component disabledReason;
 		private Supplier<String> parentFieldId;
 		VideoLayout.Control control = new VideoLayout.Control(0, 0);
+		private Font cachedLabelFont;
+		private int cachedLabelMaxW = -1;
+		private String cachedLabelRaw;
+		private String cachedLabelFitted = "";
 
 		OptionRow(Binding<T> binding) {
 			this.binding = binding;
@@ -375,7 +379,18 @@ abstract class SettingRow {
 				g.fill(x + 7, y, x + 8, y + height() - 1, UiTheme.DIVIDER);
 			}
 			Font font = host.font();
-			String text = UiTheme.fit(font, binding.label().getString(), Math.max(0, labelRight - labelX));
+			int maxLabelW = Math.max(0, labelRight - labelX);
+			String rawLabel = binding.label().getString();
+			String text;
+			if (font == cachedLabelFont && maxLabelW == cachedLabelMaxW && rawLabel.equals(cachedLabelRaw)) {
+				text = cachedLabelFitted;
+			} else {
+				text = UiTheme.fit(font, rawLabel, maxLabelW);
+				cachedLabelFont = font;
+				cachedLabelMaxW = maxLabelW;
+				cachedLabelRaw = rawLabel;
+				cachedLabelFitted = text;
+			}
 			drawHighlighted(font, g, text, labelX, UiTheme.centerY(font, y, BOX_H), on ? UiTheme.TEXT : UiTheme.TEXT_FAINT,
 				on ? host.highlight() : "");
 		}
@@ -576,6 +591,12 @@ abstract class SettingRow {
 		/** Eased filled-track brighten, 0..1, up while dragging. */
 		private double dragGlow;
 		private int valueRoom;
+		private Font cachedValFont;
+		private int cachedValRoom = -1;
+		private Object cachedValObj;
+		private boolean cachedValValid;
+		private String cachedValText = "";
+		private int cachedValWidth;
 
 		Slider(Binding<T> binding, SliderModel<T> model, boolean deferred) {
 			super(binding);
@@ -637,11 +658,25 @@ abstract class SettingRow {
 			boolean active = enabled();
 			Font font = host.font();
 			T value = shown();
-			String valueText = UiTheme.fit(font, binding.format(value).getString(), valueRoom);
+			String valueText;
+			int valueW;
+			if (cachedValValid && font == cachedValFont && valueRoom == cachedValRoom && Objects.equals(value, cachedValObj)) {
+				valueText = cachedValText;
+				valueW = cachedValWidth;
+			} else {
+				valueText = UiTheme.fit(font, binding.format(value).getString(), valueRoom);
+				valueW = font.width(valueText);
+				cachedValFont = font;
+				cachedValRoom = valueRoom;
+				cachedValObj = value;
+				cachedValText = valueText;
+				cachedValWidth = valueW;
+				cachedValValid = true;
+			}
 			boolean match = showMatch(host, w);
 			int valueRight = control.drop() > 0 ? x + w - VideoLayout.PAD
 				: controlX(x, w) - VideoLayout.PAD - (match ? MATCH_W + MATCH_GAP : 0);
-			int valueX = valueRight - font.width(valueText);
+			int valueX = valueRight - valueW;
 			frame(host, g, x, y, w, hovered, valueX - VideoLayout.PAD);
 			g.text(font, valueText, valueX, UiTheme.centerY(font, y, BOX_H),
 				!active ? UiTheme.TEXT_FAINT : dragging ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
@@ -803,6 +838,16 @@ abstract class SettingRow {
 		private final Supplier<List<T>> values;
 		/** Eased active segment index for segmented controls (-1 until first render). */
 		private double segAnim = -1.0;
+		private Font cachedChoiceFont;
+		private List<T> cachedChoiceList;
+		private int cachedChoiceCw = -1;
+		private boolean cachedSegmented;
+		private Component[] cachedSegmentLabels;
+		private int[] cachedSegmentWidths;
+		private Object cachedCycleVal;
+		private boolean cachedCycleValid;
+		private String cachedCycleText = "";
+		private int cachedCycleTextW;
 
 		Choice(Binding<T> binding, Supplier<List<T>> values) {
 			super(binding);
@@ -852,15 +897,38 @@ abstract class SettingRow {
 		}
 
 		private boolean segmented(Font font, List<T> list, int cw) {
+			if (font == cachedChoiceFont && list == cachedChoiceList && cw == cachedChoiceCw) {
+				return cachedSegmented;
+			}
+			cachedChoiceFont = font;
+			cachedChoiceList = list;
+			cachedChoiceCw = cw;
+			cachedCycleValid = false;
 			if (list.isEmpty() || list.size() > 3) {
+				cachedSegmented = false;
+				cachedSegmentLabels = null;
+				cachedSegmentWidths = null;
 				return false;
 			}
-			int seg = cw / list.size();
-			for (T v : list) {
-				if (font.width(binding.format(v)) + 8 > seg) {
+			int count = list.size();
+			int seg = cw / count;
+			Component[] labels = new Component[count];
+			int[] widths = new int[count];
+			for (int i = 0; i < count; i++) {
+				Component label = binding.format(list.get(i));
+				int lw = font.width(label);
+				if (lw + 8 > seg) {
+					cachedSegmented = false;
+					cachedSegmentLabels = null;
+					cachedSegmentWidths = null;
 					return false;
 				}
+				labels[i] = label;
+				widths[i] = lw;
 			}
+			cachedSegmented = true;
+			cachedSegmentLabels = labels;
+			cachedSegmentWidths = widths;
 			return true;
 		}
 
@@ -893,7 +961,6 @@ abstract class SettingRow {
 					UiTheme.box(g, pillX, cy + 1, pillW, ch - 2, active ? UiTheme.ACCENT : UiTheme.TICK);
 				}
 				for (int i = 0; i < count; i++) {
-					T v = list.get(i);
 					int sx = cx + i * seg;
 					int sw = i == count - 1 ? cw - i * seg : seg;
 					boolean selected = i == selectedIdx;
@@ -901,9 +968,9 @@ abstract class SettingRow {
 					if (!selected && over) {
 						UiTheme.box(g, sx + 1, cy + 1, sw - 2, ch - 2, UiTheme.SURFACE_HOVER);
 					}
-					Component label = binding.format(v);
+					Component label = cachedSegmentLabels[i];
 					int color = !active ? UiTheme.TEXT_FAINT : selected ? UiTheme.ON_ACCENT : over ? UiTheme.TEXT : UiTheme.TEXT_DIM;
-					g.text(font, label, sx + (sw - font.width(label)) / 2, UiTheme.centerY(font, cy, ch), color, false);
+					g.text(font, label, sx + (sw - cachedSegmentWidths[i]) / 2, UiTheme.centerY(font, cy, ch), color, false);
 				}
 				return;
 			}
@@ -912,8 +979,20 @@ abstract class SettingRow {
 			int ty = UiTheme.centerY(font, cy, ch);
 			g.text(font, "<", cx + 5, ty, overLeft ? UiTheme.ACCENT_TEXT : active && hovered ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
 			g.text(font, ">", cx + cw - 5 - font.width(">"), ty, over && !overLeft ? UiTheme.ACCENT_TEXT : active && hovered ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
-			String text = UiTheme.fit(font, binding.format(current).getString(), cw - VideoLayout.ARROWS);
-			g.text(font, text, cx + (cw - font.width(text)) / 2, ty, active ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
+			String text;
+			int textW;
+			if (cachedCycleValid && Objects.equals(current, cachedCycleVal)) {
+				text = cachedCycleText;
+				textW = cachedCycleTextW;
+			} else {
+				text = UiTheme.fit(font, binding.format(current).getString(), cw - VideoLayout.ARROWS);
+				textW = font.width(text);
+				cachedCycleVal = current;
+				cachedCycleText = text;
+				cachedCycleTextW = textW;
+				cachedCycleValid = true;
+			}
+			g.text(font, text, cx + (cw - textW) / 2, ty, active ? UiTheme.TEXT : UiTheme.TEXT_FAINT, false);
 		}
 
 		@Override
@@ -961,8 +1040,9 @@ abstract class SettingRow {
 		private final Component description;
 		private final Consumer<Host> action;
 		private Component feedbackLabel;
-		private long feedbackDurationMs;
-		private long feedbackUntilMs;
+		private long feedbackDurationNs;
+		private long feedbackUntilNs;
+		private boolean feedbackActive;
 		private double hoverAnim;
 
 		Action(String id, Consumer<Host> action) {
@@ -975,7 +1055,7 @@ abstract class SettingRow {
 
 		Action withFeedback(String feedbackKey, long durationMs) {
 			this.feedbackLabel = Component.translatable(feedbackKey);
-			this.feedbackDurationMs = durationMs;
+			this.feedbackDurationNs = durationMs * 1_000_000L;
 			return this;
 		}
 
@@ -1002,7 +1082,10 @@ abstract class SettingRow {
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			boolean pending = "reloadShaders".equals(id) && host.shadersDirty();
-			boolean showingFeedback = feedbackLabel != null && System.currentTimeMillis() < feedbackUntilMs;
+			boolean showingFeedback = feedbackActive && feedbackLabel != null && System.nanoTime() - feedbackUntilNs < 0L;
+			if (!showingFeedback) {
+				feedbackActive = false;
+			}
 			hoverAnim = UiTheme.approach(hoverAnim, hovered ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
 			UiTheme.box(g, x, y, w, BOX_H, UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, hoverAnim));
 			UiTheme.outline(g, x, y, w, BOX_H, pending ? UiTheme.WARN : showingFeedback ? UiTheme.ACCENT_LINE : hovered ? UiTheme.TEXT_DIM : UiTheme.BORDER);
@@ -1021,8 +1104,9 @@ abstract class SettingRow {
 		@Override
 		boolean activate(Host host) {
 			action.accept(host);
-			if (feedbackLabel != null && feedbackDurationMs > 0L) {
-				feedbackUntilMs = System.currentTimeMillis() + feedbackDurationMs;
+			if (feedbackLabel != null && feedbackDurationNs > 0L) {
+				feedbackUntilNs = System.nanoTime() + feedbackDurationNs;
+				feedbackActive = true;
 			}
 			return true;
 		}

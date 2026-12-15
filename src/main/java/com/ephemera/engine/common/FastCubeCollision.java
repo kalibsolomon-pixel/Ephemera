@@ -5,10 +5,12 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -16,6 +18,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -37,7 +40,112 @@ public final class FastCubeCollision {
 	private static final ThreadLocal<double[]> SCRATCH_OUT =
 		ThreadLocal.withInitial(() -> new double[3]);
 
+	/**
+	 * Third-party modded blocks may override {@code BlockBehaviour#getCollisionShape} in a way that
+	 * depends on {@link CollisionContext} (e.g. entity-filtered barriers or modded scaffolding).
+	 * Vanilla blocks' context-sensitive cases ({@code SCAFFOLDING}, {@code POWDER_SNOW},
+	 * {@code LiquidBlock}) are checked explicitly above; any non-vanilla block class overriding
+	 * {@code getCollisionShape} bails out to vanilla so {@code CollisionContext.of(entity)} runs.
+	 */
+	private static final ClassValue<Boolean> MODDED_CUSTOM_COLLISION = new ClassValue<>() {
+		@Override
+		protected Boolean computeValue(Class<?> type) {
+			if (type.getName().startsWith("net.minecraft.")) {
+				return Boolean.FALSE;
+			}
+			for (Class<?> c = type; c != null && c != BlockBehaviour.class && c != Object.class; c = c.getSuperclass()) {
+				if (c.getName().startsWith("net.minecraft.")) {
+					return Boolean.FALSE;
+				}
+				try {
+					c.getDeclaredMethod("getCollisionShape",
+						BlockState.class, BlockGetter.class, BlockPos.class, CollisionContext.class);
+					return Boolean.TRUE;
+				} catch (NoSuchMethodException ignored) {
+				} catch (Throwable t) {
+					return Boolean.TRUE;
+				}
+			}
+			return Boolean.FALSE;
+		}
+	};
+
 	private FastCubeCollision() {}
+
+	/**
+	 * Zero-allocation primitive equivalent of
+	 * {@code new AABB(bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ).collidedAlongVector(new Vec3(dx, dy, dz), boxes)},
+	 * bit-exact with vanilla's Minkowski inflation, {@link AABB#contains(double, double, double)},
+	 * and {@link AABB#clip(double, double, double, double, double, double, net.minecraft.world.phys.Vec3, net.minecraft.world.phys.Vec3)}.
+	 */
+	public static boolean collidedAlongVector(
+		double bMinX, double bMinY, double bMinZ,
+		double bMaxX, double bMaxY, double bMaxZ,
+		double dx, double dy, double dz,
+		java.util.List<AABB> boxes
+	) {
+		int n = boxes.size();
+		if (n == 0) {
+			return false;
+		}
+		double sx = Mth.lerp(0.5, bMinX, bMaxX);
+		double sy = Mth.lerp(0.5, bMinY, bMaxY);
+		double sz = Mth.lerp(0.5, bMinZ, bMaxZ);
+		double ex = sx + dx;
+		double ey = sy + dy;
+		double ez = sz + dz;
+		// Match AABB.clip's exact IEEE-754 delta (end - start) after adding delta to start.
+		double cdx = ex - sx;
+		double cdy = ey - sy;
+		double cdz = ez - sz;
+		double infX = (bMaxX - bMinX) * 0.5 - EPS;
+		double infY = (bMaxY - bMinY) * 0.5 - EPS;
+		double infZ = (bMaxZ - bMinZ) * 0.5 - EPS;
+
+		for (int i = 0; i < n; i++) {
+			AABB box = boxes.get(i);
+			double minX = box.minX - infX;
+			double maxX = box.maxX + infX;
+			double minY = box.minY - infY;
+			double maxY = box.maxY + infY;
+			double minZ = box.minZ - infZ;
+			double maxZ = box.maxZ + infZ;
+			if ((ex >= minX && ex < maxX && ey >= minY && ey < maxY && ez >= minZ && ez < maxZ)
+				|| (sx >= minX && sx < maxX && sy >= minY && sy < maxY && sz >= minZ && sz < maxZ)) {
+				return true;
+			}
+			// AABB.getDirection returns non-null iff at least one face hits with 0 < t < 1.
+			if (cdx > EPS) {
+				if (clipFaceHit(cdx, cdy, cdz, minX, minY, maxY, minZ, maxZ, sx, sy, sz)) return true;
+			} else if (cdx < -EPS) {
+				if (clipFaceHit(cdx, cdy, cdz, maxX, minY, maxY, minZ, maxZ, sx, sy, sz)) return true;
+			}
+			if (cdy > EPS) {
+				if (clipFaceHit(cdy, cdz, cdx, minY, minZ, maxZ, minX, maxX, sy, sz, sx)) return true;
+			} else if (cdy < -EPS) {
+				if (clipFaceHit(cdy, cdz, cdx, maxY, minZ, maxZ, minX, maxX, sy, sz, sx)) return true;
+			}
+			if (cdz > EPS) {
+				if (clipFaceHit(cdz, cdx, cdy, minZ, minX, maxX, minY, maxY, sz, sx, sy)) return true;
+			} else if (cdz < -EPS) {
+				if (clipFaceHit(cdz, cdx, cdy, maxZ, minX, maxX, minY, maxY, sz, sx, sy)) return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean clipFaceHit(
+		double dPrimary, double dA, double dB,
+		double plane, double minA, double maxA, double minB, double maxB,
+		double sPrimary, double sA, double sB
+	) {
+		double t = (plane - sPrimary) / dPrimary;
+		double hitA = sA + t * dA;
+		double hitB = sB + t * dB;
+		return 0.0 < t && t < 1.0
+			&& minA - EPS < hitA && hitA < maxA + EPS
+			&& minB - EPS < hitB && hitB < maxB + EPS;
+	}
 
 	public static double[] scratchOut() {
 		return SCRATCH_OUT.get();
@@ -72,13 +180,18 @@ public final class FastCubeCollision {
 			return -1;
 		}
 		int minSecY = minLevelY >> 4;
-		int cx0 = x0 >> 4;
-		int cx1 = x1 >> 4;
-		int cz0 = z0 >> 4;
-		int cz1 = z1 >> 4;
+		int scanX0 = x0 - 1;
+		int scanX1 = x1 + 1;
 		int scanY0 = y0 > minLevelY ? y0 - 1 : y0;
+		int scanY1 = y1 < maxLevelY ? y1 + 1 : y1;
+		int scanZ0 = z0 - 1;
+		int scanZ1 = z1 + 1;
+		int cx0 = scanX0 >> 4;
+		int cx1 = scanX1 >> 4;
+		int cz0 = scanZ0 >> 4;
+		int cz1 = scanZ1 >> 4;
 		int sy0 = (scanY0 >> 4) - minSecY;
-		int sy1 = (y1 >> 4) - minSecY;
+		int sy1 = (scanY1 >> 4) - minSecY;
 
 		FastChunkLookup fastLookup = level instanceof FastChunkLookup f ? f : null;
 		boolean lavaIsEmpty = entity == null || entity instanceof ItemEntity;
@@ -87,8 +200,8 @@ public final class FastCubeCollision {
 		BlockPos.MutableBlockPos mpos = SCRATCH_POS.get();
 
 		for (int cz = cz0; cz <= cz1; cz++) {
-			int lz0 = (cz == cz0) ? (z0 & 15) : 0;
-			int lz1 = (cz == cz1) ? (z1 & 15) : 15;
+			int lz0 = (cz == cz0) ? (scanZ0 & 15) : 0;
+			int lz1 = (cz == cz1) ? (scanZ1 & 15) : 15;
 			int bzBase = cz << 4;
 			for (int cx = cx0; cx <= cx1; cx++) {
 				LevelChunk lc;
@@ -102,8 +215,8 @@ public final class FastCubeCollision {
 					return -1;
 				}
 				LevelChunkSection[] sections = lc.getSections();
-				int lx0 = (cx == cx0) ? (x0 & 15) : 0;
-				int lx1 = (cx == cx1) ? (x1 & 15) : 15;
+				int lx0 = (cx == cx0) ? (scanX0 & 15) : 0;
+				int lx1 = (cx == cx1) ? (scanX1 & 15) : 15;
 				int bxBase = cx << 4;
 
 				for (int sy = sy0; sy <= sy1; sy++) {
@@ -116,18 +229,24 @@ public final class FastCubeCollision {
 					}
 					int secWorldY = (sy + minSecY) << 4;
 					int ly0 = (sy == sy0) ? (scanY0 & 15) : 0;
-					int ly1 = (sy == sy1) ? (y1 & 15) : 15;
+					int ly1 = (sy == sy1) ? (scanY1 & 15) : 15;
 					for (int ly = ly0; ly <= ly1; ly++) {
 						int wy = secWorldY + ly;
-						boolean isBelowGuard = wy < y0;
+						int yOut = (wy < y0 || wy > y1) ? 1 : 0;
 						for (int lz = lz0; lz <= lz1; lz++) {
 							int wz = bzBase + lz;
+							int yzOut = yOut + ((wz < z0 || wz > z1) ? 1 : 0);
 							for (int lx = lx0; lx <= lx1; lx++) {
+								int wx = bxBase + lx;
+								int edgeCount = yzOut + ((wx < x0 || wx > x1) ? 1 : 0);
+								if (edgeCount == 3) {
+									continue;
+								}
 								BlockState state = sec.getBlockState(lx, ly, lz);
 								if (state.isAir()) {
 									continue;
 								}
-								if (isBelowGuard) {
+								if (edgeCount != 0) {
 									if (state.hasLargeCollisionShape()) {
 										return -1;
 									}
@@ -152,10 +271,11 @@ public final class FastCubeCollision {
 									// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
 									continue;
 								}
-								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {
+								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW
+									|| block == Blocks.MOVING_PISTON || state.hasLargeCollisionShape()
+									|| MODDED_CUSTOM_COLLISION.get(block.getClass())) {
 									return -1;
 								}
-								int wx = bxBase + lx;
 								mpos.set(wx, wy, wz);
 								if (state.isCollisionShapeFullBlock(level, mpos)) {
 									if (box.maxX - EPS > wx && box.minX + EPS < wx + 1
@@ -196,15 +316,36 @@ public final class FastCubeCollision {
 		double dz,
 		double[] out
 	) {
+		return tryCollide(level, entity, box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ, dx, dy, dz, out);
+	}
+
+	/**
+	 * Primitive-coordinate overload avoiding {@code AABB} materialization for particles and
+	 * scratch-box collision checks.
+	 */
+	public static boolean tryCollide(
+		Level level,
+		@Nullable Entity entity,
+		double boxMinX,
+		double boxMinY,
+		double boxMinZ,
+		double boxMaxX,
+		double boxMaxY,
+		double boxMaxZ,
+		double dx,
+		double dy,
+		double dz,
+		double[] out
+	) {
 		if (level.isDebug()) {
 			return false;
 		}
-		double minX = dx < 0.0 ? box.minX + dx : box.minX;
-		double maxX = dx > 0.0 ? box.maxX + dx : box.maxX;
-		double minY = dy < 0.0 ? box.minY + dy : box.minY;
-		double maxY = dy > 0.0 ? box.maxY + dy : box.maxY;
-		double minZ = dz < 0.0 ? box.minZ + dz : box.minZ;
-		double maxZ = dz > 0.0 ? box.maxZ + dz : box.maxZ;
+		double minX = dx < 0.0 ? boxMinX + dx : boxMinX;
+		double maxX = dx > 0.0 ? boxMaxX + dx : boxMaxX;
+		double minY = dy < 0.0 ? boxMinY + dy : boxMinY;
+		double maxY = dy > 0.0 ? boxMaxY + dy : boxMaxY;
+		double minZ = dz < 0.0 ? boxMinZ + dz : boxMinZ;
+		double maxZ = dz > 0.0 ? boxMaxZ + dz : boxMaxZ;
 
 		if (entity != null) {
 			WorldBorder border = level.getWorldBorder();
@@ -234,13 +375,18 @@ public final class FastCubeCollision {
 			return false;
 		}
 		int minSecY = minLevelY >> 4;
-		int cx0 = x0 >> 4;
-		int cx1 = x1 >> 4;
-		int cz0 = z0 >> 4;
-		int cz1 = z1 >> 4;
+		int scanX0 = x0 - 1;
+		int scanX1 = x1 + 1;
 		int scanY0 = y0 > minLevelY ? y0 - 1 : y0;
+		int scanY1 = y1 < maxLevelY ? y1 + 1 : y1;
+		int scanZ0 = z0 - 1;
+		int scanZ1 = z1 + 1;
+		int cx0 = scanX0 >> 4;
+		int cx1 = scanX1 >> 4;
+		int cz0 = scanZ0 >> 4;
+		int cz1 = scanZ1 >> 4;
 		int sy0 = (scanY0 >> 4) - minSecY;
-		int sy1 = (y1 >> 4) - minSecY;
+		int sy1 = (scanY1 >> 4) - minSecY;
 
 		FastChunkLookup fastLookup = level instanceof FastChunkLookup f ? f : null;
 		boolean lavaIsEmpty = entity == null || entity instanceof ItemEntity;
@@ -250,8 +396,8 @@ public final class FastCubeCollision {
 		long solidMask = 0L;
 
 		for (int cz = cz0; cz <= cz1; cz++) {
-			int lz0 = (cz == cz0) ? (z0 & 15) : 0;
-			int lz1 = (cz == cz1) ? (z1 & 15) : 15;
+			int lz0 = (cz == cz0) ? (scanZ0 & 15) : 0;
+			int lz1 = (cz == cz1) ? (scanZ1 & 15) : 15;
 			int bzBase = cz << 4;
 			for (int cx = cx0; cx <= cx1; cx++) {
 				LevelChunk lc;
@@ -265,8 +411,8 @@ public final class FastCubeCollision {
 					return false;
 				}
 				LevelChunkSection[] sections = lc.getSections();
-				int lx0 = (cx == cx0) ? (x0 & 15) : 0;
-				int lx1 = (cx == cx1) ? (x1 & 15) : 15;
+				int lx0 = (cx == cx0) ? (scanX0 & 15) : 0;
+				int lx1 = (cx == cx1) ? (scanX1 & 15) : 15;
 				int bxBase = cx << 4;
 
 				for (int sy = sy0; sy <= sy1; sy++) {
@@ -279,21 +425,27 @@ public final class FastCubeCollision {
 					}
 					int secWorldY = (sy + minSecY) << 4;
 					int ly0 = (sy == sy0) ? (scanY0 & 15) : 0;
-					int ly1 = (sy == sy1) ? (y1 & 15) : 15;
+					int ly1 = (sy == sy1) ? (scanY1 & 15) : 15;
 					for (int ly = ly0; ly <= ly1; ly++) {
 						int wy = secWorldY + ly;
-						boolean isBelowGuard = wy < y0;
+						int yOut = (wy < y0 || wy > y1) ? 1 : 0;
 						int yOff = (wy - y0) * nz;
 						for (int lz = lz0; lz <= lz1; lz++) {
 							int wz = bzBase + lz;
+							int yzOut = yOut + ((wz < z0 || wz > z1) ? 1 : 0);
 							int zOff = (yOff + (wz - z0)) * nx;
 							for (int lx = lx0; lx <= lx1; lx++) {
+								int wx = bxBase + lx;
+								int edgeCount = yzOut + ((wx < x0 || wx > x1) ? 1 : 0);
+								if (edgeCount == 3) {
+									continue;
+								}
 								BlockState state = sec.getBlockState(lx, ly, lz);
 								if (state.isAir()) {
 									continue;
 								}
-								if (isBelowGuard) {
-									// Fences/walls/fence gates protrude upward into y0; let vanilla handle them.
+								if (edgeCount != 0) {
+									// Neighboring fences/walls/moving pistons/oversized blocks can protrude into the swept box.
 									if (state.hasLargeCollisionShape()) {
 										return false;
 									}
@@ -318,13 +470,21 @@ public final class FastCubeCollision {
 									// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
 									continue;
 								}
-								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW || state.hasLargeCollisionShape()) {
+								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW
+									|| block == Blocks.MOVING_PISTON || state.hasLargeCollisionShape()
+									|| MODDED_CUSTOM_COLLISION.get(block.getClass())) {
 									return false;
 								}
-								int wx = bxBase + lx;
 								mpos.set(wx, wy, wz);
 								if (state.isCollisionShapeFullBlock(level, mpos)) {
-									solidMask |= 1L << (zOff + (wx - x0));
+									// Match vanilla BlockCollisions: only include full cubes whose interior
+									// actually intersects the swept box so touching boundary cubes don't
+									// falsely zero sub-EPS movement.
+									if (maxX > wx && minX < wx + 1
+										&& maxY > wy && minY < wy + 1
+										&& maxZ > wz && minZ < wz + 1) {
+										solidMask |= 1L << (zOff + (wx - x0));
+									}
 								} else if (state.getCollisionShape(level, mpos).isEmpty()) {
 									continue;
 								} else {
@@ -344,12 +504,12 @@ public final class FastCubeCollision {
 			return true;
 		}
 
-		double curMinX = box.minX;
-		double curMaxX = box.maxX;
-		double curMinY = box.minY;
-		double curMaxY = box.maxY;
-		double curMinZ = box.minZ;
-		double curMaxZ = box.maxZ;
+		double curMinX = boxMinX;
+		double curMaxX = boxMaxX;
+		double curMinY = boxMinY;
+		double curMaxY = boxMaxY;
+		double curMinZ = boxMinZ;
+		double curMaxZ = boxMaxZ;
 
 		// Vanilla Direction.axisStepOrder(Vec3): Y first, then Z before X iff |dx| < |dz|.
 		double resY = dy;

@@ -2,6 +2,7 @@ package com.ephemera.visuals;
 
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.visuals.HeldWorldLightMath;
+import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -32,6 +33,7 @@ public final class HeldWorldLightTracker {
 
 	private static ClientLevel probeLevel;
 	private static long lastSampleNs;
+	private static long sampledFrameId = Long.MIN_VALUE;
 	private static float smoothedLevel;
 	/** Damped offset of the light from the eye anchor; NaN until the first emitting frame. */
 	private static double smoothedOffX = Double.NaN;
@@ -39,6 +41,10 @@ public final class HeldWorldLightTracker {
 	private static double smoothedOffZ;
 	/** Damped third-person eye height; NaN when not yet seeded. */
 	private static float smoothedEyeHeight = Float.NaN;
+	/** Previous frame's world eye anchor, used to detect teleports/respawns for snapping. */
+	private static double lastEyeX = Double.NaN;
+	private static double lastEyeY;
+	private static double lastEyeZ;
 	/** Remembers which hand last held a light so fade-out stays in that hand after un-equipping. */
 	private static boolean lastEmittingFromMainHand = true;
 	private static double worldX;
@@ -55,6 +61,15 @@ public final class HeldWorldLightTracker {
 
 	/** Updates the cached camera-relative held light for the active frame. */
 	public static void sampleForFrame(Vec3 cameraPos, float partialTick) {
+		sampleForFrame(cameraPos, partialTick, Long.MIN_VALUE);
+	}
+
+	/**
+	 * Updates the cached camera-relative held light once per render frame (called during world
+	 * extraction so entities, block entities, particles, and terrain read the exact same frame's
+	 * light without 1-frame lag). Freezes damping cleanly while paused.
+	 */
+	public static void sampleForFrame(Vec3 cameraPos, float partialTick, long frameId) {
 		if (cameraPos == null || !VisualsRuntime.heldWorldLight()) {
 			clear();
 			return;
@@ -82,12 +97,17 @@ public final class HeldWorldLightTracker {
 		}
 
 		long now = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
-		float dtSec = lastSampleNs == 0L ? 1.0f : Math.max(0.0f, (now - lastSampleNs) / 1_000_000_000.0f);
+		boolean paused = mc.isPaused();
+		float dtSec = paused
+			? 0.0f
+			: (lastSampleNs == 0L ? 1.0f : Math.max(0.0f, (now - lastSampleNs) / 1_000_000_000.0f));
 		lastSampleNs = now;
+		sampledFrameId = frameId;
 		smoothedLevel = HeldWorldLightMath.smoothLevel(smoothedLevel, targetEmission, dtSec);
 		if (smoothedLevel <= 0.001f) {
 			zeroOutput();
 			smoothedOffX = Double.NaN;
+			lastEyeX = Double.NaN;
 			return;
 		}
 
@@ -97,20 +117,33 @@ public final class HeldWorldLightTracker {
 		double ex;
 		double ey;
 		double ez;
-		if (mc.options.getCameraType().isFirstPerson() && mc.getCameraEntity() == player) {
+		boolean firstPerson = mc.options.getCameraType().isFirstPerson() && mc.getCameraEntity() == player;
+		if (firstPerson) {
 			ex = cameraPos.x;
 			ey = cameraPos.y;
 			ez = cameraPos.z;
 			smoothedEyeHeight = Float.NaN;
 		} else {
+			double px = player.getX();
+			double py = player.getY();
+			double pz = player.getZ();
+			double dvx = px - player.xOld;
+			double dvy = py - player.yOld;
+			double dvz = pz - player.zOld;
+			boolean playerTeleported = HeldWorldLightMath.shouldSnap(dvx, dvy, dvz);
 			float eyeHeight = player.getEyeHeight();
-			smoothedEyeHeight = Float.isNaN(smoothedEyeHeight)
+			smoothedEyeHeight = (Float.isNaN(smoothedEyeHeight) || playerTeleported)
 				? eyeHeight
 				: smoothedEyeHeight + (eyeHeight - smoothedEyeHeight) * (float) HeldWorldLightMath.dampAlpha(dtSec, HeldWorldLightMath.POSITION_TAU_SECONDS);
-			ex = Mth.lerp(partialTick, player.xOld, player.getX());
-			ey = Mth.lerp(partialTick, player.yOld, player.getY()) + smoothedEyeHeight;
-			ez = Mth.lerp(partialTick, player.zOld, player.getZ());
+			ex = playerTeleported ? px : player.xOld + dvx * partialTick;
+			ey = (playerTeleported ? py : player.yOld + dvy * partialTick) + smoothedEyeHeight;
+			ez = playerTeleported ? pz : player.zOld + dvz * partialTick;
 		}
+		boolean anchorSnapped = Double.isNaN(lastEyeX)
+			|| HeldWorldLightMath.shouldSnap(ex - lastEyeX, ey - lastEyeY, ez - lastEyeZ);
+		lastEyeX = ex;
+		lastEyeY = ey;
+		lastEyeZ = ez;
 
 		// Subtle offset toward the illuminated hand, pulled toward the eye through 0.6 / 0.25 / 0
 		// steps while the hand point is inside a solid block, so walking along walls glides.
@@ -121,29 +154,31 @@ public final class HeldWorldLightTracker {
 		double sideX = handSideX(fwdX, fwdZ, rightSide);
 		double sideZ = handSideZ(fwdX, fwdZ, rightSide);
 		probeLevel = level;
-		HeldWorldLightMath.probeWallSafe(ex, ey, ez,
-			ex + fwdX * 0.28 + sideX * 0.22, ey - 0.24, ez + fwdZ * 0.28 + sideZ * 0.22, SOLID, PROBE_OUT);
-		double targetOffX = PROBE_OUT[0] - ex;
-		double targetOffY = PROBE_OUT[1] - ey;
-		double targetOffZ = PROBE_OUT[2] - ez;
-		if (Double.isNaN(smoothedOffX) || HeldWorldLightMath.shouldSnap(
-				targetOffX - smoothedOffX, targetOffY - smoothedOffY, targetOffZ - smoothedOffZ)) {
-			smoothedOffX = targetOffX;
-			smoothedOffY = targetOffY;
-			smoothedOffZ = targetOffZ;
-		} else {
-			double alpha = HeldWorldLightMath.dampAlpha(dtSec, HeldWorldLightMath.POSITION_TAU_SECONDS);
-			smoothedOffX += (targetOffX - smoothedOffX) * alpha;
-			smoothedOffY += (targetOffY - smoothedOffY) * alpha;
-			smoothedOffZ += (targetOffZ - smoothedOffZ) * alpha;
-			if (HeldWorldLightMath.dampedOriginBlocked(PROBE_OUT,
-					ex + smoothedOffX, ey + smoothedOffY, ez + smoothedOffZ, SOLID)) {
+		try {
+			HeldWorldLightMath.probeWallSafe(ex, ey, ez,
+				ex + fwdX * 0.28 + sideX * 0.22, ey - 0.24, ez + fwdZ * 0.28 + sideZ * 0.22, SOLID, PROBE_OUT);
+			double targetOffX = PROBE_OUT[0] - ex;
+			double targetOffY = PROBE_OUT[1] - ey;
+			double targetOffZ = PROBE_OUT[2] - ez;
+			if (Double.isNaN(smoothedOffX) || anchorSnapped) {
 				smoothedOffX = targetOffX;
 				smoothedOffY = targetOffY;
 				smoothedOffZ = targetOffZ;
+			} else {
+				double alpha = HeldWorldLightMath.dampAlpha(dtSec, HeldWorldLightMath.POSITION_TAU_SECONDS);
+				smoothedOffX += (targetOffX - smoothedOffX) * alpha;
+				smoothedOffY += (targetOffY - smoothedOffY) * alpha;
+				smoothedOffZ += (targetOffZ - smoothedOffZ) * alpha;
+				if (HeldWorldLightMath.dampedOriginBlocked(PROBE_OUT,
+						ex + smoothedOffX, ey + smoothedOffY, ez + smoothedOffZ, SOLID)) {
+					smoothedOffX = targetOffX;
+					smoothedOffY = targetOffY;
+					smoothedOffZ = targetOffZ;
+				}
 			}
+		} finally {
+			probeLevel = null;
 		}
-		probeLevel = null;
 
 		EphemeraConfig cfg = VisualsRuntime.cfg();
 		float effRadius = HeldWorldLightMath.effectiveRadius(smoothedLevel, cfg.visualHeldWorldLightRadius);
@@ -193,12 +228,36 @@ public final class HeldWorldLightTracker {
 		return fwdX * (rightSide ? 1.0 : -1.0);
 	}
 
+	/**
+	 * Ensures uniform upload sees up-to-date camera-relative coordinates for the active frame without
+	 * double-stepping damping when {@link #sampleForFrame(Vec3, float, long)} already ran during
+	 * extraction. Clears stale state immediately when held world light is disabled.
+	 */
+	public static void syncForUniform(Vec3 cameraPos, float partialTick) {
+		if (cameraPos == null || !VisualsRuntime.heldWorldLight()) {
+			clear();
+			return;
+		}
+		long curFrame = EntityOcclusionManager.currentFrameId();
+		if (sampledFrameId != curFrame || !hasSampled()) {
+			sampleForFrame(cameraPos, partialTick, curFrame);
+			return;
+		}
+		if (isEmitting()) {
+			relX = (float) (worldX - cameraPos.x);
+			relY = (float) (worldY - cameraPos.y);
+			relZ = (float) (worldZ - cameraPos.z);
+		}
+	}
+
 	public static void clear() {
 		zeroOutput();
 		smoothedLevel = 0.0f;
 		lastSampleNs = 0L;
+		sampledFrameId = Long.MIN_VALUE;
 		smoothedOffX = Double.NaN;
 		smoothedEyeHeight = Float.NaN;
+		lastEyeX = Double.NaN;
 		lastEmittingFromMainHand = true;
 		probeLevel = null;
 	}

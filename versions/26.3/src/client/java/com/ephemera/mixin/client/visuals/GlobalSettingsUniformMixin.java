@@ -61,11 +61,12 @@ public abstract class GlobalSettingsUniformMixin {
 		@Local(argsOnly = true) Vec3 cameraPos
 	) {
 		if (!VisualsRuntime.heldWorldLight()) {
+			HeldWorldLightTracker.clear();
 			builder.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 			builder.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
 			return original.call(builder);
 		}
-		HeldWorldLightTracker.sampleForFrame(cameraPos, partialTick);
+		HeldWorldLightTracker.syncForUniform(cameraPos, partialTick);
 		builder.putVec4(
 			HeldWorldLightTracker.relX(),
 			HeldWorldLightTracker.relY(),

@@ -266,17 +266,22 @@ public final class VulkanMeshTerrainEngine {
 		if (currentArena == null || bridge == null || !isFrameReady()) {
 			return null;
 		}
-		BakedSectionMeshlets baked = layout.claimCpuMeshlets();
+		BakedSectionMeshlets baked = layout.peekCpuMeshlets();
 		if (baked == null) {
 			return null;
 		}
 		try {
-			return currentArena.uploadSection((VulkanCommandEncoder) bridge, bridge, baked, visibility);
+			VulkanMeshSectionHandle handle = currentArena.uploadSection((VulkanCommandEncoder) bridge, bridge, baked, visibility);
+			if (handle != null) {
+				BakedSectionMeshlets claimed = layout.claimCpuMeshlets();
+				MemoryPressurePolicy.recordHeapReclaimed(SectionLayout.recycleCpuMeshlets(claimed));
+			}
+			return handle;
 		} catch (Throwable t) {
 			disable(t);
+			BakedSectionMeshlets claimed = layout.claimCpuMeshlets();
+			MemoryPressurePolicy.recordHeapReclaimed(SectionLayout.recycleCpuMeshlets(claimed));
 			return null;
-		} finally {
-			MemoryPressurePolicy.recordHeapReclaimed(SectionLayout.recycleCpuMeshlets(baked));
 		}
 	}
 
@@ -370,7 +375,7 @@ public final class VulkanMeshTerrainEngine {
 			MemoryUtil.memPutFloat(cp + 132L, fogCull ? 1.0f : 0.0f);
 			MemoryUtil.memPutFloat(cp + 136L, dirCull ? 1.0f : 0.0f);
 			MemoryUtil.memPutFloat(cp + 140L, 0.5f);
-			MemoryUtil.memPutInt(cp + 144L, VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER);
+			MemoryUtil.memPutInt(cp + 144L, computeMeshletLimit);
 			MemoryUtil.memPutInt(cp + 148L, gpuFrustumCull ? 1 : 0);
 			MemoryUtil.memPutInt(cp + 152L, 0);
 			MemoryUtil.memPutInt(cp + 156L, 0);
@@ -523,7 +528,7 @@ public final class VulkanMeshTerrainEngine {
 				}
 			} else {
 				int visOffset = layerIdx * VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER;
-				pushConstants(cmd, EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT, visOffset, VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER);
+				pushConstants(cmd, EXTMeshShader.VK_SHADER_STAGE_MESH_BIT_EXT, visOffset, computeMeshletLimit);
 				EXTMeshShader.vkCmdDrawMeshTasksIndirectEXT(cmd, arena.indirectCmdBuf().buffer, layerIdx * 12L, 1, 12);
 			}
 			return true;

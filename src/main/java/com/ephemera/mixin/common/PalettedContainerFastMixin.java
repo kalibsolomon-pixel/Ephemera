@@ -5,9 +5,12 @@ import com.ephemera.engine.chunk.PalettedContainerDataCowAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.util.ThreadingDetector;
 import net.minecraft.util.ZeroBitStorage;
 import net.minecraft.world.level.chunk.LinearPalette;
 import net.minecraft.world.level.chunk.Palette;
@@ -22,6 +25,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Devirtualizes the megamorphic {@code Palette.valueFor} and bimorphic {@code BitStorage.get}
@@ -38,12 +42,81 @@ abstract class PalettedContainerFastMixin<T> {
 	private static final ThreadLocal<int[]> EPHEMERA$REENCODE_4096 = new ThreadLocal<>();
 	@Unique
 	private static final ThreadLocal<int[]> EPHEMERA$REENCODE_64 = new ThreadLocal<>();
+	@Unique
+	private static final VarHandle EPHEMERA$LOCK_OWNER = ephemera$resolveLockOwnerHandle();
+	@Unique
+	private static final ThreadingDetector EPHEMERA$UNUSED_DETECTOR = new ThreadingDetector("PalettedContainer");
 
 	@Shadow private volatile PalettedContainer.Data<T> data;
 	@Shadow @Final private Strategy<T> strategy;
 
-	@Shadow public abstract void acquire();
-	@Shadow public abstract void release();
+	@Unique private volatile Thread ephemera$lockOwner;
+	@Unique private volatile Thread ephemera$failedThread;
+
+	@Unique
+	private static VarHandle ephemera$resolveLockOwnerHandle() {
+		try {
+			MethodHandles.Lookup lookup = MethodHandles.lookup();
+			return lookup.findVarHandle(lookup.lookupClass(), "ephemera$lockOwner", Thread.class);
+		} catch (ReflectiveOperationException e) {
+			throw new ExceptionInInitializerError(e);
+		}
+	}
+
+	/**
+	 * Skips allocating a {@link ThreadingDetector} (and its inner {@code Semaphore},
+	 * {@code ReentrantLock}, and both sync nodes — 5 objects / ~200 B per container) in all three
+	 * {@link PalettedContainer} constructors; {@link #acquire()} and {@link #release()} below enforce
+	 * concurrent-access detection directly via a lock-free {@link VarHandle} CAS.
+	 */
+	@Redirect(
+		method = {
+			"<init>(Lnet/minecraft/world/level/chunk/Strategy;Lnet/minecraft/world/level/chunk/Configuration;Lnet/minecraft/util/BitStorage;Lnet/minecraft/world/level/chunk/Palette;)V",
+			"<init>(Lnet/minecraft/world/level/chunk/PalettedContainer;)V",
+			"<init>(Ljava/lang/Object;Lnet/minecraft/world/level/chunk/Strategy;)V"
+		},
+		at = @At(
+			value = "NEW",
+			target = "(Ljava/lang/String;)Lnet/minecraft/util/ThreadingDetector;"
+		)
+	)
+	private static ThreadingDetector ephemera$skipThreadingDetector(String name) {
+		return EPHEMERA$UNUSED_DETECTOR;
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Lock-free VarHandle owner CAS eliminates ThreadingDetector's 5 heap objects per
+	 *         container and reduces uncontended acquire/release to a single atomic CAS while still
+	 *         throwing vanilla's {@code ThreadingDetector.makeThreadingException} on concurrent
+	 *         or reentrant access.
+	 */
+	@Overwrite
+	public void acquire() {
+		Thread current = Thread.currentThread();
+		if (!EPHEMERA$LOCK_OWNER.compareAndSet(this, (Thread) null, current)) {
+			Thread holder = this.ephemera$lockOwner;
+			if (holder != null && holder != current) {
+				this.ephemera$failedThread = current;
+			}
+			throw ThreadingDetector.makeThreadingException("PalettedContainer", holder);
+		}
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Pairs with the VarHandle {@link #acquire()} fast path and reports any contending
+	 *         thread that attempted to acquire while this container was locked.
+	 */
+	@Overwrite
+	public void release() {
+		Thread failed = this.ephemera$failedThread;
+		this.ephemera$lockOwner = null;
+		if (failed != null) {
+			this.ephemera$failedThread = null;
+			throw ThreadingDetector.makeThreadingException("PalettedContainer", failed);
+		}
+	}
 
 	@Shadow
 	private PalettedContainer.Data<T> createOrReuseData(PalettedContainer.Data<T> previousData, int bits) {
@@ -51,13 +124,17 @@ abstract class PalettedContainerFastMixin<T> {
 	}
 
 	/**
-	 * Serializes {@link PalettedContainer#copy()} against in-flight mutations on this container
-	 * so an off-thread copier can never share a {@code Data} instance while a writer is mid-mutation.
+	 * @author Ephemera
+	 * @reason Serializes {@link PalettedContainer#copy()} against in-flight mutations on this
+	 *         container without MixinExtras {@code @WrapMethod} {@code Operation} closure or
+	 *         varargs allocations (~1.6 MB/6 s saved in terrain vista).
 	 */
-	@WrapMethod(method = "copy")
-	private PalettedContainer<T> ephemera$synchronizedCopy(Operation<PalettedContainer<T>> original) {
+	@Overwrite
+	public PalettedContainer<T> copy() {
 		synchronized (this) {
-			return original.call();
+			@SuppressWarnings("unchecked")
+			PalettedContainer<T> self = (PalettedContainer<T>) (Object) this;
+			return PalettedContainerCopyInvoker.ephemera$newCopy(self);
 		}
 	}
 

@@ -13,6 +13,7 @@ public enum FastVertexLayout {
 	POSITION_TEX(DefaultVertexFormat.POSITION_TEX, 20, -1, 12, -1, -1, -1, -1, true),
 	PARTICLE(DefaultVertexFormat.PARTICLE, 28, 20, 12, -1, 24, -1, -1, false),
 	UI_TEXT(DefaultVertexFormat.POSITION_TEX_COLOR, 24, 20, 12, -1, -1, -1, -1, false),
+	UI_COLOR(DefaultVertexFormat.POSITION_COLOR, 16, 12, -1, -1, -1, -1, -1, false),
 	WORLD_TEXT(DefaultVertexFormat.POSITION_TEX_LIGHTMAP_COLOR, 28, 24, 12, -1, 20, -1, -1, false),
 	COLOR_FIRST_TEXT(DefaultVertexFormat.POSITION_COLOR_TEX_LIGHTMAP, 28, 12, 16, -1, 24, -1, -1, false),
 	LINES(DefaultVertexFormat.POSITION_COLOR_NORMAL_LINE_WIDTH, 24, 12, -1, -1, -1, 16, 20, false);

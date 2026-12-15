@@ -34,7 +34,7 @@ abstract class ModelFeatureRendererScopeMixin {
 				return false;
 			}
 			for (Class<?> c = type; c != null && c != Model.class; c = c.getSuperclass()) {
-				if (ClientMixinIntrospection.hasForeignMixins(c)) {
+				if (ClientMixinIntrospection.hasForeignMethodHooks(c)) {
 					return false;
 				}
 			}
@@ -46,9 +46,9 @@ abstract class ModelFeatureRendererScopeMixin {
 	private static boolean ephemera$isVanillaModelRenderThread(Model<?> model) {
 		int base = ephemera$baseModelClean;
 		if (base < 0) {
-			boolean clean = !ClientMixinIntrospection.hasForeignMixins(Model.class)
-				&& !ClientMixinIntrospection.hasForeignMixins(ModelPart.class)
-				&& !ClientMixinIntrospection.hasForeignMixins(ModelPart.Cube.class);
+			boolean clean = !ClientMixinIntrospection.hasForeignMethodHooks(Model.class)
+				&& !ClientMixinIntrospection.hasForeignMethodHooks(ModelPart.class)
+				&& !ClientMixinIntrospection.hasForeignMethodHooks(ModelPart.Cube.class);
 			base = clean ? 1 : 0;
 			ephemera$baseModelClean = base;
 		}

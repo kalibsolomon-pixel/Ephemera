@@ -2,32 +2,30 @@ package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.core.visuals.SmoothLightmapMath;
 import com.ephemera.visuals.SmoothLightmapAccess;
+import com.ephemera.visuals.SmoothWaterVisionAccess;
 import com.ephemera.visuals.VisualsRuntime;
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.LightmapRenderStateExtractor;
-import net.minecraft.util.Mth;
-import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Interpolates torch flicker between ticks and re-arms {@code needsUpdate} whenever
- * {@code partialTick} advances so Warden darkness pulses, night-vision fades, dawn/dusk transitions,
- * and torchlight update smoothly at display refresh rate instead of stepping at 20 Hz.
+ * Re-arms {@code needsUpdate} as {@code partialTick} advances so sky/dawn/dusk transitions,
+ * Warden darkness pulses, night-vision fades, and underwater Conduit Power vision glide smoothly
+ * at 80 Hz instead of stepping at 20 Hz, while keeping subtle random {@code blockLightFlicker}
+ * at its 20 Hz tick cadence so {@code LightmapMixin} can skip 75% of redundant GPU lightmap
+ * passes during steady daylight gameplay.
  */
 @Mixin(LightmapRenderStateExtractor.class)
 public abstract class LightmapExtractorSmoothingMixin implements SmoothLightmapAccess {
 	@Shadow private boolean needsUpdate;
-	@Shadow private float blockLightFlicker;
 
-	@Unique private float ephemera$prevFlicker;
-	@Unique private boolean ephemera$flickerInitialized;
 	@Unique private float ephemera$lastPartialTick = Float.NaN;
 
 	@Override
@@ -38,25 +36,22 @@ public abstract class LightmapExtractorSmoothingMixin implements SmoothLightmapA
 		}
 	}
 
-	@Inject(method = "tick", at = @At("HEAD"))
-	private void ephemera$capturePreviousFlicker(CallbackInfo ci) {
-		this.ephemera$prevFlicker = this.blockLightFlicker;
-		this.ephemera$flickerInitialized = true;
-	}
-
-	@ModifyExpressionValue(
+	@WrapOperation(
 		method = "extract",
 		at = @At(
-			value = "FIELD",
-			target = "Lnet/minecraft/client/renderer/LightmapRenderStateExtractor;blockLightFlicker:F",
-			opcode = Opcodes.GETFIELD
+			value = "INVOKE",
+			target = "Lnet/minecraft/client/player/LocalPlayer;getWaterVision()F"
 		)
 	)
-	private float ephemera$interpolateFlicker(float current, @Local(argsOnly = true) float partialTick) {
-		if (!this.ephemera$flickerInitialized || !VisualsRuntime.smoothLightmap()) {
-			return current;
+	private float ephemera$smoothWaterVisionForLightmap(
+		LocalPlayer player,
+		Operation<Float> original,
+		@Local(argsOnly = true) float partialTick
+	) {
+		if (VisualsRuntime.smoothLightmap() && player instanceof SmoothWaterVisionAccess smooth) {
+			return smooth.ephemera$smoothWaterVision(partialTick);
 		}
-		return Mth.lerp(partialTick, this.ephemera$prevFlicker, current);
+		return original.call(player);
 	}
 
 	@ModifyArg(

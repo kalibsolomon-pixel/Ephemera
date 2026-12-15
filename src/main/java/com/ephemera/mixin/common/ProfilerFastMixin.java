@@ -7,27 +7,34 @@ import net.minecraft.util.profiling.Profiler;
 import net.minecraft.util.profiling.ProfilerFiller;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Eliminates cross-thread {@code ACTIVE_COUNT} atomic cache-line bouncing and per-call
- * {@code ThreadLocal.get()} lookups in {@link Profiler#get()} when vanilla wraps frames/ticks
- * in {@link InactiveProfiler#INSTANCE} while neither F3 profiling nor Tracy is active.
+ * Eliminates cross-thread {@code ACTIVE_COUNT} atomic cache-line bouncing, per-call
+ * {@code ThreadLocal.get()} lookups, and cancellable {@code CallbackInfoReturnable} allocations in
+ * {@link Profiler#use} when vanilla wraps frames/ticks in {@link InactiveProfiler} while neither
+ * F3 profiling nor Tracy is active (~1.05 MB/6 s saved).
  */
 @Mixin(Profiler.class)
 abstract class ProfilerFastMixin {
 	@Shadow @Final private static AtomicInteger ACTIVE_COUNT;
+	@Shadow private static void startUsing(ProfilerFiller filler) { throw new AssertionError(); }
+	@Shadow private static void stopUsing() { throw new AssertionError(); }
 
 	@Unique private static final Profiler.Scope EPHEMERA$NOOP_SCOPE = () -> {};
 
-	@Inject(method = "use", at = @At("HEAD"), cancellable = true)
-	private static void ephemera$fastInactiveUse(ProfilerFiller filler, CallbackInfoReturnable<Profiler.Scope> cir) {
-		if (filler == InactiveProfiler.INSTANCE && ACTIVE_COUNT.get() == 0 && !TracyClient.isAvailable()) {
-			cir.setReturnValue(EPHEMERA$NOOP_SCOPE);
+	/**
+	 * @author Ephemera
+	 * @reason Avoids {@code CallbackInfoReturnable} and {@code ACTIVE_COUNT} atomic bounce on inactive profiling scopes.
+	 */
+	@Overwrite
+	public static Profiler.Scope use(ProfilerFiller filler) {
+		if (filler instanceof InactiveProfiler && ACTIVE_COUNT.get() == 0 && !TracyClient.isAvailable()) {
+			return EPHEMERA$NOOP_SCOPE;
 		}
+		startUsing(filler);
+		return ProfilerFastMixin::stopUsing;
 	}
 }

@@ -5,8 +5,10 @@ import com.mojang.blaze3d.systems.SamplerCache;
 import com.mojang.blaze3d.textures.FilterMode;
 import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.texture.AbstractTexture;
@@ -147,9 +149,26 @@ abstract class RenderSetupFastMixin {
 			}
 		} else if (n > 0) {
 			for (Map.Entry<String, ?> entry : this.textures.entrySet()) {
-				RenderSetupTextureBindingAccess access = (RenderSetupTextureBindingAccess) entry.getValue();
-				AbstractTexture tex = textureManager.getTexture(access.ephemera$location());
-				GpuSampler custom = access.ephemera$sampler().get();
+				Object raw = entry.getValue();
+				Identifier loc;
+				Supplier<GpuSampler> samplerSup;
+				if (raw instanceof RenderSetupTextureBindingAccess access) {
+					loc = access.ephemera$location();
+					samplerSup = access.ephemera$sampler();
+				} else {
+					try {
+						Method locMethod = raw.getClass().getDeclaredMethod("location");
+						Method sampMethod = raw.getClass().getDeclaredMethod("sampler");
+						locMethod.setAccessible(true);
+						sampMethod.setAccessible(true);
+						loc = (Identifier) locMethod.invoke(raw);
+						samplerSup = (Supplier<GpuSampler>) sampMethod.invoke(raw);
+					} catch (ReflectiveOperationException e) {
+						throw new IllegalStateException("Unsupported RenderSetup texture binding: " + raw.getClass().getName(), e);
+					}
+				}
+				AbstractTexture tex = textureManager.getTexture(loc);
+				GpuSampler custom = samplerSup.get();
 				builder.add(new PreparedRenderType.Texture(
 					entry.getKey(), tex.getTextureView(), custom != null ? custom : tex.getSampler()));
 			}

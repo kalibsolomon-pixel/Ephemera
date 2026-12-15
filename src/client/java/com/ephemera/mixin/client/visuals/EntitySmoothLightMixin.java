@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.visuals;
 
 import com.ephemera.core.visuals.EntityLightSmoothing;
+import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.visuals.EntitySmoothLightAccess;
 import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.entity.Entity;
@@ -29,8 +30,16 @@ public abstract class EntitySmoothLightMixin implements EntitySmoothLightAccess 
 
 	@Override
 	public int ephemera$smoothLight(int targetPacked, long nowNs, double x, double y, double z, int levelId) {
-		if (ephemera$smoothBlock >= 0.0f && nowNs == ephemera$smoothLightNs && levelId == ephemera$smoothLightLevelId) {
-			return ephemera$smoothPacked;
+		if (ephemera$smoothBlock >= 0.0f && levelId == ephemera$smoothLightLevelId) {
+			if (nowNs == ephemera$smoothLightNs) {
+				return ephemera$smoothPacked;
+			}
+			if (EntityOcclusionManager.isFramePaused()) {
+				// Keep timestamp fresh across singleplayer pause so visualClockNs's 250 ms wall
+				// fallback never causes a mid-transition light jump or snap while paused.
+				ephemera$smoothLightNs = nowNs;
+				return ephemera$smoothPacked;
+			}
 		}
 		int targetBlock = LightCoordsUtil.smoothBlock(targetPacked);
 		int targetSky = LightCoordsUtil.smoothSky(targetPacked);

@@ -77,9 +77,12 @@ public final class DynamicLightTracker {
 	private static double lastCamZ;
 	private static boolean frameTicked;
 	private static boolean frameActiveWithEmitters;
+	private static boolean frameHasGridEmitters;
+	private static boolean frameHasLocalOrHeld;
 	/** The local player while it emits this frame (kept out of the grid), else null. */
 	private static LocalPlayer localEmitter;
-	private static int localEmission;
+	private static float localSmoothedEmission;
+	private static long localLastSampleNs;
 	/** Local player fire emission alone (12 if burning, else 0) so burning still lights even when held light is unified. */
 	private static int localFireEmission;
 
@@ -90,10 +93,17 @@ public final class DynamicLightTracker {
 		frameTicked = true;
 		if (level == null || !VisualsRuntime.dynamicLights()) {
 			frameActiveWithEmitters = false;
+			frameHasGridEmitters = false;
+			frameHasLocalOrHeld = false;
 			return;
 		}
 		refreshAt(level, nowNs);
-		frameActiveWithEmitters = hasEmitters();
+		boolean hasGrid = !GRID.isEmpty();
+		boolean hasLocalOrHeld = localSmoothedEmission > 0.001f || localFireEmission > 0
+			|| (VisualsRuntime.heldWorldLight() && HeldWorldLightTracker.isEmitting());
+		frameHasGridEmitters = hasGrid;
+		frameHasLocalOrHeld = hasLocalOrHeld;
+		frameActiveWithEmitters = hasGrid || hasLocalOrHeld;
 	}
 
 	/**
@@ -104,9 +114,13 @@ public final class DynamicLightTracker {
 		if (!isReadyForSample()) {
 			return packedLight;
 		}
-		double x = Mth.lerp(partialTick, entity.xOld, entity.getX());
-		double y = Mth.lerp(partialTick, entity.yOld, entity.getY()) + entity.getBbHeight() * 0.5;
-		double z = Mth.lerp(partialTick, entity.zOld, entity.getZ());
+		double vx = entity.getX() - entity.xOld;
+		double vy = entity.getY() - entity.yOld;
+		double vz = entity.getZ() - entity.zOld;
+		boolean snap = vx * vx + vy * vy + vz * vz > MAX_INTERP_STEP_SQ;
+		double x = snap ? entity.getX() : entity.xOld + vx * partialTick;
+		double y = (snap ? entity.getY() : entity.yOld + vy * partialTick) + entity.getBbHeight() * 0.5;
+		double z = snap ? entity.getZ() : entity.zOld + vz * partialTick;
 		return samplePackedLight(x, y, z, packedLight, partialTick);
 	}
 
@@ -142,11 +156,29 @@ public final class DynamicLightTracker {
 	private static boolean hasEmitters() {
 		// The global uniform skips sampling while disabled. Ignore the previous
 		// sample in that case and avoid loading the optional terrain probe.
-		return !GRID.isEmpty() || localEmission > 0
+		return !GRID.isEmpty() || localSmoothedEmission > 0.001f || localFireEmission > 0
 			|| (VisualsRuntime.heldWorldLight() && HeldWorldLightTracker.isEmitting());
 	}
 
 	private static int samplePackedLight(double x, double y, double z, int packedLight, float partialTick) {
+		int currentBlock240 = LightCoordsUtil.smoothBlock(packedLight);
+		if (currentBlock240 >= 240) {
+			return packedLight;
+		}
+		if (frameTicked && !frameHasLocalOrHeld) {
+			if (!frameHasGridEmitters) {
+				return packedLight;
+			}
+			float lit = GRID.lightAt(x, y, z, partialTick);
+			if (lit <= 0.0f) {
+				return packedLight;
+			}
+			int dynamic240 = Math.min(240, Math.round(lit * 16.0f));
+			if (dynamic240 <= currentBlock240) {
+				return packedLight;
+			}
+			return LightCoordsUtil.smoothPack(dynamic240, LightCoordsUtil.smoothSky(packedLight));
+		}
 		float lit = GRID.isEmpty() ? 0.0f : GRID.lightAt(x, y, z, partialTick);
 		int dynamic240 = lit > 0.0f ? Math.min(240, Math.round(lit * 16.0f)) : 0;
 
@@ -172,9 +204,16 @@ public final class DynamicLightTracker {
 			// If the local player is burning, fire still lights nearby entities/block entities.
 			LocalPlayer local = localEmitter;
 			if (local != null && localFireEmission > 0) {
-				double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
-				double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
-				double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
+				double vx = local.getX() - local.xOld;
+				double vy = local.getY() - local.yOld;
+				double vz = local.getZ() - local.zOld;
+				boolean snap = vx * vx + vy * vy + vz * vz > MAX_INTERP_STEP_SQ;
+				double lx = snap ? local.getX() : local.xOld + vx * partialTick;
+				double ly = (snap ? local.getY() : local.yOld + vy * partialTick) + local.getBbHeight() * 0.5;
+				double lz = snap ? local.getZ() : local.zOld + vz * partialTick;
+				double dx = x - lx;
+				double dy = y - ly;
+				double dz = z - lz;
 				float fireLit = DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localFireEmission);
 				int f = Math.min(240, Math.round(fireLit * 16.0f));
 				if (f > dynamic240) {
@@ -183,18 +222,25 @@ public final class DynamicLightTracker {
 			}
 		} else {
 			LocalPlayer local = localEmitter;
-			if (local != null && localEmission > lit) {
-				double dx = x - Mth.lerp(partialTick, local.xOld, local.getX());
-				double dy = y - (Mth.lerp(partialTick, local.yOld, local.getY()) + local.getBbHeight() * 0.5);
-				double dz = z - Mth.lerp(partialTick, local.zOld, local.getZ());
-				float localLit = DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localEmission);
+			if (local != null && localSmoothedEmission > lit) {
+				double vx = local.getX() - local.xOld;
+				double vy = local.getY() - local.yOld;
+				double vz = local.getZ() - local.zOld;
+				boolean snap = vx * vx + vy * vy + vz * vz > MAX_INTERP_STEP_SQ;
+				double lx = snap ? local.getX() : local.xOld + vx * partialTick;
+				double ly = (snap ? local.getY() : local.yOld + vy * partialTick) + local.getBbHeight() * 0.5;
+				double lz = snap ? local.getZ() : local.zOld + vz * partialTick;
+				double dx = x - lx;
+				double dy = y - ly;
+				double dz = z - lz;
+				float localLit = DynamicLightGrid.falloff(dx * dx + dy * dy + dz * dz, localSmoothedEmission);
 				int l = Math.min(240, Math.round(localLit * 16.0f));
 				if (l > dynamic240) {
 					dynamic240 = l;
 				}
 			}
 		}
-		if (dynamic240 <= LightCoordsUtil.smoothBlock(packedLight)) {
+		if (dynamic240 <= currentBlock240) {
 			return packedLight;
 		}
 		return LightCoordsUtil.smoothPack(dynamic240, LightCoordsUtil.smoothSky(packedLight));
@@ -215,8 +261,11 @@ public final class DynamicLightTracker {
 		lastCamZ = 0.0;
 		frameTicked = false;
 		frameActiveWithEmitters = false;
+		frameHasGridEmitters = false;
+		frameHasLocalOrHeld = false;
 		localEmitter = null;
-		localEmission = 0;
+		localSmoothedEmission = 0.0f;
+		localLastSampleNs = 0L;
 		localFireEmission = 0;
 		FADES.clear();
 		GRID.clear();
@@ -241,11 +290,18 @@ public final class DynamicLightTracker {
 		// the player at render rate instead of stepping with the cadence.
 		LocalPlayer player = mc.player;
 		boolean validPlayer = player != null && player.level() == level;
-		localEmission = validPlayer ? emission(player) : 0;
+		int targetLocal = validPlayer ? emission(player) : 0;
 		localFireEmission = validPlayer && !player.isSpectator() && player.isOnFire() ? 12 : 0;
-		localEmitter = localEmission > 0 ? player : null;
-
 		boolean newLevel = level != lastLevel;
+		if (!validPlayer || newLevel) {
+			localSmoothedEmission = targetLocal;
+			localLastSampleNs = now;
+		} else {
+			float dtSec = localLastSampleNs == 0L ? 1.0f : Math.max(0.0f, (now - localLastSampleNs) / 1_000_000_000.0f);
+			localLastSampleNs = now;
+			localSmoothedEmission = HeldWorldLightMath.smoothLevel(localSmoothedEmission, targetLocal, dtSec);
+		}
+		localEmitter = validPlayer && (localSmoothedEmission > 0.001f || localFireEmission > 0) ? player : null;
 		boolean levelOrCameraChanged = newLevel || useCutoff != lastUseCutoff;
 		if (!levelOrCameraChanged && useCutoff) {
 			double dx = camX - lastCamX;

@@ -38,6 +38,30 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 		return changed;
 	}
 
+	/**
+	 * Appends {@code member} with caller-resolved rectangle bounds, bypassing the {@link BoundsSink}
+	 * lambda dispatch on the hot {@code GuiRenderState$Node} append path.
+	 */
+	public boolean addWithBounds(T member, int left, int top, int right, int bottom) {
+		boolean inSync = indexedModCount == modCount;
+		boolean changed = super.add(member);
+		if (inSync) {
+			index.add(left, top, right, bottom);
+			indexedModCount = modCount;
+		}
+		return changed;
+	}
+
+	/** Appends a member known to have {@code null} bounds without invoking {@link BoundsSink}. */
+	public boolean addNoBounds(T member) {
+		boolean inSync = indexedModCount == modCount;
+		boolean changed = super.add(member);
+		if (inSync) {
+			indexedModCount = modCount;
+		}
+		return changed;
+	}
+
 	@Override
 	public T set(int position, T member) {
 		indexedModCount = modCount - 1;

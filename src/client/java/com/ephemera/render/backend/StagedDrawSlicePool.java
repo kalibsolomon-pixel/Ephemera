@@ -9,7 +9,7 @@ import java.util.ArrayList;
  * without pooling the escaping {@code Draw} identity itself.
  */
 public final class StagedDrawSlicePool {
-	private static final int MAX_POOL = 64;
+	private static final int MAX_POOL = 256;
 	private static final int INITIAL_CAPACITY = 16;
 	private static final int MAX_RETAINED_LIST_SIZE = 1024;
 

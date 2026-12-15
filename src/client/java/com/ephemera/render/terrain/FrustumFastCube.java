@@ -1,5 +1,8 @@
 package com.ephemera.render.terrain;
 
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+
 /**
  * Fast 1-pass sphere-cube frustum intersection exposed by {@code FrustumFastMixin}.
  */
@@ -23,4 +26,11 @@ public interface FrustumFastCube {
 	 * into {@code planesOut30[0..29]} so tight loops can evaluate {@code intersectsCube} in registers.
 	 */
 	void ephemera$copyPlanes(double[] camOut3, float[] planesOut30);
+
+	/**
+	 * Recomputes this frustum in-place from {@code modelView} and {@code projection}, updating
+	 * the clip matrix, {@code FrustumIntersection}, {@code viewVector}, and cached planes with
+	 * zero allocations.
+	 */
+	void ephemera$recalculate(Matrix4fc modelView, Matrix4f projection);
 }

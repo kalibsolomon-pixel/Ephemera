@@ -90,6 +90,7 @@ final class VulkanMeshArena {
 
 	private final long vma;
 	private final boolean taskShaderMode;
+	private final long maxStorageBufferRange;
 
 	// Persistent VRAM pools shared across frames
 	final GpuBuf quadBuf;
@@ -211,6 +212,16 @@ final class VulkanMeshArena {
 	VulkanMeshArena(VulkanDevice device, boolean taskShaderMode) {
 		this.vma = device.vma();
 		this.taskShaderMode = taskShaderMode;
+		long storageLimit = 512L * 1024L * 1024L;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			var props = VkPhysicalDeviceProperties.calloc(stack);
+			VK12.vkGetPhysicalDeviceProperties(device.vkDevice().getPhysicalDevice(), props);
+			long queried = Integer.toUnsignedLong(props.limits().maxStorageBufferRange());
+			if (queried > 0L) {
+				storageLimit = queried;
+			}
+		}
+		this.maxStorageBufferRange = storageLimit;
 		for (int i = 0; i < INITIAL_SECTIONS; i++) {
 			freeSlots[i] = INITIAL_SECTIONS - 1 - i;
 		}
@@ -749,7 +760,8 @@ final class VulkanMeshArena {
 	private boolean growQuadBuffer(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge, int needed) {
 		int nextCap = Math.max(quadAlloc.capacity() * 2, quadAlloc.capacity() + needed * 2);
 		long newBytes = (long) nextCap * MeshletBaker.BYTES_PER_QUAD;
-		if (newBytes > 512L * 1024L * 1024L) {
+		long capBytes = Math.min(512L * 1024L * 1024L, maxStorageBufferRange);
+		if (newBytes > capBytes) {
 			return false;
 		}
 		growDeviceBuffer(encoder, bridge, quadBuf, newBytes);
@@ -760,7 +772,8 @@ final class VulkanMeshArena {
 	private boolean growMeshletBuffer(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge, int needed) {
 		int nextCap = Math.max(meshletAlloc.capacity() * 2, meshletAlloc.capacity() + needed * 2);
 		long newBytes = (long) nextCap * MeshletBaker.BYTES_PER_MESHLET;
-		if (newBytes > 64L * 1024L * 1024L) {
+		long capBytes = Math.min(64L * 1024L * 1024L, maxStorageBufferRange);
+		if (newBytes > capBytes) {
 			return false;
 		}
 		growDeviceBuffer(encoder, bridge, meshletBuf, newBytes);
@@ -771,10 +784,11 @@ final class VulkanMeshArena {
 	private boolean growSectionMeta(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge) {
 		int oldCap = sectionCapacity;
 		int nextCap = oldCap * 2;
-		if (nextCap > 1_048_576) {
+		long newBytes = (long) nextCap * SECTION_META_BYTES;
+		if (nextCap > 1_048_576 || newBytes > maxStorageBufferRange) {
 			return false;
 		}
-		growDeviceBuffer(encoder, bridge, sectionMetaBuf, (long) nextCap * SECTION_META_BYTES);
+		growDeviceBuffer(encoder, bridge, sectionMetaBuf, newBytes);
 		freeSlots = Arrays.copyOf(freeSlots, nextCap);
 		for (int i = oldCap; i < nextCap; i++) {
 			freeSlots[freeSlotCount++] = nextCap - 1 - (i - oldCap);
@@ -800,8 +814,12 @@ final class VulkanMeshArena {
 		target.allocation = grown.allocation;
 		target.byteSize = grown.byteSize;
 		encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
+		// Acquire the command buffer BEFORE flushing barriers so any suspended dynamic render pass
+		// is closed first (VUID-vkCmdPipelineBarrier-renderPass-06189) and pending graphics/transfer
+		// barriers are flushed ahead of the old->grown buffer copy.
+		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
 		bridge.ephemera$flushBarriers();
-		copyRegion(bridge.ephemera$commandBuffer(), oldBuf, 0L, grown.buffer, 0L, oldSize);
+		copyRegion(cmd, oldBuf, 0L, grown.buffer, 0L, oldSize);
 		// Flush immediately so subsequent section uploads into coalesced free holes (< oldSize)
 		// cannot race with the old->grown copy on the same command buffer (WAW transfer hazard).
 		bridge.ephemera$markTransferWrite();

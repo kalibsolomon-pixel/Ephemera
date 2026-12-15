@@ -9,4 +9,7 @@ import org.spongepowered.asm.mixin.gen.Accessor;
 public interface CommandEncoderBackendAccessor {
 	@Accessor("backend")
 	CommandEncoderBackend ephemera$backend();
+
+	@Accessor("isInRenderPass")
+	boolean ephemera$isInRenderPass();
 }

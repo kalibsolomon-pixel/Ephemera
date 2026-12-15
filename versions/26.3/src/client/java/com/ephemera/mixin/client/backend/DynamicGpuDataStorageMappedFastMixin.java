@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DynamicGpuDataTransformFast;
+import com.ephemera.render.backend.VulkanPersistentWriteAccess;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import java.nio.ByteBuffer;
@@ -17,6 +18,7 @@ import org.joml.Vector4fc;
 import org.slf4j.Logger;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -105,11 +107,51 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 		return slice;
 	}
 
+	/**
+	 * @author Ephemera
+	 * @reason Writes directly into persistently mapped Vulkan ring buffers without allocating
+	 *         transient {@code GpuBufferSlice$MappedView} or {@code PersistentUnmap} wrappers,
+	 *         while reusing cached per-block slices.
+	 */
+	@Overwrite
+	public GpuBufferSlice writeData(T data) {
+		if (this.lastData != null && this.lastData.equals(data)) {
+			return ephemera$cachedBlockSlice(
+				this.ringBuffer.currentBuffer(),
+				(long) (this.nextBlock - 1) * this.blockSize,
+				this.blockSize
+			);
+		}
+		if (this.nextBlock >= this.capacity) {
+			int nextCap = this.capacity * 2;
+			LOGGER.info("Resizing {}, capacity limit of {} reached during a single frame. New capacity will be {}.",
+				this.label, this.capacity, nextCap);
+			this.resizeBuffers(nextCap);
+		}
+		long offset = (long) this.nextBlock * this.blockSize;
+		GpuBuffer current = this.ringBuffer.currentBuffer();
+		GpuBufferSlice slice = ephemera$cachedBlockSlice(current, offset, this.blockSize);
+		ByteBuffer persistent = current instanceof VulkanPersistentWriteAccess pbuf
+			? pbuf.ephemera$borrowPersistentWrite(offset, this.blockSize)
+			: null;
+		if (persistent != null) {
+			try {
+				data.write(persistent);
+			} finally {
+				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
+			}
+		} else {
+			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
+				data.write(view.data());
+			}
+		}
+		this.nextBlock++;
+		this.lastData = data;
+		return slice;
+	}
+
 	@Redirect(
-		method = {
-			"writeData(Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;",
-			"writeData([Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;)[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;"
-		},
+		method = "writeData([Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;)[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;",
 		at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/buffers/GpuBuffer;slice(JJ)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;")
 	)
 	private GpuBufferSlice ephemera$reuseMappedSlice(GpuBuffer buffer, long offset, long length) {
@@ -146,19 +188,22 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 				this.label, this.capacity, nextCap);
 			this.resizeBuffers(nextCap);
 		}
-		int offset = this.nextBlock * this.blockSize;
+		long offset = (long) this.nextBlock * this.blockSize;
 		GpuBuffer current = this.ringBuffer.currentBuffer();
 		GpuBufferSlice slice = ephemera$cachedBlockSlice(current, offset, this.blockSize);
-		try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
-			ByteBuffer buf = view.data();
-			int base = buf.position();
-			// Exact std140 layout of DynamicGpuData$Transform.write:
-			// mat4 modelView (0..64), mat4 textureMatrix (64..128), vec4 colorModulator (128..144), vec3 modelOffset (144..156)
-			modelView.get(base, buf);
-			textureMatrix.get(base + 64, buf);
-			colorModulator.get(base + 128, buf);
-			modelOffset.get(base + 144, buf);
-			buf.position(base + EPHEMERA$TRANSFORM_BYTES);
+		ByteBuffer persistent = current instanceof VulkanPersistentWriteAccess pbuf
+			? pbuf.ephemera$borrowPersistentWrite(offset, this.blockSize)
+			: null;
+		if (persistent != null) {
+			try {
+				ephemera$writeTransformBytes(persistent, modelView, colorModulator, modelOffset, textureMatrix);
+			} finally {
+				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
+			}
+		} else {
+			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
+				ephemera$writeTransformBytes(view.data(), modelView, colorModulator, modelOffset, textureMatrix);
+			}
 		}
 		this.nextBlock++;
 		this.lastData = null;
@@ -168,5 +213,18 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 		this.ephemera$lastTexture.set(textureMatrix);
 		this.ephemera$hasLastTransform = true;
 		return slice;
+	}
+
+	@Unique
+	private static void ephemera$writeTransformBytes(ByteBuffer buf, Matrix4fc modelView, Vector4fc colorModulator,
+			Vector3fc modelOffset, Matrix4fc textureMatrix) {
+		int base = buf.position();
+		// Exact std140 layout of DynamicGpuData$Transform.write:
+		// mat4 modelView (0..64), mat4 textureMatrix (64..128), vec4 colorModulator (128..144), vec3 modelOffset (144..156)
+		modelView.get(base, buf);
+		textureMatrix.get(base + 64, buf);
+		colorModulator.get(base + 128, buf);
+		modelOffset.get(base + 144, buf);
+		buf.position(base + EPHEMERA$TRANSFORM_BYTES);
 	}
 }

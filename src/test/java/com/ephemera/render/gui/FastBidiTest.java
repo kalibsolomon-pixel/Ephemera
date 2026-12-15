@@ -13,8 +13,10 @@ import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.resources.language.FormattedBidiReorder;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.FormattedText;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.util.FormattedCharSequence;
 import org.junit.jupiter.api.Test;
@@ -100,5 +102,74 @@ class FastBidiTest {
 		FormattedCharSequence digits = FastBidi.tryReorder(Component.literal("\u00A7a123"), false);
 		assertNotNull(digits);
 		assertEquals(collect(FormattedBidiReorder.reorder(Component.literal("\u00A7a123"), false)), collect(digits));
+	}
+
+	@Test
+	void interactiveEventsPreventCacheAliasingForIdenticalVisibleText() {
+		Component acceptA = Component.literal("[Accept]").withStyle(
+			Style.EMPTY.withColor(ChatFormatting.GREEN)
+				.withClickEvent(new ClickEvent.RunCommand("/party accept Alice")));
+		Component acceptB = Component.literal("[Accept]").withStyle(
+			Style.EMPTY.withColor(ChatFormatting.GREEN)
+				.withClickEvent(new ClickEvent.RunCommand("/party accept Bob")));
+		Component acceptPlain = Component.literal("[Accept]").withStyle(
+			Style.EMPTY.withColor(ChatFormatting.GREEN));
+		Component acceptA2 = Component.literal("[Accept]").withStyle(
+			Style.EMPTY.withColor(ChatFormatting.GREEN)
+				.withClickEvent(new ClickEvent.RunCommand("/party accept Alice")));
+
+		FastBidi.ValueKeyedSequence va = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(acceptA, false));
+		FastBidi.ValueKeyedSequence vb = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(acceptB, false));
+		FastBidi.ValueKeyedSequence vp = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(acceptPlain, false));
+		FastBidi.ValueKeyedSequence va2 = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(acceptA2, false));
+
+		assertFalse(va.sameContent(vb), "Distinct ClickEvents must never alias");
+		assertFalse(va.sameContent(vp), "Clickable and plain text must never alias");
+		assertTrue(va.sameContent(va2));
+		assertEquals(va.valueHash(), va2.valueHash());
+
+		Component hoverA = Component.literal("Player").withStyle(
+			Style.EMPTY.withHoverEvent(new HoverEvent.ShowText(Component.literal("Rank: MVP"))));
+		Component hoverB = Component.literal("Player").withStyle(
+			Style.EMPTY.withHoverEvent(new HoverEvent.ShowText(Component.literal("Rank: VIP"))));
+		FastBidi.ValueKeyedSequence vhA = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(hoverA, false));
+		FastBidi.ValueKeyedSequence vhB = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(hoverB, false));
+		assertFalse(vhA.sameContent(vhB), "Distinct HoverEvents must never alias");
+
+		Component insA = Component.literal("Name").withStyle(Style.EMPTY.withInsertion("Alice"));
+		Component insB = Component.literal("Name").withStyle(Style.EMPTY.withInsertion("Bob"));
+		FastBidi.ValueKeyedSequence viA = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(insA, false));
+		FastBidi.ValueKeyedSequence viB = assertInstanceOf(FastBidi.ValueKeyedSequence.class, FastBidi.tryReorder(insB, false));
+		assertFalse(viA.sameContent(viB), "Distinct Insertions must never alias");
+	}
+
+	@Test
+	void decorationRunStartIndicesMatchVanillaSubStringSource() {
+		FormattedText[] samples = {
+			// Same-style siblings (underlined): only the very first glyph may receive index == 0.
+			Component.literal("Click ").withStyle(Style.EMPTY.withUnderlined(true))
+				.append(Component.literal("here").withStyle(Style.EMPTY.withUnderlined(true)))
+				.append(Component.literal(" now").withStyle(Style.EMPTY.withUnderlined(true))),
+			// Leading legacy §n must emit index == 0 on 'H' (not raw offset 2).
+			Component.literal("\u00A7nHello"),
+			// Multi-run with legacy §n followed by same-style continuation and then style change.
+			Component.literal("\u00A7nHello ").append(Component.literal("\u00A7nWorld")).append(Component.literal("\u00A7c!"))
+		};
+		for (FormattedText text : samples) {
+			FormattedCharSequence vanilla = FormattedBidiReorder.reorder(text, false);
+			FormattedCharSequence fast = FastBidi.tryReorder(text, false);
+			assertNotNull(fast);
+			List<Boolean> vanillaZeroFlags = new ArrayList<>();
+			vanilla.accept((idx, style, cp) -> {
+				vanillaZeroFlags.add(idx == 0);
+				return true;
+			});
+			List<Boolean> fastZeroFlags = new ArrayList<>();
+			fast.accept((idx, style, cp) -> {
+				fastZeroFlags.add(idx == 0);
+				return true;
+			});
+			assertEquals(vanillaZeroFlags, fastZeroFlags, "index==0 decoration boundary mismatch for: " + text.getString());
+		}
 	}
 }

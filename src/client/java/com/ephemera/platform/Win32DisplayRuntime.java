@@ -636,20 +636,32 @@ public final class Win32DisplayRuntime {
 			} catch (Throwable t) {
 				LOGGER.warn("Could not apply Win32 borderless flip attributes: {}", t.toString());
 			}
-		} else if (changed || styledHwnd == hwnd) {
+		} else if (changed || (styledHwnd == hwnd && !borderless)) {
 			setDwmIntAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
 			setDwmIntAttribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
-			if (styledHwnd == hwnd) {
+			// Never restore windowed WS_CAPTION/WS_THICKFRAME styles while still in borderless mode
+			// (e.g. toggling borderlessFlipOptimization off live); keep savedStyle until leaving borderless.
+			if (styledHwnd == hwnd && !borderless) {
 				try {
 					long curStyle = User32.GetWindowLongPtr(null, hwnd, User32.GWL_STYLE);
 					long curExStyle = User32.GetWindowLongPtr(null, hwnd, User32.GWL_EXSTYLE);
 					long restoredStyle = (curStyle & ~(User32.WS_POPUP & 0xFFFFFFFFL)) | (savedStyle & BORDERLESS_STRIP_STYLE);
 					long restoredExStyle = curExStyle | (savedExStyle & BORDERLESS_STRIP_EXSTYLE);
+					boolean styleChanged = false;
 					if (restoredStyle != curStyle) {
 						User32.SetWindowLongPtr(null, hwnd, User32.GWL_STYLE, restoredStyle);
+						styleChanged = true;
 					}
 					if (restoredExStyle != curExStyle) {
 						User32.SetWindowLongPtr(null, hwnd, User32.GWL_EXSTYLE, restoredExStyle);
+						styleChanged = true;
+					}
+					if (styleChanged) {
+						User32.SetWindowPos(
+							null, hwnd, 0L, 0, 0, 0, 0,
+							User32.SWP_FRAMECHANGED | User32.SWP_NOMOVE | User32.SWP_NOSIZE
+								| User32.SWP_NOZORDER | User32.SWP_NOOWNERZORDER | User32.SWP_NOACTIVATE
+						);
 					}
 				} catch (Throwable ignored) {
 				}

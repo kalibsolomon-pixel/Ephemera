@@ -24,8 +24,12 @@ public final class VulkanDescriptorBindings {
 	private static final String[] HOT_NAMES = {
 		"DynamicTransforms", "Sampler0", "Projection", "Fog", "Globals", "Sampler2",
 		"ChunkSection", "Lighting", "Sampler1", "Sampler3",
-		"CloudInfo", "CloudFaces", "Sky", "DiffuseSampler", "InSampler", "MainSampler"
+		"CloudInfo", "CloudFaces", "Sky", "DiffuseSampler", "InSampler", "MainSampler", "BlurConfig"
 	};
+
+	private record SlotEntry(String key, int slot) {}
+	private static final int ID_CACHE_MASK = 127;
+	private static final SlotEntry[] ID_CACHE = new SlotEntry[ID_CACHE_MASK + 1];
 
 	private static final ConcurrentHashMap<String, Integer> REGISTRY = new ConcurrentHashMap<>(64);
 	private static final String[] SLOT_NAMES = new String[MAX_SLOTS];
@@ -33,9 +37,15 @@ public final class VulkanDescriptorBindings {
 
 	static {
 		for (int i = 0; i < HOT_NAMES.length; i++) {
-			SLOT_NAMES[i] = HOT_NAMES[i];
-			REGISTRY.put(HOT_NAMES[i], i);
+			String name = HOT_NAMES[i];
+			SLOT_NAMES[i] = name;
+			REGISTRY.put(name, i);
+			ID_CACHE[cacheIndex(name)] = new SlotEntry(name, i);
 		}
+	}
+
+	private static int cacheIndex(String name) {
+		return ((name.hashCode() * 0x9E3779B9) >>> 25) & ID_CACHE_MASK;
 	}
 
 	private static final int POOL_CAP = 4;
@@ -141,29 +151,32 @@ public final class VulkanDescriptorBindings {
 		if (name == "Fog") return 3;
 		if (name == "Globals") return 4;
 		if (name == "Sampler2") return 5;
-		String[] hot = HOT_NAMES;
-		for (int i = 6; i < hot.length; i++) {
-			if (name == hot[i]) {
-				return i;
-			}
+		int cacheIdx = cacheIndex(name);
+		SlotEntry cached = ID_CACHE[cacheIdx];
+		if (cached != null && (cached.key == name || cached.key.equals(name))) {
+			return cached.slot;
 		}
 		Integer existing = REGISTRY.get(name);
 		if (existing != null) {
-			return existing;
+			int s = existing;
+			ID_CACHE[cacheIdx] = new SlotEntry(name, s);
+			return s;
 		}
 		while (true) {
 			int cur = NEXT_SLOT.get();
 			if (cur >= MAX_SLOTS) {
 				REGISTRY.putIfAbsent(name, -1);
+				ID_CACHE[cacheIdx] = new SlotEntry(name, -1);
 				return -1;
 			}
 			if (NEXT_SLOT.compareAndSet(cur, cur + 1)) {
 				Integer raced = REGISTRY.putIfAbsent(name, cur);
-				if (raced != null) {
-					return raced;
+				int resolved = raced != null ? raced : cur;
+				if (raced == null) {
+					SLOT_NAMES[cur] = name;
 				}
-				SLOT_NAMES[cur] = name;
-				return cur;
+				ID_CACHE[cacheIdx] = new SlotEntry(name, resolved);
+				return resolved;
 			}
 		}
 	}

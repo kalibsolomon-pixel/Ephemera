@@ -548,13 +548,23 @@ public final class EphemeraFramePacer {
 	 * park a second time. Only present consumes the deadline and signals the worker.
 	 */
 	public long paceVulkanSubmit(int configuredSpinTailMicros, boolean captureMode) {
+		return paceVulkanSubmit(configuredSpinTailMicros, captureMode, 0L);
+	}
+
+	/**
+	 * GPU-time-aware variant of {@link #paceVulkanSubmit(int, boolean)}: widens the pre-submit lead
+	 * to at least {@code requiredGpuLeadNs} (or skips holding submit altogether when GPU execution
+	 * exceeds one-fifth of the frame period, such as 1440p GUI menu blur at 240 Hz) so heavy frames
+	 * never starve GPU overlap and miss VBlank.
+	 */
+	public long paceVulkanSubmit(int configuredSpinTailMicros, boolean captureMode, long requiredGpuLeadNs) {
 		long target = stage1StableSampleNs;
 		if (target == 0L || captureMode || configuredSpinTailMicros < VULKAN_SUBMIT_LEAD_US
 				|| !ops.preciseWakeSource() || ops.isInterrupted()) {
 			return 0L;
 		}
 		long periodNs = 1_000_000_000L / activeFps;
-		long leadNs = VULKAN_SUBMIT_LEAD_US * 1_000L;
+		long leadNs = Math.max(VULKAN_SUBMIT_LEAD_US * 1_000L, requiredGpuLeadNs);
 		if (periodNs > HIGH_REFRESH_PERIOD_NS || periodNs / 5L < leadNs) {
 			return 0L;
 		}
@@ -563,7 +573,8 @@ public final class EphemeraFramePacer {
 		// entire cap here and again for the remaining lead before present.
 		// waitUntil still protects the submit with its adaptive wake margin.
 		int spinBudgetUs = Math.min(configuredSpinTailMicros, (int) (periodNs / 5_000L));
-		return waitUntil(target - leadNs, spinBudgetUs - VULKAN_SUBMIT_LEAD_US, false, periodNs, false);
+		int leadUs = (int) ((leadNs + 999L) / 1_000L);
+		return waitUntil(target - leadNs, Math.max(0, spinBudgetUs - leadUs), false, periodNs, false);
 	}
 
 	/** Measure simulation before surface acquisition and rendering. A quick tick can

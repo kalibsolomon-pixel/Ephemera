@@ -39,15 +39,20 @@ abstract class ScreenRectangleFastMixin {
 		int t = this.top();
 		int w = this.width;
 		int h = this.height;
-		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f && m20 == 0.0f && m21 == 0.0f
-			&& l >= -16_777_216 && l <= 16_777_216
-			&& t >= -16_777_216 && t <= 16_777_216
-			&& w >= -16_777_216 && w <= 16_777_216
-			&& h >= -16_777_216 && h <= 16_777_216) {
-			int r = l + w;
-			int b = t + h;
-			if (r >= -16_777_216 && r <= 16_777_216 && b >= -16_777_216 && b <= 16_777_216) {
+		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f
+			&& l >= -8_388_608 && l <= 8_388_608
+			&& t >= -8_388_608 && t <= 8_388_608
+			&& w >= -8_388_608 && w <= 8_388_608
+			&& h >= -8_388_608 && h <= 8_388_608) {
+			if (m20 == 0.0f && m21 == 0.0f) {
 				return (ScreenRectangle) (Object) this;
+			}
+			int tx = (int) m20;
+			int ty = (int) m21;
+			if ((float) tx == m20 && (float) ty == m21
+				&& tx >= -8_388_608 && tx <= 8_388_608
+				&& ty >= -8_388_608 && ty <= 8_388_608) {
+				return GuiBoundsCache.get(l + tx, t + ty, w, h);
 			}
 		}
 		float fl = (float) l;
@@ -84,12 +89,21 @@ abstract class ScreenRectangleFastMixin {
 		int t = this.top();
 		int w = this.width;
 		int h = this.height;
-		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f && m20 == 0.0f && m21 == 0.0f
-			&& w >= 0 && w <= 33_554_432
-			&& h >= 0 && h <= 33_554_432
-			&& l >= -16_777_216 && l <= 16_777_216 - w
-			&& t >= -16_777_216 && t <= 16_777_216 - h) {
-			return (ScreenRectangle) (Object) this;
+		if (m00 == 1.0f && m11 == 1.0f && m01 == 0.0f && m10 == 0.0f
+			&& w >= 0 && w <= 8_388_608
+			&& h >= 0 && h <= 8_388_608
+			&& l >= -8_388_608 && l <= 8_388_608 - w
+			&& t >= -8_388_608 && t <= 8_388_608 - h) {
+			if (m20 == 0.0f && m21 == 0.0f) {
+				return (ScreenRectangle) (Object) this;
+			}
+			int tx = (int) m20;
+			int ty = (int) m21;
+			if ((float) tx == m20 && (float) ty == m21
+				&& tx >= -8_388_608 && tx <= 8_388_608
+				&& ty >= -8_388_608 && ty <= 8_388_608) {
+				return GuiBoundsCache.get(l + tx, t + ty, w, h);
+			}
 		}
 		float fl = (float) l;
 		float ft = (float) t;

@@ -11,20 +11,22 @@ import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.vertex.StagingBuffer;
 import com.mojang.blaze3d.vertex.TlsfAllocator;
 import com.mojang.blaze3d.vertex.UberGpuBuffer;
+import com.mojang.datafixers.util.Pair;
 import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
+import java.util.List;
+import java.util.Map;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-
-import java.util.Map;
 
 /**
  * Mirrors {@code allocationMap} writes onto the key mesh's {@link SectionMeshRenderCache}
@@ -33,6 +35,7 @@ import java.util.Map;
  */
 @Mixin(UberGpuBuffer.class)
 public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, UberGpuBufferBudgetControl {
+	@Shadow @Final private List<Pair<TlsfAllocator, ?>> nodes;
 	@Shadow @Final private Object2ObjectOpenHashMap<Object, Object> stagedAllocations;
 	@Shadow @Final private ObjectOpenHashSet<Object> skippedStagedAllocations;
 	@Shadow @Final private Map<Object, TlsfAllocator.Allocation> allocationMap;
@@ -51,6 +54,11 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	@Override
 	public int ephemera$stagedCount() {
 		return this.stagedAllocations.size();
+	}
+
+	@Override
+	public boolean ephemera$hasSkippedStaged() {
+		return !this.skippedStagedAllocations.isEmpty();
 	}
 
 	@Override
@@ -216,15 +224,28 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 		return previous;
 	}
 
-	@WrapOperation(
-		method = "freeAllocation",
-		at = @At(value = "INVOKE", target = "Ljava/util/Map;remove(Ljava/lang/Object;)Ljava/lang/Object;")
-	)
-	private Object ephemera$mirrorRemove(Map<Object, Object> map, Object key, Operation<Object> original) {
-		Object removed = original.call(map, key);
+	/**
+	 * @author Ephemera
+	 * @reason Mirrors {@code allocationMap} removal onto {@link SectionMeshRenderCache} and uses an
+	 *         indexed loop over {@link #nodes} instead of allocating an {@code ArrayList$Itr} on
+	 *         every freed chunk mesh (~2.1 MB / 6 s in {@code chunk_rebuild_burst}).
+	 */
+	@Overwrite
+	private void freeAllocation(Object key) {
+		TlsfAllocator.Allocation allocation = this.allocationMap.remove(key);
 		if (ephemera$slot >= 0 && key instanceof SectionMeshRenderCache cache) {
 			cache.ephemera$setAllocation(ephemera$slot, ephemera$epoch, null);
 		}
-		return removed;
+		if (allocation != null) {
+			TlsfAllocator.Heap heap = allocation.getHeap();
+			List<Pair<TlsfAllocator, ?>> list = this.nodes;
+			for (int i = 0, n = list.size(); i < n; i++) {
+				Pair<TlsfAllocator, ?> node = list.get(i);
+				if (node.getSecond() == heap) {
+					node.getFirst().free(allocation);
+					return;
+				}
+			}
+		}
 	}
 }

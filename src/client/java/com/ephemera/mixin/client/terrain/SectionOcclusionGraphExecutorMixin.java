@@ -107,11 +107,9 @@ abstract class SectionOcclusionGraphExecutorMixin {
 	private CompletableFuture<Void> ephemera$runOnDedicatedOcclusionThread(Runnable task, Executor fallback, Operation<CompletableFuture<Void>> original) {
 		int slot = this.ephemera$activeSlot;
 		this.ephemera$activeSlot = -1;
-		if (!EphemeraCommon.config().terrainAsyncGraphUpdates) {
-			return original.call(task, fallback);
-		}
+		Executor target = EphemeraCommon.config().terrainAsyncGraphUpdates ? EPHEMERA$OCCLUSION_EXECUTOR : fallback;
 		if (slot < 0) {
-			return original.call(task, EPHEMERA$OCCLUSION_EXECUTOR);
+			return original.call(task, target);
 		}
 		if (slot == 0) {
 			this.ephemera$slot0InFlight = true;
@@ -129,6 +127,6 @@ abstract class SectionOcclusionGraphExecutorMixin {
 				}
 			}
 		};
-		return original.call(guarded, EPHEMERA$OCCLUSION_EXECUTOR);
+		return original.call(guarded, target);
 	}
 }

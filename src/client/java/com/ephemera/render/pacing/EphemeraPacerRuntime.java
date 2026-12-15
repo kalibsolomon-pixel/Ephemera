@@ -76,6 +76,7 @@ public final class EphemeraPacerRuntime {
 	private static int prePresentTarget;
 	private static long preSubmitWaitNs;
 	private static long inputWaitNs;
+	private static long surfaceAcquireWaitNs;
 	private static int postPresentTarget;
 	private static int prePresentSpinTailMicros;
 	private static boolean prePresentCapture;
@@ -373,6 +374,7 @@ public final class EphemeraPacerRuntime {
 		prePresentTarget = 0;
 		preSubmitWaitNs = 0L;
 		inputWaitNs = 0L;
+		surfaceAcquireWaitNs = 0L;
 		postPresentTarget = 0;
 		vanillaExtendedFallbackTarget = 0;
 		prePresentWallNs = 0L;
@@ -675,11 +677,30 @@ public final class EphemeraPacerRuntime {
 		return frameHadGameTick;
 	}
 
-	/** Keep FIFO latest-ready submissions steady without taking over driver-managed pacing. */
+	/** Records blocking WSI/VBlank wait spent acquiring the next swapchain image so CPU work estimators stay accurate. */
+	public static void recordSurfaceAcquireWait(long waitNs) {
+		if (waitNs > 0L) {
+			surfaceAcquireWaitNs += waitNs;
+		}
+	}
+
+	/** True when Aurora's active pacer integration forces VSync off, so swapchain selection matches runtime pacing. */
+	public static boolean auroraForcesVsyncOff() {
+		return ownsAuroraPacing() && auroraLimits.forceVsyncOff().getAsBoolean();
+	}
+
+	/** Keep FIFO latest-ready submissions steady without starving heavy GPU frames or GUI blur passes. */
 	public static void onPreSubmit() {
 		if (prePresentTarget > 0 && RenderPlatform.isVulkanFifoLatestReadyActive()
 				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
-			preSubmitWaitNs += PACER.paceVulkanSubmit(prePresentSpinTailMicros, prePresentCapture);
+			Minecraft mc = Minecraft.getInstance();
+			if (mc != null && mc.gui.screen() != null && mc.options != null
+					&& mc.options.getMenuBackgroundBlurriness() > 0) {
+				return;
+			}
+			long gpuBusyNs = RenderPlatform.vulkanEstimatedGpuBusyNs();
+			long requiredLeadNs = gpuBusyNs > 0L ? gpuBusyNs + 200_000L : 0L;
+			preSubmitWaitNs += PACER.paceVulkanSubmit(prePresentSpinTailMicros, prePresentCapture, requiredLeadNs);
 		}
 	}
 
@@ -826,12 +847,14 @@ public final class EphemeraPacerRuntime {
 	private static void finishCpuWork(long now) {
 		if (!externalBeforeWaitActive && !frameWorkEnded) {
 			frameWorkEnded = true;
-			// Include the actual submit cost. Counting the wait as work makes each wake earlier.
+			// Include the actual submit cost. Counting waits or VBlank acquire stalls as CPU work
+			// inflates Stage 1 wake lead and starves adaptive chunk-upload budgets.
 			now -= preSubmitWaitNs;
-			BUDGET.endFrameWork(now, inputWaitNs);
+			long excludedWaitNs = inputWaitNs + surfaceAcquireWaitNs;
+			BUDGET.endFrameWork(now, excludedWaitNs);
 			long start = frameWorkStartNs;
 			if (start > 0L) {
-				long workNs = now - start - inputWaitNs;
+				long workNs = now - start - excludedWaitNs;
 				if (workNs > 0L) {
 					PACER.observeCpuWork(workNs, frameHadGameTick);
 				}

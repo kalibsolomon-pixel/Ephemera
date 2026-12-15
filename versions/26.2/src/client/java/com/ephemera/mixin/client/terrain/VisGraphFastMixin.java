@@ -36,8 +36,8 @@ abstract class VisGraphFastMixin {
 	@Shadow @Final private BitSet bitSet;
 	@Shadow private int empty;
 
+	@Unique private final boolean ephemera$useFast = EphemeraCommon.config().terrainBitmaskMeshing;
 	@Unique private final long[] ephemera$bits = new long[64];
-	@Unique private boolean ephemera$usedFast;
 
 	/**
 	 * @author Ephemera
@@ -47,22 +47,18 @@ abstract class VisGraphFastMixin {
 	@Overwrite
 	public void setOpaque(BlockPos pos) {
 		int idx = (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 15) << 8);
-		if (!EphemeraCommon.config().terrainBitmaskMeshing) {
+		if (!this.ephemera$useFast) {
 			this.bitSet.set(idx, true);
 			this.empty--;
 			return;
 		}
-		this.ephemera$usedFast = true;
 		this.ephemera$bits[idx >>> 6] |= 1L << idx;
 		this.empty--;
 	}
 
 	@WrapMethod(method = "resolve")
 	private VisibilitySet ephemera$fastResolve(Operation<VisibilitySet> original) {
-		if (!EphemeraCommon.config().terrainBitmaskMeshing) {
-			return original.call();
-		}
-		if (!this.ephemera$usedFast && this.empty != 4096) {
+		if (!this.ephemera$useFast) {
 			return original.call();
 		}
 		VisibilitySet result = new VisibilitySet();

@@ -52,4 +52,19 @@ class AtlasRowTest {
 		assertFalse(AtlasRow.fits(0, 0, 0, 0));
 		assertFalse(AtlasRow.fits(Double.NaN, 0, 0, 0.25));
 	}
+
+	@Test
+	void customCapacityAndIsEmptyTrackQueuedState() {
+		var widths = new ArrayList<Integer>();
+		var row = new AtlasRow<Integer>(16, (x, y, batch) -> widths.add(batch.width()));
+		assertTrue(row.isEmpty());
+		assertEquals(1, row.width());
+		for (int i = 0; i < 20; i++) {
+			row.add(i, 0, i);
+			assertFalse(row.isEmpty());
+		}
+		row.flush();
+		assertTrue(row.isEmpty());
+		assertEquals(List.of(16, 4), widths);
+	}
 }

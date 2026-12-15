@@ -88,8 +88,10 @@ public final class AnisotropyService {
 				return vanilla(current);
 			}
 			// Anisotropy only engages on a filtered, mipmapped minification path, so minify linearly
-			// while keeping magnification nearest for crisp close-up texels.
-			SamplerKey key = new SamplerKey(level, base.getAddressModeU(), base.getAddressModeV(), base.getMagFilter(), base.getMaxLod());
+			// with full mipmap range (unclamping vanilla's non-mipmapped maxLod = 0.0) while keeping
+			// magnification nearest for crisp close-up texels.
+			OptionalDouble maxLod = effectiveMaxLod(base.getMaxLod());
+			SamplerKey key = new SamplerKey(level, base.getAddressModeU(), base.getAddressModeV(), base.getMagFilter(), maxLod);
 			GpuSampler cached = CACHE.get(key);
 			if (cached == null || isSamplerClosed(cached)) {
 				cached = device.createSampler(
@@ -98,7 +100,7 @@ public final class AnisotropyService {
 					FilterMode.LINEAR,
 					base.getMagFilter(),
 					level,
-					base.getMaxLod()
+					maxLod
 				);
 				CACHE.put(key, cached);
 			}
@@ -139,6 +141,13 @@ public final class AnisotropyService {
 		return Math.max(existing, Math.min(requested, limit));
 	}
 
+	static OptionalDouble effectiveMaxLod(OptionalDouble baseMaxLod) {
+		if (baseMaxLod == null || baseMaxLod.isEmpty() || baseMaxLod.getAsDouble() <= 0.25) {
+			return OptionalDouble.empty();
+		}
+		return baseMaxLod;
+	}
+
 	/**
 	 * True once after {@link #refreshBlockAtlas()}: makes {@code LevelRenderer} take its own
 	 * sampler-reset path on the next main pass, which closes the old terrain sampler (deferred on
@@ -157,6 +166,9 @@ public final class AnisotropyService {
 	public static void refreshBlockAtlas() {
 		terrainSamplerReset = true;
 		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || mc.getTextureManager() == null) {
+			return;
+		}
 		AbstractTexture atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
 		if (atlas == null || atlas.getSampler() == null) {
 			return;

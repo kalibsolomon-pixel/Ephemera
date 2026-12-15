@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.render.backend.UniformTransformSnapshot;
+import com.ephemera.render.backend.VulkanPersistentWriteAccess;
 import com.ephemera.render.terrain.CountedUniformStorage;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -11,8 +12,10 @@ import net.minecraft.client.renderer.DynamicUniforms;
 import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.util.Mth;
 import org.objectweb.asm.Opcodes;
+import org.slf4j.Logger;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -27,6 +30,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(DynamicUniformStorage.class)
 abstract class CountedUniformStorageMixin implements CountedUniformStorage {
+	@Shadow @Final private static Logger LOGGER;
+	@Shadow @Final private String label;
 	@Shadow @Final private int blockSize;
 	@Shadow private int nextBlock;
 	@Shadow private int capacity;
@@ -44,9 +49,9 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 	// Only the last uploaded value participates in vanilla's equality check. Borrowed matrices
 	// can change in place before the next call, including after a bulk write. Snapshot on a
 	// successful upload, leaving cache hits, failed writes and non-transform uniforms alone.
-	@Redirect(method = {"writeUniform", "writeUniforms"}, at = @At(value = "FIELD",
+	@Redirect(method = "writeUniforms", at = @At(value = "FIELD",
 		target = "Lnet/minecraft/client/renderer/DynamicUniformStorage;lastUniform:Lnet/minecraft/client/renderer/DynamicUniformStorage$DynamicUniform;",
-		opcode = Opcodes.PUTFIELD), require = 2)
+		opcode = Opcodes.PUTFIELD), require = 1)
 	private void ephemera$rememberUpload(DynamicUniformStorage<?> storage, DynamicUniformStorage.DynamicUniform value) {
 		ephemera$cacheUploadedValue(value);
 	}
@@ -101,8 +106,52 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 		return slice;
 	}
 
+	/**
+	 * @author Ephemera
+	 * @reason Writes directly into persistently mapped Vulkan ring buffers without allocating
+	 *         transient {@code GpuBufferSlice$MappedView} or {@code PersistentUnmap} wrappers, while
+	 *         reusing cached per-block slices and falling back to vanilla {@code slice.map} on OpenGL
+	 *         or non-persistent buffers.
+	 */
+	@Overwrite
+	public GpuBufferSlice writeUniform(DynamicUniformStorage.DynamicUniform uniform) {
+		if (this.lastUniform != null && this.lastUniform.equals(uniform)) {
+			return ephemera$cachedBlockSlice(
+				this.ringBuffer.currentBuffer(),
+				(long) (this.nextBlock - 1) * this.blockSize,
+				this.blockSize
+			);
+		}
+		if (this.nextBlock >= this.capacity) {
+			int nextCap = this.capacity * 2;
+			LOGGER.info("Resizing {}, capacity limit of {} reached during a single frame. New capacity will be {}.",
+				this.label, this.capacity, nextCap);
+			this.resizeBuffers(nextCap);
+		}
+		long offset = (long) this.nextBlock * this.blockSize;
+		GpuBuffer current = this.ringBuffer.currentBuffer();
+		GpuBufferSlice slice = ephemera$cachedBlockSlice(current, offset, this.blockSize);
+		ByteBuffer persistent = current instanceof VulkanPersistentWriteAccess pbuf
+			? pbuf.ephemera$borrowPersistentWrite(offset, this.blockSize)
+			: null;
+		if (persistent != null) {
+			try {
+				uniform.write(persistent);
+			} finally {
+				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
+			}
+		} else {
+			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
+				uniform.write(view.data());
+			}
+		}
+		this.nextBlock++;
+		ephemera$cacheUploadedValue(uniform);
+		return slice;
+	}
+
 	@Redirect(
-		method = {"writeUniform", "writeUniforms"},
+		method = "writeUniforms",
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/buffers/GpuBuffer;slice(JJ)Lcom/mojang/blaze3d/buffers/GpuBufferSlice;")
 	)
 	private GpuBufferSlice ephemera$reuseUniformSlice(GpuBuffer buffer, long offset, long length) {
@@ -126,13 +175,29 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 		}
 		GpuBuffer buffer = ringBuffer.currentBuffer();
 		long start = (long) nextBlock * blockSize;
+		long totalLen = (long) count * blockSize;
 		GpuBufferSlice[] slices = new GpuBufferSlice[count];
-		try (GpuBufferSlice.MappedView view = buffer.slice(start, (long) count * blockSize).map(false, true)) {
-			ByteBuffer data = view.data();
-			for (int i = 0; i < count; i++) {
-				int offset = i * blockSize;
-				slices[i] = ephemera$cachedBlockSlice(buffer, start + offset, blockSize);
-				uniforms[i].write(data.position(offset));
+		ByteBuffer persistent = buffer instanceof VulkanPersistentWriteAccess pbuf
+			? pbuf.ephemera$borrowPersistentWrite(start, totalLen)
+			: null;
+		if (persistent != null) {
+			try {
+				for (int i = 0; i < count; i++) {
+					int offset = i * blockSize;
+					slices[i] = ephemera$cachedBlockSlice(buffer, start + offset, blockSize);
+					uniforms[i].write(persistent.position(offset));
+				}
+			} finally {
+				((VulkanPersistentWriteAccess) buffer).ephemera$releasePersistentWrite();
+			}
+		} else {
+			try (GpuBufferSlice.MappedView view = buffer.slice(start, totalLen).map(false, true)) {
+				ByteBuffer data = view.data();
+				for (int i = 0; i < count; i++) {
+					int offset = i * blockSize;
+					slices[i] = ephemera$cachedBlockSlice(buffer, start + offset, blockSize);
+					uniforms[i].write(data.position(offset));
+				}
 			}
 		}
 		nextBlock += count;

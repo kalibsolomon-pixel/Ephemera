@@ -1,9 +1,16 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.render.backend.SingleByteBufferList;
+import com.ephemera.render.backend.TransientRetireSupport;
 import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.backend.VulkanTransientMemoryFastAccess;
+import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.util.TransientBlockAllocator;
 import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanTransientMemory;
+import java.nio.ByteBuffer;
+import java.util.List;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
@@ -31,7 +38,7 @@ import org.spongepowered.asm.mixin.Unique;
  * </ul>
  */
 @Mixin(VulkanTransientMemory.class)
-abstract class VulkanTransientMemoryMixin {
+abstract class VulkanTransientMemoryMixin implements VulkanTransientMemoryFastAccess {
 	@Shadow @Final private VulkanCommandEncoder encoder;
 	@Shadow @Final private boolean useDeviceMemoryForMappedGpuStaging;
 	@Shadow @Final private TransientBlockAllocator<?> cpuBlockAllocator;
@@ -41,6 +48,28 @@ abstract class VulkanTransientMemoryMixin {
 	@Shadow private long submitIndex;
 	@Shadow private boolean anyCommandRecorded;
 	@Shadow private VkCommandBuffer commandBuffer;
+
+	@Shadow
+	public abstract GpuBufferSlice uploadStaging(List<ByteBuffer> data, long alignment, int usage, long size, long count);
+
+	@Unique private final SingleByteBufferList ephemera$singleUpload = new SingleByteBufferList();
+	@Unique private boolean ephemera$singleInUse;
+
+	@Override
+	public GpuBufferSlice ephemera$uploadStagingSingle(ByteBuffer data, long alignment, int usage) {
+		long size = data.remaining();
+		if (RenderSystem.isOnRenderThread() && !this.ephemera$singleInUse) {
+			this.ephemera$singleInUse = true;
+			this.ephemera$singleUpload.setRef(data);
+			try {
+				return this.uploadStaging(this.ephemera$singleUpload, alignment, usage, size, 1L);
+			} finally {
+				this.ephemera$singleUpload.clearRef();
+				this.ephemera$singleInUse = false;
+			}
+		}
+		return this.uploadStaging(List.of(data), alignment, usage, size, 1L);
+	}
 
 	/**
 	 * @author Ephemera
@@ -68,14 +97,24 @@ abstract class VulkanTransientMemoryMixin {
 	 */
 	@Overwrite
 	public void endSubmit() {
-		this.cpuBlockAllocator.rotate().run();
+		Runnable cpuRetire = this.cpuBlockAllocator.rotate();
+		if (cpuRetire != TransientRetireSupport.NOOP) {
+			cpuRetire.run();
+		}
 		Runnable stagingRetire = this.stagingBlockAllocator.rotate();
-		this.encoder.queueForDestroy(stagingRetire::run);
+		if (stagingRetire != TransientRetireSupport.NOOP) {
+			this.encoder.queueForDestroy(stagingRetire::run);
+		}
 		if (this.useDeviceMemoryForMappedGpuStaging) {
 			Runnable gpuRetire = this.gpuBlockAllocator.rotate();
-			this.encoder.queueForDestroy(gpuRetire::run);
+			if (gpuRetire != TransientRetireSupport.NOOP) {
+				this.encoder.queueForDestroy(gpuRetire::run);
+			}
 		} else {
-			this.gpuBlockAllocator.rotate().run();
+			Runnable gpuRetire = this.gpuBlockAllocator.rotate();
+			if (gpuRetire != TransientRetireSupport.NOOP) {
+				gpuRetire.run();
+			}
 		}
 		this.gpuMappedBlockAllocator.rotate();
 

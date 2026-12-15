@@ -52,14 +52,18 @@ import org.joml.Matrix4fc;
  * {@code MULTIDRAW_TERRAIN}, and full Ephemera terrain + Vulkan Task+Mesh engine).
  */
 public final class RenderPlatform {
+	private static final java.util.function.Supplier<String> CLEAR_ITEM_ROW_LABEL = () -> "Clear GUI item row";
+	private static final Optional<org.joml.Vector4fc> CLEAR_COLOR_OPT = Optional.of(GuiRenderer.CLEAR_COLOR);
+	private static final OptionalDouble CLEAR_DEPTH_ZERO = OptionalDouble.of(0.0);
+
 	private RenderPlatform() {}
 
 	/** Use the atlas's existing views and restrict Vulkan's attachment clears to the updated slots. */
 	public static boolean clearItemRow(GpuTextureView color, GpuTextureView depth, int x, int y, int width, int height) {
 		if (!(color instanceof VulkanGpuTextureView) || !(depth instanceof VulkanGpuTextureView)) return false;
-		var pass = RenderPassDescriptor.builder(() -> "Clear GUI item row")
-			.withColorAttachment(color, Optional.of(GuiRenderer.CLEAR_COLOR))
-			.withDepthAttachment(depth, OptionalDouble.of(0))
+		var pass = RenderPassDescriptor.builder(CLEAR_ITEM_ROW_LABEL)
+			.withColorAttachment(color, CLEAR_COLOR_OPT)
+			.withDepthAttachment(depth, CLEAR_DEPTH_ZERO)
 			.withRenderArea(new RenderPass.RenderArea(x, y, width, height)).build();
 		RenderSystem.getDevice().createCommandEncoder().createRenderPass(pass).close();
 		return true;
@@ -117,6 +121,11 @@ public final class RenderPlatform {
 	/** True when driver-native NVIDIA Reflex ({@code VK_NV_low_latency2}) paces frames instead of Ephemera's emulation. */
 	public static boolean isVulkanNativeLowLatencyActive() {
 		return VulkanLowLatencyRuntime.nativeActive();
+	}
+
+	/** Hardware-measured Vulkan GPU frame busy EMA in nanoseconds, or 0 when unavailable. */
+	public static long vulkanEstimatedGpuBusyNs() {
+		return VulkanLowLatencyRuntime.controller().estimatedGpuBusyNs();
 	}
 
 	public static boolean hasVulkanEncoder() {

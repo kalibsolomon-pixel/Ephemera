@@ -392,7 +392,7 @@ public final class FastShadowCache {
         }
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
         if (totalPieces > 0 && out instanceof ArrayList<?> al) {
-            al.ensureCapacity(totalPieces);
+            al.ensureCapacity(out.size() + totalPieces);
         }
         int idx = 0;
         for (int z = z0; z <= z1; z++) {
@@ -420,6 +420,9 @@ public final class FastShadowCache {
         float pow,
         int x0, int x1, int y0, int y1, int z0, int z1
     ) {
+        if (x0 > x1 || y0 > y1 || z0 > z1) {
+            return true;
+        }
         Minecraft mc = Minecraft.getInstance();
         if (!EphemeraCommon.config().entityRendererDirectCache || level != mc.level || !mc.isSameThread()) {
             return false;
@@ -456,9 +459,9 @@ public final class FastShadowCache {
             }
         }
 
-        // Moving-entity column fast path: when every footprint column has a promoted payload for
-        // this (y0, y1, skyDarken, epoch), emit with only relative math and one capacity growth.
-        boolean colCacheable = y1 - y0 < COL_MAX_Y;
+        // Moving-entity column fast path: skip column caching on frame-2 stationary promotion
+        // (matchedSlot >= 0) so stationary entities don't double-allocate both ColGround and ShadowGeom.
+        boolean colCacheable = matchedSlot < 0 && y1 - y0 < COL_MAX_Y;
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
         if (colCacheable && tryEmitCachedColumns(state, pow, x0, x1, y0, y1, z0, z1, skyDarken, epoch)) {
             return true;
@@ -558,7 +561,7 @@ public final class FastShadowCache {
         if (canPromote) {
             if (count > 0) {
                 if (out instanceof ArrayList<?> al) {
-                    al.ensureCapacity(count);
+                    al.ensureCapacity(out.size() + count);
                 }
                 for (int k = 0; k < count; k++) {
                     out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
@@ -601,7 +604,7 @@ public final class FastShadowCache {
             return;
         }
         if (out instanceof ArrayList<?> al) {
-            al.ensureCapacity(count);
+            al.ensureCapacity(out.size() + count);
         }
         int powBits = Float.floatToRawIntBits(pow);
         EntityRenderState.ShadowPiece[] cached = geom.lastPieces;

@@ -1,6 +1,8 @@
 package com.ephemera.mixin;
 
 import java.lang.reflect.Method;
+import org.spongepowered.asm.mixin.gen.Accessor;
+import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.transformer.meta.MixinMerged;
 
 /**
@@ -11,7 +13,28 @@ import org.spongepowered.asm.mixin.transformer.meta.MixinMerged;
 public final class ClientMixinIntrospection {
 	private ClientMixinIntrospection() {}
 
+	/**
+	 * Returns {@code true} if {@code target} carries any foreign merged mixin method other than
+	 * read-only {@link Accessor} getters and verified harmless Fabric API hooks. Conservative for
+	 * stateful caches/pools where an external {@code @Accessor} setter or {@code @Invoker} could
+	 * mutate internal fields behind the cache's back.
+	 */
 	public static boolean hasForeignMixins(Class<?> target) {
+		return scanForeignMixins(target, false);
+	}
+
+	/**
+	 * Returns {@code true} if {@code target} carries any foreign merged mixin method that can hook,
+	 * redirect, wrap, or overwrite target class behavior. Pure {@link Accessor} (getter or setter)
+	 * and {@link Invoker} proxies never intercept vanilla method execution, so bypasses that read
+	 * live object fields on every frame (such as {@code ParticleCullingManager}) stay active even
+	 * when another mod (e.g. Aurora Client's {@code ParticleAccessor}) adds accessor interfaces.
+	 */
+	public static boolean hasForeignMethodHooks(Class<?> target) {
+		return scanForeignMixins(target, true);
+	}
+
+	private static boolean scanForeignMixins(Class<?> target, boolean allowAllAccessorsAndInvokers) {
 		if (target == null) {
 			return true;
 		}
@@ -25,7 +48,9 @@ public final class ClientMixinIntrospection {
 						return true;
 					}
 					if (!mixinName.startsWith("com.ephemera.")
-							&& !isAllowedFabricMixinMethod(targetName, mixinName, m.getName())) {
+							&& !isAllowedAccessorMethod(m, allowAllAccessorsAndInvokers)
+							&& !isAllowedFabricMixinMethod(targetName, mixinName, m.getName())
+							&& !isAllowedAuroraMixinMethod(targetName, mixinName, m.getName())) {
 						return true;
 					}
 				}
@@ -34,6 +59,17 @@ public final class ClientMixinIntrospection {
 		} catch (Throwable t) {
 			return true;
 		}
+	}
+
+	static boolean isAllowedAccessorMethod(Method m, boolean allowMutatingAndInvokers) {
+		if (m.isAnnotationPresent(Accessor.class)) {
+			if (allowMutatingAndInvokers) {
+				return true;
+			}
+			// Read-only getter: 0 parameters and non-void return value.
+			return m.getParameterCount() == 0 && m.getReturnType() != void.class;
+		}
+		return allowMutatingAndInvokers && m.isAnnotationPresent(Invoker.class);
 	}
 
 	/**
@@ -103,6 +139,46 @@ public final class ClientMixinIntrospection {
 				|| "fabric_acceptRenderDataMap".equals(methodName)
 				|| "hasBiomes".equals(methodName)
 				|| "getBiomeFabric".equals(methodName);
+		}
+		return false;
+	}
+
+	/**
+	 * Strictly target- and method-scoped allowlist for verified orthogonal Aurora Client mixins so
+	 * Ephemera's zero-alloc entity light probe, LivingEntity yaw quaternion reuse, and
+	 * TextureManager MRU cache stay active alongside Aurora while failing closed on any new hook.
+	 */
+	static boolean isAllowedAuroraMixinMethod(String targetName, String mixinName, String methodName) {
+		if ("net.minecraft.client.renderer.entity.EntityRenderer".equals(targetName)
+				&& "com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin".equals(mixinName)) {
+			// Only hooks shouldRender(); never touches getPackedLightCoords / getBlockLightLevel / getSkyLightLevel.
+			return "aurora$memory$hidden".equals(methodName) || methodName.endsWith("$aurora$memory$hidden");
+		}
+		if ("net.minecraft.client.renderer.texture.TextureManager".equals(targetName)
+				&& "com.aurora.client.mixin.TextureManagerAnimationMixin".equals(mixinName)) {
+			// Only hooks tick() to count animation steps; never touches getTexture / register / release / close.
+			return "aurora$countAnimationStep".equals(methodName) || methodName.endsWith("$aurora$countAnimationStep");
+		}
+		if ("net.minecraft.client.renderer.entity.LivingEntityRenderer".equals(targetName)) {
+			// None of these hooks run during setupRotations() or retain its yaw Quaternionf.
+			if ("com.aurora.client.mixin.HitColorFlashLengthMixin".equals(mixinName)) {
+				return "aurora$flashLength".equals(methodName) || methodName.endsWith("$aurora$flashLength");
+			}
+			if ("com.aurora.client.mixin.LivingEntityRendererExtractMixin".equals(mixinName)) {
+				return "aurora$captureHealth".equals(methodName) || methodName.endsWith("$aurora$captureHealth");
+			}
+			if ("com.aurora.client.mixin.LivingEntityRendererNameTagMixin".equals(mixinName)) {
+				return "aurora$allowSelfNameTagInThirdPerson".equals(methodName)
+					|| methodName.endsWith("$aurora$allowSelfNameTagInThirdPerson");
+			}
+			if ("com.aurora.client.mixin.PlayerHealthLabelMixin".equals(mixinName)) {
+				return "aurora$drawHealth".equals(methodName) || methodName.endsWith("$aurora$drawHealth")
+					|| "healthColor".equals(methodName) || methodName.endsWith("$healthColor")
+					|| "formatHp".equals(methodName) || methodName.endsWith("$formatHp");
+			}
+			if ("com.aurora.client.mixin.memory.MemoryNametagMixin".equals(mixinName)) {
+				return "aurora$memory$nametag".equals(methodName) || methodName.endsWith("$aurora$memory$nametag");
+			}
 		}
 		return false;
 	}

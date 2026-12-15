@@ -352,8 +352,12 @@ class ShaderSourcePatcherTest {
 		assertTrue(patched.indexOf(oit) < patched.indexOf("rgb = max(rgb + ephemeraDither"));
 		// Directives must start their own line for GLSL preprocessors.
 		assertTrue(patched.contains("\n#ifdef OIT_ACCUMULATE\n") && patched.contains("\n#endif\n"));
-		String noDither = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(true, false, 1.0f, true));
-		assertFalse(noDither.contains("OIT_ACCUMULATE"));
+		String noDitherWithHorizon = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(true, false, 1.0f, true));
+		assertFalse(noDitherWithHorizon.contains("ephemeraDither *= inColor.a;"));
+		assertTrue(noDitherWithHorizon.contains("#ifdef OIT_ACCUMULATE\n    float ephemeraLuma = dot(FogColor.rgb, vec3(0.2126, 0.7152, 0.0722));"),
+			"atmospheric horizon must compute luma from un-premultiplied FogColor under OIT_ACCUMULATE");
+		String smoothOnly = ShaderSourcePatcher.patchFragment(SYNTHETIC, new Options(true, false, 1.0f, false));
+		assertFalse(smoothOnly.contains("OIT_ACCUMULATE"));
 	}
 
 	/** Vanilla 26.2 {@code core/position_color.fsh} after {@code dynamictransforms.glsl} expansion. */
@@ -917,7 +921,7 @@ class ShaderSourcePatcherTest {
 			assertTrue(p.contains("* ephemera_held_color(vertexColor);"));
 			assertTrue(p.contains("cross(dFdx(ephemeraHeldWorldPos), dFdy(ephemeraHeldWorldPos))"));
 			assertTrue(p.contains("if (dot(ephemeraN, ephemeraHeldWorldPos) > 0.0)"), "normal is oriented toward the camera");
-			assertTrue(p.contains("mix(1.0, smoothstep(-0.20, 0.25, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist))"),
+			assertTrue(p.contains("mix(1.0, smoothstep(-0.20, 0.12, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist))"),
 				"same facing curve as the Vulkan mesh path");
 			assertTrue(p.contains("litColor.a);"), "alpha (cutout / OIT transmittance) is never changed");
 			assertTrue(p.contains("#if defined(EPHEMERA_HELD_LIGHT_VARYINGS) && !defined(OIT_ALPHA_ONLY)"));
@@ -1006,7 +1010,7 @@ class ShaderSourcePatcherTest {
 		double dist = Math.sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
 		double ndotl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]) / dist;
 		double t = smoothstep(0.6, 1.6, dist);
-		return 1.0 + (smoothstep(-0.20, 0.25, ndotl) - 1.0) * t;
+		return 1.0 + (smoothstep(-0.20, 0.12, ndotl) - 1.0) * t;
 	}
 
 	private static double smoothstep(double e0, double e1, double x) {

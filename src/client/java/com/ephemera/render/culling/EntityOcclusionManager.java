@@ -2,6 +2,7 @@ package com.ephemera.render.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.visuals.DynamicLightTracker;
+import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
 import com.ephemera.core.culling.DirectMappedSweepCache;
 import com.ephemera.core.culling.OpaqueLayerSweep;
@@ -67,8 +68,8 @@ public final class EntityOcclusionManager {
     private static ClientLevel level;
     private static Scoreboard belowNameScoreboard;
     private static Objective belowNameObjective;
-    private static boolean frameActive, cameraValid, entityShadowsEnabled, hasGlobalBlockEntities;
-    private static long terrainStamp = 1, sectionResetStamp = 1, frame = 1, now;
+    private static boolean frameActive, cameraValid, entityShadowsEnabled, hasGlobalBlockEntities, framePaused;
+    private static long terrainStamp = 1, sectionResetStamp = 1, frame = 1, extractFrameId = 0, now;
     private static long lastBlockInvalidatedFrame = -1L, lastTerrainBumpFrame = -1L;
     private static int lastInvSx = Integer.MIN_VALUE, lastInvSy = Integer.MIN_VALUE, lastInvSz = Integer.MIN_VALUE;
     private static double cameraX, cameraY, cameraZ;
@@ -146,9 +147,14 @@ public final class EntityOcclusionManager {
     }
 
     public static void beginFrame(Camera camera) {
+        beginFrame(camera, 1.0f);
+    }
+
+    public static void beginFrame(Camera camera, float partialTick) {
         Minecraft minecraft = Minecraft.getInstance();
         ClientLevel current = minecraft.level;
         if (level != current) reset(current);
+        framePaused = minecraft.isPaused();
         Vec3 pos = camera.position();
         lastCamPos = pos;
         cameraX = pos.x; cameraY = pos.y; cameraZ = pos.z;
@@ -165,11 +171,18 @@ public final class EntityOcclusionManager {
         renderThread = Thread.currentThread();
         frustum = camera.getCullFrustum();
         frameActive = true; cameraValid = current != null;
-        frame++; now = System.nanoTime();
+        frame++; extractFrameId++; now = System.nanoTime();
         VisualsRuntime.tickFrame(now);
+        HeldWorldLightTracker.sampleForFrame(pos, partialTick, extractFrameId);
         DynamicLightTracker.tickFrame(current, now);
         occludedEntities = occludedBlockEntities = frameSweepTests = 0;
         SECTIONS.releaseSections();
+    }
+    public static boolean isFramePaused() {
+        return framePaused;
+    }
+    public static long currentFrameId() {
+        return extractFrameId;
     }
     public static long frameTimeNs() {
         return frameActive ? now : System.nanoTime();
@@ -311,26 +324,53 @@ public final class EntityOcclusionManager {
                 maxX = box.maxX; maxY = box.maxY; maxZ = box.maxZ;
             } else if (display instanceof Display.TextDisplay textDisplay) {
                 // Server plugins frequently spawn TextDisplay holograms with default width=0, height=0.
-                // Derive a conservative visual box from Transformation + lineWidth and fail open on large scales.
+                // Derive an un-clamped conservative visual box from both interpolation endpoints,
+                // line count/width, and rotation envelope; line 342 fails open whenever the box > 8 blocks.
                 Display.RenderState rs = display.renderState();
-                if (rs == null) return false;
-                Transformation t = rs.transformation().get(1.0f);
-                Vector3fc scale = t.scale();
-                Vector3fc trans = t.translation();
-                float maxScale = Math.max(Math.abs(scale.x()), Math.max(Math.abs(scale.y()), Math.abs(scale.z())));
+                Display.TextDisplay.TextRenderState trs = textDisplay.textRenderState();
+                if (rs == null || trs == null) return false;
+                if ((trs.flags() & Display.TextDisplay.FLAG_SEE_THROUGH) != 0) return false;
+                Transformation t0 = rs.transformation().get(0.0f);
+                Transformation t1 = rs.transformation().get(1.0f);
+                Vector3fc s0 = t0.scale(), s1 = t1.scale();
+                Vector3fc tr0 = t0.translation(), tr1 = t1.translation();
+                float maxScale = Math.max(
+                    Math.max(Math.abs(s0.x()), Math.max(Math.abs(s0.y()), Math.abs(s0.z()))),
+                    Math.max(Math.abs(s1.x()), Math.max(Math.abs(s1.y()), Math.abs(s1.z())))
+                );
                 if (!Float.isFinite(maxScale) || maxScale <= 0f || maxScale > 2.0f
-                        || !Float.isFinite(trans.x()) || !Float.isFinite(trans.y()) || !Float.isFinite(trans.z())
-                        || Math.abs(trans.x()) > 2.0f || Math.abs(trans.y()) > 2.0f || Math.abs(trans.z()) > 2.0f) {
+                        || !Float.isFinite(tr0.x()) || !Float.isFinite(tr0.y()) || !Float.isFinite(tr0.z())
+                        || !Float.isFinite(tr1.x()) || !Float.isFinite(tr1.y()) || !Float.isFinite(tr1.z())
+                        || Math.abs(tr0.x()) > 2.0f || Math.abs(tr0.y()) > 2.0f || Math.abs(tr0.z()) > 2.0f
+                        || Math.abs(tr1.x()) > 2.0f || Math.abs(tr1.y()) > 2.0f || Math.abs(tr1.z()) > 2.0f) {
                     return false;
                 }
-                double halfW = Math.min(3.5, Math.max(1.25, (textDisplay.getLineWidth() * 0.0125 + 0.25) * maxScale));
-                double halfH = Math.min(3.5, 1.5 * maxScale);
-                double cx = entity.getX() + trans.x();
-                double cy = entity.getY() + trans.y() + 0.25 * maxScale;
-                double cz = entity.getZ() + trans.z();
-                minX = cx - halfW; maxX = cx + halfW;
-                minY = cy - halfH; maxY = cy + halfH;
-                minZ = cz - halfW; maxZ = cz + halfW;
+                int lineWidth = Math.max(1, trs.lineWidth());
+                String raw = trs.text().getString();
+                int estLines = 1;
+                int segChars = 0;
+                int maxSegChars = 0;
+                for (int i = 0, len = raw.length(); i < len; i++) {
+                    if (raw.charAt(i) == '\n') {
+                        estLines += 1 + (segChars * 9) / lineWidth;
+                        if (segChars > maxSegChars) maxSegChars = segChars;
+                        segChars = 0;
+                    } else {
+                        segChars++;
+                    }
+                }
+                estLines += (segChars * 9) / lineWidth;
+                if (segChars > maxSegChars) maxSegChars = segChars;
+                double halfW = Math.max(0.75, (Math.min(lineWidth, Math.max(20, maxSegChars * 9)) * 0.0125 + 0.25) * maxScale);
+                double textH = Math.max(0.75, (estLines * 0.25 + 0.35) * maxScale);
+                // Account for arbitrary left/right/billboard rotation around the anchor without shrinking.
+                double reach = Math.hypot(halfW, textH);
+                double minTx = Math.min(tr0.x(), tr1.x()), maxTx = Math.max(tr0.x(), tr1.x());
+                double minTy = Math.min(tr0.y(), tr1.y()), maxTy = Math.max(tr0.y(), tr1.y());
+                double minTz = Math.min(tr0.z(), tr1.z()), maxTz = Math.max(tr0.z(), tr1.z());
+                minX = entity.getX() + minTx - reach; maxX = entity.getX() + maxTx + reach;
+                minY = entity.getY() + minTy - reach; maxY = entity.getY() + maxTy + reach;
+                minZ = entity.getZ() + minTz - reach; maxZ = entity.getZ() + maxTz + reach;
             } else {
                 return false;
             }

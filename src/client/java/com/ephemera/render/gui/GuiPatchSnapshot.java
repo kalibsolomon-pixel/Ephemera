@@ -14,4 +14,16 @@ public interface GuiPatchSnapshot {
 
 	/** Arms copy-on-write (so the next mutation replaces the patch) and returns the current patch reference. */
 	Object ephemera$armPatchToken();
+
+	/** Cached equivalent of {@code ItemStack.isDamageableItem()}, invalidated on any map mutation. */
+	boolean ephemera$isDamageable();
+
+	/** Cached equivalent of {@code ItemStack.isDamaged()}, invalidated on any map mutation. */
+	boolean ephemera$isDamaged();
+
+	/** Cached equivalent of {@code ItemStack.getMaxDamage()}, invalidated on any map mutation. */
+	int ephemera$getMaxDamage();
+
+	/** Cached equivalent of {@code stack.has(DataComponents.LODESTONE_TRACKER)}, invalidated on any map mutation. */
+	boolean ephemera$hasLodestoneTracker();
 }

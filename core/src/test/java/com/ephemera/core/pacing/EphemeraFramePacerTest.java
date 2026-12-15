@@ -1807,4 +1807,29 @@ final class EphemeraFramePacerTest {
 				"fps=" + fps + " stableSample must not wobble on CPU EWMA swings, maxDevNs=" + maxOnTimeSampleDevNs);
 		}
 	}
+
+	@Test
+	void vulkanSubmitRespectsGpuBusyLeadAndSkipsHoldWhenGpuHeavy() {
+		// 240 Hz period = 4,166,667 ns. Under heavy GPU load (e.g. full-res 6-pass GUI blur > period/5 = 833 us),
+		// paceVulkanSubmit must release the submit immediately instead of holding near VBlank.
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		ops.precise = true;
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true);
+		pacer.paceTwoStagePrePresent(240, 500, false);
+		pacer.paceTwoStageHead(240, true, Long.MAX_VALUE, 500, false, true);
+		long target = pacer.latchedTargetPresentNs();
+		ops.nowNs = target - 2_000_000L; // 2 ms remaining before target present
+
+		int parksBefore = ops.parkRequests.size();
+		assertEquals(0L, pacer.paceVulkanSubmit(500, false, 1_500_000L),
+			"Heavy GPU lead (> period/5) must not hold Vulkan submit");
+		assertEquals(parksBefore, ops.parkRequests.size());
+
+		// Moderate GPU lead (600 us <= 833 us) widens lead ahead of default 400 us and submits early enough.
+		long waited = pacer.paceVulkanSubmit(500, false, 600_000L);
+		assertTrue(waited > 0L);
+		assertTrue(target - ops.nowNs >= 550_000L,
+			"Vulkan submit must leave at least requiredGpuLeadNs before target present");
+	}
 }

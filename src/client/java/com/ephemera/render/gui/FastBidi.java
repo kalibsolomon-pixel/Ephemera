@@ -4,8 +4,10 @@ import com.ephemera.core.gui.FastLtrDetector;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.Arrays;
 import java.util.Optional;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.FontDescription;
 import net.minecraft.network.chat.FormattedText;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.util.FormattedCharSequence;
@@ -27,8 +29,126 @@ import net.minecraft.util.StringDecomposer;
 public final class FastBidi {
 	private static final Optional<Boolean> REJECT_SENTINEL = Optional.of(Boolean.FALSE);
 	private static final Collector RENDER_COLLECTOR = new Collector();
+	private static final LegacyIndexSink RENDER_LEGACY_SINK = new LegacyIndexSink();
 
 	private FastBidi() {}
+
+	/**
+	 * Normalizes glyph indices emitted by {@link StringDecomposer#iterateFormatted} to match
+	 * vanilla {@code SubStringSource}: {@code index == 0} on the first character of every style
+	 * run (including immediately after leading legacy {@code §} formatting codes) and strictly
+	 * positive ({@code 1, 2, ...}) for every subsequent character of the same style across chunk
+	 * boundaries so {@code Font$PreparedTextBuilder} never emits 1 px underline/strikethrough
+	 * overlap seams or misses a leading 1 px overhang cap.
+	 */
+	private static final class LegacyIndexSink implements FormattedCharSink {
+		private FormattedCharSink delegate;
+		private Style prevStyle;
+		private int runPos;
+		private boolean inUse;
+
+		void begin(FormattedCharSink delegate) {
+			this.delegate = delegate;
+			this.prevStyle = null;
+			this.runPos = 0;
+		}
+
+		void end() {
+			this.delegate = null;
+			this.prevStyle = null;
+			this.runPos = 0;
+		}
+
+		@Override
+		public boolean accept(int ignoredIndex, Style style, int codePoint) {
+			Style prev = this.prevStyle;
+			int idx;
+			if (prev != null && sameFullStyle(prev, style)) {
+				idx = ++this.runPos;
+			} else {
+				this.prevStyle = style;
+				this.runPos = 0;
+				idx = 0;
+			}
+			return this.delegate.accept(idx, style, codePoint);
+		}
+	}
+
+	/**
+	 * Zero-allocation equivalent of {@link StringDecomposer#iterate(String, Style, FormattedCharSink)}
+	 * starting at a positive {@code indexOffset} (continuation of the same style across sibling
+	 * {@code Component} chunks) so {@code Font$PreparedTextBuilder} sees {@code index > 0} and
+	 * never adds a duplicate 1 px left decoration overhang between adjacent same-style siblings.
+	 */
+	private static boolean iterateContinuation(String text, Style style, FormattedCharSink sink) {
+		int len = text.length();
+		for (int i = 0; i < len; i++) {
+			char c = text.charAt(i);
+			if (Character.isHighSurrogate(c)) {
+				if (i + 1 >= len) {
+					if (!sink.accept(i + 1, style, 65533)) {
+						return false;
+					}
+					break;
+				}
+				char low = text.charAt(i + 1);
+				if (Character.isLowSurrogate(low)) {
+					if (!sink.accept(i + 1, style, Character.toCodePoint(c, low))) {
+						return false;
+					}
+					i++;
+				} else if (!sink.accept(i + 1, style, 65533)) {
+					return false;
+				}
+			} else if (Character.isSurrogate(c)) {
+				if (!sink.accept(i + 1, style, 65533)) {
+					return false;
+				}
+			} else if (!sink.accept(i + 1, style, c)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean iterateLegacySingle(String text, Style style, FormattedCharSink sink) {
+		boolean reuse = RenderSystem.isOnRenderThread() && !RENDER_LEGACY_SINK.inUse;
+		LegacyIndexSink wrapper = reuse ? RENDER_LEGACY_SINK : new LegacyIndexSink();
+		if (reuse) {
+			wrapper.inUse = true;
+		}
+		wrapper.begin(sink);
+		try {
+			return StringDecomposer.iterateFormatted(text, style, wrapper);
+		} finally {
+			wrapper.end();
+			if (reuse) {
+				wrapper.inUse = false;
+			}
+		}
+	}
+
+	private static boolean iterateLegacyMulti(String[] texts, Style[] styles, FormattedCharSink sink) {
+		boolean reuse = RenderSystem.isOnRenderThread() && !RENDER_LEGACY_SINK.inUse;
+		LegacyIndexSink wrapper = reuse ? RENDER_LEGACY_SINK : new LegacyIndexSink();
+		if (reuse) {
+			wrapper.inUse = true;
+		}
+		wrapper.begin(sink);
+		try {
+			for (int i = 0; i < texts.length; i++) {
+				if (!StringDecomposer.iterateFormatted(texts[i], styles[i], wrapper)) {
+					return false;
+				}
+			}
+			return true;
+		} finally {
+			wrapper.end();
+			if (reuse) {
+				wrapper.inUse = false;
+			}
+		}
+	}
 
 	/**
 	 * Immutable LTR {@link FormattedCharSequence} carrying a precomputed zero-allocation visual
@@ -143,14 +263,14 @@ public final class FastBidi {
 			this.text = text;
 			this.style = style;
 			this.hasLegacySection = hasLegacySection;
-			int h = 31 * text.hashCode() + styleVisualHash(style);
+			int h = 31 * text.hashCode() + styleFullHash(style);
 			this.hash = 31 * h + (hasLegacySection ? 1 : 0);
 		}
 
 		@Override
 		public boolean accept(FormattedCharSink sink) {
 			return hasLegacySection
-				? StringDecomposer.iterateFormatted(text, style, sink)
+				? iterateLegacySingle(text, style, sink)
 				: StringDecomposer.iterate(text, style, sink);
 		}
 
@@ -170,7 +290,7 @@ public final class FastBidi {
 			return this.hash == o.hash
 				&& this.hasLegacySection == o.hasLegacySection
 				&& this.text.equals(o.text)
-				&& sameVisualStyle(this.style, o.style);
+				&& sameFullStyle(this.style, o.style);
 		}
 	}
 
@@ -187,7 +307,7 @@ public final class FastBidi {
 			int h = hasLegacySection ? 37 : 17;
 			for (int i = 0; i < texts.length; i++) {
 				h = 31 * h + texts[i].hashCode();
-				h = 31 * h + styleVisualHash(styles[i]);
+				h = 31 * h + styleFullHash(styles[i]);
 			}
 			this.hash = h;
 		}
@@ -197,16 +317,15 @@ public final class FastBidi {
 			String[] texts = this.texts;
 			Style[] styles = this.styles;
 			if (this.hasLegacySection) {
-				for (int i = 0; i < texts.length; i++) {
-					if (!StringDecomposer.iterateFormatted(texts[i], styles[i], sink)) {
-						return false;
-					}
-				}
-			} else {
-				for (int i = 0; i < texts.length; i++) {
-					if (!StringDecomposer.iterate(texts[i], styles[i], sink)) {
-						return false;
-					}
+				return iterateLegacyMulti(texts, styles, sink);
+			}
+			for (int i = 0; i < texts.length; i++) {
+				boolean sameAsPrev = i > 0 && sameFullStyle(styles[i], styles[i - 1]);
+				boolean ok = sameAsPrev
+					? iterateContinuation(texts[i], styles[i], sink)
+					: StringDecomposer.iterate(texts[i], styles[i], sink);
+				if (!ok) {
+					return false;
 				}
 			}
 			return true;
@@ -231,7 +350,7 @@ public final class FastBidi {
 				return false;
 			}
 			for (int i = 0; i < this.texts.length; i++) {
-				if (!this.texts[i].equals(o.texts[i]) || !sameVisualStyle(this.styles[i], o.styles[i])) {
+				if (!this.texts[i].equals(o.texts[i]) || !sameFullStyle(this.styles[i], o.styles[i])) {
 					return false;
 				}
 			}
@@ -240,10 +359,12 @@ public final class FastBidi {
 	}
 
 	/**
-	 * Zero-allocation visual hash for {@link Style} (avoids vanilla {@code Style.hashCode()}'s
-	 * {@code Objects.hash} {@code Object[10]} varargs allocation).
+	 * Zero-allocation full hash for {@link Style} (avoids vanilla {@code Style.hashCode()}'s
+	 * {@code Objects.hash} {@code Object[10]} varargs allocation while including interactive
+	 * {@link ClickEvent}, {@link HoverEvent}, and insertion fields so {@link WorldPreparedTextCache}
+	 * never aliases chat/book links with identical visible text).
 	 */
-	private static int styleVisualHash(Style s) {
+	private static int styleFullHash(Style s) {
 		if (s == Style.EMPTY) {
 			return 0;
 		}
@@ -261,10 +382,22 @@ public final class FastBidi {
 		if (font != FontDescription.DEFAULT) {
 			h = 31 * h + font.hashCode();
 		}
+		ClickEvent click = s.getClickEvent();
+		if (click != null) {
+			h = 31 * h + click.hashCode();
+		}
+		HoverEvent hover = s.getHoverEvent();
+		if (hover != null) {
+			h = 31 * h + hover.hashCode();
+		}
+		String insertion = s.getInsertion();
+		if (insertion != null) {
+			h = 31 * h + insertion.hashCode();
+		}
 		return h;
 	}
 
-	private static boolean sameVisualStyle(Style a, Style b) {
+	private static boolean sameFullStyle(Style a, Style b) {
 		if (a == b) {
 			return true;
 		}
@@ -287,6 +420,21 @@ public final class FastBidi {
 		}
 		FontDescription fa = a.getFont();
 		FontDescription fb = b.getFont();
-		return fa == fb || fa.equals(fb);
+		if (fa != fb && !fa.equals(fb)) {
+			return false;
+		}
+		ClickEvent cla = a.getClickEvent();
+		ClickEvent clb = b.getClickEvent();
+		if (cla != clb && (cla == null || clb == null || !cla.equals(clb))) {
+			return false;
+		}
+		HoverEvent hva = a.getHoverEvent();
+		HoverEvent hvb = b.getHoverEvent();
+		if (hva != hvb && (hva == null || hvb == null || !hva.equals(hvb))) {
+			return false;
+		}
+		String ia = a.getInsertion();
+		String ib = b.getInsertion();
+		return ia == ib || (ia != null && ia.equals(ib));
 	}
 }

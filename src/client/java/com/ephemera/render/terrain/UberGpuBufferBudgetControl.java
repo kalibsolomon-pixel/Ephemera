@@ -11,6 +11,8 @@ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 public interface UberGpuBufferBudgetControl {
 	int ephemera$stagedCount();
 
+	boolean ephemera$hasSkippedStaged();
+
 	void ephemera$pickOverflowKeys(int maxAdmit, ObjectOpenHashSet<Object> outDeferred);
 
 	void ephemera$deferKeys(ObjectOpenHashSet<Object> deferredKeys);

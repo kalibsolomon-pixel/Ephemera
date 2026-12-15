@@ -20,7 +20,7 @@ public final class VulkanMeshSectionHandle {
 	public final int sectionY;
 	public final int sectionZ;
 	public float lastVisibility;
-	int visibilityIndex;
+	int visibilityIndex = -1;
 	public boolean released;
 
 	VulkanMeshSectionHandle(int arenaEpoch, int slot, long quadHandle, long meshletHandle,

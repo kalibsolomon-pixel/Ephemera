@@ -92,7 +92,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int SEARCH_ICON = 7;
 	private static final int SEARCH_ICON_GAP = 4;
 	private static final int TOOLTIP_LINE_H = 12;
-	private static final long TOOLTIP_DELAY_MS = 350;
+	private static final long TOOLTIP_DELAY_NS = 350_000_000L;
 	private static final int EMPTY_CARD_H = 74;
 	private static final int CHIP_H = 14;
 	private static final int CHIP_GAP = 4;
@@ -483,6 +483,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private boolean pageModified() {
+		if (!searching()) {
+			return modifiedCounts.getOrDefault(tab, 0) > 0;
+		}
 		for (SettingRow row : rows) {
 			if (row instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()) {
 				return true;
@@ -1130,7 +1133,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int dotY = searchY + (TOP_ROW_H - dot) / 2;
 		g.fill(startX, dotY, startX + dot, dotY + dot, dotColor);
 		g.text(font, backend, startX + dot + 4, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT, false);
-		healthTipShown = healthTip.update(rowTipPending || !chipHover ? null : "health", System.currentTimeMillis(), frameDt);
+		healthTipShown = healthTip.update(rowTipPending || !chipHover ? null : "health", System.nanoTime(), frameDt);
 	}
 
 	private int clearX() {
@@ -1232,7 +1235,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		// Only advance the fade here; the tooltip itself draws after every panel, so overhanging
 		// into the option rows never gets painted over.
 		SettingsTab tipTarget = rowTipPending ? null : railTipTab;
-		railTipShown = railTip.update(tipTarget, System.currentTimeMillis(), frameDt) ? tipTarget : null;
+		railTipShown = railTip.update(tipTarget, System.nanoTime(), frameDt) ? tipTarget : null;
 	}
 
 	private boolean showModifiedButton() {
@@ -1475,14 +1478,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	 * shader reload carries an amber status tag so its toolbar warning is traceable.
 	 */
 	private void renderRowTooltip(GuiGraphicsExtractor g, SettingRow hovered) {
-		long now = System.currentTimeMillis();
+		long now = System.nanoTime();
 		if (hovered != tooltipRow) {
 			tooltipRow = hovered;
 			tooltipSince = now;
 			tooltipAlpha = 0.0;
 			return;
 		}
-		boolean due = hovered != null && hovered.hasTooltip() && now - tooltipSince >= TOOLTIP_DELAY_MS;
+		boolean due = hovered != null && hovered.hasTooltip() && now - tooltipSince >= TOOLTIP_DELAY_NS;
 		tooltipAlpha = UiTheme.approach(tooltipAlpha, due ? 1.0 : 0.0, frameDt, 0.02);
 		if (!due || tooltipAlpha <= 0.0) {
 			return;
@@ -1588,7 +1591,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	/** Hover-delay and fade state for one mini-tooltip anchor (a rail tab, or the toolbar status). */
 	private static final class MiniTip {
-		private static final long DELAY_MS = 250;
+		private static final long DELAY_NS = 250_000_000L;
 		private static final double EPSILON = 0.02;
 
 		private Object anchor;
@@ -1596,14 +1599,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		private double alpha;
 
 		/** Advances the fade toward {@code current}; true once the tooltip may draw this frame. */
-		boolean update(Object current, long now, double dtSeconds) {
+		boolean update(Object current, long nowNs, double dtSeconds) {
 			if (current != anchor) {
 				anchor = current;
-				since = now;
+				since = nowNs;
 				alpha = 0.0;
 				return false;
 			}
-			boolean due = current != null && now - since >= DELAY_MS;
+			boolean due = current != null && nowNs - since >= DELAY_NS;
 			alpha = UiTheme.approach(alpha, due ? 1.0 : 0.0, dtSeconds, EPSILON);
 			return due && alpha > 0.0;
 		}
@@ -1852,7 +1855,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				tipText = statusDetail(kind, status);
 			}
 		}
-		if (statusTip.update(rowTipPending ? null : tipAnchor, System.currentTimeMillis(), frameDt)) {
+		if (statusTip.update(rowTipPending ? null : tipAnchor, System.nanoTime(), frameDt)) {
 			renderMiniTip(g, mouseX, mouseY, tipText, statusTip.alpha);
 		}
 	}

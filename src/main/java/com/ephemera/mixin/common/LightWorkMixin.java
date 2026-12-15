@@ -42,4 +42,28 @@ abstract class LightWorkMixin {
     private int ephemera$retainSmallBursts(int original) {
         return EphemeraCommon.config().engineFastLighting ? 2048 : original;
     }
+
+    @Redirect(
+        method = "runLightUpdates",
+        at = @At(
+            value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;iterator()Lit/unimi/dsi/fastutil/longs/LongIterator;"
+        )
+    )
+    private LongIterator ephemera$skipEmptyBlockNodesIterator(LongOpenHashSet set) {
+        return set.isEmpty() ? LongIterators.EMPTY_ITERATOR : set.iterator();
+    }
+
+    @Redirect(
+        method = "runLightUpdates",
+        at = @At(
+            value = "INVOKE",
+            target = "Lit/unimi/dsi/fastutil/longs/LongOpenHashSet;clear()V"
+        )
+    )
+    private void ephemera$skipEmptyBlockNodesClear(LongOpenHashSet set) {
+        if (!set.isEmpty()) {
+            set.clear();
+        }
+    }
 }

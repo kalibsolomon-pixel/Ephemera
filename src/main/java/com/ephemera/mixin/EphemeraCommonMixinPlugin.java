@@ -62,14 +62,15 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			case "BlockStateCacheMixin", "BlockStateMixin", "StateHolderMixin", "BlocksInterningTrimMixin" -> cfg.memoryCompactBlockStates || cfg.memoryDeduplicateShapes;
 			case "BlockShapeMixin", "ArrayVoxelShapeMixin", "VoxelShapeHashMixin" -> cfg.memoryDeduplicateShapes;
 			case "CompactTrigMixin" -> cfg.engineFastMath;
-			case "ChunkModuloMixin", "LevelChunkIndexMixin", "SectionStateMixin", "FluidAccess", "FluidStateFastMixin",
+			case "ChunkModuloMixin", "LevelChunkIndexMixin", "LevelRandValueAccess", "SectionStateMixin", "FluidAccess", "FluidStateFastMixin",
 				 "FlowingFluidFastMixin", "EntityFluidInteractionFastMixin", "EntityFluidTrackerMixin",
-				 "LegacyRandomSourceAccessor", "ServerChunkCacheFastMixin" -> cfg.engineFastChunkLookup;
+				 "LegacyRandomSourceAccessor", "ServerChunkCacheFastMixin", "ServerLevelTickChunkFastMixin" -> cfg.engineFastChunkLookup;
 			case "CubeVoxelShapeFastMixin", "BlockCollisionsFastMixin", "BlockGetterFastMixin", "CollisionGetterFastMixin", "EntityFastTickMixin",
-				 "ServerLevelFastChunkLookupMixin" -> cfg.engineFastCollisions;
-			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
-			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerFastMixin",
-				 "PalettedContainerDataCowMixin", "ChunkSectionSaveMixin" -> cfg.engineFastPalettedStorage;
+				 "InsideBlockEffectCollectorFastMixin", "ServerLevelFastChunkLookupMixin" -> cfg.engineFastCollisions;
+			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "LevelDragonPartsFastMixin",
+				 "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
+			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerCopyInvoker",
+				 "PalettedContainerFastMixin", "PalettedContainerDataCowMixin", "ChunkSectionSaveMixin" -> cfg.engineFastPalettedStorage;
 			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "BulkSectionAccessFastMixin", "CubicSplineFastMixin",
 				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin",
 				 "MaterialColumnFastMixin", "MaterialRuleContextPoolMixin", "MaterialSystemFastMixin",
@@ -91,10 +92,13 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
-			case "LightChunkCacheMixin", "LightSectionCacheMixin", "LightWorkMixin",
+			case "LightChunkCacheMixin", "LightPacketOwnershipMixin", "LightSectionCacheMixin", "LightWorkMixin",
+				 "LayerLightSectionStorageFastMixin",
 				 "BlockLightMapCopyMixin", "SkyLightMapCopyMixin" -> cfg.engineFastLighting;
 			case "ConnectionFlushMixin" -> cfg.networkFlushConsolidation;
 			case "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
+			case "GizmosCollectorAccess", "GizmosPoolMixin", "GizmosTemporaryCollectionMixin",
+				 "LivingEntityDirtyAttributesMixin" -> cfg.engineIdleShortCircuits;
 			default -> true;
 		};
 	}
@@ -130,14 +134,19 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("EntityFluidInteractionFastMixin", "lithium", "radium", "canary");
 		registerYield("EntityFluidTrackerMixin", "lithium", "radium", "canary");
 		registerYield("EntityEquipmentFastMixin", "lithium", "radium", "canary");
+		registerYield("LivingEntityDirtyAttributesMixin", "lithium", "radium", "canary");
 		registerYield("CubeVoxelShapeFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockCollisionsFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockGetterFastMixin", "lithium", "radium", "canary");
 		registerYield("CollisionGetterFastMixin", "lithium", "radium", "canary");
 		registerYield("EntityFastTickMixin", "lithium", "radium", "canary");
+		registerYield("InsideBlockEffectCollectorFastMixin", "lithium", "radium", "canary");
 		registerYield("ServerLevelFastChunkLookupMixin", "lithium", "radium", "canary");
+		registerYield("ServerLevelTickChunkFastMixin", "lithium", "radium", "canary");
+		registerYield("LevelRandValueAccess", "lithium", "radium", "canary");
 		registerYield("LeavesBlockFastMixin", "lithium", "radium", "canary");
 		registerYield("EntitySectionStorageFastMixin", "lithium", "radium", "canary", "vmp");
+		registerYield("LevelDragonPartsFastMixin", "lithium", "radium", "canary", "vmp");
 		registerYield("TrackedEntityFastMixin", "lithium", "radium", "canary", "vmp");
 		registerYield("ServerChunkCacheFastMixin", "lithium", "radium", "canary", "vmp", "c2me");
 		registerYield("SurfaceRulesSequenceFastMixin", "c2me", "noisium", "lithium", "radium", "canary", "vmp");
@@ -156,6 +165,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		}
 		registerYield("SimpleBitStorageFastMixin", "lithium", "radium", "canary", "c2me");
 		registerYield("LinearPaletteFastMixin", "lithium", "radium", "canary", "c2me");
+		registerYield("PalettedContainerCopyInvoker", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PalettedContainerFastMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PalettedContainerDataCowMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("ChunkSectionSaveMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
@@ -188,6 +198,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("UtilWorkerPriorityMixin", "c2me");
 		registerYield("LightChunkCacheMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("LightSectionCacheMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
+		registerYield("LayerLightSectionStorageFastMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("BlockLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("SkyLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("LightWorkMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
@@ -207,6 +218,19 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		String simple = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
 		if (disabledViaProp.contains(simple) || disabledViaProp.contains("ALL")) {
 			MixinHealth.recordStoodDown(simple, "ephemera.mixin.disable");
+			return false;
+		}
+		if ("GizmosTemporaryCollectionMixin".equals(simple) && disabledViaProp.contains("GizmosCollectorAccess")) {
+			MixinHealth.recordStoodDown(simple, "GizmosCollectorAccess disabled");
+			return false;
+		}
+		if ("GizmosPoolMixin".equals(simple)
+			&& (disabledViaProp.contains("GizmosTemporaryCollectionMixin") || disabledViaProp.contains("GizmosCollectorAccess"))) {
+			MixinHealth.recordStoodDown(simple, "GizmosTemporaryCollectionMixin disabled");
+			return false;
+		}
+		if ("PalettedContainerFastMixin".equals(simple) && disabledViaProp.contains("PalettedContainerCopyInvoker")) {
+			MixinHealth.recordStoodDown(simple, "PalettedContainerCopyInvoker disabled");
 			return false;
 		}
 		if (MC_26_2_ONLY.contains(simple) && !IS_MC_26_2) {

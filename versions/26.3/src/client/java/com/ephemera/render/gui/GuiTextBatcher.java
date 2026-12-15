@@ -4,6 +4,7 @@ import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.Arrays;
@@ -47,6 +48,8 @@ public final class GuiTextBatcher implements Font.GlyphVisitor {
 	private RenderPipeline runPipeline;
 	private GpuTextureView runTexture;
 	private int runStart;
+	private RenderPipeline lastFilterPipeline;
+	private GpuSampler lastFilterSampler;
 
 	public void emit(GuiRenderState renderState, GuiTextRenderState textState) {
 		activeRenderState = renderState;
@@ -110,8 +113,16 @@ public final class GuiTextBatcher implements Font.GlyphVisitor {
 		}
 		runCount++;
 		// Match Aurora's GlyphRenderState sampler when the batch contains distance-field glyphs.
-		FilterMode filter = AURORA_SDF_FRAGMENT.equals(runPipeline.getShaders().get(ShaderType.FRAGMENT)) ? FilterMode.LINEAR : FilterMode.NEAREST;
-		TextureSetup setup = TextureSetup.singleTextureWithLightmap(runTexture, RenderSystem.getSamplerCache().getClampToEdge(filter));
+		GpuSampler sampler;
+		if (runPipeline == lastFilterPipeline && lastFilterSampler != null) {
+			sampler = lastFilterSampler;
+		} else {
+			FilterMode filter = AURORA_SDF_FRAGMENT.equals(runPipeline.getShaders().get(ShaderType.FRAGMENT)) ? FilterMode.LINEAR : FilterMode.NEAREST;
+			sampler = RenderSystem.getSamplerCache().getClampToEdge(filter);
+			lastFilterPipeline = runPipeline;
+			lastFilterSampler = sampler;
+		}
+		TextureSetup setup = TextureSetup.singleTextureWithLightmap(runTexture, sampler);
 		run.set(activePose, activeOffsetX, activeOffsetY, activeScissor, runPipeline, setup, runStart, glyphCount);
 		activeRenderState.addGlyphToCurrentLayer(run);
 		runStart = glyphCount;
@@ -138,6 +149,8 @@ public final class GuiTextBatcher implements Font.GlyphVisitor {
 		activeScissor = null;
 		runPipeline = null;
 		runTexture = null;
+		lastFilterPipeline = null;
+		lastFilterSampler = null;
 	}
 
 	/** One contiguous same-pipeline, same-texture glyph run; reads the enclosing (possibly grown) glyph array. */
@@ -173,9 +186,23 @@ public final class GuiTextBatcher implements Font.GlyphVisitor {
 
 		@Override
 		public void buildVertices(VertexConsumer consumer) {
-			Matrix4f mat = scratchMatrix.identity().mul(pose);
-			if (offsetX != 0 || offsetY != 0) {
-				mat.translate(offsetX, offsetY, 0.0f);
+			Matrix4f mat = scratchMatrix;
+			if (pose.m00() == 1.0f && pose.m11() == 1.0f && pose.m01() == 0.0f && pose.m10() == 0.0f) {
+				// Preserves JOML PROPERTY_IDENTITY / PROPERTY_TRANSLATION so FastGlyphWriter and
+				// Aurora's writeSdfGlyph stay on their zero-FMA fast paths instead of falling back
+				// to general 3D matrix multiplication after Matrix4f.mul(Matrix3x2fc).
+				float tx = pose.m20() + offsetX;
+				float ty = pose.m21() + offsetY;
+				if (tx == 0.0f && ty == 0.0f) {
+					mat.identity();
+				} else {
+					mat.translation(tx, ty, 0.0f);
+				}
+			} else {
+				mat.identity().mul(pose);
+				if (offsetX != 0 || offsetY != 0) {
+					mat.translate(offsetX, offsetY, 0.0f);
+				}
 			}
 			TextRenderable[] array = glyphs;
 			for (int i = start, limit = end; i < limit; i++) {

@@ -76,7 +76,8 @@ public final class ReusableSpriteExpander implements VertexConsumer, SpriteExpan
 
 	@Override
 	public VertexConsumer setUv3(float u, float v) {
-		return this.delegate.setUv3(u, v);
+		this.delegate.setUv3(u, v);
+		return this;
 	}
 
 	@Override

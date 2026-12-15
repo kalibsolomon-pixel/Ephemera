@@ -52,12 +52,15 @@ abstract class SeparateVertexArrayCacheMixin {
 	@Overwrite
 	public void bind(GpuBufferSlice[] slices) {
 		int vaoId = ((VertexArrayIdAccess) this).ephemera$vertexArrayId();
-		GlStateManager._glBindVertexArray(vaoId);
+		boolean dispatch = DispatchSettings.glDispatch();
+		if (!dispatch || !GlStateCache.isVertexArrayBound(vaoId)) {
+			GlStateManager._glBindVertexArray(vaoId);
+		}
 		int active = this.ephemera$activeMask;
 		if (active == 0) {
 			return;
 		}
-		boolean cache = DispatchSettings.glDispatch() && !this.needsMesaWorkaround;
+		boolean cache = dispatch && !this.needsMesaWorkaround;
 		int gen = GlStateCache.vaoCacheGeneration();
 		if (this.ephemera$boundGeneration != gen) {
 			Arrays.fill(this.ephemera$boundBuffers, null);

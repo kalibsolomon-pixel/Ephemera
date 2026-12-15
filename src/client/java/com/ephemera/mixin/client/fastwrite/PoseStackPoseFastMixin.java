@@ -34,7 +34,7 @@ abstract class PoseStackPoseFastMixin {
 	private static boolean ephemera$fastAllowed() {
 		int gate = ephemera$fastGate;
 		if (gate < 0) {
-			gate = ClientMixinIntrospection.hasForeignMixins(PoseStack.Pose.class) ? 0 : 1;
+			gate = ClientMixinIntrospection.hasForeignMethodHooks(PoseStack.Pose.class) ? 0 : 1;
 			ephemera$fastGate = gate;
 		}
 		return gate == 1;

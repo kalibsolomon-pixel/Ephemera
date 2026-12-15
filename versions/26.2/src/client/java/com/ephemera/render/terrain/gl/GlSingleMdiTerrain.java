@@ -373,6 +373,9 @@ public final class GlSingleMdiTerrain {
 				slotAcquisitionBlocked = true;
 				return false;
 			}
+			if (slotFences[frameSlot] != 0L) {
+				GL32C.glDeleteSync(slotFences[frameSlot]);
+			}
 			slotFences[frameSlot] = fence;
 			slotDrawn = false;
 		}

@@ -175,9 +175,13 @@ public final class ShaderSourcePatcher {
 		if (o.atmosphericHorizon()) {
 			// Warm the distance haze only mid-fade of render-distance fog (never underwater / in lava).
 			// The bell 4t(1-t) is zero at rdFog = 1, so fully fogged chunks meet the exact sky color
-			// with no seam. Written in standard GLSL 330 arithmetic (no fma(), which requires
-			// GL_ARB_gpu_shader5 on #version 330 core shaders) while still lowering cleanly to FMAs.
-			sb.append("    float ephemeraLuma = dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+			// with no seam. Under 26.3 OIT_ACCUMULATE, fogColor.rgb is already premultiplied by alpha,
+			// so compute luminance from un-premultiplied FogColor.rgb to avoid alpha^2 attenuation.
+			sb.append("#ifdef OIT_ACCUMULATE\n")
+				.append("    float ephemeraLuma = dot(FogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+				.append("#else\n")
+				.append("    float ephemeraLuma = dot(fogColor.rgb, vec3(0.2126, 0.7152, 0.0722));\n")
+				.append("#endif\n")
 				.append("    float ephemeraHaze = 4.0 * rdFog * (1.0 - rdFog) * (ephemeraLuma - envFog * ephemeraLuma);\n")
 				.append("    fogRgb += fogRgb * (vec3(0.040, 0.016, -0.026) * ephemeraHaze);\n");
 		}
@@ -500,16 +504,18 @@ public final class ShaderSourcePatcher {
 			+ source.substring(pos.end());
 		String replacement =
 			HELD_BASE_VARYING + " = Color * sample_lightmap(Sampler2, UV2);\n"
-				+ "    vec2 " + HELD_LIGHT_LOCAL + " = vec2(UV2);\n"
+				+ "    vertexColor = " + HELD_BASE_VARYING + ";\n"
 				+ "    if (" + HELD_LIGHT_PARAM_UNIFORM + ".x > 0.001) {\n"
 				+ "        float ephemeraHeldDist = length(pos - " + HELD_LIGHT_POS_UNIFORM + ".xyz);\n"
 				+ "        float ephemeraHeldT = 1.0 - ephemeraHeldDist * " + HELD_LIGHT_POS_UNIFORM + ".w;\n"
 				+ "        if (ephemeraHeldT > 0.0) {\n"
-				+ "            float ephemeraHeldDyn = " + HELD_LIGHT_PARAM_UNIFORM + ".x * ephemeraHeldT * ephemeraHeldT;\n"
-				+ "            " + HELD_LIGHT_LOCAL + ".x = max(" + HELD_LIGHT_LOCAL + ".x, min(240.0, ephemeraHeldDyn));\n"
+				+ "            float ephemeraHeldDyn = min(240.0, " + HELD_LIGHT_PARAM_UNIFORM + ".x * ephemeraHeldT * ephemeraHeldT);\n"
+				+ "            if (ephemeraHeldDyn > float(UV2.x)) {\n"
+				+ "                vec2 " + HELD_LIGHT_LOCAL + " = vec2(ephemeraHeldDyn, float(UV2.y));\n"
+				+ "                vertexColor = Color * texture(Sampler2, clamp((" + HELD_LIGHT_LOCAL + " / 256.0) + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)));\n"
+				+ "            }\n"
 				+ "        }\n"
-				+ "    }\n"
-				+ "    vertexColor = Color * texture(Sampler2, clamp((" + HELD_LIGHT_LOCAL + " / 256.0) + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)));";
+				+ "    }";
 		out = out.replace(VANILLA_TERRAIN_LIGHTMAP, replacement);
 		return insertBeforeMain(out, heldVaryingDecls(out, "out"));
 	}
@@ -566,9 +572,11 @@ public final class ShaderSourcePatcher {
 			+ "#endif\n\n"
 			+ "vec4 " + HELD_FACING_FN + "(vec4 litColor) {\n"
 			+ "#if defined(" + HELD_VARYINGS_DEFINE + ") && !defined(OIT_ALPHA_ONLY)\n"
-			// Derivatives first, in uniform control flow (main still runs before any discard).
-			+ "    vec3 ephemeraN = cross(dFdx(" + HELD_POS_VARYING + "), dFdy(" + HELD_POS_VARYING + "));\n"
+			// EphemeraHeldLightParam.x is a draw-uniform guard: keeping derivatives inside this
+			// uniform branch stays 100% quad-coherent while skipping dFdx/dFdy/cross on every
+			// terrain fragment when no held light is active.
 			+ "    if (" + HELD_LIGHT_PARAM_UNIFORM + ".x > 0.001) {\n"
+			+ "        vec3 ephemeraN = cross(dFdx(" + HELD_POS_VARYING + "), dFdy(" + HELD_POS_VARYING + "));\n"
 			+ "        float ephemeraNLenSq = dot(ephemeraN, ephemeraN);\n"
 			+ "        vec3 ephemeraToLight = " + HELD_LIGHT_POS_UNIFORM + ".xyz - " + HELD_POS_VARYING + ";\n"
 			+ "        float ephemeraLightDist = length(ephemeraToLight);\n"
@@ -578,7 +586,7 @@ public final class ShaderSourcePatcher {
 			+ "                ephemeraN = -ephemeraN;\n"
 			+ "            }\n"
 			+ "            float ephemeraNdotL = dot(ephemeraN, ephemeraToLight) / ephemeraLightDist;\n"
-			+ "            float ephemeraFacing = mix(1.0, smoothstep(-0.20, 0.25, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist));\n"
+			+ "            float ephemeraFacing = mix(1.0, smoothstep(-0.20, 0.12, ephemeraNdotL), smoothstep(0.6, 1.6, ephemeraLightDist));\n"
 			+ "            return vec4(mix(" + HELD_BASE_VARYING + ".rgb, litColor.rgb, ephemeraFacing), litColor.a);\n"
 			+ "        }\n"
 			+ "    }\n"

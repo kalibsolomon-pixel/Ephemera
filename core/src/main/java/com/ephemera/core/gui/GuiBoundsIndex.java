@@ -20,7 +20,19 @@ public final class GuiBoundsIndex {
 	private static final int BLOCK_SHIFT = 3;
 	private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
 	private static final int BLOCK_MASK = BLOCK_SIZE - 1;
+	private static final int TILE_SHIFT = 4; // 16x16 GUI-pixel tiles -> 256x256 px direct coverage
 	private static final int[] EMPTY = new int[0];
+	/**
+	 * Broadcast multipliers mapping a 4-bit row nibble to 16-bit lane selectors inside a 64-bit
+	 * occupancy word; multiplying by a 16-bit {@code colMask} replicates {@code colMask} into all
+	 * active rows in one instruction without loops or switches.
+	 */
+	private static final long[] NIBBLE_BROADCAST = {
+		0x0000_0000_0000_0000L, 0x0000_0000_0000_0001L, 0x0000_0000_0001_0000L, 0x0000_0000_0001_0001L,
+		0x0000_0001_0000_0000L, 0x0000_0001_0000_0001L, 0x0000_0001_0001_0000L, 0x0000_0001_0001_0001L,
+		0x0001_0000_0000_0000L, 0x0001_0000_0000_0001L, 0x0001_0000_0001_0000L, 0x0001_0000_0001_0001L,
+		0x0001_0001_0000_0000L, 0x0001_0001_0000_0001L, 0x0001_0001_0001_0000L, 0x0001_0001_0001_0001L
+	};
 
 	private int[] rects = EMPTY;
 	/** Per-block-of-8 union bounds {@code [minL, minT, maxR, maxB]}; lazily allocated only when {@code size > 8}. */
@@ -31,6 +43,21 @@ public final class GuiBoundsIndex {
 	private int unionTop;
 	private int unionRight;
 	private int unionBottom;
+	// Lazy 16x16 toroidal tile occupancy mask (256 bits in 4 inline longs, zero allocation), populated
+	// when size > BLOCK_SIZE. Coordinates wrap modulo 16 tiles (256 GUI px) instead of clamping, so
+	// elements anywhere on a 1440p/4K screen (e.g. centered chest/inventory grids alongside top-left
+	// HUD elements) never pile up in edge bins and disjoint 16x16 slots reject in O(1).
+	private long occ0;
+	private long occ1;
+	private long occ2;
+	private long occ3;
+	// MRU last-hit rectangle (cleared on clear()): turns repeated queries overlapping a large
+	// background panel (stored at index 0 while scanning backwards from lastBlock) into 4 int compares.
+	private boolean hasLastHit;
+	private int hitLeft;
+	private int hitTop;
+	private int hitRight;
+	private int hitBottom;
 
 	public GuiBoundsIndex() {
 		this(16);
@@ -46,6 +73,7 @@ public final class GuiBoundsIndex {
 
 	public void clear() {
 		size = 0;
+		hasLastHit = false;
 	}
 
 	/** Capacity of the internal rectangle backing array, in number of rectangles. */
@@ -93,7 +121,8 @@ public final class GuiBoundsIndex {
 
 	private void updateBlockBounds(int index, int left, int top, int right, int bottom) {
 		if (index == BLOCK_SIZE) {
-			// First entry past block 0: lazily populate block 0 from rects[0..31] and seed block 1.
+			// First entry past block 0: lazily populate block 0 from rects[0..31], seed block 1,
+			// and initialize the 16x16 tile occupancy bitmask anchored at block 0's minimum corner.
 			if (blockBounds.length < 2 * STRIDE) {
 				blockBounds = new int[4 * STRIDE];
 			}
@@ -116,8 +145,17 @@ public final class GuiBoundsIndex {
 			blockBounds[STRIDE + 1] = top;
 			blockBounds[STRIDE + 2] = right;
 			blockBounds[STRIDE + 3] = bottom;
+			occ0 = 0L;
+			occ1 = 0L;
+			occ2 = 0L;
+			occ3 = 0L;
+			for (int i = 0; i < BLOCK_SIZE * STRIDE; i += STRIDE) {
+				markOccupancy(rects[i], rects[i + 1], rects[i + 2], rects[i + 3]);
+			}
+			markOccupancy(left, top, right, bottom);
 			return;
 		}
+		markOccupancy(left, top, right, bottom);
 		int blockOffset = (index >>> BLOCK_SHIFT) * STRIDE;
 		if ((index & BLOCK_MASK) == 0) {
 			if (blockOffset >= blockBounds.length) {
@@ -135,6 +173,49 @@ public final class GuiBoundsIndex {
 		}
 	}
 
+	private static int toroidalMask16(int start, int endExclusive) {
+		int t0 = start >> TILE_SHIFT;
+		int t1 = (endExclusive - 1) >> TILE_SHIFT;
+		long span = (long) t1 - (long) t0;
+		if (span >= 15L) {
+			return 0xFFFF;
+		}
+		int c0 = t0 & 15;
+		int bits = ((1 << ((int) span + 1)) - 1) << c0;
+		return (bits | (bits >>> 16)) & 0xFFFF;
+	}
+
+	private void markOccupancy(int left, int top, int right, int bottom) {
+		if (left >= right || top >= bottom) {
+			// Degenerate/inverted rect: conservatively mark all bins occupied so exact scan always runs.
+			occ0 = -1L;
+			occ1 = -1L;
+			occ2 = -1L;
+			occ3 = -1L;
+			return;
+		}
+		long colMask = toroidalMask16(left, right);
+		int rowMask = toroidalMask16(top, bottom);
+		long[] broadcast = NIBBLE_BROADCAST;
+		occ0 |= broadcast[rowMask & 15] * colMask;
+		occ1 |= broadcast[(rowMask >>> 4) & 15] * colMask;
+		occ2 |= broadcast[(rowMask >>> 8) & 15] * colMask;
+		occ3 |= broadcast[rowMask >>> 12] * colMask;
+	}
+
+	private boolean occupancyMayIntersect(int left, int top, int right, int bottom) {
+		if (left >= right || top >= bottom) {
+			return true;
+		}
+		long colMask = toroidalMask16(left, right);
+		int rowMask = toroidalMask16(top, bottom);
+		long[] broadcast = NIBBLE_BROADCAST;
+		return ((occ0 & (broadcast[rowMask & 15] * colMask))
+			| (occ1 & (broadcast[(rowMask >>> 4) & 15] * colMask))
+			| (occ2 & (broadcast[(rowMask >>> 8) & 15] * colMask))
+			| (occ3 & (broadcast[rowMask >>> 12] * colMask))) != 0L;
+	}
+
 	public boolean intersectsAny(int left, int top, int right, int bottom) {
 		int size = this.size;
 		if (size == 0
@@ -145,13 +226,25 @@ public final class GuiBoundsIndex {
 		if (size == 1) {
 			return true;
 		}
+		if (hasLastHit && hitLeft < right && hitRight > left && hitTop < bottom && hitBottom > top) {
+			return true;
+		}
 		int[] rects = this.rects;
 		if (size <= BLOCK_SIZE) {
 			for (int i = (size - 1) * STRIDE; i >= 0; i -= STRIDE) {
-				if (rects[i] < right && rects[i + 2] > left && rects[i + 1] < bottom && rects[i + 3] > top) {
+				int rl = rects[i], rt = rects[i + 1], rr = rects[i + 2], rb = rects[i + 3];
+				if (rl < right && rr > left && rt < bottom && rb > top) {
+					hasLastHit = true;
+					hitLeft = rl;
+					hitTop = rt;
+					hitRight = rr;
+					hitBottom = rb;
 					return true;
 				}
 			}
+			return false;
+		}
+		if (!occupancyMayIntersect(left, top, right, bottom)) {
 			return false;
 		}
 		int[] blocks = this.blockBounds;
@@ -162,7 +255,13 @@ public final class GuiBoundsIndex {
 			int startRect = (b << BLOCK_SHIFT) * STRIDE;
 			if (blocks[bo] < right && blocks[bo + 2] > left && blocks[bo + 1] < bottom && blocks[bo + 3] > top) {
 				for (int i = endRect - STRIDE; i >= startRect; i -= STRIDE) {
-					if (rects[i] < right && rects[i + 2] > left && rects[i + 1] < bottom && rects[i + 3] > top) {
+					int rl = rects[i], rt = rects[i + 1], rr = rects[i + 2], rb = rects[i + 3];
+					if (rl < right && rr > left && rt < bottom && rb > top) {
+						hasLastHit = true;
+						hitLeft = rl;
+						hitTop = rt;
+						hitRight = rr;
+						hitBottom = rb;
 						return true;
 					}
 				}

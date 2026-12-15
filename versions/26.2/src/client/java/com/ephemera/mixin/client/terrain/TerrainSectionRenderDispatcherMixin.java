@@ -131,6 +131,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			return;
 		}
 		int totalStaged = 0;
+		boolean anySkipped = false;
 		for (Object raw : chunkUberBuffers.values()) {
 			if (!(raw instanceof TerrainSectionUberBuffersAccessor buffers)
 				|| !(buffers.getEphemeraVertexBuffer() instanceof UberGpuBufferBudgetControl vCtrl)
@@ -138,9 +139,12 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 				return;
 			}
 			totalStaged += vCtrl.ephemera$stagedCount() + iCtrl.ephemera$stagedCount();
+			if (!anySkipped && (vCtrl.ephemera$hasSkippedStaged() || iCtrl.ephemera$hasSkippedStaged())) {
+				anySkipped = true;
+			}
 		}
 		if (totalStaged == 0) {
-			if (!UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
+			if (!anySkipped && !UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
 				ci.cancel();
 			}
 			return;
@@ -208,16 +212,11 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			EPHEMERA$ROTATED_LAYERS[n++] = raw;
 		}
 
+		boolean expiredHeaps = UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime());
 		GpuDevice device = RenderSystem.getDevice();
 		try (StagingBuffer.Uploader uploader = this.stagingBuffer.startUploading(device.createCommandEncoder())) {
 			for (int layerIdx = 0; layerIdx < n; layerIdx++) {
 				Object raw = EPHEMERA$ROTATED_LAYERS[(layerIdx + startOffset) % n];
-				if (!emergency && remainingBudget <= 0) {
-					break;
-				}
-				if (!emergency && totalAdmitted > 0 && budget.remainingStreamingHeadroomNs(System.nanoTime()) <= 0L) {
-					break;
-				}
 				TerrainSectionUberBuffersAccessor buffers = (TerrainSectionUberBuffersAccessor) raw;
 				UberGpuBuffer<?> vBuf = buffers.getEphemeraVertexBuffer();
 				UberGpuBuffer<?> iBuf = buffers.getEphemeraIndexBuffer();
@@ -226,6 +225,18 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 				int vStaged = vCtrl.ephemera$stagedCount();
 				int iStaged = iCtrl.ephemera$stagedCount();
 				if (vStaged == 0 && iStaged == 0) {
+					if (expiredHeaps || vCtrl.ephemera$hasSkippedStaged()) {
+						vBuf.uploadStagedAllocations(device, uploader);
+					}
+					if (expiredHeaps || iCtrl.ephemera$hasSkippedStaged()) {
+						iBuf.uploadStagedAllocations(device, uploader);
+					}
+					continue;
+				}
+				if (!emergency && remainingBudget <= 0) {
+					continue;
+				}
+				if (!emergency && totalAdmitted > 0 && budget.remainingStreamingHeadroomNs(System.nanoTime()) <= 0L) {
 					continue;
 				}
 				int layerCap = emergency ? Integer.MAX_VALUE : remainingBudget;

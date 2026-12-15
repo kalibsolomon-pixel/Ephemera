@@ -66,9 +66,9 @@ abstract class ModelPartFastChildrenMixin {
             || loader.isModLoaded("epicfight")
             || loader.isModLoaded("playeranimator")
             || loader.isModLoaded("bendylib")
-            || ClientMixinIntrospection.hasForeignMixins(ModelPart.class)
-            || ClientMixinIntrospection.hasForeignMixins(PoseStack.class)
-            || ClientMixinIntrospection.hasForeignMixins(PoseStack.Pose.class);
+            || ClientMixinIntrospection.hasForeignMethodHooks(ModelPart.class)
+            || ClientMixinIntrospection.hasForeignMethodHooks(PoseStack.class)
+            || ClientMixinIntrospection.hasForeignMethodHooks(PoseStack.Pose.class);
         state = conflict ? 0 : 1;
         ephemera$directTransformActive = state;
         return state == 1;

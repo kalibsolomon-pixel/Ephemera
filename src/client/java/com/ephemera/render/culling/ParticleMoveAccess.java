@@ -15,4 +15,12 @@ public interface ParticleMoveAccess {
 	AABB ephemera$getBoundingBox();
 	void ephemera$setBoundingBox(AABB bb);
 	void ephemera$setLocationFromBoundingbox();
+	void ephemera$ensureBoxSynced();
+	double ephemera$minX();
+	double ephemera$minY();
+	double ephemera$minZ();
+	double ephemera$maxX();
+	double ephemera$maxY();
+	double ephemera$maxZ();
+	void ephemera$shiftBoundingBox(double dx, double dy, double dz);
 }

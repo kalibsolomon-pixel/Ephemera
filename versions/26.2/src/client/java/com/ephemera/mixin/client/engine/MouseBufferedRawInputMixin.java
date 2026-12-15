@@ -43,7 +43,9 @@ abstract class MouseBufferedRawInputMixin {
 		if (Win32BufferedRawMouse.isRequested()) {
 			this.ignoreFirstMove = true;
 		}
-		Win32BufferedRawMouse.deactivate();
+		// Never block the render thread up to 5 ms on every GUI open: releaseMouse transitions
+		// to GLFW_CURSOR_NORMAL rather than handing WM_INPUT back to GLFW.
+		Win32BufferedRawMouse.deactivateAsync();
 	}
 
 	@Inject(method = "onMove", at = @At("HEAD"), cancellable = true)

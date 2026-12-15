@@ -62,6 +62,37 @@ final class VulkanMeshArenaTest {
 	}
 
 	@Test
+	void visibilitySentinelStaysNegativeOneAfterClearAndUpload() {
+		var batch = new MeshVisibilityBatch();
+		var fading = section(3);
+		var settled = section(9);
+		settled.lastVisibility = 1f;
+		assertEquals(-1, fading.visibilityIndex);
+		assertEquals(-1, settled.visibilityIndex);
+
+		batch.add(fading, 0.5f);
+		assertEquals(0, fading.visibilityIndex);
+		// Settled section must stay untouched even when another section occupies slot 0.
+		batch.add(settled, 1f);
+		assertEquals(1, batch.size());
+		assertEquals(-1, settled.visibilityIndex);
+
+		batch.clear();
+		assertEquals(-1, fading.visibilityIndex);
+		assertEquals(0, batch.size());
+
+		batch.add(fading, 0.75f);
+		batch.add(fading, 1f);
+		assertEquals(1, batch.size());
+		assertEquals(0, fading.visibilityIndex);
+		assertEquals(1f, batch.value(0));
+
+		batch.uploaded();
+		assertEquals(-1, fading.visibilityIndex);
+		assertEquals(1f, fading.lastVisibility);
+	}
+
+	@Test
 	void fallbackVisibilityCopiesReuseScratchAndKeepAbsoluteStagingOffsets() {
 		var batch = new MeshVisibilityBatch();
 		int capacity = VulkanMeshArena.VIS_COPY_BATCH;

@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.mojang.blaze3d.systems.GpuSurface;
 import java.util.Collection;
 import org.spongepowered.asm.mixin.Mixin;
@@ -26,13 +27,16 @@ abstract class GpuSurfacePresentModeMixin {
 		if (supported == null) {
 			return;
 		}
-		if (vsync) {
+		boolean effectiveVsync = vsync && !EphemeraPacerRuntime.auroraForcesVsyncOff();
+		if (effectiveVsync) {
 			if (supported.contains(GpuSurface.PresentMode.FIFO)) {
 				cir.setReturnValue(GpuSurface.PresentMode.FIFO);
 			}
 		} else if (EphemeraCommon.config().backendVulkanMailboxUncapped
 			&& supported.contains(GpuSurface.PresentMode.MAILBOX)) {
 			cir.setReturnValue(GpuSurface.PresentMode.MAILBOX);
+		} else if (vsync && !effectiveVsync && supported.contains(GpuSurface.PresentMode.IMMEDIATE)) {
+			cir.setReturnValue(GpuSurface.PresentMode.IMMEDIATE);
 		}
 	}
 }

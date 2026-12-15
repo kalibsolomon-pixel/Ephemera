@@ -22,6 +22,7 @@ public final class EntityClassIndex {
 	private static final ConcurrentHashMap<Class<?>, Boolean> HAS_ENTITY_INSIDE = new ConcurrentHashMap<>();
 	private static final ConcurrentHashMap<Class<?>, Boolean> CAN_COLLIDE_OVERRIDE = new ConcurrentHashMap<>();
 	private static final ConcurrentHashMap<Class<?>, Boolean> HAS_ON_INSIDE_BLOCK = new ConcurrentHashMap<>();
+	private static final ConcurrentHashMap<Class<?>, Boolean> HAS_MAKE_BOUNDING_BOX = new ConcurrentHashMap<>();
 	private static final ConcurrentHashMap<Class<?>, Boolean> CAN_STAND_ON_FLUID_OVERRIDE = new ConcurrentHashMap<>();
 
 	private EntityClassIndex() {}
@@ -56,6 +57,11 @@ public final class EntityClassIndex {
 	 */
 	public static boolean hasOnInsideBlockOverride(Class<?> type) {
 		return lookup(HAS_ON_INSIDE_BLOCK, type, Entity.class, "onInsideBlock", null);
+	}
+
+	/** True when the hierarchy up to (excluding) {@link Entity} overrides {@code makeBoundingBox(Vec3)}. */
+	public static boolean hasMakeBoundingBoxOverride(Class<?> type) {
+		return lookup(HAS_MAKE_BOUNDING_BOX, type, Entity.class, "makeBoundingBox", null);
 	}
 
 	/**

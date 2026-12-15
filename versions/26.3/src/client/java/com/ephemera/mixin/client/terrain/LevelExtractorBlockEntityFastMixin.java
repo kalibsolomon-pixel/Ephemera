@@ -57,6 +57,8 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		SectionMeshSwapHook.class.isAssignableFrom(SectionRenderDispatcher.RenderSection.class);
 
 	@Unique private final PoseStack ephemera$crumblingPoseStack = new PoseStack();
+	@Unique private long ephemera$lastKnownNowMs;
+	@Unique private long ephemera$lastSyncNanos;
 
 	@Unique private SectionRenderDispatcher.RenderSection[] ephemera$beSections = new SectionRenderDispatcher.RenderSection[32];
 	@Unique private int[] ephemera$beIndices = new int[32];
@@ -88,15 +90,31 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		ephemera$lastVisSize = -1;
 	}
 
+	@Unique private static boolean ephemera$healthResolved;
+	@Unique private static boolean ephemera$canCacheSections;
+	@Unique private static boolean ephemera$digestApplied;
+
+	@Unique
+	private static void ephemera$resolveHealth() {
+		ephemera$canCacheSections = EPHEMERA$SWAP_HOOK && MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin");
+		ephemera$digestApplied = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin");
+		ephemera$healthResolved = true;
+	}
+
 	@Unique
 	private static boolean ephemera$canCacheBeSections() {
-		return EPHEMERA$SWAP_HOOK && MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin");
+		if (!ephemera$healthResolved) {
+			ephemera$resolveHealth();
+		}
+		return ephemera$canCacheSections;
 	}
 
 	@Unique
 	private static boolean ephemera$digestActive() {
-		return MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
-			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+		if (!ephemera$healthResolved) {
+			ephemera$resolveHealth();
+		}
+		return ephemera$digestApplied && !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
 	}
 
 	@WrapMethod(method = "extractVisibleBlockEntities")
@@ -298,7 +316,12 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		}
 		if (effectiveFadeMs > 0L) {
 			if (now == 0L) {
-				now = Util.getMillis();
+				long nanoNow = System.nanoTime();
+				if (this.ephemera$lastSyncNanos == 0L || (nanoNow - this.ephemera$lastSyncNanos) >= 1_000_000L) {
+					this.ephemera$lastKnownNowMs = Util.getMillis();
+					this.ephemera$lastSyncNanos = nanoNow;
+				}
+				now = this.ephemera$lastKnownNowMs;
 			}
 			if (useHook) {
 				if (((SectionMeshSwapHook) section).ephemera$visibility(now, effectiveFadeMs, smoothFade) < 0.3f) {

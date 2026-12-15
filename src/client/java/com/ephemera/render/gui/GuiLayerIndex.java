@@ -6,6 +6,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.state.gui.ScreenArea;
 
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 
@@ -43,6 +44,13 @@ public final class GuiLayerIndex {
 	private static final IndexedRectList<ScreenArea>[] IN_USE_LISTS = new IndexedRectList[MAX_POOLED_LISTS];
 	private static int freeCount;
 	private static int inUseCount;
+	private static final int MAX_POOLED_GLYPH_LISTS = 256;
+	@SuppressWarnings("unchecked")
+	private static final ArrayList<Object>[] FREE_GLYPH_LISTS = new ArrayList[MAX_POOLED_GLYPH_LISTS];
+	@SuppressWarnings("unchecked")
+	private static final ArrayList<Object>[] IN_USE_GLYPH_LISTS = new ArrayList[MAX_POOLED_GLYPH_LISTS];
+	private static int freeGlyphCount;
+	private static int inUseGlyphCount;
 	private static boolean framePoolReady;
 
 	public static IndexedRectList<ScreenArea> borrowList() {
@@ -63,6 +71,25 @@ public final class GuiLayerIndex {
 		return list;
 	}
 
+	@SuppressWarnings("rawtypes")
+	public static ArrayList borrowGlyphList() {
+		Minecraft mc = Minecraft.getInstance();
+		if (!framePoolReady || mc == null || !mc.isSameThread()) {
+			return new ArrayList<>(16);
+		}
+		ArrayList<Object> list;
+		if (freeGlyphCount > 0) {
+			list = FREE_GLYPH_LISTS[--freeGlyphCount];
+			FREE_GLYPH_LISTS[freeGlyphCount] = null;
+		} else {
+			list = new ArrayList<>(16);
+		}
+		if (inUseGlyphCount < MAX_POOLED_GLYPH_LISTS) {
+			IN_USE_GLYPH_LISTS[inUseGlyphCount++] = list;
+		}
+		return list;
+	}
+
 	/** Called at {@code GuiRenderState.reset()} HEAD to recycle previous frame's layer lists. */
 	public static void recycleFrameLists() {
 		Minecraft mc = Minecraft.getInstance();
@@ -79,12 +106,24 @@ public final class GuiLayerIndex {
 			}
 		}
 		inUseCount = 0;
+		for (int i = inUseGlyphCount - 1; i >= 0; i--) {
+			ArrayList<Object> list = IN_USE_GLYPH_LISTS[i];
+			IN_USE_GLYPH_LISTS[i] = null;
+			int size = list.size();
+			list.clear();
+			if (freeGlyphCount < MAX_POOLED_GLYPH_LISTS && size <= MAX_POOLED_RECT_CAPACITY) {
+				FREE_GLYPH_LISTS[freeGlyphCount++] = list;
+			}
+		}
+		inUseGlyphCount = 0;
 	}
 
 	private final IdentityHashMap<List<?>, Entry> lists = new IdentityHashMap<>();
 
 	public void clear() {
-		lists.clear();
+		if (!lists.isEmpty()) {
+			lists.clear();
+		}
 		recycleFrameLists();
 	}
 
@@ -92,10 +131,13 @@ public final class GuiLayerIndex {
 		if (areas == null) {
 			return false;
 		}
-		int left = query.left();
-		int top = query.top();
-		int right = query.right();
-		int bottom = query.bottom();
+		return intersects(query.left(), query.top(), query.right(), query.bottom(), areas);
+	}
+
+	public boolean intersects(int left, int top, int right, int bottom, List<? extends ScreenArea> areas) {
+		if (areas == null) {
+			return false;
+		}
 		if (areas instanceof IndexedRectList<?> indexed) {
 			return indexed.intersectsAny(left, top, right, bottom);
 		}

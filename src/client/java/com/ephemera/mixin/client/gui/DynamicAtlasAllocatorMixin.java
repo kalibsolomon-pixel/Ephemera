@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.gui;
 
+import com.ephemera.core.gui.ModelIdentityKey;
 import com.ephemera.render.gui.GuiAtlasSlotState;
 import com.ephemera.render.gui.GuiRetainedFrameInvalidator;
 import com.ephemera.render.gui.GuiSlotLookup;
@@ -8,13 +9,16 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.gui.render.DynamicAtlasAllocator;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.BitSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Lets {@code GuiItemAtlas} skip the key-map probe for an item whose slot it already knows. A slot is live
@@ -24,7 +28,31 @@ import java.util.Map;
 @Mixin(DynamicAtlasAllocator.class)
 abstract class DynamicAtlasAllocatorMixin implements GuiSlotLookup {
 	@Shadow @Final private int width;
+	@Shadow @Final private List<DynamicAtlasAllocator.Slot> slots;
+	@Shadow @Final private Map<Object, DynamicAtlasAllocator.Slot> usedSlotByKey;
 	@Shadow @Final private BitSet freeSlots;
+
+	/**
+	 * @author Ephemera
+	 * @reason O(1) headroom fast path + allocation-free missing-key count replaces Guava
+	 *         {@code Sets.union(...).size()} which allocated and iterated every item key on every frame.
+	 */
+	@Overwrite
+	public boolean hasSpaceForAll(Set<Object> keys) {
+		int capacity = this.slots.size();
+		int used = this.usedSlotByKey.size();
+		if (used + keys.size() <= capacity) {
+			return true;
+		}
+		int free = capacity - used;
+		int missing = 0;
+		for (Object key : keys) {
+			if (!this.usedSlotByKey.containsKey(key) && ++missing > free) {
+				return false;
+			}
+		}
+		return true;
+	}
 
 	@WrapOperation(
 		method = "getOrAllocate",
@@ -43,8 +71,17 @@ abstract class DynamicAtlasAllocatorMixin implements GuiSlotLookup {
 			return null;
 		}
 		Object owner = state.ephemera$owner();
-		if (owner != key && (owner == null || !owner.equals(key))) {
-			return null;
+		if (owner != key) {
+			if (key instanceof ModelIdentityKey mik && mik.matchesCanonicalOwner(owner)) {
+				state.ephemera$touch(discardAfterFrame);
+				return slot;
+			}
+			if (owner == null || !owner.equals(key)) {
+				return null;
+			}
+			if (key instanceof ModelIdentityKey mik && owner instanceof ModelIdentityKey ownerKey) {
+				mik.rememberCanonicalOwner(ownerKey);
+			}
 		}
 		state.ephemera$touch(discardAfterFrame);
 		return slot;

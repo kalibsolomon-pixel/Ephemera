@@ -30,8 +30,13 @@ public abstract class BlockEntityRendererCacheMixin {
         return renderer;
     }
     @Inject(method = "onResourceManagerReload", at = @At("HEAD"))
-    private void ephemera$reload(CallbackInfo ci) {
+    private void ephemera$reloadHead(CallbackInfo ci) {
         for (BlockEntityType<?> type : renderers.keySet()) ((RendererTypeCache) type).ephemera$clearRenderer();
+        ephemera$generation++;
+    }
+
+    @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
+    private void ephemera$reloadReturn(CallbackInfo ci) {
         ephemera$generation++;
     }
 }

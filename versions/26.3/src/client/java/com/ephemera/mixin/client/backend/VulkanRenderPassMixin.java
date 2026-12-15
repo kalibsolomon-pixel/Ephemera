@@ -1,8 +1,10 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.render.TransferRangeTracker;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
+import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -16,8 +18,10 @@ import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanGpuBuffer;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPass;
 import com.mojang.renderpearl.backend.vulkan.VulkanRenderPipeline;
+import com.mojang.renderpearl.backend.vulkan.checkpoints.CheckpointExtension;
 import com.mojang.renderpearl.util.TextureViewAndSampler;
 import it.unimi.dsi.fastutil.objects.ReferenceList;
+import java.util.function.Supplier;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VK12;
@@ -28,6 +32,7 @@ import org.lwjgl.vulkan.VkRect2D;
 import org.lwjgl.vulkan.VkViewport;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -45,10 +50,13 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Shadow protected VulkanRenderPipeline pipeline;
 	@Shadow @Final private VulkanDevice device;
 	@Shadow @Final private VulkanCommandEncoder encoder;
-	@Shadow @Final private VkCommandBuffer commandBuffer;
-	@Shadow @Final private int outputWidth;
-	@Shadow @Final private int outputHeight;
-	@Shadow @Final private boolean hasDepth;
+	@Shadow @Final private CheckpointExtension.CheckpointStorage checkpointStorage;
+	@Shadow @Final @Mutable private RenderPass.RenderArea renderArea;
+	@Shadow @Final @Mutable private VkCommandBuffer commandBuffer;
+	@Shadow @Final @Mutable private int outputWidth;
+	@Shadow @Final @Mutable private int outputHeight;
+	@Shadow @Final @Mutable private boolean hasDepth;
+	@Shadow @Final @Mutable private Supplier<String> label;
 	@Shadow protected int pushedDebugGroups;
 	@Shadow private boolean anyDescriptorDirty;
 	@Shadow @Final protected ReferenceList<Object> uniforms;
@@ -76,6 +84,10 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Unique private int ephemera$scissorY;
 	@Unique private int ephemera$scissorWidth;
 	@Unique private int ephemera$scissorHeight;
+	@Unique private int ephemera$defaultScissorX;
+	@Unique private int ephemera$defaultScissorY;
+	@Unique private int ephemera$defaultScissorWidth;
+	@Unique private int ephemera$defaultScissorHeight;
 	@Unique private int ephemera$colorVkFormat;
 	@Unique private int ephemera$depthVkFormat;
 	@Unique private int ephemera$externalDrawSeq;
@@ -84,7 +96,16 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	private void ephemera$initialState(CallbackInfo ci, @Local(argsOnly = true) RenderPass.RenderArea area) {
 		ephemera$cacheEnabled = EphemeraCommon.config().backendVulkanDispatchCache;
 		if (area != null) {
+			ephemera$defaultScissorX = area.x();
+			ephemera$defaultScissorY = area.y();
+			ephemera$defaultScissorWidth = area.width();
+			ephemera$defaultScissorHeight = area.height();
 			ephemera$rememberScissor(area.x(), area.y(), area.width(), area.height());
+		} else {
+			ephemera$defaultScissorX = 0;
+			ephemera$defaultScissorY = 0;
+			ephemera$defaultScissorWidth = outputWidth;
+			ephemera$defaultScissorHeight = outputHeight;
 		}
 	}
 
@@ -167,6 +188,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Overwrite
 	public void setVertexBuffer(int slot, GpuBufferSlice slice) {
 		if (slice == null) {
+			if (slot >= 0 && slot < EPHEMERA_TRACKED_VERTEX_SLOTS) {
+				ephemera$knownVertexSlots &= ~(1 << slot);
+			}
 			return;
 		}
 		long handle = ((VulkanGpuBuffer) slice.buffer()).vkBuffer();
@@ -208,6 +232,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 
 	@Unique
 	private void ephemera$emitBindVertexBuffer(int slot, long handle, long offset) {
+		if ((Object) encoder instanceof VulkanEncoderBridge bridge) {
+			bridge.ephemera$recordGraphicsBufferRead(handle, 0L, TransferRangeTracker.WHOLE);
+		}
 		if (EPHEMERA$RT_SCRATCH != 0L && RenderSystem.isOnRenderThread()) {
 			MemoryUtil.memPutLong(EPHEMERA$RT_SCRATCH, handle);
 			MemoryUtil.memPutLong(EPHEMERA$RT_SCRATCH + 8L, offset);
@@ -235,6 +262,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 			case SHORT -> VK12.VK_INDEX_TYPE_UINT16;
 			case INT -> VK12.VK_INDEX_TYPE_UINT32;
 		};
+		if ((Object) encoder instanceof VulkanEncoderBridge bridge) {
+			bridge.ephemera$recordGraphicsBufferRead(handle, 0L, TransferRangeTracker.WHOLE);
+		}
 		VK12.vkCmdBindIndexBuffer(commandBuffer, handle, 0L, vkType);
 		if (ephemera$cacheEnabled) {
 			ephemera$indexBuffer = handle;
@@ -360,8 +390,22 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 		ephemera$depthVkFormat = depthVkFormat;
 	}
 
+	@Inject(method = {"drawIndirect", "drawIndexedIndirect"}, at = @At("HEAD"))
+	private void ephemera$trackIndirectBufferRead(GpuBufferSlice slice, int drawCount, CallbackInfo ci) {
+		if ((Object) encoder instanceof VulkanEncoderBridge bridge) {
+			if (slice != null && slice.buffer() instanceof VulkanGpuBuffer vk) {
+				bridge.ephemera$recordGraphicsBufferRead(vk.vkBuffer(), slice.offset(), slice.length());
+			} else {
+				bridge.ephemera$markUntrackedGraphicsRead();
+			}
+		}
+	}
+
 	@Override
 	public void ephemera$invalidateAfterExternalDraw() {
+		if ((Object) encoder instanceof VulkanEncoderBridge bridge) {
+			bridge.ephemera$markUntrackedGraphicsRead();
+		}
 		ephemera$boundPipeline = null;
 		pipeline = null;
 		anyDescriptorDirty = true;
@@ -378,8 +422,9 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Override
 	public void ephemera$prepareForReuse() {
 		if (ephemera$scissorKnown
-			&& (ephemera$scissorX != 0 || ephemera$scissorY != 0
-				|| ephemera$scissorWidth != outputWidth || ephemera$scissorHeight != outputHeight)) {
+			&& (ephemera$scissorX != ephemera$defaultScissorX || ephemera$scissorY != ephemera$defaultScissorY
+				|| ephemera$scissorWidth != ephemera$defaultScissorWidth
+				|| ephemera$scissorHeight != ephemera$defaultScissorHeight)) {
 			disableScissor();
 		}
 		for (int i = 0, n = uniforms.size(); i < n; i++) {
@@ -393,5 +438,116 @@ abstract class VulkanRenderPassMixin implements VulkanRenderPassBridge {
 	@Override
 	public void ephemera$releaseBindings() {
 		// 26.3 binds directly into VulkanRenderPass.uniforms without pooled binding arrays.
+	}
+
+	@Override
+	public boolean ephemera$canPool() {
+		return ((Object) this).getClass() == VulkanRenderPass.class && pushedDebugGroups == 0;
+	}
+
+	@Override
+	public void ephemera$parkForPool() {
+		if (!uniforms.isEmpty()) {
+			uniforms.clear();
+		}
+		pipeline = null;
+		pushedDebugGroups = 0;
+		anyDescriptorDirty = false;
+		commandBuffer = null;
+		renderArea = null;
+		label = null;
+		ephemera$boundPipeline = null;
+		ephemera$planPipeline = null;
+		ephemera$descriptorPlan = null;
+		ephemera$knownVertexSlots = 0;
+		ephemera$indexType = null;
+		ephemera$scissorKnown = false;
+		ephemera$colorVkFormat = 0;
+		ephemera$depthVkFormat = 0;
+		ephemera$externalDrawSeq = 0;
+	}
+
+	@Override
+	public boolean ephemera$tryReinit(
+		VulkanDevice dev,
+		VulkanCommandEncoder enc,
+		VkCommandBuffer cmdBuf,
+		Object cpStorage,
+		RenderPass.RenderArea area,
+		int outWidth,
+		int outHeight,
+		boolean depth,
+		Supplier<String> passLabel
+	) {
+		if (dev != this.device || enc != this.encoder || cpStorage != this.checkpointStorage
+			|| ((Object) this).getClass() != VulkanRenderPass.class) {
+			return false;
+		}
+		this.commandBuffer = cmdBuf;
+		this.renderArea = area;
+		this.outputWidth = outWidth;
+		this.outputHeight = outHeight;
+		this.hasDepth = depth;
+		this.label = passLabel;
+		this.pushedDebugGroups = 0;
+		this.pipeline = null;
+		this.anyDescriptorDirty = false;
+		this.ephemera$boundPipeline = null;
+		this.ephemera$planPipeline = null;
+		this.ephemera$descriptorPlan = null;
+		this.ephemera$knownVertexSlots = 0;
+		this.ephemera$indexType = null;
+		this.ephemera$scissorKnown = false;
+		this.ephemera$colorVkFormat = 0;
+		this.ephemera$depthVkFormat = 0;
+		this.ephemera$externalDrawSeq = 0;
+		this.ephemera$cacheEnabled = EphemeraCommon.config().backendVulkanDispatchCache;
+
+		VkViewport.Buffer vp = ephemera$rtViewport;
+		if (vp == null) {
+			long addr = MemoryUtil.nmemCalloc(1, VkViewport.SIZEOF);
+			if (addr != 0L) {
+				vp = VkViewport.create(addr, 1);
+				ephemera$rtViewport = vp;
+			}
+		}
+		if (vp != null) {
+			vp.x(0.0F).y(0.0F).width((float) outWidth).height((float) outHeight).minDepth(0.0F).maxDepth(1.0F);
+			VK12.vkCmdSetViewport(cmdBuf, 0, vp);
+		} else {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				VkViewport.Buffer stackVp = VkViewport.calloc(1, stack)
+					.x(0.0F).y(0.0F).width((float) outWidth).height((float) outHeight).minDepth(0.0F).maxDepth(1.0F);
+				VK12.vkCmdSetViewport(cmdBuf, 0, stackVp);
+			}
+		}
+
+		int sx = area != null ? area.x() : 0;
+		int sy = area != null ? area.y() : 0;
+		int sw = area != null ? area.width() : outWidth;
+		int sh = area != null ? area.height() : outHeight;
+		this.ephemera$defaultScissorX = sx;
+		this.ephemera$defaultScissorY = sy;
+		this.ephemera$defaultScissorWidth = sw;
+		this.ephemera$defaultScissorHeight = sh;
+		if (area != null) {
+			if (EPHEMERA$RT_SCRATCH != 0L) {
+				long rect = EPHEMERA$RT_SCRATCH + EPHEMERA$RECT_OFFSET;
+				MemoryUtil.memPutInt(rect + VkRect2D.OFFSET + VkOffset2D.X, sx);
+				MemoryUtil.memPutInt(rect + VkRect2D.OFFSET + VkOffset2D.Y, sy);
+				MemoryUtil.memPutInt(rect + VkRect2D.EXTENT + VkExtent2D.WIDTH, sw);
+				MemoryUtil.memPutInt(rect + VkRect2D.EXTENT + VkExtent2D.HEIGHT, sh);
+				VK12.nvkCmdSetScissor(cmdBuf, 0, 1, rect);
+			} else {
+				try (MemoryStack stack = MemoryStack.stackPush()) {
+					VkRect2D.Buffer rect = VkRect2D.calloc(1, stack);
+					rect.offset().set(sx, sy);
+					rect.extent().set(sw, sh);
+					VK12.vkCmdSetScissor(cmdBuf, 0, rect);
+				}
+			}
+			ephemera$rememberScissor(sx, sy, sw, sh);
+		}
+		return true;
 	}
 }

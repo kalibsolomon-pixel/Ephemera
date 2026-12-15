@@ -2,9 +2,13 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
+import com.ephemera.engine.common.FastLightUpdateTarget;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientChunkCache;
+import net.minecraft.core.SectionPos;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import org.jspecify.annotations.Nullable;
@@ -23,13 +27,19 @@ import org.spongepowered.asm.mixin.injection.Coerce;
  * reference through {@link ClientChunkStorageFastLookup}.
  */
 @Mixin(ClientChunkCache.class)
-abstract class ClientChunkCacheFastMixin implements ClientChunkCacheFastAccess {
+abstract class ClientChunkCacheFastMixin implements ClientChunkCacheFastAccess, FastLightUpdateTarget {
 	@Shadow @Final private LevelChunk emptyChunk;
 	@Unique private volatile @Nullable ClientChunkStorageFastLookup ephemera$storage;
 
 	@Override
 	public @Nullable ClientChunkStorageFastLookup ephemera$storageLookup() {
 		return this.ephemera$storage;
+	}
+
+	@Override
+	public void ephemera$onLightUpdate(LightLayer layer, long sectionNode) {
+		Minecraft.getInstance().levelExtractor.setSectionDirty(
+			SectionPos.x(sectionNode), SectionPos.y(sectionNode), SectionPos.z(sectionNode));
 	}
 
 	@WrapOperation(

@@ -147,7 +147,7 @@ abstract class EntityLightProbeFastMixin {
 		}
 		int gate = EPHEMERA$TARGET_GATE;
 		if (gate < 0) {
-			gate = ClientMixinIntrospection.hasForeignMixins(EntityRenderer.class) ? 0 : 1;
+			gate = ClientMixinIntrospection.hasForeignMethodHooks(EntityRenderer.class) ? 0 : 1;
 			EPHEMERA$TARGET_GATE = gate;
 		}
 		return gate == 1

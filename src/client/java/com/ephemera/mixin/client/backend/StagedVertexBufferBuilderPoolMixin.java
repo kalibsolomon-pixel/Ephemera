@@ -1,8 +1,12 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.backend.BufferBuilderDirectFinishAccess;
+import com.ephemera.render.backend.StagedDrawDirectAppend;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+import com.mojang.blaze3d.vertex.MeshData;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -40,14 +44,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(StagedVertexBuffer.class)
 abstract class StagedVertexBufferBuilderPoolMixin {
 	@Unique private static final int EPHEMERA$IDLE_SLOTS = 8;
+	@Unique private static final int EPHEMERA$ALL_SLOTS_MASK = (1 << EPHEMERA$IDLE_SLOTS) - 1;
 	@Unique private static final MethodHandle EPHEMERA$NEW_BUILDER = ephemera$resolveBuilderConstructor();
 	@Unique private static int ephemera$poolGate = -1; // -1 = unknown, 1 = allowed, 0 = foreign mixins
+	@Unique private static int ephemera$directFinishGate = -1; // -1 = unknown, 1 = allowed, 0 = foreign mixins
 
 	@Shadow private BufferBuilder lastVertexBuilder;
+	@Shadow private StagedVertexBuffer.Draw lastBuildingDraw;
 
 	@Unique private final BufferBuilder[] ephemera$idleBuilders = new BufferBuilder[EPHEMERA$IDLE_SLOTS];
 	@Unique private final Object[] ephemera$idleTopologies = new Object[EPHEMERA$IDLE_SLOTS];
 	@Unique private final Object[] ephemera$idleFormats = new Object[EPHEMERA$IDLE_SLOTS];
+	@Unique private int ephemera$freeMask = EPHEMERA$ALL_SLOTS_MASK;
+	@Unique private int ephemera$lastParkedSlot;
 	@Unique private int ephemera$idleEvictCursor;
 	@Unique private BufferBuilder ephemera$activeBuilder;
 	@Unique private Object ephemera$activeTopology;
@@ -105,6 +114,36 @@ abstract class StagedVertexBufferBuilderPoolMixin {
 		return builder;
 	}
 
+	@Unique
+	private static boolean ephemera$directFinishAllowed() {
+		int gate = ephemera$directFinishGate;
+		if (gate < 0) {
+			gate = !ClientMixinIntrospection.hasForeignMixins(StagedVertexBuffer.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(StagedVertexBuffer.Draw.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(BufferBuilder.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(ByteBufferBuilder.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(ByteBufferBuilder.Result.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(MeshData.class) ? 1 : 0;
+			ephemera$directFinishGate = gate;
+		}
+		return gate == 1;
+	}
+
+	@Redirect(
+		method = "finishLastVertexBuilder",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/BufferBuilder;build()Lcom/mojang/blaze3d/vertex/MeshData;"),
+		require = 1
+	)
+	private MeshData ephemera$directFinishBuilder(BufferBuilder builder) {
+		if (ephemera$directFinishAllowed() && RenderSystem.isOnRenderThread()
+				&& builder instanceof BufferBuilderDirectFinishAccess direct
+				&& this.lastBuildingDraw instanceof StagedDrawDirectAppend draw) {
+			direct.ephemera$finishIntoStagedDraw(draw);
+			return null;
+		}
+		return builder.build();
+	}
+
 	@Redirect(
 		method = "finishLastVertexBuilder",
 		at = @At(
@@ -130,6 +169,8 @@ abstract class StagedVertexBufferBuilderPoolMixin {
 		Arrays.fill(ephemera$idleBuilders, null);
 		Arrays.fill(ephemera$idleTopologies, null);
 		Arrays.fill(ephemera$idleFormats, null);
+		ephemera$freeMask = EPHEMERA$ALL_SLOTS_MASK;
+		ephemera$lastParkedSlot = 0;
 		ephemera$activeBuilder = null;
 		ephemera$activeTopology = null;
 		ephemera$activeFormat = null;
@@ -137,13 +178,31 @@ abstract class StagedVertexBufferBuilderPoolMixin {
 
 	@Unique
 	private BufferBuilder ephemera$takeIdle(Object topology, Object format) {
+		int occupied = EPHEMERA$ALL_SLOTS_MASK & ~ephemera$freeMask;
+		if (occupied == 0) {
+			return null;
+		}
 		BufferBuilder[] idle = ephemera$idleBuilders;
-		for (int i = 0; i < idle.length; i++) {
-			BufferBuilder builder = idle[i];
-			if (builder != null && ephemera$idleTopologies[i] == topology && ephemera$idleFormats[i] == format) {
+		int last = ephemera$lastParkedSlot;
+		if ((occupied & (1 << last)) != 0
+				&& ephemera$idleTopologies[last] == topology
+				&& ephemera$idleFormats[last] == format) {
+			BufferBuilder hit = idle[last];
+			idle[last] = null;
+			ephemera$idleTopologies[last] = null;
+			ephemera$idleFormats[last] = null;
+			ephemera$freeMask |= 1 << last;
+			return hit;
+		}
+		while (occupied != 0) {
+			int i = Integer.numberOfTrailingZeros(occupied);
+			occupied &= occupied - 1;
+			if (ephemera$idleTopologies[i] == topology && ephemera$idleFormats[i] == format) {
+				BufferBuilder builder = idle[i];
 				idle[i] = null;
 				ephemera$idleTopologies[i] = null;
 				ephemera$idleFormats[i] = null;
+				ephemera$freeMask |= 1 << i;
 				return builder;
 			}
 		}
@@ -152,21 +211,19 @@ abstract class StagedVertexBufferBuilderPoolMixin {
 
 	@Unique
 	private void ephemera$parkIdle(BufferBuilder builder, Object topology, Object format) {
-		BufferBuilder[] idle = ephemera$idleBuilders;
-		int slot = -1;
-		for (int i = 0; i < idle.length; i++) {
-			if (idle[i] == null) {
-				slot = i;
-				break;
-			}
-		}
-		if (slot < 0) {
+		int free = ephemera$freeMask;
+		int slot;
+		if (free != 0) {
+			slot = Integer.numberOfTrailingZeros(free);
+			ephemera$freeMask = free & ~(1 << slot);
+		} else {
 			slot = ephemera$idleEvictCursor;
-			ephemera$idleEvictCursor = (slot + 1) % idle.length;
+			ephemera$idleEvictCursor = (slot + 1) & (EPHEMERA$IDLE_SLOTS - 1);
 		}
-		idle[slot] = builder;
+		ephemera$idleBuilders[slot] = builder;
 		ephemera$idleTopologies[slot] = topology;
 		ephemera$idleFormats[slot] = format;
+		ephemera$lastParkedSlot = slot;
 	}
 
 	@Unique

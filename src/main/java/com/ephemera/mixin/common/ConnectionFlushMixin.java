@@ -2,6 +2,7 @@ package com.ephemera.mixin.common;
 
 import com.ephemera.EphemeraCommon;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.flush.FlushConsolidationHandler;
 import net.minecraft.network.Connection;
@@ -47,7 +48,15 @@ abstract class ConnectionFlushMixin {
 	private void ephemera$flushActiveChannel() {
 		Channel ch = this.channel;
 		if (ch != null && ch.isActive()) {
-			ch.flush();
+			// Flush from the FlushConsolidationHandler's own context so the flush goes directly to
+			// HeadContext and is never deferred when readInProgress == true (e.g., protocol or
+			// compression switches triggered synchronously inside channelRead).
+			ChannelHandlerContext ctx = ch.pipeline().context("ephemera_flush");
+			if (ctx != null) {
+				ctx.flush();
+			} else {
+				ch.flush();
+			}
 		}
 	}
 }

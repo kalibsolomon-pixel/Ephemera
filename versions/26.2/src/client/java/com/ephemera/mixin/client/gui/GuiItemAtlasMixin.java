@@ -34,6 +34,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Coerce;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -54,12 +55,10 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 	@Unique private GuiItemAtlas.SlotView[] ephemera$slotViews;
 	@Unique private DynamicAtlasAllocator.Slot ephemera$lastSlot;
 	@Unique private boolean ephemera$collecting;
+	@Unique private boolean ephemera$rowClear;
+	@Unique private boolean ephemera$rowUsesBlockLight;
 	@Unique private final AtlasRow<ItemStackRenderState> ephemera$row =
-		new AtlasRow<>((x, y, row) -> {
-			boolean cleared = RenderPlatform.clearItemRow(textureView, depthTextureView,
-				x * slotTextureSize, textureSize - (y + 1) * slotTextureSize, row.width() * slotTextureSize, slotTextureSize);
-			drawToSlot(x, y, !cleared, row.item(0));
-		});
+		new AtlasRow<>(16, (x, y, row) -> drawToSlot(x, y, ephemera$rowClear, row.item(0)));
 
 	@Shadow private void drawToSlot(int x, int y, boolean clear, ItemStackRenderState state) {
 		throw new AssertionError();
@@ -80,8 +79,13 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 		target = "Lnet/minecraft/client/gui/render/GuiItemAtlas;drawToSlot(IIZLnet/minecraft/client/renderer/item/ItemStackRenderState;)V"))
 	private boolean ephemera$drawImmediately(GuiItemAtlas atlas, int x, int y, boolean clear, ItemStackRenderState state) {
 		if (!ephemera$collecting) return true;
-		if (clear && ephemera$lastSlot instanceof GuiAtlasSlotState slot && slot.ephemera$staticFoil()
-				&& ephemera$fitsSlot(state)) {
+		if (ephemera$fitsSlot(state)) {
+			boolean blockLight = state.usesBlockLight();
+			if (!ephemera$row.isEmpty() && (clear != ephemera$rowClear || blockLight != ephemera$rowUsesBlockLight)) {
+				ephemera$row.flush();
+			}
+			ephemera$rowClear = clear;
+			ephemera$rowUsesBlockLight = blockLight;
 			ephemera$row.add(x, y, state);
 			return false;
 		}
@@ -91,13 +95,36 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 
 	@Unique
 	private static boolean ephemera$fitsSlot(ItemStackRenderState state) {
-		if (state.usesBlockLight() || state.isOversizedInGui() || VisualsRuntime.externalShadersActive()) return false;
+		if (state.isOversizedInGui() || VisualsRuntime.externalShadersActive()) return false;
 		var access = (ItemStackRenderStateAccessor) state;
-		if (access.ephemera$activeLayerCount() != 1) return false;
-		var layer = (GuiItemLayer) access.ephemera$layers()[0];
-		if (layer.ephemera$foilType() != ItemStackRenderState.FoilType.STANDARD || layer.ephemera$hasSpecialRenderer()) return false;
+		int layers = access.ephemera$activeLayerCount();
+		if (layers <= 0) return false;
+		var layerArray = access.ephemera$layers();
+		for (int i = 0; i < layers; i++) {
+			if (((GuiItemLayer) layerArray[i]).ephemera$hasSpecialRenderer()) return false;
+		}
 		var box = state.getModelBoundingBox();
 		return AtlasRow.fits(box.minX, box.minY, box.maxX, box.maxY);
+	}
+
+	/**
+	 * Routes EVERY {@code GuiItemAtlas.drawToSlot} clear on Vulkan (batched rows AND unbatched
+	 * special/3D/reclaimed items) through the atlas's existing {@code textureView}/{@code depthTextureView}
+	 * with a scoped {@code RenderArea}, avoiding vanilla's per-slot {@code vkCreateImageView} /
+	 * {@code vkDestroyImageView} churn and transfer-sync barrier flushes.
+	 */
+	@ModifyVariable(method = "drawToSlot", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+	private boolean ephemera$vulkanFastSlotClear(
+		boolean clear,
+		@Local(argsOnly = true, ordinal = 0) int x,
+		@Local(argsOnly = true, ordinal = 1) int y
+	) {
+		if (clear && RenderPlatform.clearItemRow(textureView, depthTextureView,
+				x * slotTextureSize, textureSize - (y + 1) * slotTextureSize,
+				slotTextureSize * ephemera$row.width(), slotTextureSize)) {
+			return false;
+		}
+		return clear;
 	}
 
 	// 26.3 adds a trailing argument and moves CommandEncoder. Both versions have

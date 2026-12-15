@@ -23,6 +23,8 @@ abstract class DebugEntryMixin {
     @Unique private Level ephemera$level;
     @Unique private LevelChunk ephemera$clientChunk;
     @Unique private LevelChunk ephemera$serverChunk;
+    @Unique private long ephemera$frameNow;
+    @Unique private boolean ephemera$frameExpired;
 
     @Inject(method = {"reset", "clearChunkCache"}, at = @At("HEAD"))
     private void ephemera$clear(CallbackInfo ci) {
@@ -32,6 +34,22 @@ abstract class DebugEntryMixin {
         ephemera$serverChunk = null;
     }
 
+    @Inject(method = "extractRenderState", at = @At("HEAD"))
+    private void ephemera$snapshotFrameClock(CallbackInfo ci) {
+        if (!EphemeraCommon.config().engineDebugHudCache) {
+            return;
+        }
+        long now = System.nanoTime();
+        long version = minecraft.debugEntries.getCurrentlyEnabledVersion();
+        ephemera$frameNow = now;
+        ephemera$frameExpired = now - ephemera$refreshedAt >= 50_000_000L || ephemera$version != version;
+        if (ephemera$frameExpired) {
+            ephemera$text.clear();
+            ephemera$refreshedAt = now;
+            ephemera$version = version;
+        }
+    }
+
     @WrapOperation(method = "extractRenderState", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/gui/components/debug/DebugScreenEntry;display(Lnet/minecraft/client/gui/components/debug/DebugScreenDisplayer;Lnet/minecraft/world/level/Level;Lnet/minecraft/world/level/chunk/LevelChunk;Lnet/minecraft/world/level/chunk/LevelChunk;)V"))
     private void ephemera$entry(DebugScreenEntry entry, DebugScreenDisplayer output, Level level, LevelChunk client, LevelChunk server, Operation<Void> original) {
@@ -39,13 +57,9 @@ abstract class DebugEntryMixin {
             original.call(entry, output, level, client, server);
             return;
         }
-        long now = System.nanoTime();
-        long version = minecraft.debugEntries.getCurrentlyEnabledVersion();
-        if (now - ephemera$refreshedAt >= 50_000_000L || ephemera$version != version
-                || level != ephemera$level || client != ephemera$clientChunk || server != ephemera$serverChunk) {
+        if (level != ephemera$level || client != ephemera$clientChunk || server != ephemera$serverChunk) {
             ephemera$text.clear();
-            ephemera$refreshedAt = now;
-            ephemera$version = version;
+            ephemera$refreshedAt = ephemera$frameNow;
             ephemera$level = level;
             ephemera$clientChunk = client;
             ephemera$serverChunk = server;

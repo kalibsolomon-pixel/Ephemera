@@ -7,17 +7,17 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.util.FormattedCharSequence;
 
 /**
- * Zero-allocation direct-mapped render-thread cache for world-space {@link Font.PreparedText}
- * instances (entity nametags, {@code TextDisplay} holograms, and sign lines).
+ * Zero-allocation 2-way set-associative render-thread cache for world-space and GUI
+ * {@link Font.PreparedText} instances (entity nametags, {@code TextDisplay} holograms, signs,
+ * scoreboards, lore tooltips, tab lists, and chat).
  *
- * <p>In congested multiplayer hubs with 50-300 holograms, player nametags, and signs, vanilla
- * rebuilds {@code PreparedTextBuilder}, runs {@code StringDecomposer}, resolves every glyph from
- * {@code FontSet}, and allocates per-character {@code GlyphInstance} objects on every frame.
- * Caching immutable prepared text by exact identity and style parameters eliminates both that CPU
- * work and hundreds of MB/s of render-thread GC pressure.
+ * <p>2-way associativity eliminates birthday-paradox self-eviction when 100-300 text lines
+ * (multiplayer hub holograms + 15-line scoreboard + 80-player tab list + multi-line PvP tooltips)
+ * are drawn on the same frame, avoiding repeated {@code Font.prepareText} and glyph allocation churn.
  */
 public final class WorldPreparedTextCache {
-	private static final int SLOTS = WorldTextCachePolicy.SLOT_COUNT;
+	private static final int SETS = WorldTextCachePolicy.SLOT_COUNT;
+	private static final int SLOTS = SETS * 2;
 
 	private static final Font[] FONTS = new Font[SLOTS];
 	private static final FormattedCharSequence[] SEQS = new FormattedCharSequence[SLOTS];
@@ -29,6 +29,7 @@ public final class WorldPreparedTextCache {
 	private static final long[] ENTRY_GEN = new long[SLOTS];
 	private static final long[] ENTRY_FRAME = new long[SLOTS];
 	private static final Font.PreparedText[] PREPARED = new Font.PreparedText[SLOTS];
+	private static final byte[] VICTIM = new byte[SETS];
 
 	private static long generation = 1L;
 	private static long frameCounter = 1L;
@@ -71,6 +72,21 @@ public final class WorldPreparedTextCache {
 		return false;
 	}
 
+	private static boolean matchesSlot(
+		int slot, Font font, FormattedCharSequence seq,
+		int xBits, int yBits, int color, int backgroundColor, byte flags
+	) {
+		return ENTRY_GEN[slot] == generation
+			&& FONTS[slot] == font
+			&& X_BITS[slot] == xBits
+			&& Y_BITS[slot] == yBits
+			&& COLORS[slot] == color
+			&& BG_COLORS[slot] == backgroundColor
+			&& FLAGS[slot] == flags
+			&& WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[slot])
+			&& matchesSequence(SEQS[slot], seq);
+	}
+
 	public static Font.PreparedText lookup(
 		Font font,
 		FormattedCharSequence seq,
@@ -87,18 +103,19 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
-		int slot = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
-		if (ENTRY_GEN[slot] == generation
-			&& FONTS[slot] == font
-			&& X_BITS[slot] == xBits
-			&& Y_BITS[slot] == yBits
-			&& COLORS[slot] == color
-			&& BG_COLORS[slot] == backgroundColor
-			&& FLAGS[slot] == (byte) flags
-			&& WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[slot])
-			&& matchesSequence(SEQS[slot], seq)) {
-			ENTRY_FRAME[slot] = frameCounter;
-			return PREPARED[slot];
+		byte flagsByte = (byte) flags;
+		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
+		int s0 = set << 1;
+		if (matchesSlot(s0, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
+			ENTRY_FRAME[s0] = frameCounter;
+			VICTIM[set] = 1;
+			return PREPARED[s0];
+		}
+		int s1 = s0 + 1;
+		if (matchesSlot(s1, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
+			ENTRY_FRAME[s1] = frameCounter;
+			VICTIM[set] = 0;
+			return PREPARED[s1];
 		}
 		return null;
 	}
@@ -124,14 +141,31 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
-		int slot = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
+		byte flagsByte = (byte) flags;
+		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
+		int s0 = set << 1;
+		int s1 = s0 + 1;
+		int slot;
+		if (ENTRY_GEN[s0] != generation || !WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[s0])
+				|| matchesSlot(s0, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
+			slot = s0;
+			VICTIM[set] = 1;
+		} else if (ENTRY_GEN[s1] != generation || !WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[s1])
+				|| matchesSlot(s1, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
+			slot = s1;
+			VICTIM[set] = 0;
+		} else {
+			int v = VICTIM[set] & 1;
+			slot = s0 + v;
+			VICTIM[set] = (byte) (v ^ 1);
+		}
 		FONTS[slot] = font;
 		SEQS[slot] = seq;
 		X_BITS[slot] = xBits;
 		Y_BITS[slot] = yBits;
 		COLORS[slot] = color;
 		BG_COLORS[slot] = backgroundColor;
-		FLAGS[slot] = (byte) flags;
+		FLAGS[slot] = flagsByte;
 		ENTRY_GEN[slot] = generation;
 		ENTRY_FRAME[slot] = frameCounter;
 		PREPARED[slot] = prepared;

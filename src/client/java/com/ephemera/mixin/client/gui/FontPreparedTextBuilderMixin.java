@@ -105,14 +105,23 @@ abstract class FontPreparedTextBuilderMixin implements PreparedTextCacheable {
 			int index = ephemera$indexOfIdentity(previous);
 			if (index >= 0) {
 				effects.remove(index);
-				return original.call(glyph, merger.minX(), merger.minY(), merger.maxX(), merger.maxY(),
+				TextRenderable merged = original.call(glyph, merger.minX(), merger.minY(), merger.maxX(), merger.maxY(),
 					merger.depth(), merger.color(), merger.shadowColor(), merger.shadowOffset());
+				if (merged == null) {
+					// An inner wrap (e.g. Aurora's FontDecorationMergeMixin) deferred this span.
+					merger.reset();
+				}
+				return merged;
 			}
 			// previous quad is gone (effects discarded): restart the run from this quad alone
 			merger.reset();
 			merger.extendOrStart(minX, minY, maxX, maxY, depth, color, shadowColor, shadowOffset);
 		}
-		return original.call(glyph, minX, minY, maxX, maxY, depth, color, shadowColor, shadowOffset);
+		TextRenderable result = original.call(glyph, minX, minY, maxX, maxY, depth, color, shadowColor, shadowOffset);
+		if (result == null) {
+			merger.reset();
+		}
+		return result;
 	}
 
 	@Unique

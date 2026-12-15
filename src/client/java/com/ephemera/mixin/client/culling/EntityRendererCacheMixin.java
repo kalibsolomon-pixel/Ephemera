@@ -209,7 +209,7 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
     }
 
     @Inject(method = "onResourceManagerReload", at = @At("HEAD"))
-    private void ephemera$reload(CallbackInfo ci) {
+    private void ephemera$reloadHead(CallbackInfo ci) {
         ephemera$endExtractPass();
         ephemera$avatarCachePopulated = false;
         ephemera$widePlayerRenderer = null;
@@ -217,6 +217,18 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
         ephemera$wideMannequinRenderer = null;
         ephemera$slimMannequinRenderer = null;
         for (EntityType<?> type : renderers.keySet()) ((RendererTypeCache) type).ephemera$clearRenderer();
-        ephemera$generation++; FastShadowCache.invalidate(); WorldPreparedTextCache.invalidate();
+        ephemera$generation++;
+    }
+
+    @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
+    private void ephemera$reloadReturn(CallbackInfo ci) {
+        ephemera$avatarCachePopulated = false;
+        ephemera$widePlayerRenderer = null;
+        ephemera$slimPlayerRenderer = null;
+        ephemera$wideMannequinRenderer = null;
+        ephemera$slimMannequinRenderer = null;
+        ephemera$generation++;
+        FastShadowCache.invalidate();
+        WorldPreparedTextCache.invalidate();
     }
 }

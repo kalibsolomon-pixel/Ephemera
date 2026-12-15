@@ -38,7 +38,10 @@ public final class ShaderPatchService {
 	};
 	private static volatile boolean failureLogged;
 
-	private record IncludeKey(String rawSource, ShaderSourcePatcher.Options options, boolean heldWorldLight) {}
+	private record IncludeKey(String rawSource, ShaderSourcePatcher.Options options, boolean heldWorldLight, boolean terrainSampling) {}
+
+	private static String cachedTerrainVertexSource;
+	private static boolean cachedTerrainVertexApplies;
 
 	private ShaderPatchService() {}
 
@@ -122,6 +125,8 @@ public final class ShaderPatchService {
 	public static void clearTextCache() {
 		synchronized (PATCHED_TEXT_CACHE) {
 			PATCHED_TEXT_CACHE.clear();
+			cachedTerrainVertexSource = null;
+			cachedTerrainVertexApplies = false;
 		}
 	}
 
@@ -198,14 +203,28 @@ public final class ShaderPatchService {
 		}
 		try {
 			String vs = delegate.getShader(Identifier.fromNamespaceAndPath("minecraft", "core/terrain"), ShaderType.VERTEX);
-			return vs != null && ShaderSourcePatcher.patchTerrainHeldLightVertex(vs) != vs;
+			if (vs == null) {
+				return false;
+			}
+			synchronized (PATCHED_TEXT_CACHE) {
+				if (vs.equals(cachedTerrainVertexSource)) {
+					return cachedTerrainVertexApplies;
+				}
+			}
+			boolean applies = ShaderSourcePatcher.patchTerrainHeldLightVertex(vs) != vs;
+			synchronized (PATCHED_TEXT_CACHE) {
+				cachedTerrainVertexSource = vs;
+				cachedTerrainVertexApplies = applies;
+			}
+			return applies;
 		} catch (RuntimeException e) {
 			return false;
 		}
 	}
 
-	private static String resolvePatchedText(String rawText, ShaderSourcePatcher.Options options, boolean heldLightGlobals, String shaderName) {
-		IncludeKey key = new IncludeKey(rawText, options, heldLightGlobals);
+	private static String resolvePatchedText(String rawText, ShaderSourcePatcher.Options options, boolean heldLightGlobals,
+			boolean terrainSampling, String shaderName) {
+		IncludeKey key = new IncludeKey(rawText, options, heldLightGlobals, terrainSampling);
 		synchronized (PATCHED_TEXT_CACHE) {
 			String cached = PATCHED_TEXT_CACHE.get(key);
 			if (cached != null) {
@@ -213,7 +232,10 @@ public final class ShaderPatchService {
 			}
 		}
 		String patched;
-		if (heldLightGlobals) {
+		if (terrainSampling) {
+			String out = ShaderSourcePatcher.patchTerrainSampling(rawText);
+			patched = out != rawText ? out : null;
+		} else if (heldLightGlobals) {
 			String out = ShaderSourcePatcher.patchGlobalsForHeldLight(rawText);
 			patched = out != rawText ? out : null;
 		} else {
@@ -233,14 +255,19 @@ public final class ShaderPatchService {
 		return patched;
 	}
 
+	/** Resolves the terrain texture-sampling include patch (cached across all terrain shader variants). */
+	private static String resolvePatchedTerrainSamplingText(String rawText) {
+		return resolvePatchedText(rawText, null, false, true, "minecraft:core/terrain");
+	}
+
 	/** Resolves the held-light Globals include patch (cache key: options = null, heldLight = true). */
 	private static String resolvePatchedGlobalsText(String rawText) {
-		return resolvePatchedText(rawText, null, true, "minecraft:core/terrain");
+		return resolvePatchedText(rawText, null, true, false, "minecraft:core/terrain");
 	}
 
 	/** Resolves the fog include patch (cache key: options, heldLight = false). */
 	private static String resolvePatchedFogText(String rawText, ShaderSourcePatcher.Options options, String shaderName) {
-		return resolvePatchedText(rawText, options, false, shaderName);
+		return resolvePatchedText(rawText, options, false, false, shaderName);
 	}
 
 	private static final class PatchedIncludeShaderSource implements ShaderSource {
@@ -288,10 +315,7 @@ public final class ShaderPatchService {
 				}
 				String patchedText;
 				if (sampleTerrain) {
-					patchedText = ShaderSourcePatcher.patchTerrainSampling(rawText);
-					if (patchedText == rawText) {
-						return raw;
-					}
+					patchedText = resolvePatchedTerrainSamplingText(rawText);
 				} else if (heldLightGlobals && pathIsGlobals) {
 					patchedText = resolvePatchedGlobalsText(rawText);
 				} else if (options != null && "fog.glsl".equals(id.getPath())) {

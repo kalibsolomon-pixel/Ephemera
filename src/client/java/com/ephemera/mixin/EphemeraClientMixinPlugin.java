@@ -72,6 +72,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		for (String m : terrainMixins) {
 			registerYield(m, "sodium");
 		}
+		registerYield("CameraCullFrustumReuseMixin", "sodium", "iris", "oculus", "vulkanmod");
 
 		// Blaze3D backend dispatch & fast native vertex writers
 		registerYield("BaseGpuBufferSliceMixin", "vulkanmod");
@@ -85,18 +86,30 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("RenderTypePrepareFastMixin", "vulkanmod");
 		registerYield("SimpleFeatureRenderPhaseSortFastMixin", "vulkanmod", "immediatelyfast");
 		registerYield("SimpleFeatureRenderPhaseSubmitsFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("SubmitNodeStorageFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("ByteBufferBuilderResultPoolMixin", "vulkanmod");
+		registerYield("BufferBuilderDirectFinishMixin", "vulkanmod");
+		registerYield("FrameGraphPassPoolMixin", "vulkanmod");
 		registerYield("GlCommandEncoderMixin", "sodium", "vulkanmod");
 		registerYield("GlDirectBufferFlushMixin", "sodium", "vulkanmod");
 		registerYield("GlRenderPassMixin", "sodium", "vulkanmod");
 		registerYield("StagedVertexBufferPoolMixin", "vulkanmod");
 		registerYield("StagedVertexBufferDrawMixin", "vulkanmod");
+		registerYield("StagedVertexBufferDrawPoolMixin", "vulkanmod");
+		registerYield("StagedVertexBufferDrawVersionedMixin", "vulkanmod");
 		registerYield("StagedVertexBufferEndDrawMixin", "vulkanmod");
 		registerYield("StagedVertexBufferUploadMixin", "vulkanmod");
 		registerYield("StagedVertexBufferBuilderPoolMixin", "vulkanmod");
 		registerYield("StagedVertexBufferSortFastMixin", "vulkanmod");
 		registerYield("FrameGraphResourcesMixin", "vulkanmod");
+		registerYield("FeatureRendererMapFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("FeatureRenderDispatcherPrepareFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("RenderTypeScissorFastMixin", "vulkanmod", "immediatelyfast");
+		registerYield("CommandEncoderRenderPassFastMixin", "vulkanmod");
+		registerYield("RenderPassDescriptorFastMixin", "vulkanmod");
 		registerYield("PhaseSubmitGrouperPoolMixin", "vulkanmod");
 		registerYield("PreparedFrameListRecycleMixin", "vulkanmod");
+		registerYield("PreparedGroupSliceMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
@@ -106,6 +119,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("MouseBufferedRawInputMixin", "ixeris");
 		registerYield("GlTextureBindingAccess", "sodium", "vulkanmod");
 		registerYield("GlTextureMixin", "sodium", "vulkanmod");
+		registerYield("GpuDeviceCommandEncoderCacheMixin", "vulkanmod");
 		registerYield("FrameBufferCacheMixin", "sodium", "vulkanmod");
 		registerYield("SeparateVertexArrayCacheMixin", "sodium", "vulkanmod");
 		registerYield("VertexArrayIdAccess", "sodium", "vulkanmod");
@@ -126,8 +140,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		}
 		for (String m : new String[] {
 			"BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
+			"BlitRenderStateFastWriteMixin", "ColoredRectangleRenderStateFastWriteMixin",
 			"ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess",
-			"QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
+			"QuadParticleFastWriteMixin", "QuadParticleStorageAccess", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 			"BakedSheetGlyphAccess", "GlyphEffectAccess"
 		}) {
 			registerYield(m, "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
@@ -141,6 +156,12 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		// Culling, shadows, particles & MoreCulling block states
 		registerYield("EntityRendererCacheMixin", "badoptimizations");
 		registerYield("LivingEntityRendererLayersFastMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "figura");
+		registerYield("LivingEntityRenderStateHeadMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "figura");
+		registerYield("LivingEntityRendererHeadFastMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "figura");
+		registerYield("ArmedEntityRenderStateFastMixin",
 			"entity_model_features", "entity_texture_features", "optifabric", "figura");
 		registerYield("ModelPartFastChildrenMixin", "entity_model_features", "entity_texture_features", "optifabric");
 		registerYield("ModelPartTransformScratchMixin", "sodium", "entity_model_features", "optifabric");
@@ -172,6 +193,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("SingleQuadParticleRotationMixin", "particle_core", "badoptimizations");
 		registerYield("ParticleLightmapMixin", "particle_core", "badoptimizations");
 		registerYield("ParticleMoveFastMixin", "particle_core");
+		registerYield("ParticleNoCollideMoveMixin", "particle_core");
 
 		// GUI, text & animated item baking
 		registerYield("GuiRenderStateMixin", "immediatelyfast", "modernui", "gnetum");
@@ -191,7 +213,12 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("DynamicAtlasAllocatorMixin", "immediatelyfast", "polytone");
 		registerYield("TrackingItemStackRenderStateMixin", "immediatelyfast", "polytone");
 		registerYield("GuiGraphicsExtractorMixin", "immediatelyfast", "gnetum", "polytone");
-		registerYield("PatchedDataComponentMapMixin", "immediatelyfast", "gnetum", "polytone");
+		registerYield("GuiGraphicsExtractorTooltipMixin", "immediatelyfast", "gnetum", "polytone");
+		registerYield("AbstractContainerScreenTooltipMixin", "immediatelyfast");
+		// Durability reads the GuiPatchSnapshot interface installed by the component map.
+		for (String mixin : new String[] {"PatchedDataComponentMapMixin", "ItemStackDurabilityFastMixin"}) {
+			registerYield(mixin, "immediatelyfast", "gnetum", "polytone");
+		}
 		registerYield("FramerateLimitTrackerMixin", "dynamic_fps");
 
 		// Client memory, lightmap, micro-optimizations & loading
@@ -227,6 +254,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ScreenEffectRendererFastMixin", "badoptimizations");
 		registerYield("CameraFluidFastMixin", "badoptimizations");
 		registerYield("TextureTransformFastMixin", "iris", "oculus", "optifabric");
+		registerYield("PostChainDepthMixin", "iris", "oculus", "vulkanmod");
 
 		// Window
 		registerYield("WindowBorderlessMixin", "borderless-mining", "cubes-without-borders", "fullscreen-windowed");
@@ -263,8 +291,28 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			MixinHealth.recordStoodDown(simple, "ClientChunkCacheStorageMixin disabled");
 			return false;
 		}
+		if ("ItemStackDurabilityFastMixin".equals(simple) && disabledViaProp.contains("PatchedDataComponentMapMixin")) {
+			MixinHealth.recordStoodDown(simple, "PatchedDataComponentMapMixin disabled");
+			return false;
+		}
+		if ("CameraCullFrustumReuseMixin".equals(simple) && disabledViaProp.contains("FrustumFastMixin")) {
+			MixinHealth.recordStoodDown(simple, "FrustumFastMixin disabled");
+			return false;
+		}
+		if ("ParticleNoCollideMoveMixin".equals(simple) && disabledViaProp.contains("ParticleMoveFastMixin")) {
+			MixinHealth.recordStoodDown(simple, "ParticleMoveFastMixin disabled");
+			return false;
+		}
 		if ("RenderSetupFastMixin".equals(simple) && disabledViaProp.contains("RenderSetupTextureBindingAccess")) {
 			MixinHealth.recordStoodDown(simple, "RenderSetupTextureBindingAccess disabled");
+			return false;
+		}
+		if ("LivingEntityRenderStateHeadMixin".equals(simple) && disabledViaProp.contains("LivingEntityRendererHeadFastMixin")) {
+			MixinHealth.recordStoodDown(simple, "LivingEntityRendererHeadFastMixin disabled");
+			return false;
+		}
+		if ("CommandEncoderRenderPassFastMixin".equals(simple) && disabledViaProp.contains("RenderPassDescriptorFastMixin")) {
+			MixinHealth.recordStoodDown(simple, "RenderPassDescriptorFastMixin disabled");
 			return false;
 		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
@@ -278,17 +326,23 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "DynamicGpuDataFastMixin", "DynamicGpuDataStorageMappedFastMixin",
 				 "PreparedRenderTypeDrawFastMixin", "RenderTypeFeatureRendererPoolMixin",
 				 "RenderTypeFeatureRendererPrepareIterMixin", "RenderTypePrepareFastMixin",
-				 "SimpleFeatureRenderPhaseSortFastMixin", "SimpleFeatureRenderPhaseSubmitsFastMixin" ->
+				 "SimpleFeatureRenderPhaseSortFastMixin", "SimpleFeatureRenderPhaseSubmitsFastMixin",
+				 "SubmitNodeStorageFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
 			case "GlCommandEncoderMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
 				 "GlStateManagerCacheMixin", "GlTextureBindingAccess",
 				 "GlTextureMixin", "FrameBufferCacheMixin", "SeparateVertexArrayCacheMixin",
 				 "VertexArrayIdAccess" -> cfg.backendGlDispatchCache;
-			case "ByteBufferBuilderResultMixin", "ByteBufferBuilderValidInvoker",
+			case "ByteBufferBuilderResultMixin", "ByteBufferBuilderResultPoolMixin", "ByteBufferBuilderValidInvoker",
+				 "BufferBuilderDirectFinishMixin",
 				 "StagedVertexBufferPoolMixin", "StagedVertexBufferDrawMixin",
+				 "StagedVertexBufferDrawPoolMixin", "StagedVertexBufferDrawVersionedMixin",
 				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin",
 				 "StagedVertexBufferBuilderPoolMixin", "StagedVertexBufferSortFastMixin", "BufferBuilderResetAccess",
-				 "FrameGraphResourcesMixin", "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin" ->
+				 "GpuDeviceCommandEncoderCacheMixin",
+				 "CommandEncoderRenderPassFastMixin", "RenderPassDescriptorFastMixin", "FeatureRendererMapFastMixin",
+				 "FeatureRenderDispatcherPrepareFastMixin", "RenderTypeScissorFastMixin",
+				 "FrameGraphPassPoolMixin", "FrameGraphResourcesMixin", "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin", "PreparedGroupSliceMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
@@ -304,11 +358,12 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
 			case "VulkanBufferViewMixin", "VulkanDirectBufferMixin" -> cfg.backendVulkanBufferViewCache;
 			case "BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
+				 "BlitRenderStateFastWriteMixin", "ColoredRectangleRenderStateFastWriteMixin",
 				 "ChestLidMixin", "ItemFeatureRendererFastMixin", "ItemStackRenderStateLazyLayersMixin",
 				 "LivingEntityRendererLayersFastMixin", "LivingEntityRotationMixin",
 				 "ModelFeatureRendererScopeMixin",
 				 "ModelFeatureRendererSpriteExpanderMixin", "ModelPartCubeFastWriteMixin", "PoseStackPoseAccess", "PoseStackPoseFastMixin",
-				 "QuadParticleFastWriteMixin", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
+				 "QuadParticleFastWriteMixin", "QuadParticleStorageAccess", "SheetedDecalFastWriteMixin", "SpriteCoordinateExpanderFastWriteMixin",
 				 "BakedSheetGlyphAccess", "GlyphEffectAccess", "BakedSheetGlyphFastWriteMixin",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache;
@@ -316,14 +371,14 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			// Client engine / memory / loading
 			case "SpriteContentsMixin", "TextureAtlasMipMixin" -> cfg.memoryFreeSpriteMipmaps;
 			case "ClientChunkCacheFastMixin", "ClientChunkCacheStorageMixin", "ClientLevelAnimateTickFastMixin", "ClientLevelTickFastMixin" -> cfg.engineFastChunkLookup;
-			case "ParticleMoveFastMixin", "LocalPlayerClearanceMixin" -> cfg.engineFastCollisions;
+			case "ParticleMoveFastMixin", "ParticleNoCollideMoveMixin", "LocalPlayerClearanceMixin" -> cfg.engineFastCollisions;
 			case "MobClientTickFastMixin", "BubbleColumnSoundMixin" -> cfg.engineIdleShortCircuits;
 			case "QuadCollectionDedupMixin" -> cfg.memoryDeduplicateModels;
 			case "ByteBufferBuilderShrinkMixin" -> cfg.memoryTrimNativeBuffers;
 			// Always on: releases previous-world references even when the full sweep is disabled.
 			case "MinecraftMemoryGuardMixin" -> true;
-			// Also needed by model dedup, whose interning tables must be cleared after every reload.
-			case "ModelManagerReloadMixin" -> cfg.memoryLeakGuard || cfg.memoryDeduplicateModels;
+			// GUI model caching can be enabled at runtime, even with both memory options off.
+			case "ModelManagerReloadMixin" -> true;
 			case "LightmapMixin", "LightmapShaderReloadMixin" -> cfg.engineLightmapCaching;
 			case "DebugEntryMixin" -> cfg.engineDebugHudCache;
 			case "SoundListenerMixin" -> cfg.engineSoundListenerThrottle;
@@ -335,12 +390,14 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "TitleFadeMixin" -> cfg.loadingSkipTitleFade;
 			case "LoadingFadeMixin" -> cfg.loadingNonBlockingReload;
 			case "NumericAddressMixin", "ResolvedServerAddressFastMixin", "ServerNameResolverFastMixin" -> cfg.loadingFastIpPing;
-			case "FrustumFastMixin", "RotatingSectionStorageFastMixin", "LevelExtractorBlockEntityFastMixin",
+			case "CameraCullFrustumReuseMixin", "FrustumFastMixin", "RotatingSectionStorageFastMixin", "LevelExtractorBlockEntityFastMixin",
 				 "LevelRendererTranslucentResortFastMixin",
 				 "EntityRendererFrustumFastMixin", "SectionCopyFastMixin", "RenderSectionRegionFastMixin" -> cfg.terrainFastFrustumAndGrid;
 			case "SectionOcclusionGraphExecutorMixin" -> cfg.terrainAsyncGraphUpdates;
 			case "GuiRendererRetainedFrameMixin", "GuiRendererDrawAccessMixin",
-				 "StagedVertexBufferRetainMixin", "StagedVertexBufferPoolEndFrameMixin" -> cfg.guiHudFrameCache;
+				 "StagedVertexBufferPoolEndFrameMixin" -> cfg.guiHudFrameCache;
+			case "StagedVertexBufferRetainMixin" ->
+				cfg.guiHudFrameCache || cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 
 			// Keep terrain, culling, gui, visuals & UI mixins live-toggleable at runtime!
 			default -> true;

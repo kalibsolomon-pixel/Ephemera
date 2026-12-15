@@ -6,9 +6,11 @@ import net.minecraft.client.renderer.state.gui.GuiItemRenderState;
 import net.minecraft.client.renderer.state.gui.GuiTextRenderState;
 import net.minecraft.client.renderer.state.gui.pip.PictureInPictureRenderState;
 
-/** Exposes package-private {@code GuiRenderState$Node} links and layer lists for retained-frame inspection. */
+/** Exposes package-private {@code GuiRenderState$Node} links, intersection tests, and layer lists. */
 public interface GuiRenderStateNodeAccess {
 	Object ephemera$up();
+	Object ephemera$parent();
+	boolean ephemera$intersectsNode(int left, int top, int right, int bottom, GuiLayerIndex fallbackIndex);
 	List<GuiElementRenderState> ephemera$elementStates();
 	List<GuiElementRenderState> ephemera$glyphStates();
 	List<GuiItemRenderState> ephemera$itemStates();

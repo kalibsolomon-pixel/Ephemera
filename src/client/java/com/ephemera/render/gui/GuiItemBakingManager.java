@@ -21,13 +21,69 @@ public final class GuiItemBakingManager {
 	private static long textureTicks;
 	private static long frameGlintNs;
 	private static int animatedRebakesThisFrame;
+	private static int readyAnimatedSeenThisFrame;
+	private static boolean budgetDeferredThisFrame;
+	private static int prevReadyAnimatedCount;
+	private static int roundRobinOffset;
+	private static boolean prevFrameDeferred;
 
 	private GuiItemBakingManager() {}
 
-	/** Resets the per-frame animated/foil atlas rebake budget at frame head. */
+	/** Resets the per-frame animated/foil atlas rebake budget and advances round-robin fairness. */
 	public static void beginFrame() {
+		if (budgetDeferredThisFrame && readyAnimatedSeenThisFrame > MAX_ANIMATED_REBAKES_PER_FRAME) {
+			prevReadyAnimatedCount = readyAnimatedSeenThisFrame;
+			roundRobinOffset = (roundRobinOffset + MAX_ANIMATED_REBAKES_PER_FRAME) % readyAnimatedSeenThisFrame;
+			prevFrameDeferred = true;
+		} else {
+			prevReadyAnimatedCount = 0;
+			roundRobinOffset = 0;
+			prevFrameDeferred = false;
+		}
 		animatedRebakesThisFrame = 0;
+		readyAnimatedSeenThisFrame = 0;
+		budgetDeferredThisFrame = false;
 		frameGlintNs = 0;
+	}
+
+	/** Package-private reset for deterministic unit tests. */
+	static void resetForTest() {
+		animatedRebakesThisFrame = 0;
+		readyAnimatedSeenThisFrame = 0;
+		budgetDeferredThisFrame = false;
+		prevReadyAnimatedCount = 0;
+		roundRobinOffset = 0;
+		prevFrameDeferred = false;
+		frameGlintNs = 0;
+	}
+
+	/**
+	 * Decides whether the {@code slotIdx}-th ready animated/glint slot seen this frame may consume
+	 * a rebake slot. When the previous frame deferred rebakes due to the per-frame cap, restricts
+	 * rebakes to a rotating window of size {@link #MAX_ANIMATED_REBAKES_PER_FRAME} so slots beyond
+	 * index 7/15 never starve at 60–120 FPS.
+	 */
+	static boolean tryConsumeRebakeSlot(boolean versionStale) {
+		int slotIdx = readyAnimatedSeenThisFrame++;
+		if (!versionStale) {
+			return false;
+		}
+		if (animatedRebakesThisFrame >= MAX_ANIMATED_REBAKES_PER_FRAME) {
+			budgetDeferredThisFrame = true;
+			return false;
+		}
+		if (prevFrameDeferred && prevReadyAnimatedCount > MAX_ANIMATED_REBAKES_PER_FRAME) {
+			int span = prevReadyAnimatedCount;
+			int rel = slotIdx >= roundRobinOffset
+				? (slotIdx - roundRobinOffset)
+				: (slotIdx + span - roundRobinOffset);
+			if (rel >= MAX_ANIMATED_REBAKES_PER_FRAME) {
+				budgetDeferredThisFrame = true;
+				return false;
+			}
+		}
+		animatedRebakesThisFrame++;
+		return true;
 	}
 
 	public static void onTextureTick() {
@@ -77,15 +133,16 @@ public final class GuiItemBakingManager {
 			slotState.ephemera$setStaticFoil(hasOnlyStaticQuads((ItemStackRenderStateAccessor) state));
 		}
 		long version = foil ? glintVersion(!slotState.ephemera$staticFoil()) : textureTicks;
-		if (slotState.ephemera$contentVersion() != version) {
-			if (ready) {
-				// Limit periodic refreshes. Newly allocated slots always bake immediately.
-				if (animatedRebakesThisFrame >= MAX_ANIMATED_REBAKES_PER_FRAME) {
-					return;
-				}
-				animatedRebakesThisFrame++;
-				slotState.ephemera$markStale();
+		boolean versionStale = slotState.ephemera$contentVersion() != version;
+		if (ready) {
+			// Limit periodic refreshes with round-robin fairness so slots past index 7 never freeze.
+			if (!tryConsumeRebakeSlot(versionStale)) {
+				return;
 			}
+			slotState.ephemera$markStale();
+			slotState.ephemera$setContentVersion(version);
+		} else if (versionStale) {
+			// Newly allocated slots always bake immediately.
 			slotState.ephemera$setContentVersion(version);
 		}
 	}

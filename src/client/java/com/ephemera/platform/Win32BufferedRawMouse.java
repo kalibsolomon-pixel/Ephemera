@@ -192,6 +192,25 @@ public final class Win32BufferedRawMouse {
 	}
 
 	/**
+	 * Deactivates capture asynchronously without blocking the render thread. Safe on GUI open
+	 * ({@code MouseHandler.releaseMouse}), where GLFW switches to normal cursor mode rather than
+	 * claiming {@code WM_INPUT}; {@code desiredRegistered = false} immediately stops delta consumption
+	 * and the high-priority input thread applies {@code RIDEV_REMOVE} in FIFO generation order.
+	 */
+	public static void deactivateAsync() {
+		resampler = null;
+		PENDING_XY.set(0L);
+		if (!started) {
+			desiredRegistered = false;
+			return;
+		}
+		if (desiredRegistered || registered) {
+			requestSync(false);
+		}
+		PENDING_XY.set(0L);
+	}
+
+	/**
 	 * Deactivates capture and waits briefly for {@code RIDEV_REMOVE} to finish on the input thread
 	 * so a subsequent GLFW {@code grabMouse()} / {@code updateRawMouseInput()} can never race with
 	 * an out-of-order {@code RIDEV_REMOVE} or observe a stale {@code registered == true}.

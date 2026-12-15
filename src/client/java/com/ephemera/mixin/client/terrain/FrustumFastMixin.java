@@ -3,9 +3,11 @@ package com.ephemera.mixin.client.terrain;
 import com.ephemera.render.terrain.FrustumFastCube;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.world.phys.AABB;
+import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector4f;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -13,10 +15,9 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
-
-import static org.joml.Math.fma;
 
 /**
  * Caches the 6 Gribb-Hartmann frustum plane equations directly in primitive fields on {@link Frustum}
@@ -34,6 +35,7 @@ import static org.joml.Math.fma;
  */
 @Mixin(Frustum.class)
 abstract class FrustumFastMixin implements FrustumFastCube {
+	@Shadow @Final private FrustumIntersection intersection;
 	@Shadow @Final private Matrix4f matrix;
 	@Shadow private Vector4f viewVector;
 	@Shadow private double camX;
@@ -65,8 +67,46 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 		ephemera$extractPlanes(this.matrix);
 	}
 
+	/**
+	 * Vanilla {@code Frustum.set} shallow-copies the {@code viewVector} reference. Copy the
+	 * vector's components by value (allocating only for a freshly constructed copy whose field
+	 * starts {@code null}) so reusing the camera's {@code cullFrustum} in-place never aliases
+	 * {@code CameraRenderState.cullFrustum} or async {@code SectionOcclusionGraph} snapshots.
+	 */
+	@Redirect(
+		method = "set",
+		at = @At(
+			value = "FIELD",
+			target = "Lnet/minecraft/client/renderer/culling/Frustum;viewVector:Lorg/joml/Vector4f;",
+			opcode = Opcodes.PUTFIELD
+		)
+	)
+	private void ephemera$copyViewVectorOnSet(Frustum self, Vector4f src) {
+		if (src == null) {
+			this.viewVector = null;
+		} else if (this.viewVector == null) {
+			this.viewVector = new Vector4f(src);
+		} else {
+			this.viewVector.set(src);
+		}
+	}
+
 	@Inject(method = "set", at = @At("TAIL"))
 	private void ephemera$extractPlanesOnSet(Frustum other, CallbackInfo ci) {
+		ephemera$extractPlanes(this.matrix);
+	}
+
+	@Override
+	public void ephemera$recalculate(Matrix4fc modelView, Matrix4f projection) {
+		projection.mul(modelView, this.matrix);
+		this.intersection.set(this.matrix);
+		Vector4f v = this.viewVector;
+		if (v == null) {
+			v = new Vector4f();
+			this.viewVector = v;
+		}
+		v.set(0.0F, 0.0F, 1.0F, 0.0F);
+		this.matrix.transformTranspose(v);
 		ephemera$extractPlanes(this.matrix);
 	}
 
@@ -102,13 +142,14 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 		float fy = (float) (cy - this.camY);
 		float fz = (float) (cz - this.camZ);
 		float fr = (float) radius;
-		// Test near plane first to reject behind-camera boxes in a single FMA chain.
-		return fma(ep$nzX, fx, fma(ep$nzY, fy, fma(ep$nzZ, fz, fma(ep$nzAbs, fr, ep$nzW)))) >= 0f
-			&& fma(ep$nxX, fx, fma(ep$nxY, fy, fma(ep$nxZ, fz, fma(ep$nxAbs, fr, ep$nxW)))) >= 0f
-			&& fma(ep$pxX, fx, fma(ep$pxY, fy, fma(ep$pxZ, fz, fma(ep$pxAbs, fr, ep$pxW)))) >= 0f
-			&& fma(ep$nyX, fx, fma(ep$nyY, fy, fma(ep$nyZ, fz, fma(ep$nyAbs, fr, ep$nyW)))) >= 0f
-			&& fma(ep$pyX, fx, fma(ep$pyY, fy, fma(ep$pyZ, fz, fma(ep$pyAbs, fr, ep$pyW)))) >= 0f
-			&& fma(ep$pzX, fx, fma(ep$pzY, fy, fma(ep$pzZ, fz, fma(ep$pzAbs, fr, ep$pzW)))) >= 0f;
+		// Test near plane first to reject behind-camera boxes immediately; balanced inline FP ops
+		// avoid blowing C2's inlining budget on 24 non-intrinsic org.joml.Math.fma wrapper calls.
+		return (ep$nzX * fx + ep$nzY * fy) + ((ep$nzZ * fz + ep$nzAbs * fr) + ep$nzW) >= 0f
+			&& (ep$nxX * fx + ep$nxY * fy) + ((ep$nxZ * fz + ep$nxAbs * fr) + ep$nxW) >= 0f
+			&& (ep$pxX * fx + ep$pxY * fy) + ((ep$pxZ * fz + ep$pxAbs * fr) + ep$pxW) >= 0f
+			&& (ep$nyX * fx + ep$nyY * fy) + ((ep$nyZ * fz + ep$nyAbs * fr) + ep$nyW) >= 0f
+			&& (ep$pyX * fx + ep$pyY * fy) + ((ep$pyZ * fz + ep$pyAbs * fr) + ep$pyW) >= 0f
+			&& (ep$pzX * fx + ep$pzY * fy) + ((ep$pzZ * fz + ep$pzAbs * fr) + ep$pzW) >= 0f;
 	}
 
 	@Override
@@ -132,17 +173,17 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 		float maxX = (float) (x1 - this.camX);
 		float maxY = (float) (y1 - this.camY);
 		float maxZ = (float) (z1 - this.camZ);
-		return fma(ep$nzX, ep$nzX < 0f ? minX : maxX, fma(ep$nzY, ep$nzY < 0f ? minY : maxY, fma(ep$nzZ, ep$nzZ < 0f ? minZ : maxZ, ep$nzW))) >= 0f
-			&& fma(ep$nxX, ep$nxX < 0f ? minX : maxX, fma(ep$nxY, ep$nxY < 0f ? minY : maxY, fma(ep$nxZ, ep$nxZ < 0f ? minZ : maxZ, ep$nxW))) >= 0f
-			&& fma(ep$pxX, ep$pxX < 0f ? minX : maxX, fma(ep$pxY, ep$pxY < 0f ? minY : maxY, fma(ep$pxZ, ep$pxZ < 0f ? minZ : maxZ, ep$pxW))) >= 0f
-			&& fma(ep$nyX, ep$nyX < 0f ? minX : maxX, fma(ep$nyY, ep$nyY < 0f ? minY : maxY, fma(ep$nyZ, ep$nyZ < 0f ? minZ : maxZ, ep$nyW))) >= 0f
-			&& fma(ep$pyX, ep$pyX < 0f ? minX : maxX, fma(ep$pyY, ep$pyY < 0f ? minY : maxY, fma(ep$pyZ, ep$pyZ < 0f ? minZ : maxZ, ep$pyW))) >= 0f
-			&& fma(ep$pzX, ep$pzX < 0f ? minX : maxX, fma(ep$pzY, ep$pzY < 0f ? minY : maxY, fma(ep$pzZ, ep$pzZ < 0f ? minZ : maxZ, ep$pzW))) >= 0f;
+		return (ep$nzX * (ep$nzX < 0f ? minX : maxX) + ep$nzY * (ep$nzY < 0f ? minY : maxY)) + (ep$nzZ * (ep$nzZ < 0f ? minZ : maxZ) + ep$nzW) >= 0f
+			&& (ep$nxX * (ep$nxX < 0f ? minX : maxX) + ep$nxY * (ep$nxY < 0f ? minY : maxY)) + (ep$nxZ * (ep$nxZ < 0f ? minZ : maxZ) + ep$nxW) >= 0f
+			&& (ep$pxX * (ep$pxX < 0f ? minX : maxX) + ep$pxY * (ep$pxY < 0f ? minY : maxY)) + (ep$pxZ * (ep$pxZ < 0f ? minZ : maxZ) + ep$pxW) >= 0f
+			&& (ep$nyX * (ep$nyX < 0f ? minX : maxX) + ep$nyY * (ep$nyY < 0f ? minY : maxY)) + (ep$nyZ * (ep$nyZ < 0f ? minZ : maxZ) + ep$nyW) >= 0f
+			&& (ep$pyX * (ep$pyX < 0f ? minX : maxX) + ep$pyY * (ep$pyY < 0f ? minY : maxY)) + (ep$pyZ * (ep$pyZ < 0f ? minZ : maxZ) + ep$pyW) >= 0f
+			&& (ep$pzX * (ep$pzX < 0f ? minX : maxX) + ep$pzY * (ep$pzY < 0f ? minY : maxY)) + (ep$pzZ * (ep$pzZ < 0f ? minZ : maxZ) + ep$pzW) >= 0f;
 	}
 
 	/**
 	 * @author Ephemera
-	 * @reason 6-plane p-vertex-only FMA test (skips the 6 n-vertex tests vanilla does via intersectAab).
+	 * @reason 6-plane p-vertex-only test (skips the 6 n-vertex tests vanilla does via intersectAab).
 	 */
 	@Overwrite
 	public boolean isVisible(AABB box) {
@@ -151,7 +192,7 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 
 	/**
 	 * @author Ephemera
-	 * @reason Inline FMA 6-plane AABB classification with lazy n-vertex checks (exact JOML return codes).
+	 * @reason Inline 6-plane AABB classification with lazy n-vertex checks (exact JOML return codes).
 	 */
 	@Overwrite
 	public int cubeInFrustum(double x0, double y0, double z0, double x1, double y1, double z1) {
@@ -163,67 +204,67 @@ abstract class FrustumFastMixin implements FrustumFastCube {
 		float maxZ = (float) (z1 - this.camZ);
 
 		// Plane 0: -X (left) — use !(>= 0f) so NaN planes return 0 (outside), matching JOML.
-		if (!(fma(ep$nxX, ep$nxX < 0f ? minX : maxX, fma(ep$nxY, ep$nxY < 0f ? minY : maxY, fma(ep$nxZ, ep$nxZ < 0f ? minZ : maxZ, ep$nxW))) >= 0f)) {
+		if (!((ep$nxX * (ep$nxX < 0f ? minX : maxX) + ep$nxY * (ep$nxY < 0f ? minY : maxY)) + (ep$nxZ * (ep$nxZ < 0f ? minZ : maxZ) + ep$nxW) >= 0f)) {
 			return 0;
 		}
-		boolean inside = fma(ep$nxX, ep$nxX < 0f ? maxX : minX, fma(ep$nxY, ep$nxY < 0f ? maxY : minY, fma(ep$nxZ, ep$nxZ < 0f ? maxZ : minZ, ep$nxW))) >= 0f;
+		boolean inside = (ep$nxX * (ep$nxX < 0f ? maxX : minX) + ep$nxY * (ep$nxY < 0f ? maxY : minY)) + (ep$nxZ * (ep$nxZ < 0f ? maxZ : minZ) + ep$nxW) >= 0f;
 
 		// Plane 1: +X (right)
-		if (!(fma(ep$pxX, ep$pxX < 0f ? minX : maxX, fma(ep$pxY, ep$pxY < 0f ? minY : maxY, fma(ep$pxZ, ep$pxZ < 0f ? minZ : maxZ, ep$pxW))) >= 0f)) {
+		if (!((ep$pxX * (ep$pxX < 0f ? minX : maxX) + ep$pxY * (ep$pxY < 0f ? minY : maxY)) + (ep$pxZ * (ep$pxZ < 0f ? minZ : maxZ) + ep$pxW) >= 0f)) {
 			return 1;
 		}
 		if (inside) {
-			inside = fma(ep$pxX, ep$pxX < 0f ? maxX : minX, fma(ep$pxY, ep$pxY < 0f ? maxY : minY, fma(ep$pxZ, ep$pxZ < 0f ? maxZ : minZ, ep$pxW))) >= 0f;
+			inside = (ep$pxX * (ep$pxX < 0f ? maxX : minX) + ep$pxY * (ep$pxY < 0f ? maxY : minY)) + (ep$pxZ * (ep$pxZ < 0f ? maxZ : minZ) + ep$pxW) >= 0f;
 		}
 
 		// Plane 2: -Y (bottom)
-		if (!(fma(ep$nyX, ep$nyX < 0f ? minX : maxX, fma(ep$nyY, ep$nyY < 0f ? minY : maxY, fma(ep$nyZ, ep$nyZ < 0f ? minZ : maxZ, ep$nyW))) >= 0f)) {
+		if (!((ep$nyX * (ep$nyX < 0f ? minX : maxX) + ep$nyY * (ep$nyY < 0f ? minY : maxY)) + (ep$nyZ * (ep$nyZ < 0f ? minZ : maxZ) + ep$nyW) >= 0f)) {
 			return 2;
 		}
 		if (inside) {
-			inside = fma(ep$nyX, ep$nyX < 0f ? maxX : minX, fma(ep$nyY, ep$nyY < 0f ? maxY : minY, fma(ep$nyZ, ep$nyZ < 0f ? maxZ : minZ, ep$nyW))) >= 0f;
+			inside = (ep$nyX * (ep$nyX < 0f ? maxX : minX) + ep$nyY * (ep$nyY < 0f ? maxY : minY)) + (ep$nyZ * (ep$nyZ < 0f ? maxZ : minZ) + ep$nyW) >= 0f;
 		}
 
 		// Plane 3: +Y (top)
-		if (!(fma(ep$pyX, ep$pyX < 0f ? minX : maxX, fma(ep$pyY, ep$pyY < 0f ? minY : maxY, fma(ep$pyZ, ep$pyZ < 0f ? minZ : maxZ, ep$pyW))) >= 0f)) {
+		if (!((ep$pyX * (ep$pyX < 0f ? minX : maxX) + ep$pyY * (ep$pyY < 0f ? minY : maxY)) + (ep$pyZ * (ep$pyZ < 0f ? minZ : maxZ) + ep$pyW) >= 0f)) {
 			return 3;
 		}
 		if (inside) {
-			inside = fma(ep$pyX, ep$pyX < 0f ? maxX : minX, fma(ep$pyY, ep$pyY < 0f ? maxY : minY, fma(ep$pyZ, ep$pyZ < 0f ? maxZ : minZ, ep$pyW))) >= 0f;
+			inside = (ep$pyX * (ep$pyX < 0f ? maxX : minX) + ep$pyY * (ep$pyY < 0f ? maxY : minY)) + (ep$pyZ * (ep$pyZ < 0f ? maxZ : minZ) + ep$pyW) >= 0f;
 		}
 
 		// Plane 4: -Z (near)
-		if (!(fma(ep$nzX, ep$nzX < 0f ? minX : maxX, fma(ep$nzY, ep$nzY < 0f ? minY : maxY, fma(ep$nzZ, ep$nzZ < 0f ? minZ : maxZ, ep$nzW))) >= 0f)) {
+		if (!((ep$nzX * (ep$nzX < 0f ? minX : maxX) + ep$nzY * (ep$nzY < 0f ? minY : maxY)) + (ep$nzZ * (ep$nzZ < 0f ? minZ : maxZ) + ep$nzW) >= 0f)) {
 			return 4;
 		}
 		if (inside) {
-			inside = fma(ep$nzX, ep$nzX < 0f ? maxX : minX, fma(ep$nzY, ep$nzY < 0f ? maxY : minY, fma(ep$nzZ, ep$nzZ < 0f ? maxZ : minZ, ep$nzW))) >= 0f;
+			inside = (ep$nzX * (ep$nzX < 0f ? maxX : minX) + ep$nzY * (ep$nzY < 0f ? maxY : minY)) + (ep$nzZ * (ep$nzZ < 0f ? maxZ : minZ) + ep$nzW) >= 0f;
 		}
 
 		// Plane 5: +Z (far)
-		if (!(fma(ep$pzX, ep$pzX < 0f ? minX : maxX, fma(ep$pzY, ep$pzY < 0f ? minY : maxY, fma(ep$pzZ, ep$pzZ < 0f ? minZ : maxZ, ep$pzW))) >= 0f)) {
+		if (!((ep$pzX * (ep$pzX < 0f ? minX : maxX) + ep$pzY * (ep$pzY < 0f ? minY : maxY)) + (ep$pzZ * (ep$pzZ < 0f ? minZ : maxZ) + ep$pzW) >= 0f)) {
 			return 5;
 		}
 		if (inside) {
-			inside = fma(ep$pzX, ep$pzX < 0f ? maxX : minX, fma(ep$pzY, ep$pzY < 0f ? maxY : minY, fma(ep$pzZ, ep$pzZ < 0f ? maxZ : minZ, ep$pzW))) >= 0f;
+			inside = (ep$pzX * (ep$pzX < 0f ? maxX : minX) + ep$pzY * (ep$pzY < 0f ? maxY : minY)) + (ep$pzZ * (ep$pzZ < 0f ? maxZ : minZ) + ep$pzW) >= 0f;
 		}
 		return inside ? -2 : -1;
 	}
 
 	/**
 	 * @author Ephemera
-	 * @reason Inline FMA 6-plane point test.
+	 * @reason Inline 6-plane point test.
 	 */
 	@Overwrite
 	public boolean pointInFrustum(double x, double y, double z) {
 		float fx = (float) (x - this.camX);
 		float fy = (float) (y - this.camY);
 		float fz = (float) (z - this.camZ);
-		return fma(ep$nzX, fx, fma(ep$nzY, fy, fma(ep$nzZ, fz, ep$nzW))) >= 0f
-			&& fma(ep$nxX, fx, fma(ep$nxY, fy, fma(ep$nxZ, fz, ep$nxW))) >= 0f
-			&& fma(ep$pxX, fx, fma(ep$pxY, fy, fma(ep$pxZ, fz, ep$pxW))) >= 0f
-			&& fma(ep$nyX, fx, fma(ep$nyY, fy, fma(ep$nyZ, fz, ep$nyW))) >= 0f
-			&& fma(ep$pyX, fx, fma(ep$pyY, fy, fma(ep$pyZ, fz, ep$pyW))) >= 0f
-			&& fma(ep$pzX, fx, fma(ep$pzY, fy, fma(ep$pzZ, fz, ep$pzW))) >= 0f;
+		return (ep$nzX * fx + ep$nzY * fy) + (ep$nzZ * fz + ep$nzW) >= 0f
+			&& (ep$nxX * fx + ep$nxY * fy) + (ep$nxZ * fz + ep$nxW) >= 0f
+			&& (ep$pxX * fx + ep$pxY * fy) + (ep$pxZ * fz + ep$pxW) >= 0f
+			&& (ep$nyX * fx + ep$nyY * fy) + (ep$nyZ * fz + ep$nyW) >= 0f
+			&& (ep$pyX * fx + ep$pyY * fy) + (ep$pyZ * fz + ep$pyW) >= 0f
+			&& (ep$pzX * fx + ep$pzY * fy) + (ep$pzZ * fz + ep$pzW) >= 0f;
 	}
 }

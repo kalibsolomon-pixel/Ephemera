@@ -1,7 +1,9 @@
 package com.ephemera.render.backend;
 
+import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
+import java.util.function.Supplier;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 /**
@@ -53,4 +55,29 @@ public interface VulkanRenderPassBridge {
 
 	/** Returns pooled descriptor binding arrays when the encoder finishes this render pass. */
 	void ephemera$releaseBindings();
+
+	/** Returns true if this render pass can be parked in the encoder's 1-slot pool after close. */
+	default boolean ephemera$canPool() {
+		return false;
+	}
+
+	/** Clears per-pass bindings and nulls frame-scoped fields before parking in the encoder pool. */
+	default void ephemera$parkForPool() {
+		ephemera$releaseBindings();
+	}
+
+	/** Reinitializes a pooled render pass in place (fields + initial viewport/scissor commands). */
+	default boolean ephemera$tryReinit(
+		VulkanDevice device,
+		VulkanCommandEncoder encoder,
+		VkCommandBuffer commandBuffer,
+		Object checkpointStorage,
+		RenderPass.RenderArea renderArea,
+		int outputWidth,
+		int outputHeight,
+		boolean hasDepth,
+		Supplier<String> label
+	) {
+		return false;
+	}
 }

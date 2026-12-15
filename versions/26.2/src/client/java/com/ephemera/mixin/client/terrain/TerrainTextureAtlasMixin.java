@@ -114,17 +114,20 @@ public abstract class TerrainTextureAtlasMixin {
 		}
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 		int maxMip = this.maxMipLevel;
-		for (int mip = 0; mip <= maxMip; mip++) {
-			try (RenderPass pass = encoder.createRenderPass(label, views[mip], Optional.empty())) {
-				RenderSystem.bindDefaultUniforms(pass);
-				for (int i = 0; i < dirtyCount; i++) {
-					SpriteContents.AnimationState st = dirty[i];
-					st.drawToAtlas(pass, st.getDrawUbo(mip));
+		try {
+			for (int mip = 0; mip <= maxMip; mip++) {
+				try (RenderPass pass = encoder.createRenderPass(label, views[mip], Optional.empty())) {
+					RenderSystem.bindDefaultUniforms(pass);
+					for (int i = 0; i < dirtyCount; i++) {
+						SpriteContents.AnimationState st = dirty[i];
+						st.drawToAtlas(pass, st.getDrawUbo(mip));
+					}
 				}
 			}
-		}
-		for (int i = 0; i < dirtyCount; i++) {
-			dirty[i] = null;
+		} finally {
+			for (int i = 0; i < dirtyCount; i++) {
+				dirty[i] = null;
+			}
 		}
 		ci.cancel();
 	}

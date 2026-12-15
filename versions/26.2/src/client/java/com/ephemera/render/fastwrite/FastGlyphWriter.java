@@ -5,7 +5,6 @@ import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 
 import static java.lang.Float.floatToRawIntBits;
-import static org.joml.Math.fma;
 import static org.lwjgl.system.MemoryUtil.memPutFloat;
 import static org.lwjgl.system.MemoryUtil.memPutInt;
 
@@ -138,10 +137,10 @@ public final class FastGlyphWriter {
 			FastVertexBuffer.position(a2, cx + m30, y1 + m31, m32);
 			FastVertexBuffer.position(a3, dx + m30, y0 + m31, m32);
 		} else {
-			FastVertexBuffer.position(address, fma(m00, ax, fma(m10, y0, m30)), fma(m01, ax, fma(m11, y0, m31)), fma(m02, ax, fma(m12, y0, m32)));
-			FastVertexBuffer.position(a1, fma(m00, bx, fma(m10, y1, m30)), fma(m01, bx, fma(m11, y1, m31)), fma(m02, bx, fma(m12, y1, m32)));
-			FastVertexBuffer.position(a2, fma(m00, cx, fma(m10, y1, m30)), fma(m01, cx, fma(m11, y1, m31)), fma(m02, cx, fma(m12, y1, m32)));
-			FastVertexBuffer.position(a3, fma(m00, dx, fma(m10, y0, m30)), fma(m01, dx, fma(m11, y0, m31)), fma(m02, dx, fma(m12, y0, m32)));
+			FastVertexBuffer.position(address, m00 * ax + (m10 * y0 + m30), m01 * ax + (m11 * y0 + m31), m02 * ax + (m12 * y0 + m32));
+			FastVertexBuffer.position(a1, m00 * bx + (m10 * y1 + m30), m01 * bx + (m11 * y1 + m31), m02 * bx + (m12 * y1 + m32));
+			FastVertexBuffer.position(a2, m00 * cx + (m10 * y1 + m30), m01 * cx + (m11 * y1 + m31), m02 * cx + (m12 * y1 + m32));
+			FastVertexBuffer.position(a3, m00 * dx + (m10 * y0 + m30), m01 * dx + (m11 * y0 + m31), m02 * dx + (m12 * y0 + m32));
 		}
 		writeQuadAttributes(address, a1, a2, a3, layout, u0, u1, v0, v1, packedColor, packedLight);
 		return a3 + stride;
@@ -181,13 +180,13 @@ public final class FastGlyphWriter {
 		} else {
 			float m00 = matrix.m00(), m01 = matrix.m01(), m02 = matrix.m02();
 			float m10 = matrix.m10(), m11 = matrix.m11(), m12 = matrix.m12();
-			float tz0 = fma(matrix.m20(), z, matrix.m30());
-			float tz1 = fma(matrix.m21(), z, matrix.m31());
-			float tz2 = fma(matrix.m22(), z, matrix.m32());
-			FastVertexBuffer.position(address, fma(m00, ax, fma(m10, ay, tz0)), fma(m01, ax, fma(m11, ay, tz1)), fma(m02, ax, fma(m12, ay, tz2)));
-			FastVertexBuffer.position(a1, fma(m00, bx, fma(m10, by, tz0)), fma(m01, bx, fma(m11, by, tz1)), fma(m02, bx, fma(m12, by, tz2)));
-			FastVertexBuffer.position(a2, fma(m00, cx, fma(m10, cy, tz0)), fma(m01, cx, fma(m11, cy, tz1)), fma(m02, cx, fma(m12, cy, tz2)));
-			FastVertexBuffer.position(a3, fma(m00, dx, fma(m10, dy, tz0)), fma(m01, dx, fma(m11, dy, tz1)), fma(m02, dx, fma(m12, dy, tz2)));
+			float tz0 = matrix.m20() * z + matrix.m30();
+			float tz1 = matrix.m21() * z + matrix.m31();
+			float tz2 = matrix.m22() * z + matrix.m32();
+			FastVertexBuffer.position(address, m00 * ax + (m10 * ay + tz0), m01 * ax + (m11 * ay + tz1), m02 * ax + (m12 * ay + tz2));
+			FastVertexBuffer.position(a1, m00 * bx + (m10 * by + tz0), m01 * bx + (m11 * by + tz1), m02 * bx + (m12 * by + tz2));
+			FastVertexBuffer.position(a2, m00 * cx + (m10 * cy + tz0), m01 * cx + (m11 * cy + tz1), m02 * cx + (m12 * cy + tz2));
+			FastVertexBuffer.position(a3, m00 * dx + (m10 * dy + tz0), m01 * dx + (m11 * dy + tz1), m02 * dx + (m12 * dy + tz2));
 		}
 
 		int packedLight = layout.light >= 0 ? FastVertexBuffer.packUv(light) : 0;

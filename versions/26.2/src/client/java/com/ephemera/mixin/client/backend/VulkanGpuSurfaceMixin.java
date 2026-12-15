@@ -93,7 +93,11 @@ abstract class VulkanGpuSurfaceMixin {
 	@Shadow private boolean swapchainOutOfDate;
 	@Shadow @Final private Set<GpuSurface.PresentMode> supportedPresentModes;
 
+	@Unique private static final long EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS = 150_000L;
+	@Unique private static final long EPHEMERA$SUBOPTIMAL_COOLDOWN_NS = 2_000_000_000L;
+
 	@Unique private long ephemera$t0;
+	@Unique private long ephemera$acquireStartNs;
 	@Unique private boolean ephemera$uncappedMode;
 	@Unique private final LatestReadyOverlap ephemera$overlap = new LatestReadyOverlap();
 	@Unique private boolean ephemera$preAcquirePending;
@@ -319,6 +323,7 @@ abstract class VulkanGpuSurfaceMixin {
 		GpuSurface.PresentMode mode = config.presentMode();
 		// Start Latest Ready synchronously until presents demonstrate an uncapped cadence.
 		ephemera$overlap.reset();
+		ephemera$lastSuboptimalReconfigNs = System.nanoTime();
 		ephemera$uncappedMode = !ephemera$effectiveFifoLatestReady
 			&& (mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX);
 		VulkanAsyncPresenter.setSurfaceActive(ephemera$uncappedMode, swapchain != 0L && !swapchainOutOfDate);
@@ -332,7 +337,9 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "acquireNextTexture", at = @At("HEAD"), cancellable = true)
 	private void ephemera$deferAcquireWhenAsyncPresentActive(CallbackInfo ci) {
-		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
+		long startNs = System.nanoTime();
+		ephemera$acquireStartNs = startNs;
+		if (VulkanDiagTracker.ENABLED) ephemera$t0 = startNs;
 		ephemera$skipPresent = false;
 		// Coalesce capture transitions on the render thread and reconfigure only if desired image count changes.
 		boolean captureNow = CaptureOptimizationService.isCaptureActive();
@@ -367,7 +374,11 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "acquireNextTexture", at = @At("RETURN"))
 	private void ephemera$diagAcquireEnd(CallbackInfo ci) {
-		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordAcquire(System.nanoTime() - ephemera$t0);
+		long elapsed = System.nanoTime() - ephemera$acquireStartNs;
+		if (elapsed >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
+			EphemeraPacerRuntime.recordSurfaceAcquireWait(elapsed);
+		}
+		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordAcquire(elapsed);
 	}
 
 	@Inject(method = "blitFromTexture", at = @At("HEAD"), cancellable = true)
@@ -383,7 +394,12 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$preAcquirePending = false;
 
 		// Waits only for the queued present + pre-acquire, not for any later queued submit.
+		long harvestStartNs = System.nanoTime();
 		VulkanAsyncPresenter.harvest();
+		long harvestWaitNs = System.nanoTime() - harvestStartNs;
+		if (harvestWaitNs >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
+			EphemeraPacerRuntime.recordSurfaceAcquireWait(harvestWaitNs);
+		}
 		int presRes = VulkanAsyncPresenter.presentResult();
 		if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
 			swapchainSuboptimal = true;
@@ -395,8 +411,7 @@ abstract class VulkanGpuSurfaceMixin {
 			return;
 		}
 		if (presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-			swapchainSuboptimal = true;
-			ephemera$requestSuboptimalReconfigure();
+			ephemera$noteSuboptimal();
 		} else if (presRes != VK12.VK_SUCCESS) {
 			VulkanUtils.crashIfFailure(device, presRes, "Failed to present image");
 		}
@@ -424,23 +439,37 @@ abstract class VulkanGpuSurfaceMixin {
 			return;
 		}
 		if (acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-			swapchainSuboptimal = true;
-			ephemera$requestSuboptimalReconfigure();
+			ephemera$noteSuboptimal();
 		} else {
 			VulkanUtils.crashIfFailure(device, acqRes, "Failed to acquire image");
 		}
 	}
 
 	@Unique
-	private void ephemera$requestSuboptimalReconfigure() {
+	private void ephemera$noteSuboptimal() {
 		long now = System.nanoTime();
-		if (now - ephemera$lastSuboptimalReconfigNs < 2_000_000_000L) {
+		if (now - ephemera$lastSuboptimalReconfigNs < EPHEMERA$SUBOPTIMAL_COOLDOWN_NS) {
 			return;
 		}
 		ephemera$lastSuboptimalReconfigNs = now;
+		swapchainSuboptimal = true;
 		Minecraft mc = Minecraft.getInstance();
 		if (mc != null) {
 			mc.invalidateSurfaceConfiguration();
+		}
+	}
+
+	/**
+	 * Prevents transient Windows 11 DWM borderless/overlay {@code VK_SUBOPTIMAL_KHR} status flips
+	 * from triggering back-to-back {@code destroySwapchain()} / {@code vkQueueWaitIdle()} stalls
+	 * on every frame while still allowing genuine {@code VK_ERROR_OUT_OF_DATE_KHR} or resize
+	 * invalidations to reconfigure immediately.
+	 */
+	@Inject(method = "isSuboptimal", at = @At("HEAD"), cancellable = true)
+	private void ephemera$throttleSuboptimalReconfig(CallbackInfoReturnable<Boolean> cir) {
+		if (swapchainSuboptimal && !swapchainOutOfDate
+			&& System.nanoTime() - ephemera$lastSuboptimalReconfigNs < EPHEMERA$SUBOPTIMAL_COOLDOWN_NS) {
+			cir.setReturnValue(false);
 		}
 	}
 

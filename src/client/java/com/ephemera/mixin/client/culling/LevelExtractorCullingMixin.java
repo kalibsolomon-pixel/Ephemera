@@ -43,7 +43,17 @@ public abstract class LevelExtractorCullingMixin {
     }
 
     @Inject(method = "extract", at = @At("HEAD"))
-    private void ephemera$begin(DeltaTracker tracker, Camera camera, float partialTick, CallbackInfo ci) { EntityOcclusionManager.beginFrame(camera); }
+    private void ephemera$begin(DeltaTracker tracker, Camera camera, float partialTick, CallbackInfo ci) {
+        float heldTick = partialTick;
+        if (tracker != null) {
+            net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+            if (mc != null && mc.level != null && mc.player != null
+                    && !mc.level.tickRateManager().isEntityFrozen(mc.player)) {
+                heldTick = tracker.getGameTimeDeltaPartialTick(true);
+            }
+        }
+        EntityOcclusionManager.beginFrame(camera, heldTick);
+    }
     @Inject(method = "extract", at = @At("RETURN"))
     private void ephemera$end(CallbackInfo ci) {
         if (this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
