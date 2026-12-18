@@ -6,32 +6,13 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
-/** Ephemera's slate panels, ice-blue controls and amber pending-change markers (ARGB). */
+/** Shared GUI helpers and fixed diagnostic HUD colors. */
 final class UiTheme {
-	static final int BACKDROP = 0x6C070E19;
-	static final int ROW = 0xB3182635;
-	static final int PANEL = 0xE4111D2C;
-	static final int PANEL_HEADER = 0xF00D1825;
-	static final int PANEL_HOVER = 0xFA263C51;
-	static final int SCROLLBAR = 0xFF7896AD;
-	static final int TOOLTIP_BACK = 0xFF111D2C;
-	static final int TOOLTIP_BORDER = 0xFF52748B;
-	static final int SURFACE_HOVER = 0xFF253F54;
 	static final int SURFACE_SUNKEN = 0xFF0A1420;
 	static final int BORDER = 0xFF324A5F;
-	static final int TRACK = 0xFF344B60;
-	static final int TICK = 0xFF526B7E;
-	static final int ACCENT = 0xFF216579;
-	static final int ACCENT_HOVER = 0xFF297D91;
 	static final int ACCENT_LINE = 0xFF79E3ED;
-	static final int ACCENT_SOFT = 0x6843A5C0;
-	static final int ACCENT_TEXT = 0xFF95EFF4;
-	static final int ON_ACCENT = 0xFFF3FFFF;
-	static final int SLIDER_FILL = 0xFF56BDCD;
-	static final int SLIDER_FILL_HOVER = 0xFF9EF9FF;
 	static final int DIVIDER = 0x249DC9DB;
 	static final int GRID = 0x309DC9DB;
-	static final int KNOB = 0xFFDBF5FA;
 	static final int TEXT = 0xFFF3F8FC;
 	static final int TEXT_DIM = 0xFFB2C8DA;
 	static final int TEXT_FAINT = 0xFF8197AB;
@@ -197,10 +178,14 @@ final class UiTheme {
 	 * a square with a crisp spine, top/bottom bars, and detached middle bar.
 	 */
 	static void drawLogo(GuiGraphicsExtractor g, int x, int y, int size) {
+		drawLogo(g, x, y, size, LOGO_BG, LOGO_FG);
+	}
+
+	static void drawLogo(GuiGraphicsExtractor g, int x, int y, int size, int bg, int fg) {
 		if (size < 7) {
 			return;
 		}
-		g.fill(x, y, x + size, y + size, LOGO_BG);
+		g.fill(x, y, x + size, y + size, bg);
 
 		int pad = Math.max(2, size / 5);
 		int inner = size - pad * 2;
@@ -212,35 +197,21 @@ final class UiTheme {
 		int midY = y + (size - barH) / 2;
 
 		// Left vertical spine
-		g.fill(ix, iy, ix + spineW, y + size - pad, LOGO_FG);
+		g.fill(ix, iy, ix + spineW, y + size - pad, fg);
 		// Top bar with subtle angled tip
-		g.fill(ix, iy, ix + inner, iy + barH, LOGO_FG);
+		g.fill(ix, iy, ix + inner, iy + barH, fg);
 		if (barH >= 2) {
-			g.fill(ix + inner - 1, iy + barH - 1, ix + inner, iy + barH, LOGO_BG);
+			g.fill(ix + inner - 1, iy + barH - 1, ix + inner, iy + barH, bg);
 		}
 		// Detached middle bar
 		int midGap = size >= 14 ? 2 : 1;
 		int midRight = ix + inner - Math.max(1, inner / 8);
-		g.fill(ix + spineW + midGap, midY, Math.max(ix + spineW + midGap + 1, midRight), midY + barH, LOGO_FG);
+		g.fill(ix + spineW + midGap, midY, Math.max(ix + spineW + midGap + 1, midRight), midY + barH, fg);
 		// Bottom bar with subtle angled tip
-		g.fill(ix, bottomY, ix + inner, bottomY + barH, LOGO_FG);
+		g.fill(ix, bottomY, ix + inner, bottomY + barH, fg);
 		if (barH >= 2) {
-			g.fill(ix + inner - 1, bottomY + barH - 1, ix + inner, bottomY + barH, LOGO_BG);
+			g.fill(ix + inner - 1, bottomY + barH - 1, ix + inner, bottomY + barH, bg);
 		}
-	}
-
-	/**
-	 * Draws the crisp 7x7 pixel-art magnifying glass of the search bar: a 5 px ring with a thick
-	 * diagonal handle stepping off its bottom-right corner.
-	 */
-	static void drawSearchIcon(GuiGraphicsExtractor g, int x, int y, int color) {
-		g.fill(x + 1, y, x + 4, y + 1, color);      // ring top
-		g.fill(x, y + 1, x + 1, y + 4, color);      // ring left
-		g.fill(x + 4, y + 1, x + 5, y + 4, color);  // ring right
-		g.fill(x + 1, y + 4, x + 4, y + 5, color);  // ring bottom
-		g.fill(x + 4, y + 4, x + 5, y + 5, color);  // handle joins the ring's corner
-		g.fill(x + 4, y + 5, x + 6, y + 6, color);  // handle, thick diagonal
-		g.fill(x + 5, y + 6, x + 7, y + 7, color);  // handle tip at the corner
 	}
 
 	/** One-pixel integer Bresenham line between {@code (x0, y0)} and {@code (x1, y1)} inclusive. */

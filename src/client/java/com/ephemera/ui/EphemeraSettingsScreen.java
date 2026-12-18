@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import static com.ephemera.ui.VideoPalette.colors;
+
 import com.ephemera.EphemeraClient;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.ConfigStore;
@@ -21,6 +23,7 @@ import com.google.common.collect.ImmutableList;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -34,6 +37,7 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.renderer.GpuWarnlistManager;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.CommonComponents;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.contents.TranslatableContents;
@@ -53,11 +57,7 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Full-page settings screen that replaces vanilla Video Settings, laid out like Reese's Sodium
- * Options: a 16:9 frame with a search bar on top, a rail of Minecraft and Ephemera pages on the
- * left, option rows, a docked description (a delayed tooltip on compact screens), and a
- * toolbar below. Changes apply live; Done (or Esc) saves them, Undo
- * restores what the screen opened with.
+ * Left-aligned video settings with delayed option tooltips. Changes apply live and Done or Esc saves them.
  */
 public final class EphemeraSettingsScreen extends Screen implements SettingRow.Host {
 	private static final SettingsTab[] TABS = SettingsTab.values();
@@ -78,19 +78,19 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private static final int TOOLBAR_H = 20;
 	private static final int BUTTON_MIN_W = 65;
 	private static final int BUTTON_GAP = 4;
-	private static final int TAB_H = 18;
-	private static final int GROUP_H = 22;
+	private static final int TAB_H = 24;
+	private static final int GROUP_H = 24;
 	private static final int COMPACT_H = 16;
 	private static final int GROUP_GAP = 4;
-	private static final int MAX_FRAME_W = 520;
 	private static final int RAIL_MIN_W = 112;
+	private static final Component DONE = Component.translatable("ephemera.ui.done");
 	private static final Component VIDEO_TITLE = Component.translatable("options.videoTitle");
 	private static final int RAIL_FADE_H = 10;
 	private static final int SCROLLBAR_W = 8;
 	private static final int CLEAR_SIZE = 12;
-	/** Pixel-art magnifying glass left of the search text, and the gap between them. */
-	private static final int SEARCH_ICON = 7;
-	private static final int SEARCH_ICON_GAP = 4;
+	/** Magnifying glass left of the search text, and the gap between them. */
+	private static final int SEARCH_ICON = 13;
+	private static final int SEARCH_ICON_GAP = 2;
 	private static final int TOOLTIP_LINE_H = 12;
 	private static final long TOOLTIP_DELAY_NS = 350_000_000L;
 	private static final int EMPTY_CARD_H = 74;
@@ -213,12 +213,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int frameX;
 	private int frameY;
 	private int frameW;
+	private int panelRight;
 	private int frameH;
 	private int searchY;
+	private int titleY;
+	private boolean expanded;
 	private int toolbarY;
 	private int railW;
 	private int listRight;
-	private int helpWidth;
 	private final OptionHelp optionHelp = new OptionHelp();
 	private final RailLabel[] railLabels = new RailLabel[TABS.length];
 	private record RailLabel(Integer count, String badge, int badgeWidth, String title) {}
@@ -232,7 +234,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int contentBottom;
 
 	public EphemeraSettingsScreen(Screen parent) {
-		super(Component.translatable("ephemera.settings.title"));
+		super(Minecraft.getInstance(), VideoFont.create(Minecraft.getInstance().font), Component.translatable("ephemera.settings.title"));
 		this.parent = parent;
 		RestartGate.capture(cfg);
 		if (appliedShaders == null) {
@@ -265,29 +267,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	// --- layout ---
 
-	/**
-	 * Centered settings frame: capped at {@link #MAX_FRAME_W} so wide displays stay focused and
-	 * scannable, with generous horizontal margins that shrink gracefully on smaller windows.
-	 */
-	static int frameWidth(int screenW, int screenH) {
-		int full = Math.min(screenW, (int) (screenH * 16.0 / 9.0));
-		int margin = Math.max(16, full / 14);
-		int target = Math.min(MAX_FRAME_W, full - margin * 2);
-		return Math.max(Math.min(Math.max(1, screenW - 16), 280), target);
-	}
-
 	@Override
 	protected void init() {
+		VideoFont.refresh(font);
 		endPreview();
 		java.util.Arrays.fill(railLabels, null);
 		displayLabel = null;
-		frameY = Math.max(TOP_ROW_H + 10, Math.min(68, height / 9));
-		searchY = frameY - TOP_ROW_H - 6;
-		toolbarY = height - searchY - TOOLBAR_H;
-		frameH = toolbarY - 5 - frameY;
-		contentTop = frameY;
-		contentBottom = frameY + frameH;
-
+		VideoPalette.refresh();
 		int labelW = 0;
 		for (SettingsTab t : TABS) {
 			labelW = Math.max(labelW, font.width(Component.translatable(t.titleKey())));
@@ -295,12 +281,19 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		for (SettingsTab.Group group : GROUPS) {
 			labelW = Math.max(labelW, font.width(Component.translatable(group.titleKey())) + 16);
 		}
-		VideoLayout layout = VideoLayout.measure(width, height, Math.max(RAIL_MIN_W, labelW + 27));
+		VideoLayout layout = VideoLayout.measure(width, Math.max(RAIL_MIN_W, labelW + 27));
+		expanded = layout.width() >= 400 && height >= 316;
+		titleY = expanded ? 12 : 8;
+		searchY = titleY + (expanded ? 26 : 0);
+		frameY = searchY + TOP_ROW_H + (expanded ? 2 : 5);
+		toolbarY = height - titleY - TOOLBAR_H;
+		frameH = toolbarY - titleY - frameY;
+		contentTop = frameY;
+		contentBottom = frameY + frameH;
 		frameW = layout.width();
-		frameX = (width - frameW) / 2;
+		frameX = layout.inset();
+		panelRight = layout.panelWidth();
 		railW = layout.railWidth();
-		helpWidth = layout.helpWidth();
-		optionHelp.invalidate();
 		// Short windows drop the version line from group headers first, then shrink the tabs, and
 		// finally let the rail scroll on its own (GUI scale 4 on 1080p).
 		groupH = GROUP_H;
@@ -309,20 +302,19 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			groupH = COMPACT_H;
 		}
 		if (railHeight() > frameH) {
-			tabH = COMPACT_H;
+			tabH = Math.clamp((frameH - GROUPS.length * groupH - GROUP_GAP) / TABS.length, COMPACT_H, TAB_H);
 		}
 		rowsX = frameX + railW + VideoLayout.GAP;
 		listRight = rowsX + layout.listWidth();
 		layoutRows();
 
-		EditBox box = new EditBox(font, searchX() + 6 + SEARCH_ICON + SEARCH_ICON_GAP, searchY + 6, searchBoxW(),
+		EditBox box = new EditBox(font, frameX + 6 + SEARCH_ICON + SEARCH_ICON_GAP, searchY + 6, searchBoxW(),
 			font.lineHeight, searchBox, SEARCH_LABEL);
 		boolean focused = searchBox != null && searchBox.isFocused();
 		box.setBordered(false);
 		box.setMaxLength(64);
 		box.setTextShadow(false);
-		box.setTextColor(UiTheme.TEXT);
-		box.setHint(SEARCH_LABEL.copy().withStyle(ChatFormatting.GRAY));
+		box.setTextColor(colors.text);
 		box.setResponder(this::onSearch);
 		box.setSuggestion(filterSuggestion(box.getValue()));
 		searchBox = addRenderableWidget(box);
@@ -398,13 +390,16 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 	}
 
-	private int searchX() {
-		return frameW >= 400 ? rowsX : frameX;
+	private int searchW() {
+		return expanded ? railW : frameW - chipWidth() - BUTTON_GAP;
 	}
 
-	private int searchW() {
-		int chip = helpWidth > 0 ? helpWidth : Math.min(frameW / 3, font.width(VisualsDiagnostics.backendName()) + 22);
-		return frameX + frameW - searchX() - chip - BUTTON_GAP;
+	private int chipWidth() {
+		return Math.min(frameW / 3, 104);
+	}
+
+	private int chipLeft() {
+		return frameX + frameW - chipWidth() - (expanded ? buttonWidth(DONE) + BUTTON_GAP : 0);
 	}
 
 	/**
@@ -431,6 +426,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	@Override
 	public void removed() {
+		VideoFont.release(font);
 		endPreview();
 		if (watching) {
 			watching = false;
@@ -831,7 +827,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void rebuildRows() {
-		optionHelp.invalidate();
 		focusedRow = null;
 		focusedToolbar = null;
 		keyboardNavActive = false;
@@ -900,7 +895,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		recomputeDirty();
 		if (binding.isVanilla()) {
 			refreshCachedGates();
-			refreshCurrentTabModifiedCount();
+			// A preset changes several Quality options, and those options can switch the preset to Custom.
+			if (tab == SettingsTab.QUALITY || tab == SettingsTab.VISUALS) refreshModifiedCounts();
+			else refreshCurrentTabModifiedCount();
 			cachedToolbarButtons = null;
 			showGpuWarningIfNeeded();
 			return;
@@ -1008,11 +1005,17 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	@Override
 	public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
 		if (!minecraft.isWindowActive() || minecraft.level == null) endPreview();
-		if (previewInput == NO_PREVIEW) super.extractBackground(g, mouseX, mouseY, partialTick);
+		if (previewInput != NO_PREVIEW) return;
+		if (minecraft.level == null) extractPanorama(g, partialTick);
+		extractBlurredBackground(g);
+		g.fill(0, 0, width, height, colors.backdrop);
 	}
 
 	@Override
 	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
+		if (VideoPalette.refresh()) {
+			searchBox.setTextColor(colors.text);
+		}
 		if (previewInput != NO_PREVIEW) {
 			String label = null;
 			if (shadersDirty || vanilla.needsTextureReload()) {
@@ -1022,8 +1025,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			if (label != null) {
 				int x = (width - font.width(label)) / 2;
-				UiTheme.box(g, x - 5, 5, width - 2 * x + 10, font.lineHeight + 8, UiTheme.PANEL);
-				g.text(font, label, x, 9, UiTheme.TEXT, false);
+				VideoSurface.draw(g, x - 5, 5, width - 2 * x + 10, font.lineHeight + 8, 5, colors.raised, colors.border);
+				g.text(font, label, x, 9, colors.text, false);
 			}
 			return;
 		}
@@ -1039,32 +1042,24 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		scrollPos = scrollDragging ? targetScroll : UiTheme.approach(scrollPos, targetScroll, dt);
 		railScrollPos = UiTheme.approach(railScrollPos, railTargetScroll, dt);
 
-		g.fill(0, 0, width, height, UiTheme.BACKDROP);
-		UiTheme.box(g, frameX - 4, searchY - 4, frameW + 8, toolbarY + TOOLBAR_H - searchY + 8, 0xB00A1420);
-		UiTheme.box(g, rowsX, contentTop, listRight - rowsX, frameH, 0x80101F2E);
+		int split = rowsX - VideoLayout.GAP / 2;
+		g.fill(0, 0, panelRight, height, colors.window);
+		g.fill(0, expanded ? 0 : frameY, split, toolbarY - titleY / 2, UiTheme.withAlpha(colors.sunken, .28));
+		g.fill(split, expanded ? 0 : frameY, split + 1, toolbarY - titleY / 2, colors.divider);
+		g.fill(0, toolbarY - titleY / 2, panelRight, toolbarY - titleY / 2 + 1, colors.divider);
 		SettingRow hovered = rowAt(mouseX, mouseY);
 		// Once the pointer takes over another row, Delete and arrows must target the row
-		// described by the help pane, never a stale keyboard selection elsewhere in the list.
+		// described by the tooltip, never a stale keyboard selection elsewhere in the list.
 		if (!keyboardNavActive && hovered != null && hovered != focusedRow) focusedRow = null;
 		SettingRow described = selectDescribedRow(hovered, focusedRow, keyboardNavActive);
 		// The row description box outranks the rail and toolbar mini-tooltips so they never stack.
-		boolean rowTipPending = helpWidth == 0 && dragged == null && !scrollDragging && described != null && described.hasTooltip();
+		boolean rowTipPending = dragged == null && !scrollDragging && described != null && described.hasTooltip();
 		renderTopRow(g, mouseX, mouseY, rowTipPending);
 		renderRail(g, mouseX, mouseY, rowTipPending);
 		renderRows(g, mouseX, mouseY);
 		renderToolbar(g, mouseX, mouseY, rowTipPending);
 		super.extractRenderState(g, mouseX, mouseY, partialTick);
-		if (helpWidth > 0) {
-			SettingRow selection = scrollDragging ? null : dragged != null ? dragged : described;
-			if (dragged == null && !scrollDragging && !keyboardNavActive
-					&& inside(mouseX, mouseY, rowsX + rowsW, frameY, frameX + frameW - rowsX - rowsW, frameH)) {
-				selection = optionHelp.selection();
-			}
-			optionHelp.render(g, font, frameX + frameW - helpWidth, frameY, helpWidth, frameH,
-				tab, searching(), selection, gateTag(selection), mouseX, mouseY, displayHz, availableTerrainPreview());
-		} else {
-			renderRowTooltip(g, dragged != null || scrollDragging ? null : described);
-		}
+		renderRowTooltip(g, dragged != null || scrollDragging ? null : described);
 		if (railTipShown != null) {
 			renderMiniTip(g, mouseX, mouseY, Component.translatable(railTipShown.subtitleKey()), railTip.alpha);
 		} else if (healthTipShown) {
@@ -1075,30 +1070,40 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	}
 
+	private void heading(GuiGraphicsExtractor g, Component text, int x, int y, int room) {
+		Component title = VideoFont.heading(font, text);
+		g.text(font, Language.getInstance().getVisualOrder(font.substrByWidth(title, room)), x, y + 5, colors.text, false);
+	}
+
 	private void renderTopRow(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int sw = searchW();
-		if (searchX() != frameX) {
-			UiTheme.box(g, frameX, searchY, railW, TOP_ROW_H, UiTheme.PANEL_HEADER);
-			UiTheme.drawLogo(g, frameX + 4, searchY + 3, 14);
-			g.text(font, UiTheme.fit(font, VIDEO_TITLE.getString(), railW - 27), frameX + 23,
-				UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT, false);
+		if (expanded) {
+			UiTheme.drawLogo(g, frameX + 4, titleY + 2, 16, colors.marker, colors.panel);
+			heading(g, VIDEO_TITLE, frameX + 26, titleY, railW - 28);
+			heading(g, Component.translatable(searching() ? "ephemera.ui.resultsTitle" : tab.titleKey()),
+				rowsX, titleY, chipLeft() - rowsX - 6);
+			String subtitle = Component.translatable(searching() ? "ephemera.ui.resultsHelp" : tab.subtitleKey()).getString();
+			g.text(font, UiTheme.fit(font, subtitle, frameX + frameW - rowsX), rowsX, titleY + 26, colors.secondary, false);
+			g.fill(rowsX, titleY + 41, frameX + frameW, titleY + 42, colors.fieldBorder);
 		}
 		int boxW = searchBoxW();
 		if (searchBox.getWidth() != boxW) {
 			searchBox.setWidth(boxW);
 		}
 		boolean focused = searchBox.isFocused();
-		boolean hover = inside(mouseX, mouseY, searchX(), searchY, sw, TOP_ROW_H);
-		UiTheme.box(g, searchX(), searchY, sw, TOP_ROW_H, focused || hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-		UiTheme.outline(g, searchX(), searchY, sw, TOP_ROW_H, focused ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
-		int iconY = UiTheme.centerY(font, searchY, TOP_ROW_H) + (font.lineHeight - SEARCH_ICON) / 2;
-		UiTheme.drawSearchIcon(g, searchX() + 6, iconY, focused ? UiTheme.TEXT : UiTheme.TEXT_DIM);
-		if (!focused && !searching()) {
+		boolean hover = inside(mouseX, mouseY, frameX, searchY, sw, TOP_ROW_H);
+		VideoSurface.draw(g, frameX, searchY, sw, TOP_ROW_H, 10, colors.sunken,
+			focused ? colors.ink : hover ? colors.scroll : colors.fieldBorder);
+		VideoFont.centered(g, font, RailIcons.SEARCH, frameX + 3, searchY, 14, TOP_ROW_H,
+			focused ? colors.text : colors.secondary);
+		if (!focused && searchBox.getValue().isEmpty()) {
+			g.text(font, UiTheme.fit(font, SEARCH_LABEL.getString(), boxW), searchBox.getX(),
+				UiTheme.centerY(font, searchY, TOP_ROW_H), colors.muted, false);
 			// Unfocused and empty: a faint shortcut hint inside the right edge of the field.
 			int hintW = font.width(SEARCH_HINT);
-			int hintX = searchX() + sw - 6 - hintW;
-			if (hintX > searchX() + 6 + SEARCH_ICON + SEARCH_ICON_GAP + font.width(SEARCH_LABEL) + 6) {
-				g.text(font, SEARCH_HINT, hintX, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT_FAINT, false);
+			int hintX = frameX + sw - 6 - hintW;
+			if (hintX > frameX + 6 + SEARCH_ICON + SEARCH_ICON_GAP + font.width(SEARCH_LABEL) + 6) {
+				g.text(font, SEARCH_HINT, hintX, UiTheme.centerY(font, searchY, TOP_ROW_H), colors.muted, false);
 			}
 		}
 		if (searching()) {
@@ -1106,10 +1111,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			int cy = searchY + (TOP_ROW_H - CLEAR_SIZE) / 2;
 			boolean over = inside(mouseX, mouseY, cx, cy, CLEAR_SIZE, CLEAR_SIZE);
 			g.text(font, "x", cx + (CLEAR_SIZE - font.width("x")) / 2, UiTheme.centerY(font, cy, CLEAR_SIZE),
-				over ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
+				over ? colors.text : colors.secondary, false);
 			String count = matchCount();
 			g.text(font, count, cx - 4 - font.width(count), UiTheme.centerY(font, searchY, TOP_ROW_H),
-				matches.isEmpty() ? UiTheme.TEXT_FAINT : UiTheme.TEXT_DIM, false);
+				matches.isEmpty() ? colors.muted : colors.secondary, false);
 		}
 
 		int hz = EphemeraPacerRuntime.detectedRefreshRate(minecraft);
@@ -1118,26 +1123,26 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			String api = RenderPlatform.deviceBackendName();
 			displayLabel = hz > 0 && api != null ? api + " · " + hz + " Hz" : VisualsDiagnostics.backendName();
 		}
-		int chipW = frameX + frameW - searchX() - sw - BUTTON_GAP;
-		int chipX = frameX + frameW - chipW;
-		boolean chipHover = inside(mouseX, mouseY, chipX, searchY, chipW, TOP_ROW_H);
-		UiTheme.box(g, chipX, searchY, chipW, TOP_ROW_H, chipHover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-		UiTheme.outline(g, chipX, searchY, chipW, TOP_ROW_H, chipHover ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
-		String backend = UiTheme.fit(font, displayLabel, chipW - 16);
+		int chipW = chipWidth();
+		int chipX = chipLeft();
+		boolean chipHover = inside(mouseX, mouseY, chipX, titleY, chipW, TOP_ROW_H);
+		VideoSurface.draw(g, chipX, titleY, chipW, TOP_ROW_H, 10, chipHover ? colors.hover : colors.card, colors.divider);
+		String backend = font.width(displayLabel) <= chipW - 16 ? displayLabel
+			: UiTheme.fit(font, VisualsDiagnostics.backendName(), chipW - 16);
 		int nameW = font.width(backend);
 		int dot = 4;
 		int startX = chipX + (chipW - nameW - dot - 4) / 2;
 		// Live health dot: red while a mixin failed, amber under external shader packs, else green.
 		int dotColor = MixinHealth.hasAnyFailure() ? UiTheme.BAD
 			: VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.GOOD;
-		int dotY = searchY + (TOP_ROW_H - dot) / 2;
-		g.fill(startX, dotY, startX + dot, dotY + dot, dotColor);
-		g.text(font, backend, startX + dot + 4, UiTheme.centerY(font, searchY, TOP_ROW_H), UiTheme.TEXT, false);
+		int dotY = titleY + (TOP_ROW_H - dot) / 2;
+		VideoSurface.draw(g, startX, dotY, dot, dot, 2, dotColor, 0);
+		g.text(font, backend, startX + dot + 4, UiTheme.centerY(font, titleY, TOP_ROW_H), colors.text, false);
 		healthTipShown = healthTip.update(rowTipPending || !chipHover ? null : "health", System.nanoTime(), frameDt);
 	}
 
 	private int clearX() {
-		return searchX() + searchW() - CLEAR_SIZE - 4;
+		return frameX + searchW() - CLEAR_SIZE - 4;
 	}
 
 	private void renderRail(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
@@ -1160,29 +1165,32 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				continue;
 			}
 			boolean selected = searching() ? t == jumpedTab : t == tab;
-			UiTheme.box(g, frameX, y, railW, tabH, UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, anim));
-			if (selected) {
-				UiTheme.box(g, frameX, y, railW, tabH, UiTheme.ACCENT_SOFT);
+			if (selected || anim > 0) {
+				VideoSurface.draw(g, frameX, y + 1, railW, tabH - 2, 8,
+					selected ? colors.selection : UiTheme.withAlpha(colors.card, anim),
+					selected ? colors.selectionBorder : 0);
 			}
 			Integer found = searching() ? matches.get(t) : modifiedCounts.get(t);
 			RailLabel cached = railLabels[t.ordinal()];
 			if (cached == null || !Objects.equals(cached.count(), found)) {
 				String badge = found == null ? "" : Integer.toString(found);
 				int badgeWidth = font.width(badge);
-				int room = railW - 27 - (found == null ? 0 : badgeWidth + 10);
+				int room = railW - 30 - (found == null ? 0 : badgeWidth + 10);
 				Component full = Component.translatable(t.titleKey());
 				String title = (font.width(full) <= room ? full : Component.translatable(t.shortKey())).getString();
 				railLabels[t.ordinal()] = cached = new RailLabel(found, badge, badgeWidth, UiTheme.fit(font, title, room));
 			}
-			int base = searching() && found == null ? UiTheme.TEXT_FAINT : UiTheme.TEXT_DIM;
-			int color = selected ? UiTheme.TEXT : UiTheme.lerpColor(base, UiTheme.TEXT, anim);
+			int base = searching() && found == null ? colors.muted : colors.secondary;
+			int color = selected ? colors.ink : UiTheme.lerpColor(base, colors.ink, anim);
 			int ty = UiTheme.centerY(font, y, tabH);
-			RailIcons.draw(g, t, frameX + 7, y + (tabH - 9) / 2, selected ? UiTheme.ACCENT_TEXT : color);
-			g.text(font, cached.title(), frameX + 21, ty, color, false);
+			VideoFont.centered(g, font, RailIcons.tab(t), frameX + 6, y, 14, tabH, color);
+			g.text(font, cached.title(), frameX + 24, ty, color, false);
 			if (found != null) {
-				int countX = frameX + railW - 9 - cached.badgeWidth();
-				UiTheme.box(g, countX - 3, ty - 2, cached.badgeWidth() + 6, 12, UiTheme.SURFACE_SUNKEN);
-				g.text(font, cached.badge(), countX, ty, searching() ? UiTheme.ACCENT_TEXT : UiTheme.TEXT_DIM, false);
+				int badgeW = Math.max(12, cached.badgeWidth() + 6);
+				int badgeX = frameX + railW - 6 - badgeW;
+				int badgeY = y + (tabH - 12) / 2;
+				VideoSurface.draw(g, badgeX, badgeY, badgeW, 12, 6, colors.sunken, 0);
+				VideoFont.centered(g, font, cached.badge(), badgeX, badgeY, badgeW, 12, searching() ? colors.ink : colors.secondary);
 			}
 			if (hover) {
 				railTipTab = t;
@@ -1192,12 +1200,12 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			int y = contentBottom - TOP_ROW_H;
 			boolean hover = inside(mouseX, mouseY, frameX, y, railW, TOP_ROW_H);
 			boolean active = MODIFIED_QUERY.equalsIgnoreCase(query);
-			UiTheme.box(g, frameX, y, railW, TOP_ROW_H, active ? UiTheme.ACCENT : hover ? UiTheme.PANEL_HOVER : UiTheme.PANEL);
-			UiTheme.outline(g, frameX, y, railW, TOP_ROW_H, active || hover ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
+			VideoSurface.draw(g, frameX, y, railW, TOP_ROW_H, 10, active ? colors.selection : hover ? colors.hover : colors.card,
+				active || hover ? colors.marker : colors.divider);
 			int ty = UiTheme.centerY(font, y, TOP_ROW_H);
-			RailIcons.filter(g, frameX + 7, ty, UiTheme.ACCENT_TEXT);
-			g.text(font, UiTheme.fit(font, CHANGED_ONLY.getString(), railW - (active ? 38 : 27)), frameX + 21, ty, UiTheme.TEXT, false);
-			if (active) g.text(font, "x", frameX + railW - 13, ty, UiTheme.TEXT, false);
+			VideoFont.centered(g, font, RailIcons.FILTER, frameX + 6, y, 14, TOP_ROW_H, colors.ink);
+			g.text(font, UiTheme.fit(font, CHANGED_ONLY.getString(), railW - (active ? 41 : 30)), frameX + 24, ty, colors.text, false);
+			if (active) g.text(font, "x", frameX + railW - 13, ty, colors.text, false);
 		}
 		// The selection indicator glides along the rail's left edge to the selected tab's unscrolled
 		// position; a search jump snaps instead of sliding across the whole rail.
@@ -1214,21 +1222,21 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			tabIndicatorY = UiTheme.approach(tabIndicatorY, targetY, frameDt);
 			int iy = (int) Math.round(tabIndicatorY) - railScroll;
 			if (iy + tabH > contentTop && iy < contentBottom) {
-				g.fill(frameX, iy, frameX + 2, iy + tabH, UiTheme.ACCENT_LINE);
+				VideoSurface.draw(g, frameX + 3, iy + (tabH - 10) / 2, 2, 10, 1, colors.ink, 0);
 			}
 		}
 		// Clipped rails fade out at the cut edge with a small arrow pointing at the hidden tabs.
 		int mid = frameX + railW / 2;
 		if (railScroll > 0) {
-			g.fillGradient(frameX, contentTop, frameX + railW, contentTop + RAIL_FADE_H, 0xE0000000, 0x00000000);
+			g.fillGradient(frameX, contentTop, frameX + railW, contentTop + RAIL_FADE_H, colors.window, colors.window & 0xffffff);
 			for (int i = 0; i < 3; i++) {
-				g.fill(mid - i, contentTop + 1 + i, mid + i + 1, contentTop + 2 + i, UiTheme.TEXT_DIM);
+				g.fill(mid - i, contentTop + 1 + i, mid + i + 1, contentTop + 2 + i, colors.secondary);
 			}
 		}
 		if (railScroll < maxRailScroll()) {
-			g.fillGradient(frameX, contentBottom - RAIL_FADE_H, frameX + railW, contentBottom, 0x00000000, 0xE0000000);
+			g.fillGradient(frameX, contentBottom - RAIL_FADE_H, frameX + railW, contentBottom, colors.window & 0xffffff, colors.window);
 			for (int i = 0; i < 3; i++) {
-				g.fill(mid - i, contentBottom - 2 - i, mid + i + 1, contentBottom - 1 - i, UiTheme.TEXT_DIM);
+				g.fill(mid - i, contentBottom - 2 - i, mid + i + 1, contentBottom - 1 - i, colors.secondary);
 			}
 		}
 		g.disableScissor();
@@ -1244,11 +1252,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private void renderGroupHeader(GuiGraphicsExtractor g, SettingsTab.Group group, int y) {
-		UiTheme.box(g, frameX, y, railW, groupH, UiTheme.PANEL_HEADER);
 		int textX = frameX + 8;
-		if (group == SettingsTab.Group.EPHEMERA && searchX() == frameX) {
+		if (group == SettingsTab.Group.EPHEMERA && !expanded) {
 			int logo = groupH - 8;
-			UiTheme.drawLogo(g, frameX + 4, y + 4, logo);
+			UiTheme.drawLogo(g, frameX + 4, y + 4, logo, colors.marker, colors.panel);
 			textX = frameX + 8 + logo;
 		}
 		Component name = Component.translatable(group.titleKey());
@@ -1256,13 +1263,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int room = frameX + railW - textX - 4;
 		if (!version.isEmpty() && font.width(name) + 8 + font.width(version) <= room) {
 			int ty = UiTheme.centerY(font, y, groupH);
-			g.text(font, name, textX, ty, UiTheme.TEXT, false);
-			g.text(font, version, frameX + railW - 6 - font.width(version), ty, UiTheme.TEXT_DIM, false);
+			g.text(font, name, textX, ty, colors.text, false);
+			g.text(font, version, frameX + railW - 6 - font.width(version), ty, colors.secondary, false);
 		} else if (groupH >= GROUP_H && !version.isEmpty()) {
-			g.text(font, UiTheme.fit(font, name.getString(), room), textX, y + 2, UiTheme.TEXT, false);
-			g.text(font, UiTheme.fit(font, version, room), textX, y + 12, UiTheme.TEXT_DIM, false);
+			g.text(font, UiTheme.fit(font, name.getString(), room), textX, y + 2, colors.text, false);
+			g.text(font, UiTheme.fit(font, version, room), textX, y + 12, colors.secondary, false);
 		} else {
-			g.text(font, UiTheme.fit(font, name.getString(), room), textX, UiTheme.centerY(font, y, groupH), UiTheme.TEXT, false);
+			g.text(font, UiTheme.fit(font, name.getString(), room), textX, UiTheme.centerY(font, y, groupH), colors.text, false);
 		}
 	}
 
@@ -1302,12 +1309,25 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return n;
 	}
 
+	/** Group boundaries share the measured row heights used by scrolling and hit testing. */
+	private void renderGroups(GuiGraphicsExtractor g) {
+		int y = contentTop - scroll();
+		for (int i = 0; i < rows.size() && y < contentBottom;) {
+			int top = y + (rows.get(i) instanceof SettingRow.Header ? SettingRow.Header.GAP : 0);
+			do {
+				y += rows.get(i++).height();
+			} while (i < rows.size() && !(rows.get(i) instanceof SettingRow.Header));
+			if (y > contentTop) VideoSurface.draw(g, rowsX, top, rowsW, y - top, 7, colors.card, colors.divider);
+		}
+	}
+
 	private void renderRows(GuiGraphicsExtractor g, int mouseX, int mouseY) {
 		if (rows.isEmpty()) {
 			renderEmptyState(g, mouseX, mouseY);
 			return;
 		}
 		g.enableScissor(rowsX, contentTop, listRight, contentBottom);
+		renderGroups(g);
 		int y = contentTop - scroll();
 		for (SettingRow row : rows) {
 			int h = row.height();
@@ -1318,7 +1338,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 					&& isHover(mouseX, mouseY, y, h);
 				row.render(this, g, rowsX, y, rowsW, mouseX, mouseY, hovered);
 				if (row == focusedRow) {
-					UiTheme.outline(g, rowsX, y, rowsW, h, UiTheme.ACCENT_LINE);
+					VideoSurface.draw(g, rowsX, y, rowsW, h, 7, 0, colors.ink);
 				}
 			}
 			y += h;
@@ -1327,10 +1347,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 		// Fade the cut edges of the scrolled option list, mirroring the sidebar rail's fades.
 		if (scroll() > 0) {
-			g.fillGradient(rowsX, contentTop, rowsX + rowsW, contentTop + RAIL_FADE_H, 0xE0000000, 0x00000000);
+			g.fillGradient(rowsX, contentTop, rowsX + rowsW, contentTop + RAIL_FADE_H, colors.window, colors.window & 0xffffff);
 		}
 		if (scroll() < maxScroll()) {
-			g.fillGradient(rowsX, contentBottom - RAIL_FADE_H, rowsX + rowsW, contentBottom, 0x00000000, 0xE0000000);
+			g.fillGradient(rowsX, contentBottom - RAIL_FADE_H, rowsX + rowsW, contentBottom, colors.window & 0xffffff, colors.window);
 		}
 		if (scrollable()) {
 			int barX = scrollbarX();
@@ -1338,8 +1358,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			int thumb = thumbHeight();
 			int thumbY = thumbY();
 			boolean over = scrollDragging || inside(mouseX, mouseY, barX, thumbY, SCROLLBAR_W, thumb);
-			UiTheme.outline(g, barX, contentTop, SCROLLBAR_W, view, UiTheme.BORDER);
-			UiTheme.box(g, barX + 2, thumbY + 2, SCROLLBAR_W - 4, thumb - 4, over ? UiTheme.TEXT : UiTheme.SCROLLBAR);
+			UiTheme.box(g, barX + 3, contentTop, 2, view, colors.divider);
+			VideoSurface.draw(g, barX + 3, thumbY, 2, thumb, 1, over ? colors.text : colors.scroll, 0);
 		}
 	}
 
@@ -1448,27 +1468,26 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			return;
 		}
 		Rect card = emptyCard();
-		UiTheme.box(g, card.x(), card.y(), card.w(), card.h(), UiTheme.PANEL);
-		UiTheme.outline(g, card.x(), card.y(), card.w(), card.h(), UiTheme.BORDER);
+		VideoSurface.draw(g, card.x(), card.y(), card.w(), card.h(), 7, colors.card, colors.divider);
 		String msgKey = emptyResultsKey(query);
 		Component msg = "ephemera.ui.noResults".equals(msgKey)
 			? Component.translatable(msgKey, query)
 			: Component.translatable(msgKey);
 		String text = UiTheme.fit(font, msg.getString(), card.w() - 12);
-		g.text(font, text, card.x() + (card.w() - font.width(text)) / 2, card.y() + 8, UiTheme.TEXT_DIM, false);
+		g.text(font, text, card.x() + (card.w() - font.width(text)) / 2, card.y() + 8, colors.secondary, false);
 		for (ChipRect chip : emptyChipRects(card)) {
 			Rect r = chip.rect();
 			boolean overChip = r.contains(mouseX, mouseY);
-			UiTheme.box(g, r.x(), r.y(), r.w(), r.h(), overChip ? UiTheme.SURFACE_HOVER : UiTheme.SURFACE_SUNKEN);
-			UiTheme.outline(g, r.x(), r.y(), r.w(), r.h(), overChip ? UiTheme.ACCENT_LINE : UiTheme.BORDER);
+			VideoSurface.draw(g, r.x(), r.y(), r.w(), r.h(), 7, overChip ? colors.hover : colors.sunken,
+				overChip ? colors.marker : colors.border);
 			g.text(font, chip.token(), r.x() + (r.w() - font.width(chip.token())) / 2,
-				UiTheme.centerY(font, r.y(), r.h()), overChip ? UiTheme.TEXT : UiTheme.TEXT_DIM, false);
+				UiTheme.centerY(font, r.y(), r.h()), overChip ? colors.text : colors.secondary, false);
 		}
 		Rect b = emptyClearButton();
 		boolean over = b.contains(mouseX, mouseY);
-		UiTheme.box(g, b.x(), b.y(), b.w(), b.h(), over ? UiTheme.ACCENT_HOVER : UiTheme.ACCENT);
+		VideoSurface.draw(g, b.x(), b.y(), b.w(), b.h(), 9, over ? colors.actionHover : colors.action, 0);
 		Component label = UiTheme.tr("ephemera.ui.clearSearch", "Clear Search");
-		g.text(font, label, b.x() + (b.w() - font.width(label)) / 2, UiTheme.centerY(font, b.y(), b.h()), UiTheme.ON_ACCENT, false);
+		g.text(font, label, b.x() + (b.w() - font.width(label)) / 2, UiTheme.centerY(font, b.y(), b.h()), colors.onAction, false);
 	}
 
 	/**
@@ -1490,7 +1509,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		if (!due || tooltipAlpha <= 0.0) {
 			return;
 		}
-		int wrapW = Math.max(60, rowsW - 8);
+		int wrapW = Math.max(60, rowsW - 16);
 		Component description = hovered.description();
 		Component defaults = hovered.defaultText();
 		String requiresNote = hovered instanceof SettingRow.OptionRow<?> option ? option.requiresNote() : null;
@@ -1515,34 +1534,42 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			hint = null;
 		}
 		int lines = body.size() + (requiresNote != null ? 1 : 0) + (footer != null ? 1 : 0) + (hint != null ? 1 : 0) + (gateTag != null ? 1 : 0);
-		if (lines == 0) {
-			return;
-		}
-		int boxH = lines * TOOLTIP_LINE_H + 3;
 		int top = rowTop(hovered);
+		int room = Math.max(contentBottom - top - hovered.height(), top - contentTop);
+		var terrain = availableTerrainPreview();
+		var preview = optionHelp.preview(hovered, displayHz, terrain);
+		int boxH = lines * TOOLTIP_LINE_H + 10;
+		if (rowsW < 166 || boxH + preview.height + 6 > room) preview = OptionHelp.Preview.NONE;
+		if (preview != OptionHelp.Preview.NONE) boxH += preview.height + 6;
+		else if (lines == 0) return;
 		int y = UiTheme.popupY(top, top + hovered.height(), boxH, contentTop, contentBottom, height);
 		g.nextStratum();
-		UiTheme.box(g, rowsX, y, rowsW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BACK, tooltipAlpha));
-		UiTheme.outline(g, rowsX, y, rowsW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BORDER, tooltipAlpha));
-		int ty = y + 3;
+		VideoSurface.draw(g, rowsX, y, rowsW, boxH, 5, UiTheme.withAlpha(colors.panel, tooltipAlpha),
+			UiTheme.withAlpha(colors.border, tooltipAlpha));
+		int ty = y + 6;
+		if (preview != OptionHelp.Preview.NONE) {
+			if (tooltipAlpha >= .85) optionHelp.draw(preview, g, font, rowsX + 8, ty, wrapW, hovered,
+				keyboardNavActive ? -1 : lastMouseX, displayHz, terrain);
+			ty += preview.height + 6;
+		}
 		for (FormattedCharSequence line : body) {
-			g.text(font, line, rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT, tooltipAlpha), false);
+			g.text(font, line, rowsX + 8, ty, UiTheme.withAlpha(colors.text, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (requiresNote != null) {
-			g.text(font, UiTheme.fit(font, requiresNote, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT_DIM, tooltipAlpha), false);
+			g.text(font, UiTheme.fit(font, requiresNote, wrapW), rowsX + 8, ty, UiTheme.withAlpha(colors.secondary, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (footer != null) {
-			g.text(font, UiTheme.fit(font, footer, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT_DIM, tooltipAlpha), false);
+			g.text(font, UiTheme.fit(font, footer, wrapW), rowsX + 8, ty, UiTheme.withAlpha(colors.secondary, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (hint != null) {
-			g.text(font, UiTheme.fit(font, hint, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.TEXT_FAINT, tooltipAlpha), false);
+			g.text(font, UiTheme.fit(font, hint, wrapW), rowsX + 8, ty, UiTheme.withAlpha(colors.muted, tooltipAlpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 		if (gateTag != null) {
-			g.text(font, UiTheme.fit(font, gateTag, wrapW), rowsX + 4, ty, UiTheme.withAlpha(UiTheme.WARN, tooltipAlpha), false);
+			g.text(font, UiTheme.fit(font, gateTag, wrapW), rowsX + 8, ty, UiTheme.withAlpha(UiTheme.WARN, tooltipAlpha), false);
 		}
 	}
 
@@ -1580,11 +1607,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		int x = (int) (pos >> 32);
 		int y = (int) pos;
 		g.nextStratum();
-		UiTheme.box(g, x, y, boxW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BACK, alpha));
-		UiTheme.outline(g, x, y, boxW, boxH, UiTheme.withAlpha(UiTheme.TOOLTIP_BORDER, alpha));
+		VideoSurface.draw(g, x, y, boxW, boxH, 5, UiTheme.withAlpha(colors.panel, alpha),
+			UiTheme.withAlpha(colors.border, alpha));
 		int ty = y + 3;
 		for (FormattedCharSequence line : lines) {
-			g.text(font, line, x + 4, ty, UiTheme.withAlpha(UiTheme.TEXT, alpha), false);
+			g.text(font, line, x + 4, ty, UiTheme.withAlpha(colors.text, alpha), false);
 			ty += TOOLTIP_LINE_H;
 		}
 	}
@@ -1620,7 +1647,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private record ToolbarButton(int x, int w, Component label, ToolbarSlot slot, boolean primary, boolean warn, boolean enabled, Runnable action) {}
 
 	/**
-	 * Done, Undo, Reset Page (and Reload while shaders are stale) right-aligned under the frame,
+	 * Done in the expanded header or compact footer, Undo and Reset Page on the right,
 	 * and the vanilla-screen link on the left, shortened to "Vanilla" when space is tight.
 	 */
 	private List<ToolbarButton> toolbarButtons() {
@@ -1637,7 +1664,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			&& undoCount == cachedToolbarUndoCount) {
 			return cachedToolbarButtons;
 		}
-		Component done = Component.translatable("ephemera.ui.done");
+		Component done = DONE;
 		Component undo = undoCount > 1
 			? Component.translatable("ephemera.ui.undoCount", undoCount)
 			: Component.translatable("ephemera.ui.undo");
@@ -1646,7 +1673,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		List<ToolbarButton> buttons = new ArrayList<>(6);
 		int doneW = buttonWidth(done);
 		buttons.add(new ToolbarButton(right - doneW, doneW, done, ToolbarSlot.DONE, true, false, true, this::onClose));
-		right -= doneW + BUTTON_GAP;
+		if (!expanded) right -= doneW + BUTTON_GAP;
 		int undoW = buttonWidth(undo);
 		buttons.add(new ToolbarButton(right - undoW, undoW, undo, ToolbarSlot.UNDO, false, false, undoable(), this::onUndo));
 		right -= undoW + BUTTON_GAP;
@@ -1790,28 +1817,28 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		return MODIFIED_QUERY;
 	}
 
+	private int buttonY(ToolbarButton b) {
+		return expanded && b.slot() == ToolbarSlot.DONE ? titleY : toolbarY;
+	}
+
 	private void renderToolbar(GuiGraphicsExtractor g, int mouseX, int mouseY, boolean rowTipPending) {
 		int leftEnd = frameX;
 		int rightStart = frameX + frameW;
 		ToolbarButton focusedBtn = resolveFocusedToolbar();
 		for (ToolbarButton b : toolbarButtons()) {
-			boolean hover = b.enabled() && inside(mouseX, mouseY, b.x(), toolbarY, b.w(), TOOLBAR_H);
+			boolean hover = b.enabled() && inside(mouseX, mouseY, b.x(), buttonY(b), b.w(), TOOLBAR_H);
 			boolean focused = focusedBtn != null && b.slot() == focusedBtn.slot();
 			int slot = b.slot().ordinal();
 			toolbarHover[slot] = UiTheme.approach(toolbarHover[slot], (hover || focused) ? 1.0 : 0.0, frameDt, 0.005);
 			double anim = toolbarHover[slot];
-			int fill = !b.enabled() ? UiTheme.ROW
-				: b.primary() ? UiTheme.lerpColor(UiTheme.ACCENT, UiTheme.ACCENT_HOVER, anim)
-				: UiTheme.lerpColor(UiTheme.PANEL, UiTheme.PANEL_HOVER, anim);
-			UiTheme.box(g, b.x(), toolbarY, b.w(), TOOLBAR_H, fill);
-			if (b.warn()) {
-				UiTheme.outline(g, b.x(), toolbarY, b.w(), TOOLBAR_H, UiTheme.WARN);
-			}
-			if (focused) {
-				UiTheme.outline(g, b.x() - 1, toolbarY - 1, b.w() + 2, TOOLBAR_H + 2, UiTheme.ACCENT_LINE);
-			}
-			int color = !b.enabled() ? UiTheme.TEXT_FAINT : b.primary() ? UiTheme.ON_ACCENT : b.warn() ? UiTheme.WARN : UiTheme.TEXT;
-			g.text(font, b.label(), b.x() + (b.w() - font.width(b.label())) / 2, UiTheme.centerY(font, toolbarY, TOOLBAR_H), color, false);
+			int fill = !b.enabled() ? colors.card
+				: b.primary() ? UiTheme.lerpColor(colors.action, colors.actionHover, anim)
+				: UiTheme.lerpColor(colors.raised, colors.hover, anim);
+			VideoSurface.draw(g, b.x(), buttonY(b), b.w(), TOOLBAR_H, 10, fill,
+				focused ? colors.ink : b.warn() ? UiTheme.WARN : b.primary() ? 0 : colors.divider);
+			int color = !b.enabled() ? colors.muted : b.primary() ? colors.onAction : b.warn() ? UiTheme.WARN : colors.text;
+			VideoFont.centered(g, font, b.label(), b.x(), buttonY(b), b.w(), TOOLBAR_H, color);
+			if (expanded && b.slot() == ToolbarSlot.DONE) continue;
 			if (b.slot() == ToolbarSlot.VANILLA || b.slot() == ToolbarSlot.PREVIEW) {
 				leftEnd = b.x() + b.w();
 			} else {
@@ -1843,7 +1870,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			boolean overStatus = textW > 0 && inside(mouseX, mouseY, sx, toolbarY, textW, TOOLBAR_H);
 			int color = statusColor(kind);
 			if (overStatus && toolbarStatusClickable && kind == StatusKind.UNSAVED) {
-				color = UiTheme.TEXT;
+				color = colors.text;
 			}
 			int ty = UiTheme.centerY(font, toolbarY, TOOLBAR_H);
 			g.text(font, text, sx, ty, color, false);
@@ -1917,7 +1944,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private int statusColor(StatusKind kind) {
-		return kind == StatusKind.RESTART || kind == StatusKind.SHADER ? UiTheme.WARN : UiTheme.TEXT_DIM;
+		return kind == StatusKind.RESTART || kind == StatusKind.SHADER ? UiTheme.WARN : colors.secondary;
 	}
 
 	private boolean restartRequired() {
@@ -2167,9 +2194,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 
 	private boolean handleClick(double mx, double my, int button, boolean shift) {
 		focusedToolbar = null;
-		int sw = searchW();
-		if (inside(mx, my, searchX(), searchY, sw, TOP_ROW_H)) {
-			if (button == 0 && searching() && mx >= clearX()) {
+		if (inside(mx, my, frameX, searchY, searchW(), TOP_ROW_H)) {
+			if (button == InputConstants.MOUSE_BUTTON_LEFT && searching() && mx >= clearX()) {
 				clearSearch();
 				click();
 			} else {
@@ -2178,9 +2204,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			return true;
 		}
-		int chipW = frameX + frameW - searchX() - sw - BUTTON_GAP;
-		int chipX = frameX + frameW - chipW;
-		if (button == 0 && inside(mx, my, chipX, searchY, chipW, TOP_ROW_H)) {
+		int chipW = chipWidth();
+		int chipX = chipLeft();
+		if (button == InputConstants.MOUSE_BUTTON_LEFT && inside(mx, my, chipX, titleY, chipW, TOP_ROW_H)) {
 			setFocused(null);
 			selectTab(SettingsTab.DIAGNOSTICS);
 			return true;
@@ -2189,7 +2215,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			setFocused(null);
 		}
 		if (inside(mx, my, frameX, contentTop, railW, contentBottom - contentTop)) {
-			if (button == 0 && showModifiedButton() && my >= contentBottom - TOP_ROW_H) {
+			if (button == InputConstants.MOUSE_BUTTON_LEFT && showModifiedButton() && my >= contentBottom - TOP_ROW_H) {
 				toggleModified();
 				return true;
 			}
@@ -2202,9 +2228,9 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 			return false;
 		}
-		if (button == 0) {
+		if (button == InputConstants.MOUSE_BUTTON_LEFT) {
 			for (ToolbarButton b : toolbarButtons()) {
-				if (b.enabled() && inside(mx, my, b.x(), toolbarY, b.w(), TOOLBAR_H)) {
+				if (b.enabled() && inside(mx, my, b.x(), buttonY(b), b.w(), TOOLBAR_H)) {
 					click();
 					b.action().run();
 					return true;
@@ -2242,7 +2268,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			}
 		}
 		SettingRow row = rowAt(mx, my);
-		if (row instanceof SettingRow.OptionRow<?> option && (button == 2 || button == 1 && shift)) {
+		if (row instanceof SettingRow.OptionRow<?> option && (button == InputConstants.MOUSE_BUTTON_MIDDLE || button == InputConstants.MOUSE_BUTTON_RIGHT && shift)) {
 			if (option.reset(this)) {
 				click();
 			}
@@ -2277,7 +2303,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	@Override
 	public boolean mouseReleased(MouseButtonEvent event) {
 		if (previewInput != NO_PREVIEW) {
-			if (previewInput == PREVIEW_MOUSE && event.button() == 0) endPreview();
+			if (previewInput == PREVIEW_MOUSE && event.button() == InputConstants.MOUSE_BUTTON_LEFT) endPreview();
 			return true;
 		}
 		scrollDragging = false;
@@ -2312,10 +2338,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 				}
 				return true;
 			}
-			if (helpWidth > 0 && mouseX >= frameX + frameW - helpWidth && mouseX < frameX + frameW) {
-				optionHelp.scroll(scrollY);
-				return true;
-			}
 			if (mouseX >= rowsX && mouseX < listRight) {
 				scrollTo(targetScroll - (int) Math.round(scrollY * SettingRow.HEIGHT * 2));
 				return true;
@@ -2344,8 +2366,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			beginPreview(key);
 			return true;
 		}
-		if (helpWidth > 0 && event.hasShiftDown() && (key == InputConstants.KEY_PAGEUP || key == InputConstants.KEY_PAGEDOWN)
-				&& optionHelp.scroll(key == InputConstants.KEY_PAGEUP ? 4 : -4)) return true;
 		boolean confirmingReset = resetArmed && focusedToolbar == ToolbarSlot.RESET && event.isSelection();
 		if (resetArmed && !confirmingReset) {
 			resetArmed = false;

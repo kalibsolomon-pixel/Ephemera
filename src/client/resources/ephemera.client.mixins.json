@@ -1,6 +1,9 @@
 {
   "required": false,
   "minVersion": "0.8",
+  "mixinextras": {
+    "minVersion": "0.5.0"
+  },
   "package": "com.ephemera.mixin.client",
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
@@ -22,6 +25,8 @@
     "backend.StagedVertexBufferEndDrawMixin",
     "backend.StagedVertexBufferSortFastMixin",
     "backend.StagedVertexBufferUploadMixin",
+    "compat.AuroraMemoryCaptureMixin",
+    "compat.AuroraMemoryRecorderMixin",
     "culling.ArmedEntityRenderStateFastMixin",
     "culling.BlockEntityOcclusionMixin",
     "culling.BlockEntityRendererCacheMixin",
@@ -128,6 +133,7 @@
     "gui.GuiRendererMixin",
     "gui.GuiTextRenderStateAccess",
     "gui.GuiTextRenderStateCacheMixin",
+    "gui.InventoryTexturePreloadMixin",
     "gui.OriginTextHitTestMixin",
     "gui.ItemStackRenderStateAccessor",
     "gui.LayerRenderStateAccessor",
@@ -157,6 +163,7 @@
     "terrain.ClientLevelTintBindMixin",
     "terrain.FrustumFastMixin",
     "terrain.RenderSectionRegionFastMixin",
+    "terrain.RenderSectionReleaseMixin",
     "terrain.RotatingSectionStorageFastMixin",
     "terrain.SectionCopyFastMixin",
     "terrain.SectionDirtyStateEpochMixin",
@@ -171,6 +178,8 @@
     "terrain.TerrainSectionUberBuffersAccessor",
     "terrain.TerrainSpriteContentsMixin",
     "terrain.VertexSortingFastMixin",
+    "ui.FontProviderAccessor",
+    "ui.VideoSettingsBlurMixin",
     "ui.GuiFrameMetricsMixin",
     "ui.GuiVideoSettingsMixin",
     "ui.HudDiagnosticsMixin",

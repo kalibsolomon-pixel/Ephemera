@@ -40,6 +40,13 @@ abstract class GuiRenderStateNodeMixin implements GuiRenderStateNodeAccess {
 	@Shadow public List<GuiTextRenderState> textStates;
 	@Shadow public List<PictureInPictureRenderState> picturesInPictureStates;
 
+	@Unique private GuiLayerIndex ephemera$owner;
+
+	@Override
+	public void ephemera$bindLayerIndex(GuiLayerIndex index) {
+		this.ephemera$owner = index;
+	}
+
 	@Unique
 	private static MethodHandle ephemera$resolveNodeGetter(String fieldName) {
 		try {
@@ -58,8 +65,8 @@ abstract class GuiRenderStateNodeMixin implements GuiRenderStateNodeAccess {
 		at = @At(value = "NEW", target = "java/util/ArrayList")
 	)
 	private ArrayList ephemera$indexedLayerList(Operation<ArrayList> original) {
-		if (GuiFeatures.get().layerIndexing) {
-			return GuiLayerIndex.borrowList();
+		if (ephemera$owner != null && GuiFeatures.get().layerIndexing) {
+			return ephemera$owner.borrowList();
 		}
 		return original.call();
 	}
@@ -86,8 +93,8 @@ abstract class GuiRenderStateNodeMixin implements GuiRenderStateNodeAccess {
 		at = @At(value = "NEW", target = "java/util/ArrayList")
 	)
 	private ArrayList ephemera$pooledGlyphList(Operation<ArrayList> original) {
-		if (GuiFeatures.get().layerIndexing) {
-			return GuiLayerIndex.borrowGlyphList();
+		if (ephemera$owner != null && GuiFeatures.get().layerIndexing) {
+			return ephemera$owner.borrowGlyphList();
 		}
 		return original.call();
 	}

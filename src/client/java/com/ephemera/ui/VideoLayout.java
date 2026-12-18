@@ -1,12 +1,14 @@
 package com.ephemera.ui;
 
-/** Measurements in scaled GUI pixels. Reserve room for controls before docking option help. */
-record VideoLayout(int width, int railWidth, int listWidth, int helpWidth) {
-	static final int GAP = 5;
+/** Content bounds inside the full-height, left-aligned settings panel, in GUI units. */
+record VideoLayout(int inset, int width, int railWidth) {
+	static final int MAX_WIDTH = 448;
+	static final int GAP = 10;
 	static final int LABEL_X = 11;
 	static final int PAD = 8;
+	static final int VALUE_WIDTH = 58;
 	static final int ARROWS = 26;
-	private static final int SECOND_LINE = 15;
+	private static final int SECOND_LINE = 20;
 
 	/** Measured when a page opens or resizes. A changing value must never move a drag target. */
 	record Control(int width, int drop) {}
@@ -16,9 +18,9 @@ record VideoLayout(int width, int railWidth, int listWidth, int helpWidth) {
 		// Keep the distance tracks aligned on narrow windows even when one has a short caption.
 		if (row < 256) return new Control(inner, SECOND_LINE);
 		int room = inner - label - value - 2 * PAD;
-		int preferred = SettingRow.controlWidth(row);
-		if (room >= preferred) return new Control(preferred, 0);
-		if (room >= 96) return new Control(96, 0);
+		// Longer values borrow from the right end of the track, preserving its left edge.
+		int preferred = Math.max(88, SettingRow.controlWidth(row) - Math.max(0, value - VALUE_WIDTH));
+		if (room >= Math.min(96, preferred)) return new Control(Math.min(preferred, room), 0);
 		return new Control(inner, SECOND_LINE);
 	}
 
@@ -37,16 +39,20 @@ record VideoLayout(int width, int railWidth, int listWidth, int helpWidth) {
 		return Math.max(0, Math.min(top, Math.max(scroll, bottom - view)));
 	}
 
-	static VideoLayout measure(int screenWidth, int screenHeight, int preferredRail) {
-		int available = Math.min(screenWidth - 16, screenHeight * 16 / 9);
-		int base = EphemeraSettingsScreen.frameWidth(screenWidth, screenHeight);
-		int rail = Math.clamp(preferredRail, Math.min(112, base * 2 / 5), Math.min(160, base * 2 / 5));
-		int help = Math.clamp(available / 4, 150, 200);
-		int width = Math.min(available - 12, base + GAP + help);
-		int list = width - rail - 2 * GAP - help;
-		if (screenHeight < 300 || list < 280) {
-			return new VideoLayout(base, rail, base - rail - GAP, 0);
-		}
-		return new VideoLayout(width, rail, list, help);
+	int listWidth() {
+		return width - railWidth - GAP;
+	}
+
+	int panelWidth() {
+		return width + 2 * inset;
+	}
+
+	static VideoLayout measure(int screenWidth, int preferredRail) {
+		int inset = screenWidth >= 500 ? 12 : 8;
+		// Leave some scenery visible until the list needs the space for stacked controls.
+		int available = Math.min(screenWidth - 2 * inset, Math.max(380, screenWidth * 4 / 5));
+		int width = Math.min(MAX_WIDTH, available);
+		int rail = Math.min(width * 2 / 5, Math.clamp(preferredRail, 116, 136));
+		return new VideoLayout(inset, width, rail);
 	}
 }

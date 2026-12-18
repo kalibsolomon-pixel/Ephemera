@@ -215,6 +215,18 @@ final class VsyncEffectivenessMonitorTest {
 	}
 
 	@Test
+	void recoveryFollowsTheForegroundCapUpToDisplayRefresh() {
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 141, 144, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 240, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 250, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 0, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, 230, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, false, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, true, true));
+	}
+
+	@Test
 	void shouldQuantizeVsyncCoversHardwareVsyncAndUncappedFifoLatestReady() {
 		// Standard hardware VSync (visible, not bypassed, no sub-refresh software cap): quantize.
 		assertTrue(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, false, 0, true, false));

@@ -4,6 +4,7 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.FastFrustumMath;
 import com.ephemera.core.terrain.QuadBuckets;
+import com.ephemera.core.terrain.RegionSlots;
 import com.ephemera.core.terrain.SectionVertexBaker;
 import com.ephemera.mixin.client.terrain.TerrainFogRendererAccessor;
 import com.ephemera.mixin.client.terrain.TerrainRenderSectionFadeAccessor;
@@ -22,7 +23,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.TlsfAllocator;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.SharedConstants;
@@ -136,7 +136,7 @@ public final class ChunkRenderBatcher {
 	private final boolean[] cullLayer = new boolean[LAYER_COUNT];
 	private final RegionalChunkBatchPlan plan = new RegionalChunkBatchPlan();
 	private @Nullable CountedUniformStorage regionalUniformStorage;
-	private final Long2IntOpenHashMap regionUbos = new Long2IntOpenHashMap();
+	private final RegionSlots regionUbos = new RegionSlots();
 	/** Region uniform records, reused across frames while the atlas size is unchanged. */
 	private final Long2ObjectOpenHashMap<DynamicUniforms.ChunkSectionInfo> regionInfos = new Long2ObjectOpenHashMap<>();
 	/** Drawn meshes whose sprites a reused plan must keep stamping. */
@@ -189,15 +189,7 @@ public final class ChunkRenderBatcher {
 	private int[] fadingUbos = new int[32];
 	private int fadingCount;
 
-	// OpenGL single multi-draw: zero-clear generation-stamped 32-slot direct-mapped region probe
-	// (matching 26.3's flat table instead of clearing/hashing Long2IntOpenHashMap every rebuild).
-	private final long[] mdiRegionProbeKeys = new long[32];
-	private final int[] mdiRegionProbeEntries = new int[32];
-	private final int[] mdiRegionProbeGens = new int[32];
-	private int mdiRegionGen = 1;
-	private long[] mdiRegionKeys = new long[32];
-	private int[] mdiRegionEntries = new int[32];
-	private int mdiRegionCount;
+	private final RegionSlots mdiRegionEntries = new RegionSlots();
 	private SectionRenderDispatcher.RenderSection[] glMdiFadingSections = new SectionRenderDispatcher.RenderSection[32];
 	private int[] glMdiFadingEntries = new int[32];
 	private float[] glMdiVisScratch = new float[32];
@@ -260,7 +252,6 @@ public final class ChunkRenderBatcher {
 			groups[layer.ordinal()] = map;
 			drawGroups.put(layer, map);
 		}
-		regionUbos.defaultReturnValue(-1);
 	}
 
 	public static ChunkRenderBatcher get() {
@@ -315,15 +306,7 @@ public final class ChunkRenderBatcher {
 			glMdiFadingEntries = new int[32];
 			glMdiVisScratch = new float[32];
 		}
-		mdiRegionCount = 0;
-		if (mdiRegionKeys.length > 256) {
-			mdiRegionKeys = new long[32];
-			mdiRegionEntries = new int[32];
-		}
-		if (++mdiRegionGen == 0) {
-			java.util.Arrays.fill(mdiRegionProbeGens, 0);
-			mdiRegionGen = 1;
-		}
+		mdiRegionEntries.reset();
 		glSingleMdiFrameInfo = null;
 		planGlSingleMdi = false;
 		meshSolidTaskCount = 0;
@@ -348,8 +331,7 @@ public final class ChunkRenderBatcher {
 		spriteSections.trim(256);
 		regionInfos.clear();
 		regionInfos.trim(256);
-		regionUbos.clear();
-		regionUbos.trim(256);
+		regionUbos.reset();
 		TerrainTopology.bumpTopology();
 	}
 
@@ -811,11 +793,7 @@ public final class ChunkRenderBatcher {
 		long lastEntryKey = Long.MIN_VALUE;
 		int lastEntry = -1;
 		if (singleMdi != null) {
-			mdiRegionCount = 0;
-			if (++mdiRegionGen == 0) {
-				java.util.Arrays.fill(mdiRegionProbeGens, 0);
-				mdiRegionGen = 1;
-			}
+			mdiRegionEntries.clear();
 			translucentEntries = singleMdi.supportsTranslucent();
 			// Slot 0: shared by every batch-entry draw, whose origin and visibility come from the entry.
 			if (regionalUniformStorage != null) {
@@ -1386,37 +1364,11 @@ public final class ChunkRenderBatcher {
 	}
 
 	private int findOrAddMdiRegionEntry(GlSingleMdiTerrain singleMdi, long key, int originX, int originY, int originZ) {
-		int gen = mdiRegionGen;
-		int slot = (int) (key ^ (key >>> 17) ^ (key >>> 34)) & 31;
-		if (mdiRegionProbeGens[slot] == gen && mdiRegionProbeKeys[slot] == key) {
-			return mdiRegionProbeEntries[slot];
-		}
-		long[] keys = mdiRegionKeys;
-		int count = mdiRegionCount;
-		for (int i = 0; i < count; i++) {
-			if (keys[i] == key) {
-				int entry = mdiRegionEntries[i];
-				mdiRegionProbeKeys[slot] = key;
-				mdiRegionProbeEntries[slot] = entry;
-				mdiRegionProbeGens[slot] = gen;
-				return entry;
-			}
-		}
-		int entry = singleMdi.addEntry(originX, originY, originZ, 1.0f);
+		int entry = mdiRegionEntries.get(key);
 		if (entry < 0) {
-			return -1;
+			entry = singleMdi.addEntry(originX, originY, originZ, 1.0f);
+			if (entry >= 0) mdiRegionEntries.put(key, entry);
 		}
-		if (count == keys.length) {
-			int next = count << 1;
-			mdiRegionKeys = keys = java.util.Arrays.copyOf(keys, next);
-			mdiRegionEntries = java.util.Arrays.copyOf(mdiRegionEntries, next);
-		}
-		keys[count] = key;
-		mdiRegionEntries[count] = entry;
-		mdiRegionCount = count + 1;
-		mdiRegionProbeKeys[slot] = key;
-		mdiRegionProbeEntries[slot] = entry;
-		mdiRegionProbeGens[slot] = gen;
 		return entry;
 	}
 

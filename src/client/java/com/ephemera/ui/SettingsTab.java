@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import static com.ephemera.ui.VideoPalette.colors;
+
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
@@ -80,11 +82,11 @@ enum SettingsTab {
 		switch (this) {
 			case GENERAL -> vanilla.general(r);
 			case QUALITY -> quality(r, c, vanilla);
-			case PACING -> pacing(r, c);
-			case RENDERING -> rendering(r, c);
+			case PACING -> pacing(r, c, vanilla);
+			case RENDERING -> rendering(r, c, vanilla);
 			case CULLING -> culling(r, c);
 			case VISUALS -> visuals(r, c, vanilla);
-			case INTERFACE -> gui(r, c);
+			case INTERFACE -> gui(r, c, vanilla);
 			case ENGINE -> engine(r, c);
 			case DIAGNOSTICS -> diagnostics(r, c);
 		}
@@ -92,13 +94,12 @@ enum SettingsTab {
 	}
 
 	private static void quality(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
-		vanilla.presetAndTextures(r);
+		vanilla.quality(r);
 		toggles(r, c, "visualCrispMipmaps");
 		r.add(choice(c, "visualAnisotropicLevel", ANISOTROPY, v -> v == 0 ? text("ephemera.ui.off") : v + "x")
 			.dependsOn("visualCrispMipmaps", () -> c.visualCrispMipmaps));
-		r.add(new SettingRow.Stat("ephemera.stat.terrainFilter", () -> terrainFilter(vanilla), () -> UiTheme.ACCENT_TEXT)
+		r.add(new SettingRow.Stat("ephemera.stat.terrainFilter", () -> terrainFilter(vanilla), () -> colors.ink)
 			.hintWhen(() -> Component.translatable(terrainFilterHint(vanilla))));
-		vanilla.chunksAndEffects(r);
 	}
 
 	private static String terrainFilter(VanillaVideoOptions vanilla) {
@@ -133,7 +134,7 @@ enum SettingsTab {
 	}
 
 	/** Everything that decides when a frame reaches the screen: pacer, Vulkan latency, window path, capture. */
-	private static void pacing(List<SettingRow> r, EphemeraConfig c) {
+	private static void pacing(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
 		toggles(r, c, "framePacerEnabled");
 		r.add(toggle(c, "framePacerLowLatency").dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
@@ -152,7 +153,7 @@ enum SettingsTab {
 			latest -> text(latest ? "ephemera.present.latest" : "ephemera.present.immediate")));
 		if (VulkanModernCapabilities.presentMode() != VulkanModernCapabilities.PresentMode.UNKNOWN) {
 			r.add(new SettingRow.Stat("ephemera.stat.presentMode",
-				() -> text(presentModeKey()), () -> UiTheme.ACCENT_TEXT)
+				() -> text(presentModeKey()), () -> colors.ink)
 				.hintWhen(() -> Component.translatable(presentModeKey() + ".hint")));
 		}
 		r.add(new SettingRow.Header("ephemera.section.windowsInput"));
@@ -170,12 +171,13 @@ enum SettingsTab {
 			() -> !c.framePacerEnabled ? "framePacerEnabled" : "captureOptimizationMode",
 			() -> c.framePacerEnabled && c.captureOptimizationMode != EphemeraConfig.CaptureOptimizationMode.OFF));
 		r.add(new SettingRow.Header("ephemera.section.background"));
+		vanilla.add(r, vanilla.options.inactivityFpsLimit());
 		toggles(r, c, "unfocusedFpsLimitEnabled");
 		r.add(slider(c, "unfocusedFpsLimit", 5, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
 			.dependsOn("unfocusedFpsLimitEnabled", () -> c.unfocusedFpsLimitEnabled));
 	}
 
-	private static void rendering(List<SettingRow> r, EphemeraConfig c) {
+	private static void rendering(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
 		r.add(new SettingRow.Header("ephemera.section.backend"));
 		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
@@ -194,6 +196,7 @@ enum SettingsTab {
 			() -> !c.terrainEngineEnabled ? "terrainEngineEnabled" : "terrainVulkanMeshShaders",
 			() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
 		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
+		vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
 		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> switch (v.intValue()) {
 			case 0 -> text("ephemera.ui.auto");
 			case 1 -> text("ephemera.unit.thread", v.intValue());
@@ -225,8 +228,9 @@ enum SettingsTab {
 		r.add(resample);
 	}
 
-	private static void gui(List<SettingRow> r, EphemeraConfig c) {
+	private static void gui(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
 		r.add(new SettingRow.Header("ephemera.section.gui"));
+		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
 		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort", "guiHudFrameCache");
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
@@ -281,6 +285,8 @@ enum SettingsTab {
 	}
 
 	private static void visuals(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
+		r.add(new SettingRow.Header("ephemera.section.preset"));
+		vanilla.add(r, vanilla.options.graphicsPreset());
 		r.add(new SettingRow.Header("ephemera.section.camera"));
 		vanilla.camera(r);
 		r.add(cameraToggle(c, "visualSmoothFov", "CameraSmoothFovMixin"));
@@ -351,9 +357,9 @@ enum SettingsTab {
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.live"));
 		r.add(SettingRow.frametimeGraph());
-		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> VisualsDiagnostics.frameText().fps(), () -> UiTheme.TEXT));
-		r.add(new SettingRow.Stat("ephemera.stat.median", () -> VisualsDiagnostics.frameText().median(), () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
+		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> VisualsDiagnostics.frameText().fps(), () -> colors.text));
+		r.add(new SettingRow.Stat("ephemera.stat.median", () -> VisualsDiagnostics.frameText().median(), () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.onePercentLow", () -> VisualsDiagnostics.frameText().onePercentLow(),
 			() -> lowColor(VisualsDiagnostics.snapshot().onePercentLowFps())));
 		r.add(new SettingRow.Stat("ephemera.stat.pointOnePercentLow", () -> VisualsDiagnostics.frameText().pointOnePercentLow(),
@@ -361,7 +367,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> VisualsDiagnostics.frameText().p99(), () -> {
 			var snap = VisualsDiagnostics.snapshot();
 			if (snap.samples() == 0) {
-				return UiTheme.TEXT_DIM;
+				return colors.secondary;
 			}
 			int target = VisualsDiagnostics.targetFps(Minecraft.getInstance());
 			return UiTheme.frameTimeColor((float) snap.p99Ms(), target > 0 ? 1000f / target : 0f);
@@ -369,29 +375,29 @@ enum SettingsTab {
 		r.add(new SettingRow.Stat("ephemera.stat.inputJitter", () -> {
 			String value = VisualsDiagnostics.inputJitter();
 			return value == null ? text("ephemera.stat.inputJitter.idle") : value;
-		}, () -> UiTheme.TEXT).hintWhen(() -> Component.translatable("ephemera.stat.inputJitter.hint")));
+		}, () -> colors.text).hintWhen(() -> Component.translatable("ephemera.stat.inputJitter.hint")));
 		r.add(new SettingRow.Stat("ephemera.stat.motionGap", () -> {
 			var peak = VisualsDiagnostics.motionPeak();
 			return peak == null ? text("ephemera.stat.inputJitter.idle") : milliseconds(peak.gapMs());
-		}, () -> UiTheme.TEXT).hintWhen(() -> {
+		}, () -> colors.text).hintWhen(() -> {
 			var peak = VisualsDiagnostics.motionPeak();
 			return peak == null ? Component.translatable("ephemera.stat.motionGap.idle")
 				: Component.translatable("ephemera.stat.motionGap.hint", milliseconds(peak.frameMs()), milliseconds(peak.motionMs()));
 		}).withMotionTimeline(VisualsDiagnostics::motionTimeline));
 		r.add(new SettingRow.Stat("ephemera.stat.hitches", VisualsDiagnostics::hitchText, () -> {
 			var stats = VisualsDiagnostics.gameplayHitches();
-			return stats == null ? UiTheme.TEXT_DIM : stats.count() > 0 ? UiTheme.WARN : UiTheme.GOOD;
+			return stats == null ? colors.secondary : stats.count() > 0 ? UiTheme.WARN : UiTheme.GOOD;
 		}).hintWhen(() -> {
 			var stats = VisualsDiagnostics.gameplayHitches();
 			return stats == null ? Component.translatable("ephemera.stat.hitches.idle")
 				: Component.translatable("ephemera.stat.hitches.hint", String.format(Locale.ROOT, "%.2f", 1500.0 / stats.rate()));
 		}).withTimeline(VisualsDiagnostics::gameplayTimeline));
-		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> UiTheme.TEXT));
+		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
-			() -> UiTheme.TEXT));
+			() -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.capture", CaptureOptimizationService::statusLabel,
-			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : UiTheme.TEXT_DIM));
-		r.add(new SettingRow.Stat("ephemera.stat.windowsRuntime", Win32DisplayRuntime::diagnosticsSummary, () -> UiTheme.TEXT));
+			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : colors.secondary));
+		r.add(new SettingRow.Stat("ephemera.stat.windowsRuntime", Win32DisplayRuntime::diagnosticsSummary, () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.memorySaved", () -> {
 			MemoryPressurePolicy.Snapshot mem = MemoryPressurePolicy.snapshot();
 			double mb = (mem.reclaimedNativeBytes() + mem.reclaimedHeapEstimateBytes()) / (1024.0 * 1024.0);
@@ -403,29 +409,29 @@ enum SettingsTab {
 		// The built-in provider only collects rendered section counts while the HUD is enabled.
 		r.add(new SettingRow.Stat("ephemera.stat.visibleSections",
 			() -> visibilityCount("LevelExtractorCullingMixin", c.diagnosticsHudOverlay, EphemeraVisibilityProvider::visibleSectionCount),
-			() -> UiTheme.TEXT)
+			() -> colors.text)
 			.hintWhen(() -> !c.diagnosticsHudOverlay ? Component.translatable("ephemera.stat.visibleSections.hint") : null));
 		r.add(new SettingRow.Stat("ephemera.stat.occludedEntities",
 			() -> visibilityCount("EntityOcclusionMixin", c.entityOcclusionCulling, EphemeraVisibilityProvider::occludedEntityCount),
-			() -> UiTheme.TEXT));
+			() -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.occludedBlockEntities",
 			() -> visibilityCount("BlockEntityOcclusionMixin", c.blockEntityOcclusionCulling, EphemeraVisibilityProvider::occludedBlockEntityCount),
-			() -> UiTheme.TEXT));
+			() -> colors.text));
 		r.add(new SettingRow.Header("ephemera.section.health"));
 		r.add(new SettingRow.Stat("ephemera.stat.mixins",
 			() -> text("ephemera.status.mixins", MixinHealth.applied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()),
 			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.GOOD));
 		r.add(new SettingRow.Stat("ephemera.stat.failedMixins", () -> names(MixinHealth.failed().keySet()),
-			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.TEXT_DIM));
+			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : colors.secondary));
 		r.add(new SettingRow.Stat("ephemera.stat.shaderPack",
 			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
-			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.TEXT_DIM));
+			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : colors.secondary));
 		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", SettingsTab::dynamicLightsStatus,
 			() -> VisualsRuntime.dynamicLightsStandDown() != null ? UiTheme.WARN
-				: (VisualsRuntime.dynamicLights() ? UiTheme.TEXT : UiTheme.TEXT_DIM)));
+				: (VisualsRuntime.dynamicLights() ? colors.text : colors.secondary)));
 		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus,
 			() -> VisualsRuntime.heldWorldLightStandDown() != null ? UiTheme.WARN
-				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : UiTheme.TEXT_DIM)));
+				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : colors.secondary)));
 		r.add(new SettingRow.Action("copyReport", SettingRow.Host::copyDiagnosticsReport)
 			.withFeedback("ephemera.action.copyReport.copied", 2000L));
 		r.add(new SettingRow.Header("ephemera.section.overlay"));
@@ -649,6 +655,6 @@ enum SettingsTab {
 	}
 
 	private static int lowColor(double fps) {
-		return UiTheme.lowFpsColor(fps, VisualsDiagnostics.targetFps(Minecraft.getInstance()), UiTheme.TEXT_DIM);
+		return UiTheme.lowFpsColor(fps, VisualsDiagnostics.targetFps(Minecraft.getInstance()), colors.secondary);
 	}
 }

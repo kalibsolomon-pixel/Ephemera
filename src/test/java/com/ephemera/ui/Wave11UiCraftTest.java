@@ -107,13 +107,11 @@ final class Wave11UiCraftTest {
 
 	@Test
 	void settingsFrameWidthStaysCompactOnWideScreensAndFitsSmallWindows() {
-		assertEquals(520, EphemeraSettingsScreen.frameWidth(800, 450), "1600x900 @ GUI scale 2 caps at 520 px");
-		assertEquals(520, EphemeraSettingsScreen.frameWidth(960, 540), "1920x1080 @ GUI scale 2 stays centered at 520 px");
-		assertEquals(520, EphemeraSettingsScreen.frameWidth(640, 360), "1280x720 @ GUI scale 2 fits 520 px comfortably");
-		int small = EphemeraSettingsScreen.frameWidth(427, 240);
-		assertTrue(small >= 280 && small < 427 - 32, "small window shrinks smoothly with margins: " + small);
-		int tiny = EphemeraSettingsScreen.frameWidth(240, 180);
-		assertTrue(tiny > 0 && tiny <= 224, "tiny window never overflows screen width: " + tiny);
+		assertEquals(448, VideoLayout.measure(800, 120).width());
+		assertEquals(448, VideoLayout.measure(960, 120).width());
+		assertEquals(448, VideoLayout.measure(640, 120).width());
+		assertTrue(VideoLayout.measure(427, 120).panelWidth() < 427);
+		assertTrue(VideoLayout.measure(240, 120).panelWidth() <= 240);
 	}
 
 	@Test

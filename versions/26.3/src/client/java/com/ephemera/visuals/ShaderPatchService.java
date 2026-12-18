@@ -11,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.resources.Identifier;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.util.shaderc.ShadercIncludeResult;
 
 /**
@@ -44,6 +45,15 @@ public final class ShaderPatchService {
 	private static boolean cachedTerrainVertexApplies;
 
 	private ShaderPatchService() {}
+
+	static String readInclude(long result) {
+		// RenderPearl stores UTF-8 without a terminator. A NUL scan can append stale
+		// shader text left in the allocation after a Video Settings resource reload.
+		int length = Math.toIntExact(ShadercIncludeResult.ncontent_length(result));
+		if (length <= 0) return "";
+		long data = MemoryUtil.memGetAddress(result + ShadercIncludeResult.CONTENT);
+		return data == 0 ? null : MemoryUtil.memUTF8(data, length);
+	}
 
 	public static String patchStageSource(String shaderName, ShaderType type, String source) {
 		if (source == null || shaderName == null) {
@@ -309,7 +319,7 @@ public final class ShaderPatchService {
 				return raw;
 			}
 			try {
-				String rawText = ShadercIncludeResult.create(raw.includeResultPtr()).contentString();
+				String rawText = readInclude(raw.includeResultPtr());
 				if (rawText == null || rawText.isEmpty()) {
 					return raw;
 				}

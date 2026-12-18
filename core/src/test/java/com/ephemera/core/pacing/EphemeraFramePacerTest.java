@@ -13,6 +13,7 @@ final class EphemeraFramePacerTest {
 		long nowNs;
 		long parkOvershootNs;
 		long earlyWakeActualNs = -1L;
+		long spinInterruptionNs;
 		boolean interrupted;
 		boolean precise;
 		final List<Long> parkRequests = new ArrayList<>();
@@ -53,6 +54,7 @@ final class EphemeraFramePacerTest {
 		@Override
 		public void beforeSpinTail(long deadlineNs) {
 			spinTailDeadlines.add(deadlineNs);
+			if (spinInterruptionNs > 0) nowNs = deadlineNs + spinInterruptionNs;
 		}
 
 		@Override
@@ -791,7 +793,8 @@ final class EphemeraFramePacerTest {
 
 	@Test
 	void smallDeadlineShiftDoesNotSpeedUpOneWalkingFrameOrMoveTheGpuDeadline() {
-		for (int fps : new int[]{144, 240, 360}) {
+		for (int fps : new int[]{144, 230, 240, 360}) {
+			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, fps, fps == 230 ? 240 : fps, true, false);
 			var a = new FakeWaitOps(10_000_000_000L);
 			var b = new FakeWaitOps(a.nowNs);
 			var paced = new EphemeraFramePacer(a);
@@ -799,7 +802,7 @@ final class EphemeraFramePacerTest {
 			long period = Math.round(1e9 / fps);
 			long previous = 0;
 			for (int i = 0; i < 36; i++) {
-				paced.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+				paced.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, recover);
 				reference.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true);
 				long target = paced.latchedTargetPresentNs();
 				long sample = paced.stableSampleNs(a.nowNs);
@@ -871,6 +874,33 @@ final class EphemeraFramePacerTest {
 			pacer.paceTwoStagePrePresent(240, 500, false);
 			ops.nowNs += i == 2 ? 429_900 : 364_800;
 			pacer.observePostPresent(ops.nowNs, 240);
+		}
+	}
+
+	@Test
+	void subRefreshRecoveryNeverSchedulesTwoPresentsInsideOneRefresh() {
+		for (int fps : new int[]{120, 141, 230, 237, 239, 357}) {
+			int refreshHz = fps <= 141 ? 144 : fps <= 239 ? 240 : 360;
+			long minimum = 1_000_000_000L / refreshHz;
+			long period = Math.round(1e9 / fps);
+			for (boolean inWait : new boolean[]{false, true}) {
+				for (int percent = 1; percent <= 110; percent++) {
+					var ops = new FakeWaitOps(10_000_000_000L);
+					var pacer = new EphemeraFramePacer(ops);
+					pacer.paceTwoStagePrePresent(fps, 500, false, refreshHz);
+					pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+					long late = period * percent / 100;
+					long finish = pacer.latchedTargetPresentNs() + late;
+					if (inWait) ops.spinInterruptionNs = late;
+					else ops.nowNs = finish;
+					pacer.paceTwoStagePrePresent(fps, 500, false, refreshHz);
+					assertEquals(finish, ops.nowNs);
+					pacer.paceTwoStageHead(fps, true, Long.MAX_VALUE, 500, false, true, true);
+					long gap = pacer.latchedTargetPresentNs() - finish;
+					assertTrue(gap >= minimum - 1 && gap <= period + 1,
+						fps + " FPS, late by " + percent + "% during wait=" + inWait + ", gap=" + gap);
+				}
+			}
 		}
 	}
 
@@ -1178,7 +1208,8 @@ final class EphemeraFramePacerTest {
 
 	@Test
 	void returningToQuickTicksKeepsMouseTravelEvenWithoutMovingPresent() {
-		for (int fps : new int[]{144, 240, 360}) {
+		for (int fps : new int[]{144, 230, 240, 360}) {
+			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, fps, fps == 230 ? 240 : fps, true, false);
 			var ops = new FakeWaitOps(10_000_000_000L);
 			ops.precise = true;
 			var pacer = new EphemeraFramePacer(ops);
@@ -1186,7 +1217,7 @@ final class EphemeraFramePacerTest {
 			boolean parked = false;
 			for (int frame = 0; frame < 180; frame++) {
 				boolean tick = frame % 12 == 0;
-				pacer.paceTwoStageHead(fps, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
+				pacer.paceTwoStageHead(fps, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, recover);
 				long target = pacer.latchedTargetPresentNs();
 				long start = ops.nowNs;
 				long simulation = tick ? (frame >= 24 && frame <= 84 ? 2_700_000L : 400_000L) : 0;
@@ -1252,6 +1283,62 @@ final class EphemeraFramePacerTest {
 			pacer.paceTwoStagePrePresent(240, 500, false);
 			if (frame >= 60) assertEquals(target, ops.nowNs, 50_000.0, "present at frame " + frame);
 			pacer.observePostPresent(ops.nowNs += 10_000, 240);
+		}
+	}
+
+	@Test
+	void forecastUsesOnlyTickSlackAndKeepsInputNearItsRegularSample() {
+		for (int fps : new int[]{141, 230, 240, 360}) {
+			long period = Math.round(1e9 / fps);
+			for (long work : new long[]{250_000L, Math.min(1_850_000L, period / 2)}) {
+				var ops = new FakeWaitOps(10_000_000_000L);
+				ops.precise = true;
+				var pacer = new EphemeraFramePacer(ops);
+				pacer.paceTwoStagePrePresent(fps, 500, false);
+				pacer.observeCpuWork(550_000, false);
+				pacer.observeCpuWork(800_000, true);
+				pacer.expectHeavyTick(ops.nowNs);
+
+				pacer.paceTwoStageHead(fps, true, 0L, 500, false, true, true);
+				long start = ops.nowNs;
+				long target = pacer.latchedTargetPresentNs();
+				assertEquals(target, pacer.stableSampleNs(start));
+				assertTrue(target - start <= period * 0.85 + 50_000);
+				ops.nowNs += work;
+				pacer.paceBufferedTick(start, 500);
+				long lead = target - ops.nowNs;
+				assertTrue(lead >= 550_000, fps + " Hz missed the render budget by " + (550_000 - lead));
+				assertTrue(lead <= 950_000, fps + " Hz sampled input too early by " + (lead - 950_000));
+				ops.nowNs += 550_000;
+				pacer.paceTwoStagePrePresent(fps, 500, false, fps == 141 ? 144 : 240);
+				assertEquals(target, ops.nowNs, 50_001.0);
+			}
+		}
+	}
+
+	@Test
+	void forecastDoesNotAdvanceOrdinaryFramesOrCrossTheDueTime() {
+		for (int scenario = 0; scenario < 8; scenario++) {
+			var ops = new FakeWaitOps(10_000_000_000L);
+			ops.precise = scenario != 5;
+			var pacer = new EphemeraFramePacer(ops);
+			pacer.paceTwoStagePrePresent(240, 500, false);
+			pacer.observeCpuWork(600_000, false);
+			pacer.observeCpuWork(800_000, true);
+			long due = ops.nowNs + switch (scenario) {
+				case 0 -> 2_050_000L;
+				case 1 -> 20_000_000L;
+				case 2 -> -120_000_000L;
+				default -> 0L;
+			};
+			pacer.expectHeavyTick(due);
+			pacer.paceTwoStageHead(240, true, scenario == 3 ? Long.MAX_VALUE : 0L,
+				500, scenario == 4, scenario != 6, scenario != 7);
+			if (scenario == 0) {
+				assertEquals(due, ops.nowNs, 50_000.0);
+			} else {
+				assertTrue(pacer.latchedTargetPresentNs() - ops.nowNs < 1_600_000L, "scenario " + scenario);
+			}
 		}
 	}
 

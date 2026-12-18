@@ -150,6 +150,16 @@ public final class VsyncEffectivenessMonitor {
 	}
 
 	/**
+	 * With FIFO latest-ready, the software cap provides the same stable deadlines just below
+	 * refresh (e.g. 230 on a 240 Hz VRR screen) as at refresh. Above refresh, several produced
+	 * images can compete for the same scanout. Don't assume a one-to-one cadence there.
+	 */
+	public static boolean shouldSmoothRecovery(boolean fifoLatestReadyVsync, int targetFps, int refreshHz,
+											  boolean windowActive, boolean windowMinimized) {
+		return fifoLatestReadyVsync && targetFps > 0 && targetFps <= refreshHz && windowActive && !windowMinimized;
+	}
+
+	/**
 	 * Whether this frame should yield its cadence to the presentation engine instead of software
 	 * pacing. {@code FIFO_LATEST_READY} never blocks in {@code present()}, so fast frame heads are
 	 * expected there rather than a sign of bypassed VSync: it defers unless an explicit cap is set

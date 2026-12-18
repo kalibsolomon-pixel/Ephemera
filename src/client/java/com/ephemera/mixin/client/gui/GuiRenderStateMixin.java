@@ -99,6 +99,9 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 	@Inject(method = "nextStratum", at = @At("TAIL"))
 	private void ephemera$trackNewStratumTop(CallbackInfo ci) {
 		this.ephemera$stratumTop = ephemera$getCurrent();
+		if (this.ephemera$stratumTop instanceof GuiRenderStateNodeAccess node) {
+			node.ephemera$bindLayerIndex(this.ephemera$layerIndex);
+		}
 		this.ephemera$stratumCount = this.strata.size();
 	}
 
@@ -106,6 +109,7 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 	private void ephemera$trackStratumUp(CallbackInfo ci) {
 		Object cur = ephemera$getCurrent();
 		if (cur instanceof GuiRenderStateNodeAccess acc && acc.ephemera$up() == null) {
+			acc.ephemera$bindLayerIndex(this.ephemera$layerIndex);
 			this.ephemera$stratumTop = cur;
 			this.ephemera$stratumCount = this.strata.size();
 		}

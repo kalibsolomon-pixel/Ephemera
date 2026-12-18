@@ -34,6 +34,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"LevelExtractorSectionUpdatesMixin",
 			"LevelRendererTranslucentResortFastMixin",
 			"RenderSectionRegionFastMixin",
+			"RenderSectionReleaseMixin",
 			"RotatingSectionStorageFastMixin",
 			"SectionCopyFastMixin",
 			"SectionDirtyStateEpochMixin",
@@ -148,6 +149,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			registerYield(m, "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
 		}
 		registerYield("BakedSheetGlyphFastWriteMixin", "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		registerRequires("AuroraMemoryCaptureMixin", "aurora");
+		registerRequires("AuroraMemoryRecorderMixin", "aurora");
 		for (String adapter : LEGACY_AURORA_ADAPTERS) {
 			registerRequires(adapter, "aurora");
 			registerYield(adapter, "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
@@ -321,6 +324,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	@Override
 	protected boolean isConfigEnabled(String simpleName, EphemeraConfig cfg) {
 		return switch (simpleName) {
+			case "AuroraMemoryCaptureMixin" -> cfg.framePacerEnabled;
+			case "AuroraMemoryRecorderMixin" -> cfg.networkFastVarInt;
 			// Backend
 			case "BaseGpuBufferSliceMixin", "FrontendRenderPassMixin", "FrontendRenderPipelineMixin",
 				 "DynamicGpuDataFastMixin", "DynamicGpuDataStorageMappedFastMixin",
@@ -392,7 +397,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "NumericAddressMixin", "ResolvedServerAddressFastMixin", "ServerNameResolverFastMixin" -> cfg.loadingFastIpPing;
 			case "CameraCullFrustumReuseMixin", "FrustumFastMixin", "RotatingSectionStorageFastMixin", "LevelExtractorBlockEntityFastMixin",
 				 "LevelRendererTranslucentResortFastMixin",
-				 "EntityRendererFrustumFastMixin", "SectionCopyFastMixin", "RenderSectionRegionFastMixin" -> cfg.terrainFastFrustumAndGrid;
+				 "EntityRendererFrustumFastMixin", "SectionCopyFastMixin", "RenderSectionRegionFastMixin",
+				 "RenderSectionReleaseMixin" -> cfg.terrainFastFrustumAndGrid;
 			case "SectionOcclusionGraphExecutorMixin" -> cfg.terrainAsyncGraphUpdates;
 			case "GuiRendererRetainedFrameMixin", "GuiRendererDrawAccessMixin",
 				 "StagedVertexBufferPoolEndFrameMixin" -> cfg.guiHudFrameCache;

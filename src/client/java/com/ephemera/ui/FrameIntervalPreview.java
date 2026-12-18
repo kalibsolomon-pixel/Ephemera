@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import static com.ephemera.ui.VideoPalette.colors;
+
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.network.chat.Component;
@@ -33,10 +35,10 @@ final class FrameIntervalPreview {
 			capTime = cap > 0 ? period(cap) : "";
 			displayTime = period(hz);
 		}
-		UiTheme.box(g, x, y, width, HEIGHT, UiTheme.SURFACE_SUNKEN);
+		UiTheme.box(g, x, y, width, HEIGHT, colors.sunken);
 		int w = width - 18;
-		drawBar(g, font, x + 9, y + 7, w, capLabel, capTime, barWidth(cap, hz, w), UiTheme.ACCENT_LINE);
-		drawBar(g, font, x + 9, y + 30, w, displayLabel, displayTime, barWidth(hz, cap, w), UiTheme.TEXT_DIM);
+		drawBar(g, font, x + 9, y + 7, w, capLabel, capTime, barWidth(cap, hz, w), colors.marker);
+		drawBar(g, font, x + 9, y + 30, w, displayLabel, displayTime, barWidth(hz, cap, w), colors.secondary);
 	}
 
 	private static void drawBar(GuiGraphicsExtractor g, Font font, int x, int y, int w,
@@ -44,8 +46,8 @@ final class FrameIntervalPreview {
 		int valueWidth = font.width(value);
 		g.text(font, UiTheme.fit(font, label, w - valueWidth - 4), x, y, color, false);
 		if (length > 0) {
-			g.text(font, value, x + w - valueWidth, y, UiTheme.TEXT, false);
-			UiTheme.box(g, x, y + 12, w, 3, UiTheme.TRACK);
+			g.text(font, value, x + w - valueWidth, y, colors.text, false);
+			UiTheme.box(g, x, y + 12, w, 3, colors.track);
 			UiTheme.box(g, x, y + 12, length, 3, color);
 		}
 	}

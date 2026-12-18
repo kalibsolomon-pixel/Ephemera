@@ -43,13 +43,15 @@ final class VanillaVideoOptions {
 
 	// --- pages ---
 
-	/** The options people change most, first, the way Sodium's General page leads with distances. */
+	// Reese's renders Sodium's unnamed groups in registration order. Keep the names for search.
 	void general(List<SettingRow> r) {
-		r.add(new SettingRow.Header("ephemera.section.distances"));
+		r.add(SettingRow.Header.group("ephemera.section.distances"));
 		add(r, options.renderDistance());
 		add(r, options.simulationDistance());
-		add(r, options.entityDistanceScaling());
-		r.add(new SettingRow.Header("ephemera.section.window"));
+		add(r, options.gamma());
+
+		r.add(SettingRow.Header.group("ephemera.section.window"));
+		add(r, options.guiScale());
 		r.add(new SettingRow.Choice<>(new FullscreenModeBinding(minecraft), FullscreenModeBinding.MODES));
 		SettingRow resolution = row(fullscreenResolution);
 		if (resolution != null) {
@@ -62,31 +64,38 @@ final class VanillaVideoOptions {
 		if (macMenuVisibility != null) {
 			add(r, macMenuVisibility);
 		}
-		add(r, options.preferredGraphicsBackend());
-		r.add(new SettingRow.Header("ephemera.section.frameRate"));
-		r.add(FrameRateLimitBinding.row(options));
 		add(r, options.enableVsync());
-		add(r, options.inactivityFpsLimit());
-		r.add(new SettingRow.Header("ephemera.section.interface"));
-		add(r, options.guiScale());
-		add(r, options.gamma());
-		add(r, options.menuBackgroundBlurriness());
+		r.add(FrameRateLimitBinding.row(options));
+
+		r.add(SettingRow.Header.group("ephemera.section.interface"));
 		add(r, options.attackIndicator());
 		add(r, options.showAutosaveIndicator());
+
+		r.add(SettingRow.Header.group("options.graphicsApi"));
+		add(r, options.preferredGraphicsBackend());
+	}
+
+	void quality(List<SettingRow> r) {
+		r.add(SettingRow.Header.group("ephemera.section.preset"));
+		add(r, options.improvedTransparency());
+
+		r.add(SettingRow.Header.group("ephemera.section.effects"));
+		add(r, options.cloudStatus());
+		add(r, options.cloudRange());
+		add(r, options.weatherRadius());
+		add(r, options.cutoutLeaves());
+		add(r, options.particles());
+		add(r, options.ambientOcclusion());
+		add(r, options.biomeBlendRadius());
+		add(r, options.entityDistanceScaling());
+		add(r, options.entityShadows());
 		add(r, options.vignette());
-	}
+		add(r, options.chunkSectionFadeInTime());
 
-	void camera(List<SettingRow> r) {
-		add(r, options.fov());
-		add(r, options.fovEffectScale());
-		add(r, options.bobView());
-	}
-
-	void presetAndTextures(List<SettingRow> r) {
-		r.add(new SettingRow.Header("ephemera.section.preset"));
-		add(r, options.graphicsPreset());
-		r.add(new SettingRow.Header("ephemera.section.textures"));
+		r.add(SettingRow.Header.group("ephemera.section.textures"));
 		add(r, options.mipmapLevels());
+
+		r.add(SettingRow.Header.group("options.textureFiltering"));
 		add(r, options.textureFiltering());
 		SettingRow anisotropy = row(options.maxAnisotropyBit());
 		if (anisotropy != null) {
@@ -95,20 +104,10 @@ final class VanillaVideoOptions {
 		}
 	}
 
-	void chunksAndEffects(List<SettingRow> r) {
-		r.add(new SettingRow.Header("ephemera.section.chunks"));
-		add(r, options.prioritizeChunkUpdates());
-		add(r, options.chunkSectionFadeInTime());
-		add(r, options.biomeBlendRadius());
-		r.add(new SettingRow.Header("ephemera.section.effects"));
-		add(r, options.ambientOcclusion());
-		add(r, options.cloudStatus());
-		add(r, options.cloudRange());
-		add(r, options.weatherRadius());
-		add(r, options.particles());
-		add(r, options.entityShadows());
-		add(r, options.cutoutLeaves());
-		add(r, options.improvedTransparency());
+	void camera(List<SettingRow> r) {
+		add(r, options.fov());
+		add(r, options.fovEffectScale());
+		add(r, options.bobView());
 	}
 
 	// --- lifecycle ---
@@ -209,7 +208,7 @@ final class VanillaVideoOptions {
 
 	// --- rows ---
 
-	private void add(List<SettingRow> rows, OptionInstance<?> option) {
+	void add(List<SettingRow> rows, OptionInstance<?> option) {
 		SettingRow row = row(option);
 		if (row != null) {
 			rows.add(row);

@@ -1,0 +1,11 @@
+{
+  "providers": [
+    {
+      "type": "ttf",
+      "file": "ephemera:settings-icons.ttf",
+      "shift": [0, 3],
+      "size": 13,
+      "oversample": 4
+    }
+  ]
+}

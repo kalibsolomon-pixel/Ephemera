@@ -4,6 +4,7 @@ import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.FastFrustumMath;
 import com.ephemera.core.terrain.QuadBuckets;
+import com.ephemera.core.terrain.RegionSlots;
 import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.mixin.client.terrain.TerrainFogRendererAccessor;
 import com.ephemera.mixin.client.terrain.TerrainRenderSectionFadeAccessor;
@@ -88,14 +89,7 @@ public final class ChunkRenderBatcher {
 	private final Matrix4f frameModelView = new Matrix4f();
 	private final RegionalChunkBatchPlan plan = new RegionalChunkBatchPlan();
 	private final InstanceBufferRing instanceRing = new InstanceBufferRing();
-	// Flat L1-resident region-key -> instance-index table with O(1) 32-slot direct-mapped fast probe.
-	private final long[] regionProbeKeys = new long[32];
-	private final int[] regionProbeInsts = new int[32];
-	private final int[] regionProbeGens = new int[32];
-	private int regionGen = 1;
-	private long[] regionKeys = new long[32];
-	private int[] regionInsts = new int[32];
-	private int regionCount;
+	private final RegionSlots regionInstances = new RegionSlots();
 	private final ObjectArrayList<SectionMeshRenderCache> spriteSections = new ObjectArrayList<>();
 
 	// Flat per-instance ChunkSectionInfo arrays packed into InstanceBufferRing (zero GC).
@@ -261,11 +255,7 @@ public final class ChunkRenderBatcher {
 		}
 		spriteSections.clear();
 		spriteSections.trim(256);
-		regionCount = 0;
-		if (regionKeys.length > 256) {
-			regionKeys = new long[32];
-			regionInsts = new int[32];
-		}
+		regionInstances.reset();
 		TerrainTopology.bumpTopology();
 	}
 
@@ -568,11 +558,7 @@ public final class ChunkRenderBatcher {
 
 		instCount = 0;
 		plan.begin(sortTranslucent);
-		regionCount = 0;
-		if (++regionGen == 0) {
-			java.util.Arrays.fill(regionProbeGens, 0);
-			regionGen = 1;
-		}
+		regionInstances.clear();
 		spriteSections.clear();
 		long lastRegionKey = Long.MIN_VALUE;
 		int lastRegionInst = -1;
@@ -1080,35 +1066,12 @@ public final class ChunkRenderBatcher {
 	}
 
 	private int findOrAddRegionInstance(long key, int originX, int originY, int originZ) {
-		int gen = regionGen;
-		int slot = (int) (key ^ (key >>> 17) ^ (key >>> 34)) & 31;
-		if (regionProbeGens[slot] == gen && regionProbeKeys[slot] == key) {
-			return regionProbeInsts[slot];
+		int instance = regionInstances.get(key);
+		if (instance < 0) {
+			instance = addInstance(originX, originY, originZ, 1.0f);
+			regionInstances.put(key, instance);
 		}
-		long[] keys = regionKeys;
-		int count = regionCount;
-		for (int i = 0; i < count; i++) {
-			if (keys[i] == key) {
-				int instIdx = regionInsts[i];
-				regionProbeKeys[slot] = key;
-				regionProbeInsts[slot] = instIdx;
-				regionProbeGens[slot] = gen;
-				return instIdx;
-			}
-		}
-		int instIdx = addInstance(originX, originY, originZ, 1.0f);
-		if (count == keys.length) {
-			int next = count << 1;
-			regionKeys = keys = java.util.Arrays.copyOf(keys, next);
-			regionInsts = java.util.Arrays.copyOf(regionInsts, next);
-		}
-		keys[count] = key;
-		regionInsts[count] = instIdx;
-		regionCount = count + 1;
-		regionProbeKeys[slot] = key;
-		regionProbeInsts[slot] = instIdx;
-		regionProbeGens[slot] = gen;
-		return instIdx;
+		return instance;
 	}
 
 	private int addInstance(int x, int y, int z, float vis) {

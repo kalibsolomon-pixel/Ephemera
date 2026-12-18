@@ -146,12 +146,16 @@ public final class FastQuadWriter {
 			}
 		}
 
+		// A model can use the same sprite for every face. All faces in this run
+		// share a visibility timestamp. Always start fresh on the next submission.
+		TextureAtlasSprite lastSprite = null;
 		for (int i = start; i < end; i++) {
 			BakedQuad q = array != null ? array[i] : quads.get(i);
-			if (trackSprites) {
+			BakedQuad.MaterialInfo info = q.materialInfo();
+			if (trackSprites && info.sprite() != lastSprite) {
+				lastSprite = info.sprite();
 				VisibleSpriteTracker.markExternal(q);
 			}
-			BakedQuad.MaterialInfo info = q.materialInfo();
 			int packedColor = -1;
 			if (info.isTinted()) {
 				int ti = info.tintIndex();

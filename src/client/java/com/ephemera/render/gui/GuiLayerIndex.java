@@ -2,7 +2,6 @@ package com.ephemera.render.gui;
 
 import com.ephemera.core.gui.GuiBoundsIndex;
 import com.ephemera.core.gui.IndexedRectList;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.state.gui.ScreenArea;
 
@@ -35,87 +34,67 @@ public final class GuiLayerIndex {
 	private static final int MAX_POOLED_LISTS = 512;
 	private static final int MAX_POOLED_RECT_CAPACITY = 256;
 
-	// Render-thread frame-scoped pool for IndexedRectList instances created by GuiRenderState$Node.
-	// Eliminates ~70 MB of per-frame GuiBoundsIndex int[] + ArrayList Object[] churn. Flat arrays + int
-	// counts: no ArrayList bounds/modCount bookkeeping on the per-node borrow path.
-	@SuppressWarnings("unchecked")
-	private static final IndexedRectList<ScreenArea>[] FREE_LISTS = new IndexedRectList[MAX_POOLED_LISTS];
-	@SuppressWarnings("unchecked")
-	private static final IndexedRectList<ScreenArea>[] IN_USE_LISTS = new IndexedRectList[MAX_POOLED_LISTS];
-	private static int freeCount;
-	private static int inUseCount;
 	private static final int MAX_POOLED_GLYPH_LISTS = 256;
-	@SuppressWarnings("unchecked")
-	private static final ArrayList<Object>[] FREE_GLYPH_LISTS = new ArrayList[MAX_POOLED_GLYPH_LISTS];
-	@SuppressWarnings("unchecked")
-	private static final ArrayList<Object>[] IN_USE_GLYPH_LISTS = new ArrayList[MAX_POOLED_GLYPH_LISTS];
-	private static int freeGlyphCount;
-	private static int inUseGlyphCount;
-	private static boolean framePoolReady;
 
-	public static IndexedRectList<ScreenArea> borrowList() {
-		Minecraft mc = Minecraft.getInstance();
-		if (!framePoolReady || mc == null || !mc.isSameThread()) {
+	// A reset belongs to one GuiRenderState. Offscreen renders and overlays can reset
+	// while the HUD still holds its lists, so never share in-use slots between states.
+	// Reuse the same slots in frame order without shuffling references between stacks.
+	private final ArrayList<IndexedRectList<ScreenArea>> layers = new ArrayList<>();
+	private final ArrayList<ArrayList<Object>> glyphLayers = new ArrayList<>();
+	private int usedLayers;
+	private int usedGlyphLayers;
+
+	public IndexedRectList<ScreenArea> borrowList() {
+		if (usedLayers == MAX_POOLED_LISTS) {
 			return new IndexedRectList<>(AREA_BOUNDS);
 		}
-		IndexedRectList<ScreenArea> list;
-		if (freeCount > 0) {
-			list = FREE_LISTS[--freeCount];
-			FREE_LISTS[freeCount] = null;
-		} else {
-			list = new IndexedRectList<>(AREA_BOUNDS);
+		int slot = usedLayers++;
+		if (slot == layers.size()) {
+			layers.add(new IndexedRectList<>(AREA_BOUNDS));
 		}
-		if (inUseCount < MAX_POOLED_LISTS) {
-			IN_USE_LISTS[inUseCount++] = list;
+		IndexedRectList<ScreenArea> list = layers.get(slot);
+		if (list == null) {
+			list = new IndexedRectList<>(AREA_BOUNDS);
+			layers.set(slot, list);
 		}
 		return list;
 	}
 
-	@SuppressWarnings("rawtypes")
-	public static ArrayList borrowGlyphList() {
-		Minecraft mc = Minecraft.getInstance();
-		if (!framePoolReady || mc == null || !mc.isSameThread()) {
+	public ArrayList<Object> borrowGlyphList() {
+		if (usedGlyphLayers == MAX_POOLED_GLYPH_LISTS) {
 			return new ArrayList<>(16);
 		}
-		ArrayList<Object> list;
-		if (freeGlyphCount > 0) {
-			list = FREE_GLYPH_LISTS[--freeGlyphCount];
-			FREE_GLYPH_LISTS[freeGlyphCount] = null;
-		} else {
-			list = new ArrayList<>(16);
+		int slot = usedGlyphLayers++;
+		if (slot == glyphLayers.size()) {
+			glyphLayers.add(new ArrayList<>(16));
 		}
-		if (inUseGlyphCount < MAX_POOLED_GLYPH_LISTS) {
-			IN_USE_GLYPH_LISTS[inUseGlyphCount++] = list;
+		ArrayList<Object> list = glyphLayers.get(slot);
+		if (list == null) {
+			list = new ArrayList<>(16);
+			glyphLayers.set(slot, list);
 		}
 		return list;
 	}
 
-	/** Called at {@code GuiRenderState.reset()} HEAD to recycle previous frame's layer lists. */
-	public static void recycleFrameLists() {
-		Minecraft mc = Minecraft.getInstance();
-		if (mc == null || !mc.isSameThread()) {
-			return;
-		}
-		framePoolReady = true;
-		for (int i = inUseCount - 1; i >= 0; i--) {
-			IndexedRectList<ScreenArea> list = IN_USE_LISTS[i];
-			IN_USE_LISTS[i] = null;
-			list.clear();
-			if (freeCount < MAX_POOLED_LISTS && list.indexBackingCapacity() <= MAX_POOLED_RECT_CAPACITY) {
-				FREE_LISTS[freeCount++] = list;
+	private void recycleFrameLists() {
+		for (int i = 0; i < usedLayers; i++) {
+			IndexedRectList<ScreenArea> list = layers.get(i);
+			if (list.size() > MAX_POOLED_RECT_CAPACITY || list.indexBackingCapacity() > MAX_POOLED_RECT_CAPACITY) {
+				layers.set(i, null);
+			} else {
+				list.clear();
 			}
 		}
-		inUseCount = 0;
-		for (int i = inUseGlyphCount - 1; i >= 0; i--) {
-			ArrayList<Object> list = IN_USE_GLYPH_LISTS[i];
-			IN_USE_GLYPH_LISTS[i] = null;
-			int size = list.size();
-			list.clear();
-			if (freeGlyphCount < MAX_POOLED_GLYPH_LISTS && size <= MAX_POOLED_RECT_CAPACITY) {
-				FREE_GLYPH_LISTS[freeGlyphCount++] = list;
+		usedLayers = 0;
+		for (int i = 0; i < usedGlyphLayers; i++) {
+			ArrayList<Object> list = glyphLayers.get(i);
+			if (list.size() > MAX_POOLED_RECT_CAPACITY) {
+				glyphLayers.set(i, null);
+			} else {
+				list.clear();
 			}
 		}
-		inUseGlyphCount = 0;
+		usedGlyphLayers = 0;
 	}
 
 	private final IdentityHashMap<List<?>, Entry> lists = new IdentityHashMap<>();

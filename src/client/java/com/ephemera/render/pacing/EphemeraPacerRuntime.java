@@ -159,6 +159,11 @@ public final class EphemeraPacerRuntime {
 		}
 	}
 
+	/** Called on the game thread by the optional Aurora Memory tick hook. */
+	public static void expectReplayTick(long remainingMs) {
+		PACER.expectHeavyTick(remainingMs > 0L ? System.nanoTime() + remainingMs * 1_000_000L : 0L);
+	}
+
 	public static boolean ownsAuroraPacing() {
 		return auroraLimits != null && EphemeraCommon.config().framePacerEnabled
 			&& !MixinHealth.hasFailed("MinecraftFramePacingMixin")
@@ -521,7 +526,8 @@ public final class EphemeraPacerRuntime {
 			long nsUntilTick = nsUntilNextGameTick(mc);
 			boolean subMsStable = cfg.framePacerSubMsTimer && mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge;
 			long beforeStage1 = now;
-			boolean smoothRecovery = fifoLatestReady && target == refresh && windowActive && !windowMinimized;
+			boolean smoothRecovery = VsyncEffectivenessMonitor.shouldSmoothRecovery(
+				fifoLatestReady, target, refresh, windowActive, windowMinimized);
 			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
 				subMsStable, smoothRecovery);
 			now = System.nanoTime();
@@ -714,7 +720,7 @@ public final class EphemeraPacerRuntime {
 		int target = prePresentTarget;
 		prePresentTarget = 0;
 		if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
-			PACER.paceTwoStagePrePresent(target, prePresentSpinTailMicros, prePresentCapture);
+			PACER.paceTwoStagePrePresent(target, prePresentSpinTailMicros, prePresentCapture, lastRefreshHz);
 			postPresentTarget = target;
 			long afterPaceNs = System.nanoTime();
 			prePresentWallNs = afterPaceNs;
@@ -771,7 +777,7 @@ public final class EphemeraPacerRuntime {
 		prePresentTarget = 0;
 		if (preTarget > 0 && EphemeraCommon.config().framePacerEnabled) {
 			// Surface was not acquired this frame (e.g., minimized/occluded); still honor cadence.
-			PACER.paceTwoStagePrePresent(preTarget, prePresentSpinTailMicros, prePresentCapture);
+			PACER.paceTwoStagePrePresent(preTarget, prePresentSpinTailMicros, prePresentCapture, lastRefreshHz);
 			now = System.nanoTime();
 		}
 		if (!diagnosticsSampledThisFrame) {

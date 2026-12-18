@@ -6,6 +6,52 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class VideoLayoutTest {
 	@Test
+	void roundedMasksMirrorAcrossPixelBoundariesAtEveryScale() {
+		for (int scale = 1; scale <= 6; scale++) {
+			for (int radius = scale; radius <= 10 * scale; radius += scale) {
+				int partial = 0;
+				for (int x = 0; x < radius; x++) {
+					for (int y = 0; y < radius; y++) {
+						int alpha = VideoSurface.coverage(x, y, radius);
+						assertEquals(alpha, VideoSurface.coverage(-1 - x, y, radius));
+						assertEquals(alpha, VideoSurface.coverage(x, -1 - y, radius));
+						assertEquals(alpha, VideoSurface.coverage(y, x, radius));
+						assertTrue(VideoSurface.coverage(x, y, radius - scale) <= alpha);
+						if (alpha > 0 && alpha < 255) partial++;
+					}
+				}
+				assertTrue(partial > 0);
+			}
+		}
+	}
+
+	@Test
+	void segmentedButtonsShareRoundingAndKeepBothEndInsets() {
+		for (int width = 120; width <= 125; width++) {
+			for (int count = 2; count <= 3; count++) {
+				int start = 17;
+				for (int i = 0; i < count; i++) {
+					int left = SettingRow.Choice.segmentPillX(17, width, count, i);
+					int w = SettingRow.Choice.segmentPillW(17, width, count, left);
+					assertEquals(start + 1, left);
+					assertEquals((int) Math.round((i + 1) * (double) width / count), left + w + 1 - 17);
+					start = left + w + 1;
+				}
+				assertEquals(17 + width, start);
+			}
+		}
+	}
+
+	@Test
+	void widerSliderValuesLeaveTheTrackStartAligned() {
+		int regular = VideoLayout.slider(330, 0, 65, 58, 0).width();
+		for (int value : new int[]{79, 94, 96}) {
+			int wide = VideoLayout.slider(330, 0, 65, value, 0).width();
+			assertEquals(regular + 58, wide + value);
+		}
+	}
+
+	@Test
 	void controlsFitAtScaleFourAndStackAtScaleSix() {
 		// Minecraft's English font at 1440p, including the experimental Vulkan caption.
 		var api = VideoLayout.choice(322, 0, 64, 146);
@@ -87,24 +133,22 @@ class VideoLayoutTest {
 	}
 
 	@Test
-	void descriptionsFitBesideControlsAtTypicalDesktopScales() {
-		for (int w : new int[]{640, 800, 854, 960, 1280}) {
-			int h = w * 9 / 16;
-			var layout = VideoLayout.measure(w, h, 120);
-			assertTrue(layout.helpWidth() >= 150);
-			assertTrue(layout.listWidth() >= 280);
-			assertTrue(layout.width() <= w - 16);
-			assertEquals(layout.width(), layout.listWidth() + layout.railWidth() + layout.helpWidth() + 2 * VideoLayout.GAP);
+	void desktopPanelUsesOnlyTheRailAndOptionsColumn() {
+		for (int w : new int[]{640, 800, 854, 960, 1280, 1920}) {
+			var layout = VideoLayout.measure(w, 120);
+			assertEquals(12, layout.inset());
+			assertEquals(472, layout.panelWidth());
+			assertEquals(318, layout.listWidth());
+			assertEquals(layout.width(), layout.listWidth() + layout.railWidth() + VideoLayout.GAP);
 		}
 	}
 
 	@Test
-	void narrowWindowsKeepTheControlsAndUseFloatingHelp() {
-		for (int w : new int[]{240, 320, 360, 427, 480}) {
-			var layout = VideoLayout.measure(w, 240, 200);
-			assertEquals(0, layout.helpWidth());
+	void narrowWindowsKeepTheControlsWithinThePanel() {
+		for (int w : new int[]{240, 320, 360, 427, 480, 500}) {
+			var layout = VideoLayout.measure(w, 200);
 			assertTrue(layout.listWidth() >= Math.min(115, w - 125));
-			assertTrue(layout.width() <= w - 16);
+			assertTrue(layout.panelWidth() <= w);
 			assertEquals(layout.width(), layout.listWidth() + layout.railWidth() + VideoLayout.GAP);
 		}
 	}

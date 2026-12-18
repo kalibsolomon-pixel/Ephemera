@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import static com.ephemera.ui.VideoPalette.colors;
+
 import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.platform.RawMouseResampler;
 import java.util.Locale;
@@ -87,15 +89,15 @@ final class MotionStepPreview {
 			directRange = range(steps.direct(), timer);
 			smoothRange = range(steps.smooth(), timer);
 		}
-		UiTheme.box(g, x, y, w, HEIGHT, UiTheme.SURFACE_SUNKEN);
-		g.text(font, UiTheme.fit(font, title, w - 18), x + 9, y + 6, UiTheme.TEXT_DIM, false);
+		UiTheme.box(g, x, y, w, HEIGHT, colors.sunken);
+		g.text(font, UiTheme.fit(font, title, w - 18), x + 9, y + 6, colors.secondary, false);
 		drawSteps(g, font, x + 9, y + 20, w - 18, direct, directRange, steps.direct(), !enabled);
 		drawSteps(g, font, x + 9, y + 48, w - 18, smooth, smoothRange, steps.smooth(), enabled);
 	}
 
 	private void drawSteps(GuiGraphicsExtractor g, Font font, int x, int y, int w, String label,
 			String range, double[] values, boolean selected) {
-		int color = selected ? UiTheme.ACCENT_LINE : UiTheme.TEXT_FAINT;
+		int color = selected ? colors.marker : colors.muted;
 		int rangeWidth = font.width(range);
 		g.text(font, UiTheme.fit(font, label, w - rangeWidth - 4), x, y, color, false);
 		g.text(font, range, x + w - rangeWidth, y, color, false);

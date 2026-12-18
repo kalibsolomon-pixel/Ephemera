@@ -170,7 +170,7 @@ All visual features are live-configurable, sub-0.05 ms overhead, and automatical
 - **Smooth Fog &amp; Interleaved Gradient Dithering**: Hermite smoothstep fog curve with zero-centered IGN dithering across terrain, sky, clouds, entities, and particles to eliminate 8-bit sky/fog banding.
 - **Atmospheric Horizon, Enhanced AO, Crisp Anisotropic Mipmaps, Smooth Chunk Fade, Underwater Clarity**: Subtle horizon warmth, tunable AO contrast curve, Blaze3D anisotropic block-atlas samplers (up to 16&times; on both backends), cubic ease-out chunk fade-in, and optional extended underwater visibility.
 - **Dynamic Lights &amp; Optional Held World Light**: Zero-chunk-rebuild entity/hand dynamic lights via a 16-block spatial hash (`DynamicLightGrid`), plus an optional opt-in **Held World Light** shader mode that illuminates nearby terrain around your held light source with wall-leak clamping.
-- **Full-Page Video Settings UI (`EphemeraSettingsScreen`)**: Replaces vanilla Video Settings with a Reese's Sodium Options-style layout (search bar, grouped page rail, flush rows, hover descriptions) carrying every Minecraft General &amp; Quality option (including sliders for GUI Scale and Windowed / Borderless / Exclusive fullscreen mode) alongside dedicated Ephemera Frame Pacing, Rendering, Culling, Visuals, Interface, Engine &amp; Memory, and live **Diagnostics** pages (FPS, median, p99, 1%/0.1% lows, mixin health, occlusion counters, and optional HUD overlay). The original vanilla screen stays one click away.
+- **Video Settings** opens along the left edge over a blurred background. It follows Aurora Client's active theme or uses gray-blue and pale yellow on its own. General and Quality follow the option order and groups in Reese's Sodium Options. Search across tabs, hover or use the arrow keys for details, and choose Vanilla screen to return to Minecraft's controls.
 
 ---
 
@@ -217,7 +217,7 @@ When paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Cl
 ### Installation
 1. Install **Fabric Loader 0.20.0+** for **Minecraft 26.2 or 26.3** (Java 25+).
 2. Download the matching `ephemera-<version>-mc<minecraft>.jar` from [GitHub Releases](https://github.com/kalibsolomon-pixel/Ephemera/releases/latest) and place it in your `mods/` folder.
-3. *(Optional)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; Display &rarr; Graphics API**.
+3. *(Optional)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; General &rarr; Graphics API**.
 
 ### Building from Source
 

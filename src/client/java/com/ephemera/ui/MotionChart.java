@@ -1,5 +1,7 @@
 package com.ephemera.ui;
 
+import static com.ephemera.ui.VideoPalette.colors;
+
 import com.ephemera.core.diagnostics.MotionTiming.Timeline;
 import java.util.Locale;
 import net.minecraft.client.gui.Font;
@@ -29,8 +31,8 @@ final class MotionChart {
 			frame = String.format(Locale.ROOT, "%.2f ms", data.pair(bin).frameMs());
 			motion = String.format(Locale.ROOT, "%.2f ms", data.pair(bin).motionMs());
 		}
-		UiTheme.box(g, x, y, width, HEIGHT, UiTheme.SURFACE_SUNKEN);
-		label(g, font, left, y + 6, w, FRAME, frame, UiTheme.ACCENT_LINE);
+		UiTheme.box(g, x, y, width, HEIGHT, colors.sunken);
+		label(g, font, left, y + 6, w, FRAME, frame, colors.marker);
 		label(g, font, left, y + 19, w, MOTION, motion, UiTheme.WARN);
 		double scale = (bottom - top) / data.scale();
 		for (int i = 0; i < Timeline.BINS; i++) {
@@ -39,12 +41,12 @@ final class MotionChart {
 			int a = left + i * w / Timeline.BINS;
 			int b = left + (i + 1) * w / Timeline.BINS;
 			int mid = (a + b) / 2;
-			if (i == bin) g.fill(a, top - 3, b, bottom + 3, UiTheme.TRACK);
+			if (i == bin) g.fill(a, top - 3, b, bottom + 3, colors.track);
 			int frameHeight = Math.max(1, (int) Math.round(pair.frameMs() * scale));
 			int stepHeight = (int) Math.round(pair.motionMs() * scale);
-			g.fill(a, bottom - frameHeight, mid, bottom, i == bin ? UiTheme.ACCENT_LINE : UiTheme.ACCENT);
+			g.fill(a, bottom - frameHeight, mid, bottom, i == bin ? colors.marker : colors.action);
 			if (stepHeight > 0) g.fill(mid, bottom - stepHeight, b, bottom, i == bin ? UiTheme.WARN : 0xFF986835);
-			if (i == bin) g.fill(a, bottom + 2, b, bottom + 4, UiTheme.ON_ACCENT);
+			if (i == bin) g.fill(a, bottom + 2, b, bottom + 4, colors.onAction);
 		}
 	}
 

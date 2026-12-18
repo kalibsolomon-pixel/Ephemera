@@ -92,11 +92,11 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
-			case "LightChunkCacheMixin", "LightPacketOwnershipMixin", "LightSectionCacheMixin", "LightWorkMixin",
+			case "ChunkSkyLightSourcesMixin", "LightChunkCacheMixin", "LightPacketOwnershipMixin", "LightSectionCacheMixin", "LightWorkMixin",
 				 "LayerLightSectionStorageFastMixin",
 				 "BlockLightMapCopyMixin", "SkyLightMapCopyMixin" -> cfg.engineFastLighting;
 			case "ConnectionFlushMixin" -> cfg.networkFlushConsolidation;
-			case "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
+			case "Utf8StringFastMixin", "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
 			case "GizmosCollectorAccess", "GizmosPoolMixin", "GizmosTemporaryCollectionMixin",
 				 "LivingEntityDirtyAttributesMixin" -> cfg.engineIdleShortCircuits;
 			default -> true;
@@ -201,9 +201,11 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("LayerLightSectionStorageFastMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("BlockLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("SkyLightMapCopyMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
+		registerYield("ChunkSkyLightSourcesMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("LightWorkMixin", "scalablelux", "starlight", "lithium", "radium", "canary");
 		registerYield("ConnectionFlushMixin", "krypton");
 		registerYield("VarIntFastMixin", "krypton");
+		registerYield("Utf8StringFastMixin", "krypton");
 		registerYield("VarLongFastMixin", "krypton");
 		registerYield("ProfilerFastMixin", "badoptimizations");
 	}
