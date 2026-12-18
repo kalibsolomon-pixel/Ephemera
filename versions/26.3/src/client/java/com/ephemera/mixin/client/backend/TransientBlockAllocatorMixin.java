@@ -70,7 +70,9 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 		this.currentBlock = null;
 		this.currentOffset = this.blockSize;
 		boolean retainEnabled = !ephemera$closed
-			&& (EphemeraCommon.config().backendVulkanModernGpu || EphemeraCommon.config().terrainVulkanMeshShaders);
+			&& (EphemeraCommon.config().backendVulkanModernGpu
+				|| EphemeraCommon.config().terrainVulkanMeshShaders
+				|| EphemeraCommon.config().backendGlDispatchCache);
 		if (!retainEnabled) {
 			ephemera$hasIdleSince = false;
 			for (int i = 0, n = this.freeBlocks.size(); i < n; i++) {
@@ -141,7 +143,9 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 		}
 		if (ephemera$closed) {
 			ephemera$freeAll();
-		} else if (EphemeraCommon.config().backendVulkanModernGpu || EphemeraCommon.config().terrainVulkanMeshShaders) {
+		} else if (EphemeraCommon.config().backendVulkanModernGpu
+				|| EphemeraCommon.config().terrainVulkanMeshShaders
+				|| EphemeraCommon.config().backendGlDispatchCache) {
 			ephemera$trimToWarmCap();
 		}
 	}

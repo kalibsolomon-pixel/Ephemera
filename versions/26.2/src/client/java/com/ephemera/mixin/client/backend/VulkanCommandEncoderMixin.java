@@ -59,6 +59,9 @@ import org.lwjgl.vulkan.VkPhysicalDevice;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkQueueFamilyProperties;
+import org.lwjgl.vulkan.VkRect2D;
+import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
+import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -185,6 +188,17 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private GpuTextureView ephemera$activeColorView;
 	@Unique private GpuTextureView ephemera$activeDepthView;
 	@Unique private RenderPass.RenderArea ephemera$activeRenderArea;
+	// Render-thread persistent off-heap scratch structs for createRenderPass (eliminates per-pass
+	// LWJGL VkRenderingAttachmentInfo$Buffer, VkRenderingInfo, VkRect2D wrapper allocations).
+	@Unique private static final int EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS = 8;
+	@Unique private static long ephemera$rpScratchAddr;
+	@Unique private static VkRect2D ephemera$rpRect;
+	@Unique private static VkRenderingInfo ephemera$rpRenderingInfo;
+	@Unique private static VkRenderingAttachmentInfo ephemera$rpDepthAttachment;
+	@Unique private static VkRenderingAttachmentInfo.Buffer[] ephemera$rpColorBuffers;
+	@Unique private static long ephemera$rpColorBaseAddr;
+	@Unique private static long ephemera$rpDepthAddr;
+	@Unique private static long ephemera$rpInfoAddr;
 
 	@Override
 	public VulkanDevice ephemera$device() {
@@ -375,6 +389,89 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			}
 		}
 		ephemera$pendingGraphics = true;
+	}
+
+	@Unique
+	private static boolean ephemera$ensureRenderPassScratch() {
+		if (ephemera$rpScratchAddr != 0L) {
+			return true;
+		}
+		int rectSize = (VkRect2D.SIZEOF + 15) & ~15;
+		int infoSize = (VkRenderingInfo.SIZEOF + 15) & ~15;
+		int attSize = (VkRenderingAttachmentInfo.SIZEOF + 15) & ~15;
+		int colorBytes = VkRenderingAttachmentInfo.SIZEOF * EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS;
+		long total = rectSize + infoSize + attSize + colorBytes;
+		long addr = MemoryUtil.nmemCalloc(1L, total);
+		if (addr == 0L) {
+			return false;
+		}
+		long infoAddr = addr + rectSize;
+		long depthAddr = infoAddr + infoSize;
+		long colorAddr = depthAddr + attSize;
+		ephemera$rpRect = VkRect2D.create(addr);
+		ephemera$rpRenderingInfo = VkRenderingInfo.create(infoAddr);
+		ephemera$rpDepthAttachment = VkRenderingAttachmentInfo.create(depthAddr);
+		VkRenderingAttachmentInfo.Buffer[] bufs = new VkRenderingAttachmentInfo.Buffer[EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS + 1];
+		for (int i = 1; i <= EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS; i++) {
+			bufs[i] = VkRenderingAttachmentInfo.create(colorAddr, i);
+		}
+		ephemera$rpInfoAddr = infoAddr;
+		ephemera$rpDepthAddr = depthAddr;
+		ephemera$rpColorBaseAddr = colorAddr;
+		ephemera$rpColorBuffers = bufs;
+		ephemera$rpScratchAddr = addr;
+		return true;
+	}
+
+	@Redirect(
+		method = "createRenderPass",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRect2D;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRect2D;")
+	)
+	private VkRect2D ephemera$reuseRenderPassRect(MemoryStack stack) {
+		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+			MemoryUtil.memSet(ephemera$rpScratchAddr, 0, VkRect2D.SIZEOF);
+			return ephemera$rpRect;
+		}
+		return VkRect2D.calloc(stack);
+	}
+
+	@Redirect(
+		method = "createRenderPass",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo$Buffer;")
+	)
+	private VkRenderingAttachmentInfo.Buffer ephemera$reuseColorAttachments(int capacity, MemoryStack stack) {
+		if (capacity >= 1 && capacity <= EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS
+			&& RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+			MemoryUtil.memSet(ephemera$rpColorBaseAddr, 0, (long) capacity * VkRenderingAttachmentInfo.SIZEOF);
+			VkRenderingAttachmentInfo.Buffer buf = ephemera$rpColorBuffers[capacity];
+			buf.position(0).limit(capacity);
+			return buf;
+		}
+		return VkRenderingAttachmentInfo.calloc(capacity, stack);
+	}
+
+	@Redirect(
+		method = "createRenderPass",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingInfo;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingInfo;")
+	)
+	private VkRenderingInfo ephemera$reuseRenderingInfo(MemoryStack stack) {
+		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+			MemoryUtil.memSet(ephemera$rpInfoAddr, 0, VkRenderingInfo.SIZEOF);
+			return ephemera$rpRenderingInfo;
+		}
+		return VkRenderingInfo.calloc(stack);
+	}
+
+	@Redirect(
+		method = "createRenderPass",
+		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;")
+	)
+	private VkRenderingAttachmentInfo ephemera$reuseDepthAttachment(MemoryStack stack) {
+		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+			MemoryUtil.memSet(ephemera$rpDepthAddr, 0, VkRenderingAttachmentInfo.SIZEOF);
+			return ephemera$rpDepthAttachment;
+		}
+		return VkRenderingAttachmentInfo.calloc(stack);
 	}
 
 	@Redirect(
@@ -779,8 +876,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private void ephemera$diagSubmitEnd(CallbackInfo ci) {
 		VulkanNativeLowLatency.onRenderSubmitted();
 		if (ephemera$tsPool != 0L) {
-			// currentSubmitIndex just incremented and awaitSubmitCompletion(currentSubmitIndex - 2) finished,
-			// so retiredSubmit = currentSubmitIndex - 2 has completed on the GPU.
+			// Vanilla waits for this timeline value before recycling the command pool.
 			long retiredSubmit = currentSubmitIndex - 2L;
 			if (retiredSubmit > 0L) {
 				int readySlot = (int) (retiredSubmit & 3L);

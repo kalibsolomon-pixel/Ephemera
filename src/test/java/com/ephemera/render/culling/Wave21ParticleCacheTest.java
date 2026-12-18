@@ -35,6 +35,22 @@ final class Wave21ParticleCacheTest {
 	}
 
 	@Test
+	void singleCallCachedOccHitsOnlyForExactEpochAndCell() {
+		StubCache cache = new StubCache();
+		long epoch = 17L;
+		long key = com.ephemera.core.culling.ParticleCellOcclusion.packCellKey(12, 65, -8);
+		assertEquals(-1, cache.ephemera$cachedOcc(epoch, key));
+
+		cache.ephemera$setOccCache(key, (epoch << 1) | 1L);
+		assertEquals(1, cache.ephemera$cachedOcc(epoch, key));
+		assertEquals(-1, cache.ephemera$cachedOcc(epoch + 1L, key));
+		assertEquals(-1, cache.ephemera$cachedOcc(epoch, key + 1L));
+
+		cache.ephemera$setOccCache(key, epoch << 1);
+		assertEquals(0, cache.ephemera$cachedOcc(epoch, key));
+	}
+
+	@Test
 	void intersectsPlanesHandlesBoundariesNegZeroAndNan() {
 		// Axis-aligned unit cube frustum [-10, 10]^3 around origin: each plane is (nx, ny, nz, w, |nx|+|ny|+|nz|)
 		float[] planes = new float[] {
@@ -59,12 +75,16 @@ final class Wave21ParticleCacheTest {
 	}
 
 	private static final class StubCache implements ParticleOcclusionCacheAccess {
+		private long occKey, occState;
 		private long lightState;
 		private int lightX, lightY, lightZ, lightValue;
 
-		@Override public long ephemera$occKey() { return 0L; }
-		@Override public long ephemera$occState() { return 0L; }
-		@Override public void ephemera$setOccCache(long key, long state) {}
+		@Override public long ephemera$occKey() { return occKey; }
+		@Override public long ephemera$occState() { return occState; }
+		@Override public void ephemera$setOccCache(long key, long state) {
+			this.occKey = key;
+			this.occState = state;
+		}
 		@Override public long ephemera$lightState() { return lightState; }
 		@Override public int ephemera$lightX() { return lightX; }
 		@Override public int ephemera$lightY() { return lightY; }

@@ -608,10 +608,15 @@ public final class EphemeraFramePacer {
 		return waitUntil(target - leadNs, Math.max(0, spinBudgetUs - leadUs), false, periodNs, false);
 	}
 
+	/** Only a stable, high-refresh, low-latency frame has a late input deadline. */
+	public boolean hasBufferedInputDeadline() {
+		return bufferedInputWakeNs != 0L && stage1StableSampleNs != 0L;
+	}
+
 	/** Measure simulation before surface acquisition and rendering. A quick tick can
 	 * finish before a normal frame would start. Spend only that spare lead here. */
 	public long paceBufferedTick(long frameWorkStartNs, int configuredSpinTailMicros) {
-		if (bufferedInputWakeNs == 0L || stage1StableSampleNs == 0L || configuredSpinTailMicros <= 0
+		if (!hasBufferedInputDeadline() || configuredSpinTailMicros <= 0
 				|| !ops.preciseWakeSource() || ops.isInterrupted()) return 0L;
 		long now = ops.nanoTime();
 		long periodNs = 1_000_000_000L / activeFps;

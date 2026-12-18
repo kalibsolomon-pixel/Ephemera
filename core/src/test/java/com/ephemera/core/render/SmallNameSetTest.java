@@ -1,104 +1,79 @@
 package com.ephemera.core.render;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.Map;
-
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SmallNameSetTest {
 	@Test
-	void addContainsRemoveClearAndGrowth() {
-		SmallNameSet set = new SmallNameSet(8);
+	void inlineFastPathHandlesDuplicatesNonInternedNullRemoveAndClear() {
+		SmallNameSet set = new SmallNameSet(24);
 		assertTrue(set.isEmpty());
-		assertTrue(set.add("Projection"));
-		assertFalse(set.add(new String("Projection")));
-		assertTrue(set.contains(new String("Projection")));
-		assertEquals(1, set.size());
-
-		for (int i = 0; i < 20; i++) {
-			assertTrue(set.add("Uniform" + i));
-		}
-		assertEquals(21, set.size());
-		assertTrue(set.remove("Uniform5"));
-		assertFalse(set.contains("Uniform5"));
-		assertEquals(20, set.size());
-
-		Iterator<String> it = set.iterator();
-		while (it.hasNext()) {
-			if (it.next().startsWith("Uniform1")) {
-				it.remove();
-			}
-		}
-		assertFalse(set.contains("Uniform1"));
-		assertFalse(set.contains("Uniform10"));
-		assertTrue(set.contains("Projection"));
-
-		set.clear();
-		assertTrue(set.isEmpty());
-		assertFalse(set.contains("Projection"));
-	}
-
-	@Test
-	void mapForEachPopulatesWithoutDuplicates() {
-		Map<String, Integer> map = new HashMap<>();
-		map.put("DynamicTransforms", 1);
-		map.put("Fog", 2);
-		map.put("Globals", 3);
-
-		SmallNameSet set = new SmallNameSet(8);
-		set.add("Fog");
-		map.forEach(set);
-		assertEquals(3, set.size());
-		assertTrue(set.contains("DynamicTransforms"));
-		assertTrue(set.contains("Fog"));
-		assertTrue(set.contains("Globals"));
-	}
-
-	@Test
-	void supportsNullKeyAcrossAddAllMapForEachAndIteration() {
-		SmallNameSet set = new SmallNameSet(8);
+		assertTrue(set.add("DynamicTransforms"));
+		assertFalse(set.add("DynamicTransforms"));
+		assertFalse(set.add(new String("DynamicTransforms")));
+		assertTrue(set.add("Fog"));
 		assertTrue(set.add(null));
 		assertFalse(set.add(null));
-		assertTrue(set.contains(null));
-		assertFalse(set.isEmpty());
-		assertEquals(1, set.size());
-
-		assertTrue(set.remove(null));
-		assertFalse(set.contains(null));
-		assertTrue(set.isEmpty());
-
-		java.util.List<String> withNull = java.util.Arrays.asList("Globals", null, "Fog", null);
-		assertTrue(set.addAll(withNull));
 		assertEquals(3, set.size());
+		assertTrue(set.contains(new String("Fog")));
 		assertTrue(set.contains(null));
-		assertTrue(set.contains("Globals"));
-		assertTrue(set.contains("Fog"));
+		assertFalse(set.contains(123));
+
+		List<String> seen = new ArrayList<>();
+		set.forEach(seen::add);
+		assertEquals(Set.of("DynamicTransforms", "Fog"), new HashSet<>(seen.stream().filter(s -> s != null).toList()));
+		assertTrue(seen.contains(null));
+
+		assertTrue(set.remove(new String("Fog")));
+		assertFalse(set.remove("Fog"));
+		assertEquals(2, set.size());
 
 		Iterator<String> it = set.iterator();
-		boolean sawNull = false;
 		while (it.hasNext()) {
 			if (it.next() == null) {
-				sawNull = true;
 				it.remove();
 			}
 		}
-		assertTrue(sawNull);
-		assertFalse(set.contains(null));
-		assertEquals(2, set.size());
+		assertEquals(1, set.size());
+		assertTrue(set.contains("DynamicTransforms"));
 
-		Map<String, Integer> mapWithNull = new HashMap<>();
-		mapWithNull.put(null, 1);
-		mapWithNull.put("Projection", 2);
-		mapWithNull.forEach(set);
-		assertTrue(set.contains(null));
+		set.accept("Projection", new Object());
+		assertEquals(2, set.size());
 		assertTrue(set.contains("Projection"));
-		assertEquals(4, set.size());
 
 		set.clear();
-		assertFalse(set.contains(null));
 		assertTrue(set.isEmpty());
+		assertEquals(0, set.size());
+		assertFalse(set.contains("DynamicTransforms"));
+	}
+
+	@Test
+	void spillsCleanlyPastInlineLimitAndReturnsToInlineAfterClear() {
+		SmallNameSet set = new SmallNameSet(8);
+		for (int i = 0; i < 32; i++) {
+			assertTrue(set.add("Uniform" + i));
+		}
+		assertEquals(32, set.size());
+		for (int i = 0; i < 32; i++) {
+			assertFalse(set.add(new String("Uniform" + i)));
+			assertTrue(set.contains("Uniform" + i));
+		}
+		assertTrue(set.remove("Uniform17"));
+		assertEquals(31, set.size());
+		assertFalse(set.contains("Uniform17"));
+
+		set.clear();
+		assertTrue(set.isEmpty());
+		assertTrue(set.add("Sampler0"));
+		assertEquals(1, set.size());
+		assertTrue(set.contains("Sampler0"));
 	}
 }

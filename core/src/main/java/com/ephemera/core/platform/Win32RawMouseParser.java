@@ -42,6 +42,12 @@ public final class Win32RawMouseParser {
 		public int mousePackets;
 		public boolean sawAbsolute;
 		private int motions;
+		private int firstX, firstY;
+		private boolean changedDirection;
+
+		boolean continuesTurn(double x, double y) {
+			return !changedDirection && x * firstX + y * firstY > 0;
+		}
 
 		public boolean hasMotion() {
 			return motions > 0 || dx != 0 || dy != 0;
@@ -65,6 +71,7 @@ public final class Win32RawMouseParser {
 			this.mousePackets = 0;
 			this.sawAbsolute = false;
 			this.motions = 0;
+			changedDirection = false;
 		}
 	}
 
@@ -114,6 +121,14 @@ public final class Win32RawMouseParser {
 					int lLastY = buf.getInt(offset + OFF_LAST_Y);
 					if (retainMotion && (lLastX | lLastY) != 0) {
 						if (recordCount > 1) {
+							// Check direction before the ring wraps. An earlier reversal
+							// must still release the previous frame's fractional motion.
+							if (out.motions == 0) {
+								out.firstX = lLastX;
+								out.firstY = lLastY;
+							} else if ((double) out.xFromEnd(0) * lLastX + (double) out.yFromEnd(0) * lLastY <= 0) {
+								out.changedDirection = true;
+							}
 							int slot = out.motions & (BatchResult.TAIL_SIZE - 1);
 							out.xs[slot] = lLastX;
 							out.ys[slot] = lLastY;

@@ -1,13 +1,16 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.backend.GlRenderPassPool;
+import com.ephemera.render.backend.GlSharedFence;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.ephemera.render.backend.GlUniformEntrySet;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.mojang.blaze3d.buffers.GpuFence;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.opengl.Uniform;
@@ -22,6 +25,7 @@ import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL33C;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -39,12 +43,14 @@ import static org.lwjgl.opengl.GL32C.GL_WAIT_FAILED;
 import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 
 @Mixin(targets = "com.mojang.blaze3d.opengl.GlCommandEncoder")
-abstract class GlCommandEncoderMixin {
+abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Shadow @Final private long[] fences;
 	@Shadow private long currentSubmitIndex;
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
 	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L};
 	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L};
+	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
+	@Unique private GlSharedFence ephemera$cachedFence;
 	@Unique private static long ephemera$mipGeneration;
 	@Unique private static boolean ephemera$previouslyEnabled;
 	@Unique private Object ephemera$drawBuffersPass;
@@ -65,6 +71,56 @@ abstract class GlCommandEncoderMixin {
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
+	@Inject(method = "close", at = @At("HEAD"))
+	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
+		this.ephemera$cachedFence = null;
+		this.ephemera$cachedFenceSubmitIndex = -1L;
+		for (int i = 0; i < this.fences.length; i++) {
+			long f = this.fences[i];
+			if (f != 0L) {
+				GL33C.glDeleteSync(f);
+				this.fences[i] = 0L;
+			}
+		}
+	}
+
+	@Inject(method = "submit", at = @At("HEAD"))
+	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
+		ephemera$zeroPollChecked[0] = -1L;
+		ephemera$zeroPollChecked[1] = -1L;
+		ephemera$drawBuffersPass = null;
+		ephemera$setupPass = null;
+		// Reset per-frame so any raw GL calls made by third-party mods between frames never linger.
+		GlStateCache.invalidateAll();
+		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	@Override
+	public boolean ephemera$awaitSubmit(long submitIndex, long timeoutNs) {
+		return awaitSubmit(submitIndex, timeoutNs);
+	}
+
+	/**
+	 * @author Ephemera
+	 * @reason Shares one {@link GlSharedFence} per {@code currentSubmitIndex} on the render thread
+	 *         across all {@code StagedVertexBuffer$GpuBufferPool.endFrame()} and ring-buffer calls.
+	 */
+	@Overwrite
+	public GpuFence createFence() {
+		long idx = this.currentSubmitIndex;
+		if (RenderSystem.isOnRenderThread()) {
+			GlSharedFence cached = this.ephemera$cachedFence;
+			if (cached != null && this.ephemera$cachedFenceSubmitIndex == idx) {
+				return cached;
+			}
+			GlSharedFence fresh = new GlSharedFence(this, idx);
+			this.ephemera$cachedFence = fresh;
+			this.ephemera$cachedFenceSubmitIndex = idx;
+			return fresh;
+		}
+		return new GlSharedFence(this, idx);
+	}
+
 	@Inject(method = "trySetup", at = @At("HEAD"))
 	private void ephemera$checkDispatch(@Coerce Object pass, Collection<String> dynamicUniforms,
 			CallbackInfoReturnable<Boolean> ci) {
@@ -80,17 +136,6 @@ abstract class GlCommandEncoderMixin {
 		if (ephemera$textureUniformArraySet != null) {
 			ephemera$textureUniformArraySet.resetReusable();
 		}
-	}
-
-	@Inject(method = "submit", at = @At("HEAD"))
-	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
-		ephemera$zeroPollChecked[0] = -1L;
-		ephemera$zeroPollChecked[1] = -1L;
-		ephemera$drawBuffersPass = null;
-		ephemera$setupPass = null;
-		// Reset per-frame so any raw GL calls made by third-party mods between frames never linger.
-		GlStateCache.invalidateAll();
-		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
 
 	/**
@@ -139,43 +184,50 @@ abstract class GlCommandEncoderMixin {
 		return new ScissorState();
 	}
 
-	@Inject(method = "awaitSubmit(JJ)Z", at = @At("HEAD"), cancellable = true)
-	private void ephemera$coalesceFencePolls(long submitIndex, long timeoutNs, CallbackInfoReturnable<Boolean> cir) {
-		if (timeoutNs != 0L || !DispatchSettings.glDispatch()) {
-			return;
-		}
-		if (currentSubmitIndex > submitIndex + 2L) {
-			cir.setReturnValue(true);
-			return;
+	/**
+	 * @author Ephemera
+	 * @reason Eliminates per-poll {@code CallbackInfoReturnable} allocations (~12 MB / 5s) while
+	 *         coalescing zero-timeout polls within 50 us.
+	 */
+	@Overwrite
+	public boolean awaitSubmit(long submitIndex, long timeoutNs) {
+		if (GlSharedFence.retired(currentSubmitIndex, submitIndex, fences.length)) {
+			return true;
 		}
 		if (submitIndex >= currentSubmitIndex) {
-			cir.setReturnValue(false);
-			return;
+			if (timeoutNs == 0L) {
+				return false;
+			}
+			throw new IllegalStateException("Cannot wait on a fence for the current submit");
 		}
-
-		int slot = (int) (submitIndex % 2L);
+		int slot = (int) (submitIndex % fences.length);
 		long fence = fences[slot];
 		if (fence == 0L) {
-			cir.setReturnValue(true);
-			return;
+			return true;
 		}
-		long now = System.nanoTime();
-		if (ephemera$zeroPollChecked[slot] == currentSubmitIndex
-				&& now - ephemera$zeroPollNs[slot] < EPHEMERA$ZERO_POLL_COALESCE_NS) {
-			cir.setReturnValue(false);
-			return;
+		boolean coalesceZero = timeoutNs == 0L && DispatchSettings.glDispatch();
+		long now = 0L;
+		if (coalesceZero) {
+			now = System.nanoTime();
+			if (ephemera$zeroPollChecked[slot] == currentSubmitIndex
+					&& now - ephemera$zeroPollNs[slot] < EPHEMERA$ZERO_POLL_COALESCE_NS) {
+				return false;
+			}
 		}
-
-		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0L);
+		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
 		if (status == GL_TIMEOUT_EXPIRED) {
-			ephemera$zeroPollChecked[slot] = currentSubmitIndex;
-			ephemera$zeroPollNs[slot] = now;
-			cir.setReturnValue(false);
-		} else if (status != GL_WAIT_FAILED) {
-			GL33C.glDeleteSync(fence);
-			fences[slot] = 0L;
-			cir.setReturnValue(true);
+			if (coalesceZero) {
+				ephemera$zeroPollChecked[slot] = currentSubmitIndex;
+				ephemera$zeroPollNs[slot] = now;
+			}
+			return false;
 		}
+		if (status == GL_WAIT_FAILED) {
+			throw new IllegalStateException("Failed to wait for frame completion: " + GlStateManager._getError());
+		}
+		GL33C.glDeleteSync(fence);
+		fences[slot] = 0L;
+		return true;
 	}
 
 	/**

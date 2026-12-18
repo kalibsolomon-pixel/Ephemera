@@ -5,9 +5,11 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.ItemPipelineWarmupMixin",
     "backend.BaseGpuBufferSliceMixin",
     "backend.BufferBuilderDirectFinishMixin",
     "backend.CommandEncoderBackendAccessor",
+    "backend.DestructionQueueFastMixin",
     "backend.DynamicGpuDataFastMixin",
     "backend.DynamicGpuDataStorageMappedFastMixin",
     "backend.GlStateManagerBindTrackingMixin",

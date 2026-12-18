@@ -216,14 +216,19 @@ final class VsyncEffectivenessMonitorTest {
 
 	@Test
 	void recoveryFollowsTheForegroundCapUpToDisplayRefresh() {
-		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, true, false));
-		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 141, 144, true, false));
-		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 240, 240, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 250, 240, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 0, 240, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, 230, 240, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, false, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, 230, 240, true, true));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, false, 230, 240, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, false, 240, 240, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, true, 240, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, false, 0, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(false, false, 250, 240, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 230, 240, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 141, 144, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 240, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 250, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 0, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, false, 230, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 230, 240, false, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, 230, 240, true, true));
 	}
 
 	@Test

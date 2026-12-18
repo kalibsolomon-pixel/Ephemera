@@ -13,6 +13,15 @@ public interface ParticleOcclusionCacheAccess {
 
 	void ephemera$setOccCache(long key, long state);
 
+	/** Single-call occlusion cache lookup; returns {@code 1} occluded, {@code 0} visible, or {@code -1} on miss. */
+	default int ephemera$cachedOcc(long epoch, long cellKey) {
+		long st = ephemera$occState();
+		if ((st >>> 1) == epoch && ephemera$occKey() == cellKey) {
+			return (int) (st & 1L);
+		}
+		return -1;
+	}
+
 	long ephemera$lightState();
 
 	int ephemera$lightX();

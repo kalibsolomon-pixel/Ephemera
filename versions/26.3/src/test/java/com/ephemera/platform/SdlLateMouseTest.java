@@ -13,6 +13,28 @@ import static org.lwjgl.sdl.SDLInit.*;
 
 final class SdlLateMouseTest {
 	@Test
+	void latePollKeepsAFullEightKhzFrameTogetherWithoutOvertakingAClick() {
+		assertTrue(SDL_InitSubSystem(SDL_INIT_EVENTS));
+		try (var stack = MemoryStack.stackPush()) {
+			var event = SDL_Event.calloc(stack);
+			var received = new ArrayList<Float>();
+			for (int i = 0; i < 56; i++) {
+				event.type(SDL_EVENT_MOUSE_MOTION).motion().xrel(i < 35 ? 2 : -3);
+				assertTrue(SDL_PushEvent(event));
+			}
+			assertTrue(SDL_PushEvent(event.type(SDL_EVENT_MOUSE_BUTTON_DOWN)));
+			assertTrue(SDL_PushEvent(event.type(SDL_EVENT_MOUSE_MOTION)));
+			SdlLateMouse.poll(e -> received.add(e.motion().xrel()));
+			assertEquals(56, received.size());
+			assertEquals(2f, received.get(34));
+			assertEquals(-3f, received.get(35));
+			SdlLateMouse.poll(e -> fail("motion overtook a button event"));
+		} finally {
+			SDL_QuitSubSystem(SDL_INIT_EVENTS);
+		}
+	}
+
+	@Test
 	void consecutiveFramesDispatchFreshMovementExactlyOnce() {
 		assertTrue(SDL_InitSubSystem(SDL_INIT_EVENTS));
 		try (var stack = MemoryStack.stackPush()) {

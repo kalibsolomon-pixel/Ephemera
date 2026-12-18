@@ -19,18 +19,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Prevents synchronous render-thread chunk rebuild storms under vanilla's default
  * {@code PrioritizeChunkUpdates.NEARBY}. Non-player updates (flowing water/lava, redstone, crop
  * ticks, light propagation) offload to chunk builder workers instead of stalling the render thread,
- * while player block edits compile synchronously within a tight 2.0 ms per-frame guard (always at
+ * while player block edits compile synchronously within a refresh-aware per-frame guard (always at
  * least the first one). Mining at a section corner dirties up to 8 sections; compiling them all in
  * the same frame avoids 1-3 frames of see-through void holes, and non-player streaming cannot
  * exhaust the player guard.
  */
 @Mixin(LevelRenderer.class)
 abstract class TerrainCompilePacingMixin {
-    @Unique private static final long EPHEMERA_MAX_SYNC_BUDGET_NS = 2_000_000L;
     // Fallback window for when the frame pacing runtime mixins fail to apply entirely and
     // frameSequence never advances (it advances once per frame unconditionally when they do):
     // one sync-compile guard per >= 3 ms instead of per call, so multiple compileSections
-    // invocations within one frame can no longer each spend a fresh 2.0 ms synchronous budget.
+    // invocations within one frame can no longer each spend a fresh synchronous budget.
     @Unique private static final long EPHEMERA_MIN_WINDOW_NS = 3_000_000L;
     @Unique private int ephemera$syncCompilesThisFrame;
     @Unique private long ephemera$compileStartNs;
@@ -75,7 +74,7 @@ abstract class TerrainCompilePacingMixin {
         long now = System.nanoTime();
         // Player edits bypass the shared streaming budget (non-player streaming can exhaust it)
         // and are bounded only by their own per-frame guard.
-        if (ephemera$syncCompilesThisFrame == 0 || (now - ephemera$compileStartNs) < EPHEMERA_MAX_SYNC_BUDGET_NS) {
+        if (ephemera$syncCompilesThisFrame == 0 || EphemeraPacerRuntime.budget().allowAdditionalSyncCompile(ephemera$compileStartNs, now)) {
             ephemera$syncCompilesThisFrame++;
             original.call(section, region);
             // Still record the work so later streaming stages see this frame's real cost.

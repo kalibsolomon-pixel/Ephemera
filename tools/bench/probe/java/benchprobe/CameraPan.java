@@ -183,6 +183,12 @@ final class CameraPan {
 		return (float) angle;
 	}
 
+	// Tracking and fine adjustments interspersed with rapid, alternating flicks.
+	static int trackingX(double seconds) {
+		double wave = Math.sin(seconds * Math.PI * 2);
+		return (int) Math.round(120 * wave + 710 * Math.pow(wave, 15) + 10 * Math.sin(37 * seconds));
+	}
+
 	void observe(float yaw) {
 		observations++;
 		if (turns == observations) {
@@ -285,7 +291,11 @@ final class CameraPan {
 		Arrays.sort(tick, 0, t);
 		Arrays.sort(normal, 0, n);
 		Arrays.sort(changes);
+		long[] ages = Arrays.copyOfRange(inputAge, 1, inputCount + 1);
+		Arrays.sort(ages);
 		Map<String, Object> out = new LinkedHashMap<>();
+		out.put("medianMs", ages[inputCount / 2] / 1e6);
+		out.put("p99Ms", ages[(int) Math.ceil(inputCount * .99) - 1] / 1e6);
 		out.put("tickSamples", t);
 		out.put("normalSamples", n);
 		if (t > 0) out.put("tickMedianMs", tick[t / 2] / 1e6);
@@ -357,6 +367,10 @@ final class CameraPan {
 	}
 
 	Map<String, Object> summary(int fpsCap) {
+		return summary(fpsCap, true);
+	}
+
+	Map<String, Object> summary(int fpsCap, boolean steadyPan) {
 		Map<String, Object> out = new LinkedHashMap<>();
 		out.put("cameraSteps", count);
 		out.put("scriptedTurns", turns);
@@ -375,17 +389,27 @@ final class CameraPan {
 				"p99Ms", sorted[(int) Math.ceil(renderSamples * 0.99) - 1] / 1e6));
 		}
 		if (count == 0) return out;
-		double sum = 0;
+		double sum = 0, distance = 0;
+		int lastSign = 0, changes = 0;
 		int duplicates = 0;
 		int reversals = 0;
 		for (int i = 0; i < count; i++) {
 			sum += steps[i];
+			distance += Math.abs(steps[i]);
+			int sign = (int) Math.signum(steps[i]);
+			if (sign != 0) {
+				if (lastSign != 0 && sign != lastSign) changes++;
+				lastSign = sign;
+			}
 			if (steps[i] == 0) duplicates++;
 			if (steps[i] < 0) reversals++;
 		}
 		out.put("cameraStationarySteps", duplicates);
 		out.put("cameraReverseSteps", reversals);
 		out.put("cameraTravelDegrees", sum);
+		out.put("cameraDistanceDegrees", distance);
+		out.put("cameraDirectionChanges", changes);
+		if (!steadyPan) return out;
 		double reference = fpsCap > 0 ? DEGREES_PER_SECOND / fpsCap : sum / count;
 		out.put("cameraReference", fpsCap > 0 ? "fpsCap" : "mean");
 		out.put("cameraReferenceDegrees", reference);

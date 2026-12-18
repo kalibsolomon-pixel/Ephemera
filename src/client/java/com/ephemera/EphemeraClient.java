@@ -17,12 +17,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.color.ColorLerper;
-import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
-import net.minecraft.client.gui.screens.inventory.EffectsInInventory;
-import net.minecraft.client.gui.screens.inventory.InventoryScreen;
-import net.minecraft.client.gui.screens.recipebook.CraftingRecipeBookComponent;
-import net.minecraft.client.gui.screens.recipebook.RecipeBookPage;
-import net.minecraft.client.gui.screens.recipebook.RecipeButton;
 import net.minecraft.client.resources.sounds.BeeAggressiveSoundInstance;
 import net.minecraft.client.resources.sounds.BeeFlyingSoundInstance;
 import net.minecraft.client.resources.sounds.MinecartSoundInstance;
@@ -100,7 +94,6 @@ public final class EphemeraClient implements ClientModInitializer {
 		Win32DisplayRuntime.init();
 		CaptureOptimizationService.init();
 		prepareEntityRendering(cfg);
-		if (cfg.guiLayerIndexing) prepareInventoryRendering();
 
 		if (cfg.engineWorkerPriorityIsolation) {
 			try {
@@ -125,22 +118,6 @@ public final class EphemeraClient implements ClientModInitializer {
 			lookup.ensureInitialized(BeeAggressiveSoundInstance.class);
 		} catch (IllegalAccessException unavailable) {
 			LOGGER.debug("Deferring entity initialization to first use", unavailable);
-		}
-	}
-
-	// Opening the inventory loads the Creative screen even in Survival. Run Fabric's
-	// transforms now, without initializing recipe tabs before item components are bound.
-	private static void prepareInventoryRendering() {
-		var lookup = MethodHandles.lookup();
-		try {
-			lookup.accessClass(CreativeModeInventoryScreen.class);
-			lookup.accessClass(InventoryScreen.class);
-			lookup.accessClass(CraftingRecipeBookComponent.class);
-			lookup.accessClass(RecipeBookPage.class);
-			lookup.accessClass(RecipeButton.class);
-			lookup.accessClass(EffectsInInventory.class);
-		} catch (IllegalAccessException unavailable) {
-			LOGGER.debug("Deferring inventory initialization to first use", unavailable);
 		}
 	}
 

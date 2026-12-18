@@ -444,6 +444,34 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         return None
 
 
+def validation_errors(run: dict, require_display: bool) -> list[str]:
+    errors = []
+    scenes = run.get("scenes", {})
+    if not scenes:
+        errors.append("missing scenes")
+    for name, scene in scenes.items():
+        if name in ("flight", "combat"):
+            if (scene.get("ungrabbedSamples") or scene.get("unfocusedFrames")
+                    or not scene.get("syntheticReports") or not scene.get("cameraDistanceDegrees")
+                    or not scene.get("mouseSampleToCompletion")):
+                errors.append(f"{name}: incomplete input or lost focus")
+            if not scene.get("travelXBlocks") or (name == "flight" and scene.get("displacementXBlocks", 0) <= 0):
+                errors.append(f"{name}: missing movement")
+            if name == "combat":
+                if not scene.get("targetHurtTicks"):
+                    errors.append(f"{name}: no damage observed")
+                if not scene.get("targetPositionPackets") or not scene.get("targetMovingSamples"):
+                    errors.append(f"{name}: no moving target with server updates")
+        if require_display:
+            capture = run.get("presentation", {}).get("scenes", {}).get(name, {})
+            display = capture.get("presentation", {})
+            if (capture.get("captureStatus") != "ok" or scene.get("unfocusedFrames") != 0
+                    or not display.get("displayInterval", {}).get("samples")
+                    or display.get("unknownCount", 0) > 0):
+                errors.append(f"{name}: incomplete foreground display timing")
+    return errors
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--targets", default="vanilla,sodium,perfpack")
@@ -454,19 +482,31 @@ def main() -> None:
     ap.add_argument("--spark", action="store_true")
     ap.add_argument("--extra-jvm", default="")
     ap.add_argument("--render-distance", type=int, default=20)
-    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion"])
+    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
     ap.add_argument("--fps-cap", type=int, default=0, help="explicit FPS cap for frame-pacing validation (0 = uncapped)")
-    ap.add_argument("--refresh-hz", type=int, default=0, help="model fixed-refresh camera sampling in the motion suite (0 = off)")
+    ap.add_argument("--refresh-hz", type=int, default=0, help="reference refresh for motion, flight and combat (0 = off)")
+    ap.add_argument("--poll-hz", type=int, choices=[125, 250, 500, 1000, 2000, 4000, 8000],
+                    help="synthetic mouse report rate for flight and combat (default 1000)")
     ap.add_argument("--vsync", action="store_true", help="enable VSync during benchmark run")
     ap.add_argument("--borderless", action="store_true", help="request borderless fullscreen and leave the game on its default display")
     ap.add_argument("--no-borderless-flip", action="store_true", help="disable Ephemera's Borderless Flip Optimization for a Windows --borderless run")
     ap.add_argument("--presentmon", default="", help="attach PresentMon ('auto' or path to PresentMon-x64.exe)")
+    ap.add_argument("--require-display-timing", action="store_true",
+                    help="fail a motion, flight or combat run without a focused, complete PresentMon trace")
     ap.add_argument("--clock-offset-ms", type=int, default=0, help="Add this verified offset to PresentMon timestamps")
     args = ap.parse_args()
+    if args.require_display_timing:
+        if args.suite not in ("motion", "flight", "combat"):
+            ap.error("--require-display-timing needs --suite motion, flight or combat")
+        args.presentmon = args.presentmon or "auto"
+    if args.poll_hz:
+        if args.suite not in ("flight", "combat"):
+            ap.error("--poll-hz needs --suite flight or combat")
+        args.extra_jvm = f"{args.extra_jvm} -Dephemera.bench.pollHz={args.poll_hz}".strip()
     if args.refresh_hz:
-        if args.suite != "motion" or not 1 <= args.refresh_hz <= 2000:
-            ap.error("--refresh-hz needs --suite motion and a frequency from 1 to 2000")
+        if args.suite not in ("motion", "flight", "combat") or not 1 <= args.refresh_hz <= 2000:
+            ap.error("--refresh-hz needs --suite motion, flight or combat and a frequency from 1 to 2000")
         args.extra_jvm = f"{args.extra_jvm} -Dephemera.bench.refreshHz={args.refresh_hz}".strip()
 
     out_dir = Path(args.out).resolve()
@@ -489,6 +529,11 @@ def main() -> None:
                     clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
                 )
                 if res:
+                    errors = validation_errors(res, args.require_display_timing)
+                    if errors:
+                        print(f"  Invalid run: {', '.join(errors)}", file=sys.stderr)
+                        res["validationErrors"] = errors
+                        failed_runs.append(key)
                     summary[key] = res
                 else:
                     failed_runs.append(key)

@@ -18,6 +18,7 @@
     "client/java/com/ephemera/mixin/client/backend/VulkanTextureBindingAccess.java",
     "client/java/com/ephemera/mixin/client/backend/WindowGlNoErrorMixin.java",
     "client/java/com/ephemera/mixin/client/engine/CameraFluidFastMixin.java",
+    "client/java/com/ephemera/mixin/client/engine/ClientLevelEntityTickMixin.java",
     "client/java/com/ephemera/mixin/client/engine/MouseBufferedRawInputMixin.java",
     "client/java/com/ephemera/mixin/client/fastwrite/ItemFeatureRendererFastMixin.java",
     "client/java/com/ephemera/mixin/client/fastwrite/LivingEntityRotationMixin.java",

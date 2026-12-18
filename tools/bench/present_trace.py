@@ -667,7 +667,7 @@ def correlate_run(
                 "onePercentLowFps": sc.get("onePercentLowFps", 0.0),
                 "renderMedianMs": sc.get("renderMedianMs", 0.0),
                 "renderP99Ms": sc.get("renderP99Ms", 0.0),
-                "lateFramePct": sc.get("lateFramePct", 0.0),
+                "lateFramePct": sc.get("lateFramePct"),
             },
             "presentation": summarize_present_rows(window, target_fps, valid_capture=status not in ("frame-count-mismatch", "trace-gap")),
         }

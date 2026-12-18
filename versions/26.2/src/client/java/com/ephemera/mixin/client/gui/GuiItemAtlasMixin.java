@@ -54,6 +54,7 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 	// lives; the identity and UV checks on every hit only guard against that ever changing.
 	@Unique private GuiItemAtlas.SlotView[] ephemera$slotViews;
 	@Unique private DynamicAtlasAllocator.Slot ephemera$lastSlot;
+	@Unique private TrackingItemStackRenderState ephemera$currentItem;
 	@Unique private boolean ephemera$collecting;
 	@Unique private boolean ephemera$rowClear;
 	@Unique private boolean ephemera$rowUsesBlockLight;
@@ -167,15 +168,23 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 		}
 	}
 
-	@WrapOperation(
+	// Capture getOrUpdate's argument without @Local on the @Redirect below, avoiding MixinExtras's
+	// per-call LocalRefImpl box allocation (8.4% = ~22 MB/5s in gui_pvp_hud).
+	@ModifyVariable(method = "getOrUpdate", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+	private TrackingItemStackRenderState ephemera$captureCurrentItem(TrackingItemStackRenderState state) {
+		this.ephemera$currentItem = state;
+		return state;
+	}
+
+	@Redirect(
 		method = "getOrUpdate",
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/render/DynamicAtlasAllocator;getOrAllocate(Ljava/lang/Object;Z)Lnet/minecraft/client/gui/render/DynamicAtlasAllocator$Slot;")
 	)
 	private DynamicAtlasAllocator.Slot ephemera$keepAnimatedSlots(
-		DynamicAtlasAllocator<Object> allocator, Object key, boolean animated,
-		Operation<DynamicAtlasAllocator.Slot> original,
-		@Local(argsOnly = true) TrackingItemStackRenderState state
+		DynamicAtlasAllocator<Object> allocator, Object key, boolean animated
 	) {
+		TrackingItemStackRenderState state = this.ephemera$currentItem;
+		this.ephemera$currentItem = null;
 		int plan = GuiItemBakingManager.plan(animated, state);
 		boolean discard = GuiItemBakingManager.discardAfterFrame(plan, animated);
 		DynamicAtlasAllocator.Slot slot = null;
@@ -187,7 +196,7 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 			slot = lookup.ephemera$revalidate(remembered, key, discard);
 		}
 		if (slot == null) {
-			slot = original.call(allocator, key, discard);
+			slot = allocator.getOrAllocate(key, discard);
 			if (memo != null && slot != null) {
 				memo.remember(allocator, slot);
 			}
@@ -244,6 +253,7 @@ abstract class GuiItemAtlasMixin implements GuiItemBatchAccess {
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$dropSlotViews(CallbackInfo ci) {
 		this.ephemera$lastSlot = null;
+		this.ephemera$currentItem = null;
 		GuiItemAtlas.SlotView[] views = ephemera$slotViews;
 		if (views != null) {
 			Arrays.fill(views, null);

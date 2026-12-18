@@ -130,7 +130,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlDeviceTerrainPatchMixin", "sodium", "iris", "oculus", "vulkanmod");
 		registerYield("GlProgramTerrainBatchMixin", "sodium", "iris", "oculus", "vulkanmod");
 		for (String m : new String[] {
-			"CommandEncoderBackendAccessor", "RenderPassBackendAccessor",
+			"CommandEncoderBackendAccessor", "DestructionQueueFastMixin", "RenderPassBackendAccessor",
 			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
 			"VulkanDevicePipelineInvoker",
 			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
@@ -232,6 +232,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ClientChunkCacheStorageMixin", "sodium", "lithium", "radium", "canary", "c2me");
 		registerYield("ClientLevelAnimateTickFastMixin", "lithium", "radium", "canary", "badoptimizations");
 		registerYield("ClientLevelTickFastMixin", "lithium", "radium", "canary");
+		registerYield("ClientLevelEntityTickMixin", "lithium", "radium", "canary");
 		registerYield("LocalPlayerClearanceMixin", "lithium", "radium", "canary");
 		registerYield("BubbleColumnSoundMixin", "badoptimizations");
 		registerYield("MobClientTickFastMixin", "lithium", "radium", "canary");
@@ -376,12 +377,14 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			// Client engine / memory / loading
 			case "SpriteContentsMixin", "TextureAtlasMipMixin" -> cfg.memoryFreeSpriteMipmaps;
 			case "ClientChunkCacheFastMixin", "ClientChunkCacheStorageMixin", "ClientLevelAnimateTickFastMixin", "ClientLevelTickFastMixin" -> cfg.engineFastChunkLookup;
+			case "ClientLevelEntityTickMixin" -> IS_MC_26_2 && cfg.engineFastChunkLookup && cfg.engineFastEntityLookup;
 			case "ParticleMoveFastMixin", "ParticleNoCollideMoveMixin", "LocalPlayerClearanceMixin" -> cfg.engineFastCollisions;
 			case "MobClientTickFastMixin", "BubbleColumnSoundMixin" -> cfg.engineIdleShortCircuits;
 			case "QuadCollectionDedupMixin" -> cfg.memoryDeduplicateModels;
 			case "ByteBufferBuilderShrinkMixin" -> cfg.memoryTrimNativeBuffers;
 			// Always on: releases previous-world references even when the full sweep is disabled.
 			case "MinecraftMemoryGuardMixin" -> true;
+			case "InventoryWarmupMixin" -> cfg.guiLayerIndexing;
 			// GUI model caching can be enabled at runtime, even with both memory options off.
 			case "ModelManagerReloadMixin" -> true;
 			case "LightmapMixin", "LightmapShaderReloadMixin" -> cfg.engineLightmapCaching;

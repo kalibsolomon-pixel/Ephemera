@@ -7,6 +7,9 @@
     "FramePhaseBenchMixin",
     "ExtractionPhaseBenchMixin",
     "MouseHandlerBenchMixin",
+    "AttackInvoker",
+    "CombatEntityMixin",
+    "CombatPacketMixin",
     "GameRendererBenchMixin",
     "MinecraftBenchMixin"
   ],

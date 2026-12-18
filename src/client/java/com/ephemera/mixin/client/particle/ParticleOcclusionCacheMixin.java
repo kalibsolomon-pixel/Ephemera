@@ -34,6 +34,15 @@ abstract class ParticleOcclusionCacheMixin implements ParticleOcclusionCacheAcce
 	}
 
 	@Override
+	public int ephemera$cachedOcc(long epoch, long cellKey) {
+		long st = this.ephemera$occState;
+		if ((st >>> 1) == epoch && this.ephemera$occKey == cellKey) {
+			return (int) (st & 1L);
+		}
+		return -1;
+	}
+
+	@Override
 	public long ephemera$lightState() {
 		return this.ephemera$lightState;
 	}

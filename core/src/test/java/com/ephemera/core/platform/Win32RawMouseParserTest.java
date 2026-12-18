@@ -10,6 +10,49 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class Win32RawMouseParserTest {
 	@Test
+	void reversalBeforeTheRetainedTailCannotDelayAim() {
+		var mouse = new RawMouseResampler();
+		var batch = new Win32RawMouseParser.BatchResult();
+		var buffer = ByteBuffer.allocate(48 * 18).order(ByteOrder.LITTLE_ENDIAN);
+		mouse.add(1, 0, 1, 125_000L);
+		mouse.add(1, 0, 1, 250_000L);
+		mouse.sample(250_000L);
+		assertEquals(1, mouse.dx());
+		for (int i = 0; i < 18; i++) putMouseRecord(buffer, i * 48, 48, 0, i == 0 ? -3 : 1, 0);
+		Win32RawMouseParser.parseBuffer(buffer, buffer.capacity(), 18, batch);
+		mouse.add(batch, 2_500_000L);
+		mouse.sample(2_500_000L);
+		assertEquals(15, mouse.dx());
+		mouse.sample(3_500_000L);
+		assertEquals(0, mouse.dx());
+	}
+
+	@Test
+	void directAimPreservesEveryCountAcrossPollingAndRefreshRates() {
+		var batch = new Win32RawMouseParser.BatchResult();
+		var buffer = ByteBuffer.allocate(48 * 64).order(ByteOrder.LITTLE_ENDIAN);
+		for (int hz : new int[]{125, 250, 500, 1000, 2000, 4000, 8000}) {
+			for (int fps : new int[]{144, 240, 360, 480}) {
+				int sent = 0;
+				for (int frame = 1; frame <= fps; frame++) {
+					int count = frame * hz / fps - sent;
+					int expected = 0;
+					for (int i = 0; i < count; i++) {
+						int x = (sent++ / 9 % 2 == 0 ? 1 : -1) * (i % 5 + 1);
+						putMouseRecord(buffer, i * 48, 48, 0, x, -x);
+						expected += x;
+					}
+					Win32RawMouseParser.parseBuffer(buffer, count * 48, count, batch, false);
+					assertEquals(count, batch.mousePackets);
+					assertEquals(expected, batch.dx);
+					assertEquals(-expected, batch.dy);
+				}
+				assertEquals(hz, sent);
+			}
+		}
+	}
+
+	@Test
 	void aChangingTurnHasTheSameTravelWhenWindowsGroupsReports() {
 		for (boolean capped : new boolean[]{false, true}) {
 			var separate = new RawMouseResampler();

@@ -794,7 +794,7 @@ final class EphemeraFramePacerTest {
 	@Test
 	void smallDeadlineShiftDoesNotSpeedUpOneWalkingFrameOrMoveTheGpuDeadline() {
 		for (int fps : new int[]{144, 230, 240, 360}) {
-			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, fps, fps == 230 ? 240 : fps, true, false);
+			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, fps, fps == 230 ? 240 : fps, true, false);
 			var a = new FakeWaitOps(10_000_000_000L);
 			var b = new FakeWaitOps(a.nowNs);
 			var paced = new EphemeraFramePacer(a);
@@ -1209,7 +1209,7 @@ final class EphemeraFramePacerTest {
 	@Test
 	void returningToQuickTicksKeepsMouseTravelEvenWithoutMovingPresent() {
 		for (int fps : new int[]{144, 230, 240, 360}) {
-			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, fps, fps == 230 ? 240 : fps, true, false);
+			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(true, true, fps, fps == 230 ? 240 : fps, true, false);
 			var ops = new FakeWaitOps(10_000_000_000L);
 			ops.precise = true;
 			var pacer = new EphemeraFramePacer(ops);
@@ -1509,14 +1509,22 @@ final class EphemeraFramePacerTest {
 
 	@Test
 	void heavierRenderingDoesNotHideTheTickBeforeBufferedInput() {
+		for (boolean latestReady : new boolean[]{true, false}) {
+			boolean recover = VsyncEffectivenessMonitor.shouldSmoothRecovery(false, latestReady, 240, 240, true, false);
+			checkTurnAcrossTick(recover);
+		}
+	}
+
+	private static void checkTurnAcrossTick(boolean recover) {
 		var ops = new FakeWaitOps(10_000_000_000L);
 		ops.precise = true;
 		var pacer = new EphemeraFramePacer(ops);
 		long previousLead = 0L;
 		for (int frame = 0; frame < 120; frame++) {
 			boolean tick = frame % 12 == 0;
-			pacer.paceTwoStageHead(240, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
+			pacer.paceTwoStageHead(240, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, recover);
 			long start = ops.nowNs;
+			if (frame > 0) assertTrue(pacer.hasBufferedInputDeadline());
 			if (tick) {
 				ops.nowNs += 550_000L;
 				pacer.paceBufferedTick(start, 500);

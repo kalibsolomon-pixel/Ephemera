@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.backend.PendingAcquire;
 import com.ephemera.core.pacing.CapturePacingPolicy;
 import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.platform.BorderlessFlipWindow;
@@ -23,6 +24,7 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import com.mojang.blaze3d.vulkan.VulkanGpuSurface;
+import com.mojang.blaze3d.vulkan.VulkanGpuTexture;
 import com.mojang.blaze3d.vulkan.VulkanUtils;
 import com.mojang.blaze3d.vulkan.checkpoints.CheckpointExtension;
 import it.unimi.dsi.fastutil.longs.LongList;
@@ -32,15 +34,19 @@ import java.util.List;
 import java.util.Set;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTFullScreenExclusive;
 import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
 import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.KHRSynchronization2;
+import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkImageBlit;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
 import org.lwjgl.vulkan.VkPresentIdKHR;
@@ -83,6 +89,8 @@ abstract class VulkanGpuSurfaceMixin {
 	@Shadow @Final private VulkanDevice device;
 	@Shadow @Final private VkQueue presentQueue;
 	@Shadow private long swapchain;
+	@Shadow private int swapchainWidth;
+	@Shadow private int swapchainHeight;
 	@Shadow @Final private LongList swapchainImages;
 	@Shadow @Final private long[] acquireSemaphores;
 	@Shadow private int currentAcquireSemaphore;
@@ -100,7 +108,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private long ephemera$acquireStartNs;
 	@Unique private boolean ephemera$uncappedMode;
 	@Unique private final LatestReadyOverlap ephemera$overlap = new LatestReadyOverlap();
-	@Unique private boolean ephemera$preAcquirePending;
+	@Unique private final PendingAcquire ephemera$pendingAcquire = new PendingAcquire();
 	@Unique private boolean ephemera$deferredAcquire;
 	@Unique private boolean ephemera$skipPresent;
 	@Unique private int ephemera$lastSurfaceMinImages;
@@ -112,6 +120,18 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private long ephemera$lastSuboptimalReconfigNs;
 	@Unique private boolean ephemera$surfaceSupportsFifoLatestReady;
 	@Unique private boolean ephemera$effectiveFifoLatestReady;
+	// Persistent off-heap scratch block for zero-alloc in-place swapchain blit (no transient CB or MemoryStack).
+	@Unique private long ephemera$blitScratch;
+	@Unique private long ephemera$blitDepInAddr;
+	@Unique private long ephemera$blitRegionAddr;
+	@Unique private long ephemera$blitDepOutAddr;
+	@Unique private VkImageMemoryBarrier2 ephemera$blitBarrierIn;
+	@Unique private VkImageMemoryBarrier2 ephemera$blitBarrierOut;
+	@Unique private VkImageBlit ephemera$blitRegion;
+	@Unique private int ephemera$lastBlitW = -1;
+	@Unique private int ephemera$lastBlitH = -1;
+	@Unique private int ephemera$lastBlitMip = -1;
+	@Unique private boolean ephemera$blitDiagRecorded;
 
 	/**
 	 * Vanilla's {@code convertPresentModes} ignores non-core present modes such as
@@ -132,48 +152,38 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$surfaceSupportsFifoLatestReady = found;
 	}
 
-	/**
-	 * Vanilla allocates only 2 binary acquire semaphores, which is tight when 2 GPU frames are in
-	 * flight plus 1 pre-acquired next-frame image and up to 4 swapchain images in borderless or
-	 * capture mode. Expanding to 6 eliminates any binary-semaphore reuse hazard; {@code <init>}
-	 * and {@code close()} already iterate over {@code acquireSemaphores.length}.
-	 */
+	// Two submitted frames plus at most one acquired image. Keep spare semaphores across resize.
 	@ModifyConstant(method = "<init>", constant = @Constant(intValue = 2, ordinal = 0))
 	private int ephemera$expandAcquireSemaphoreRing(int vanillaCount) {
 		return 6;
 	}
 
-	// Swapchain destroy / close on the render thread drains every queued submit + present job first,
-	// and consumes any already-signaled pre-acquired binary semaphore so it is never re-passed to
-	// vkAcquireNextImageKHR while still signaled (VUID-vkAcquireNextImageKHR-semaphore-01286/-01779).
-	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
-	private void ephemera$drainAsyncBeforeDestroy(CallbackInfo ci) {
-		boolean consumeAcquire = false;
-		if (ephemera$preAcquirePending) {
+	@Unique
+	private void ephemera$drainAcquire() {
+		VulkanAsyncPresenter.awaitIdle();
+		if (ephemera$pendingAcquire.pending()) {
 			VulkanAsyncPresenter.harvest();
-			int acqRes = VulkanAsyncPresenter.acquireResult();
-			consumeAcquire = VulkanAsyncPresenter.acquired()
-				&& (acqRes == VK12.VK_SUCCESS || acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR);
-		}
-		VulkanAsyncPresenter.awaitAndReset();
-		if (consumeAcquire && currentAcquireSemaphore >= 0 && currentAcquireSemaphore < acquireSemaphores.length) {
-			long sem = acquireSemaphores[currentAcquireSemaphore];
+			long sem = ephemera$pendingAcquire.finish(VulkanAsyncPresenter.acquired(), VulkanAsyncPresenter.acquireResult());
 			if (sem != 0L) {
+				// No blit will consume this binary semaphore. Drain it before the next acquire.
 				try (MemoryStack stack = MemoryStack.stackPush()) {
-					VkSemaphoreSubmitInfo.Buffer waitInfo = VkSemaphoreSubmitInfo.calloc(1, stack)
-						.sType$Default()
-						.semaphore(sem)
-						.value(0L)
+					VkSemaphoreSubmitInfo.Buffer wait = VkSemaphoreSubmitInfo.calloc(1, stack)
+						.sType$Default().semaphore(sem)
 						.stageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
-					VkSubmitInfo2.Buffer submitInfo = VkSubmitInfo2.calloc(1, stack)
-						.sType$Default()
-						.pWaitSemaphoreInfos(waitInfo);
-					KHRSynchronization2.vkQueueSubmit2KHR(device.graphicsQueue().vkQueue(), submitInfo, 0L);
+					VkSubmitInfo2.Buffer submit = VkSubmitInfo2.calloc(1, stack)
+						.sType$Default().pWaitSemaphoreInfos(wait);
+					int result = KHRSynchronization2.vkQueueSubmit2KHR(device.graphicsQueue().vkQueue(), submit, 0L);
+					VulkanUtils.crashIfFailure(device, result, "Failed to drain acquired image");
+					device.graphicsQueue().waitIdle();
 				}
 			}
 		}
-		ephemera$preAcquirePending = false;
 		ephemera$deferredAcquire = false;
+	}
+
+	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
+	private void ephemera$drainAsyncBeforeDestroy(CallbackInfo ci) {
+		ephemera$drainAcquire();
 		ephemera$skipPresent = false;
 		ephemera$lastRequestedImageCount = 0;
 		ephemera$overlap.reset();
@@ -187,6 +197,120 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "close", at = @At("TAIL"))
 	private void ephemera$releaseNativeLowLatency(CallbackInfo ci) {
 		VulkanNativeLowLatency.onSurfaceClosed();
+		long scratch = ephemera$blitScratch;
+		if (scratch != 0L) {
+			ephemera$blitScratch = 0L;
+			ephemera$blitDepInAddr = 0L;
+			ephemera$blitRegionAddr = 0L;
+			ephemera$blitDepOutAddr = 0L;
+			ephemera$blitBarrierIn = null;
+			ephemera$blitBarrierOut = null;
+			ephemera$blitRegion = null;
+			ephemera$lastBlitW = -1;
+			ephemera$lastBlitH = -1;
+			ephemera$lastBlitMip = -1;
+			MemoryUtil.nmemFree(scratch);
+		}
+	}
+
+	@Unique
+	private boolean ephemera$ensureBlitScratch() {
+		if (ephemera$blitScratch != 0L) {
+			return true;
+		}
+		int offBarrierIn = 0;
+		int offDepIn = (offBarrierIn + VkImageMemoryBarrier2.SIZEOF + 7) & ~7;
+		int offBlit = (offDepIn + VkDependencyInfo.SIZEOF + 7) & ~7;
+		int offBarrierOut = (offBlit + VkImageBlit.SIZEOF + 7) & ~7;
+		int offMemBarrierOut = (offBarrierOut + VkImageMemoryBarrier2.SIZEOF + 7) & ~7;
+		int offDepOut = (offMemBarrierOut + VkMemoryBarrier2.SIZEOF + 7) & ~7;
+		int totalSize = (offDepOut + VkDependencyInfo.SIZEOF + 15) & ~15;
+
+		long mem = MemoryUtil.nmemCalloc(1L, totalSize);
+		if (mem == 0L) {
+			return false;
+		}
+		VkImageMemoryBarrier2 bIn = VkImageMemoryBarrier2.create(mem + offBarrierIn)
+			.sType$Default()
+			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcAccessMask(0L)
+			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+			.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
+			.newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+			.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+			.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED);
+		bIn.subresourceRange()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.baseMipLevel(0)
+			.levelCount(1)
+			.baseArrayLayer(0)
+			.layerCount(1);
+
+		long depInAddr = mem + offDepIn;
+		VkDependencyInfo.create(depInAddr)
+			.sType$Default()
+			.pImageMemoryBarriers(VkImageMemoryBarrier2.create(mem + offBarrierIn, 1));
+
+		long regionAddr = mem + offBlit;
+		VkImageBlit region = VkImageBlit.create(regionAddr);
+		region.srcSubresource()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.mipLevel(0)
+			.baseArrayLayer(0)
+			.layerCount(1);
+		region.dstSubresource()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.mipLevel(0)
+			.baseArrayLayer(0)
+			.layerCount(1);
+		region.srcOffsets(0).set(0, 0, 0);
+		region.srcOffsets(1).set(0, 0, 1);
+		region.dstOffsets(0).set(0, 0, 0);
+		region.dstOffsets(1).set(0, 0, 1);
+
+		VkImageMemoryBarrier2 bOut = VkImageMemoryBarrier2.create(mem + offBarrierOut)
+			.sType$Default()
+			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR)
+			.dstAccessMask(0L)
+			.oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+			.newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+			.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+			.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED);
+		bOut.subresourceRange()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.baseMipLevel(0)
+			.levelCount(1)
+			.baseArrayLayer(0)
+			.layerCount(1);
+
+		VkMemoryBarrier2.create(mem + offMemBarrierOut)
+			.sType$Default()
+			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcAccessMask(0L)
+			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.dstAccessMask(0L);
+
+		long depOutAddr = mem + offDepOut;
+		VkDependencyInfo.create(depOutAddr)
+			.sType$Default()
+			.pImageMemoryBarriers(VkImageMemoryBarrier2.create(mem + offBarrierOut, 1))
+			.pMemoryBarriers(VkMemoryBarrier2.create(mem + offMemBarrierOut, 1));
+
+		ephemera$blitScratch = mem;
+		ephemera$blitDepInAddr = depInAddr;
+		ephemera$blitRegionAddr = regionAddr;
+		ephemera$blitDepOutAddr = depOutAddr;
+		ephemera$blitBarrierIn = bIn;
+		ephemera$blitBarrierOut = bOut;
+		ephemera$blitRegion = region;
+		ephemera$lastBlitW = -1;
+		ephemera$lastBlitH = -1;
+		ephemera$lastBlitMip = -1;
+		return true;
 	}
 
 	/**
@@ -249,8 +373,7 @@ abstract class VulkanGpuSurfaceMixin {
 			} else if (requestedMode == KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR
 				&& EphemeraCommon.config().backendVulkanMailboxUncapped
 				&& !supportedPresentModes.contains(GpuSurface.PresentMode.MAILBOX)
-				// Uncapped throughput suites bypass the fallback. Motion tests need real presentation.
-				&& (System.getProperty("ephemera.bench.out") == null || "motion".equals(System.getProperty("ephemera.bench.suite")))) {
+				&& !Boolean.getBoolean("ephemera.bench.uncappedPresentation")) {
 				// AMD Windows Vulkan omits MAILBOX and exposes FIFO_LATEST_READY as its native tear-free replacement.
 				effectiveMode = KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
 			}
@@ -357,8 +480,8 @@ abstract class VulkanGpuSurfaceMixin {
 			}
 		}
 		if (eatenException == null && !swapchainOutOfDate && !swapchainSuboptimal
-			&& ephemera$preAcquirePending && VulkanAsyncPresenter.hasResult()) {
-			// Image is already being pre-acquired off-thread right behind vkQueuePresentKHR;
+			&& ephemera$pendingAcquire.pending()) {
+			// Image is already pre-acquired (or being pre-acquired) off-thread;
 			// defer harvesting until blitFromTexture() so CPU frame extraction/rendering runs in parallel!
 			ephemera$deferredAcquire = true;
 			if (VulkanDiagTracker.ENABLED) {
@@ -367,9 +490,7 @@ abstract class VulkanGpuSurfaceMixin {
 			ci.cancel();
 			return;
 		}
-		VulkanAsyncPresenter.awaitAndReset();
-		ephemera$preAcquirePending = false;
-		ephemera$deferredAcquire = false;
+		ephemera$drainAcquire();
 	}
 
 	@Inject(method = "acquireNextTexture", at = @At("RETURN"))
@@ -384,64 +505,129 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "blitFromTexture", at = @At("HEAD"), cancellable = true)
 	private void ephemera$finishDeferredAcquireBeforeBlit(CommandEncoderBackend encoderBackend,
 														  GpuTextureView source, CallbackInfo ci) {
+		ephemera$blitDiagRecorded = false;
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
-		if (!ephemera$deferredAcquire) {
-			// blitFromTexture only records a transient command buffer and appends to the encoder's
-			// submission; it never touches VkQueue / VkSwapchainKHR, so queued jobs may keep running.
-			return;
-		}
-		ephemera$deferredAcquire = false;
-		ephemera$preAcquirePending = false;
+		if (ephemera$deferredAcquire) {
+			ephemera$deferredAcquire = false;
 
-		// Waits only for the queued present + pre-acquire, not for any later queued submit.
-		long harvestStartNs = System.nanoTime();
-		VulkanAsyncPresenter.harvest();
-		long harvestWaitNs = System.nanoTime() - harvestStartNs;
-		if (harvestWaitNs >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
-			EphemeraPacerRuntime.recordSurfaceAcquireWait(harvestWaitNs);
-		}
-		int presRes = VulkanAsyncPresenter.presentResult();
-		if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-			swapchainSuboptimal = true;
-			swapchainOutOfDate = true;
-			VulkanAsyncPresenter.setSurfaceActive(false, false);
-			eatenException = new SurfaceException("Failed to present image, swapchain out of date");
-			ephemera$skipPresent = true;
-			ci.cancel();
-			return;
-		}
-		if (presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-			ephemera$noteSuboptimal();
-		} else if (presRes != VK12.VK_SUCCESS) {
-			VulkanUtils.crashIfFailure(device, presRes, "Failed to present image");
+			long harvestStartNs = System.nanoTime();
+			VulkanAsyncPresenter.harvest();
+			ephemera$pendingAcquire.finish(VulkanAsyncPresenter.acquired(), VulkanAsyncPresenter.acquireResult());
+			long harvestWaitNs = System.nanoTime() - harvestStartNs;
+			if (harvestWaitNs >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
+				EphemeraPacerRuntime.recordSurfaceAcquireWait(harvestWaitNs);
+			}
+			int presRes = VulkanAsyncPresenter.presentResult();
+			if (presRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+				swapchainSuboptimal = true;
+				swapchainOutOfDate = true;
+				VulkanAsyncPresenter.setSurfaceActive(false, false);
+				eatenException = new SurfaceException("Failed to present image, swapchain out of date");
+				ephemera$skipPresent = true;
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
+			}
+			if (presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+				ephemera$noteSuboptimal();
+			} else if (presRes != VK12.VK_SUCCESS) {
+				VulkanUtils.crashIfFailure(device, presRes, "Failed to present image");
+			}
+
+			if (!VulkanAsyncPresenter.acquired()) {
+				ephemera$skipPresent = true;
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
+			}
+
+			int acqRes = VulkanAsyncPresenter.acquireResult();
+			if (acqRes == VK12.VK_TIMEOUT) {
+				List<CheckpointExtension.QueueCheckpoints> cps = device.checkpointExtension().retrieveCheckpoints(false);
+				throw new IllegalStateException("Timeout acquiring swapchain image: " + VulkanUtils.formatCheckpoints(cps));
+			}
+			currentImageIndex = VulkanAsyncPresenter.acquiredImageIndex();
+			if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
+				swapchainSuboptimal = true;
+				swapchainOutOfDate = true;
+				VulkanAsyncPresenter.setSurfaceActive(false, false);
+				eatenException = new SurfaceException("Failed to acquire image, swapchain out of date");
+				currentImageIndex = -1;
+				ephemera$skipPresent = true;
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
+			}
+			if (acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+				ephemera$noteSuboptimal();
+			} else {
+				VulkanUtils.crashIfFailure(device, acqRes, "Failed to acquire image");
+			}
 		}
 
-		if (!VulkanAsyncPresenter.acquired()) {
-			ephemera$skipPresent = true;
+		// Fast in-place blit directly onto the encoder's active command buffer using one persistent
+		// native scratch block: avoids allocating/beginning/ending a second transient VkCommandBuffer
+		// and 3 MemoryStack pushes on every frame while preserving exact Vulkan synchronization.
+		if (VulkanModernCapabilities.modernSyncActive()
+			&& !swapchainOutOfDate
+			&& currentImageIndex >= 0
+			&& currentImageIndex < swapchainImages.size()
+			&& encoderBackend instanceof VulkanCommandEncoder vkEncoder
+			&& encoderBackend instanceof VulkanEncoderBridge bridge
+			&& source != null
+			&& source.texture() instanceof VulkanGpuTexture vkSource
+			&& ephemera$ensureBlitScratch()) {
+			long swapImage = swapchainImages.getLong(currentImageIndex);
+			ephemera$blitBarrierIn.image(swapImage);
+			ephemera$blitBarrierOut.image(swapImage);
+			int w = Math.min(swapchainWidth, source.getWidth(0));
+			int h = Math.min(swapchainHeight, source.getHeight(0));
+			int mip = source.baseMipLevel();
+			if (w != ephemera$lastBlitW || h != ephemera$lastBlitH || mip != ephemera$lastBlitMip) {
+				VkImageBlit region = ephemera$blitRegion;
+				region.srcSubresource().mipLevel(mip);
+				region.srcOffsets(1).set(w, h, 1);
+				region.dstOffsets(0).set(0, h, 0);
+				region.dstOffsets(1).set(w, 0, 1);
+				ephemera$lastBlitW = w;
+				ephemera$lastBlitH = h;
+				ephemera$lastBlitMip = mip;
+			}
+			VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+			bridge.ephemera$flushBarriers();
+			KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$blitDepInAddr);
+			VK12.nvkCmdBlitImage(
+				cmd,
+				vkSource.vkImage(),
+				VK10.VK_IMAGE_LAYOUT_GENERAL,
+				swapImage,
+				VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				1,
+				ephemera$blitRegionAddr,
+				VK10.VK_FILTER_NEAREST
+			);
+			KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$blitDepOutAddr);
+			bridge.ephemera$writeFrameEndTimestamp(cmd);
+			vkEncoder.waitSemaphore(
+				acquireSemaphores[currentAcquireSemaphore],
+				0L,
+				KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+			);
+			vkEncoder.signalSemaphore(
+				presentSemaphores[currentImageIndex],
+				0L,
+				KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+			);
+			ephemera$recordFastBlitDiag();
 			ci.cancel();
-			return;
 		}
+	}
 
-		int acqRes = VulkanAsyncPresenter.acquireResult();
-		if (acqRes == VK12.VK_TIMEOUT) {
-			List<CheckpointExtension.QueueCheckpoints> cps = device.checkpointExtension().retrieveCheckpoints(false);
-			throw new IllegalStateException("Timeout acquiring swapchain image: " + VulkanUtils.formatCheckpoints(cps));
-		}
-		currentImageIndex = VulkanAsyncPresenter.acquiredImageIndex();
-		if (acqRes == KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR) {
-			swapchainSuboptimal = true;
-			swapchainOutOfDate = true;
-			VulkanAsyncPresenter.setSurfaceActive(false, false);
-			eatenException = new SurfaceException("Failed to acquire image, swapchain out of date");
-			currentImageIndex = -1;
-			ephemera$skipPresent = true;
-			ci.cancel();
-			return;
-		}
-		if (acqRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-			ephemera$noteSuboptimal();
-		} else {
-			VulkanUtils.crashIfFailure(device, acqRes, "Failed to acquire image");
+	@Unique
+	private void ephemera$recordFastBlitDiag() {
+		if (VulkanDiagTracker.ENABLED) {
+			ephemera$blitDiagRecorded = true;
+			VulkanDiagTracker.recordBlit(System.nanoTime() - ephemera$t0);
 		}
 	}
 
@@ -475,7 +661,9 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "blitFromTexture", at = @At("RETURN"))
 	private void ephemera$diagBlitEnd(CallbackInfo ci) {
-		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordBlit(System.nanoTime() - ephemera$t0);
+		if (VulkanDiagTracker.ENABLED && !ephemera$blitDiagRecorded) {
+			VulkanDiagTracker.recordBlit(System.nanoTime() - ephemera$t0);
+		}
 	}
 
 	/**
@@ -524,14 +712,12 @@ abstract class VulkanGpuSurfaceMixin {
 			long presentSem = presentSemaphores[imgIdx];
 			currentImageIndex = -1;
 
-			int nextAcqIdx = (currentAcquireSemaphore + 1) % acquireSemaphores.length;
-			currentAcquireSemaphore = nextAcqIdx;
-			long nextAcqSem = acquireSemaphores[nextAcqIdx];
-
-			// Non-blocking: queued FIFO right behind this frame's vkQueueSubmit2KHR job.
-			VulkanAsyncPresenter.dispatch(device.vkDevice(), presentQueue, swapchain, presentSem, imgIdx, true, nextAcqSem,
-				VulkanNativeLowLatency.takePresentId());
-			ephemera$preAcquirePending = true;
+			// Keep the present result paired with exactly one subsequent image.
+			currentAcquireSemaphore = (currentAcquireSemaphore + 1) % acquireSemaphores.length;
+			long sem = acquireSemaphores[currentAcquireSemaphore];
+			ephemera$pendingAcquire.reserve(sem);
+			VulkanAsyncPresenter.dispatch(device.vkDevice(), presentQueue, swapchain, presentSem, imgIdx,
+				sem, VulkanNativeLowLatency.takePresentId());
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;

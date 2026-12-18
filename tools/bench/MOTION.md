@@ -191,3 +191,40 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   before using `--clock-offset-ms`. Reprocess an existing capture with
   `present_trace.py --bench <json> --presentmon-csv <csv> --clock-offset-ms <offset>`.
   Discard incomplete captures even if the frame rate looks plausible.
+
+## Continuous flight and combat
+
+Run these separately from the ten throughput workloads. Each uses a fresh copy
+of the benchmark world and keeps the game's presentation policy. The scripted
+actions require an integrated server.
+
+```powershell
+python tools/bench/run_bench.py --targets ephemera --minecraft 26.3 --backends VULKAN --suite flight --duration 30 --no-jfr --borderless --fps-cap 240 --refresh-hz 240 --poll-hz 125 --require-display-timing --out build/bench/flight-125
+python tools/bench/run_bench.py --targets ephemera --minecraft 26.2 --backends VULKAN --suite combat --duration 30 --no-jfr --borderless --fps-cap 240 --refresh-hz 240 --poll-hz 8000 --require-display-timing --out build/bench/combat-8000
+```
+
+- Use the actual display mode for `--refresh-hz`. A frame cap alone does not change
+  that mode. `--require-display-timing` enables PresentMon and fails on missing,
+  unfocused or incomplete captures. The runner keeps the raw data and records
+  the reasons under `validationErrors`. Exclude these runs from display comparisons.
+- `--poll-hz` accepts 125, 250, 500, 1000, 2000, 4000 or 8000. The probe adds
+  integer relative counts to Minecraft's mouse accumulator before it consumes
+  input. Counts follow a fixed timeline with fine tracking, reversals and rapid
+  flicks. The probe exercises sensitivity and camera extraction. It bypasses USB,
+  the OS queue and native event processing. Leave the physical mouse still.
+- Flight sets eastward velocity to 4.8 blocks per tick. Check displacement against
+  the number of game ticks. The warmup holds the spawn position, then the client
+  advances using normal movement and collisions during measurement.
+- Combat uses sprinting, lateral movement, the normal attack action, moving mobs,
+  hit particles and block lighting updates. Check `targetHurtTicks` and
+  `maxHurtDisplacementBlocks` for damage and movement after attacks. Movement can
+  include the mob's own AI. `targetPositionPackets` counts relative movement updates
+  for the attacked entity. `targetRepeatedPositions` counts repeated 3D
+  render positions during movement on consecutive visible frames. These
+  integrated-server updates omit real network delay, packet loss and remote players.
+- The runner rejects stress scenes without captured mouse input, camera motion,
+  player movement or matched mouse-to-completion samples. Combat also requires
+  observed damage, server movement packets and moving target samples. Use
+  `cameraDistanceDegrees` and `cameraDirectionChanges` for these paths. Steady-pan error has no useful meaning during an intentional flick.
+  `mouseSampleToCompletion` ends at the game frame boundary. It excludes device
+  polling latency and the remaining path to the display.

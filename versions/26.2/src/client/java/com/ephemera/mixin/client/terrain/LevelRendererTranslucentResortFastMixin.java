@@ -15,11 +15,9 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Eliminates per-frame {@link BlockPos}, {@link TranslucencyPointOfView}, and
@@ -41,6 +39,17 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 	@Shadow @Final private ObjectArrayList<SectionRenderDispatcher.RenderSection> nearbyVisibleSections;
 	@Shadow private BlockPos lastTranslucentSortBlockPos;
 	@Shadow private int translucencyResortIterationIndex;
+
+	@Shadow
+	private void scheduleResort(
+		SectionRenderDispatcher.RenderSection section,
+		TranslucencyPointOfView pov,
+		Vec3 cameraPos,
+		boolean changedBlockPos,
+		boolean nearby
+	) {
+		throw new AssertionError();
+	}
 
 	@Unique private final TranslucencyPointOfView ephemera$pov = new TranslucencyPointOfView();
 	@Unique private final BlockPos.MutableBlockPos ephemera$lastSortPos = new BlockPos.MutableBlockPos();
@@ -68,13 +77,33 @@ public abstract class LevelRendererTranslucentResortFastMixin {
 		return ephemera$digestHealthActive && !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
 	}
 
-	@Inject(method = "scheduleTranslucentSectionResort", at = @At("HEAD"), cancellable = true)
-	private void ephemera$fastScheduleTranslucentSectionResort(Vec3 cameraPos, CallbackInfo ci) {
+	/**
+	 * @author Ephemera
+	 * @reason Zero-allocation translucent resort sweep (avoids per-frame CallbackInfo, BlockPos,
+	 *         TranslucencyPointOfView, and iterator churn) with exact vanilla fallback when disabled.
+	 */
+	@Overwrite
+	private void scheduleTranslucentSectionResort(Vec3 cameraPos) {
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
 			this.ephemera$resortSwept = false;
+			if (this.visibleSections.isEmpty()) {
+				return;
+			}
+			BlockPos blockPos = BlockPos.containing(cameraPos);
+			boolean changedBlockPos = !blockPos.equals(this.lastTranslucentSortBlockPos);
+			TranslucencyPointOfView pov = new TranslucencyPointOfView();
+			for (SectionRenderDispatcher.RenderSection section : this.nearbyVisibleSections) {
+				this.scheduleResort(section, pov, cameraPos, changedBlockPos, true);
+			}
+			this.translucencyResortIterationIndex %= this.visibleSections.size();
+			int steps = Math.max(this.visibleSections.size() / 8, 15);
+			while (steps-- > 0) {
+				int idx = this.translucencyResortIterationIndex++ % this.visibleSections.size();
+				this.scheduleResort(this.visibleSections.get(idx), pov, cameraPos, changedBlockPos, false);
+			}
+			this.lastTranslucentSortBlockPos = blockPos;
 			return;
 		}
-		ci.cancel();
 		int visSize = this.visibleSections.size();
 		if (visSize == 0) {
 			return;

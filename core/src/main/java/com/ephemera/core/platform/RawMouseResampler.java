@@ -64,7 +64,7 @@ public final class RawMouseResampler {
 			&& interval > 0 && interval < periodNs * 2
 			&& Math.abs(phaseError) < periodNs;
 		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
-			&& (batch == null ? x * lastX + y * lastY > 0 : continuesTurn(batch));
+			&& (batch == null ? x * lastX + y * lastY > 0 : batch.continuesTurn(lastX, lastY));
 		lastX = batch == null ? (double) x / reports : batch.xFromEnd(0);
 		lastY = batch == null ? (double) y / reports : batch.yFromEnd(0);
 		lastNs = nowNs;
@@ -104,19 +104,6 @@ public final class RawMouseResampler {
 			xCounts[head] = batch == null ? lastX : batch.xFromEnd(i);
 			yCounts[head] = batch == null ? lastY : batch.yFromEnd(i);
 		}
-	}
-
-	// A positive total can hide a reversal in the middle of a burst.
-	// Deliver the whole burst immediately if its direction changed.
-	private boolean continuesTurn(Win32RawMouseParser.BatchResult batch) {
-		double x = lastX, y = lastY;
-		for (int i = Math.min(batch.motionCount(), SLOTS) - 1; i >= 0; i--) {
-			int nextX = batch.xFromEnd(i), nextY = batch.yFromEnd(i);
-			if (x * nextX + y * nextY <= 0) return false;
-			x = nextX;
-			y = nextY;
-		}
-		return true;
 	}
 
 	public void sample(long nowNs) {

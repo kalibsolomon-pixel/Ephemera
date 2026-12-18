@@ -296,13 +296,14 @@ public final class EphemeraPacerRuntime {
 
 	/** Only defer if the platform can collect movement across the surface wait. */
 	public static boolean prepareLateMouse(Minecraft mc) {
-		if (!RenderPlatform.isVulkanFifoLatestReadyActive()) {
+		boolean pacedInput = prePresentTarget > 0 && PACER.hasBufferedInputDeadline();
+		if (!pacedInput && !RenderPlatform.isVulkanFifoLatestReadyActive()) {
 			return false;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
 		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
-		if (defer && frameHadGameTick && prePresentTarget >= 120 && !prePresentCapture
+		if (defer && frameHadGameTick && pacedInput
 				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
 		}
@@ -526,8 +527,10 @@ public final class EphemeraPacerRuntime {
 			long nsUntilTick = nsUntilNextGameTick(mc);
 			boolean subMsStable = cfg.framePacerSubMsTimer && mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge;
 			long beforeStage1 = now;
+			// Leave native low-latency scheduling in charge of its own input deadline.
 			boolean smoothRecovery = VsyncEffectivenessMonitor.shouldSmoothRecovery(
-				fifoLatestReady, target, refresh, windowActive, windowMinimized);
+				vsync, activeFifoLatestReady, target, refresh, windowActive, windowMinimized)
+				&& (activeFifoLatestReady || !RenderPlatform.isVulkanNativeLowLatencyActive());
 			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
 				subMsStable, smoothRecovery);
 			now = System.nanoTime();

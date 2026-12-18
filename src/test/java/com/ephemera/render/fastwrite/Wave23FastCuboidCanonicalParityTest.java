@@ -54,6 +54,36 @@ class Wave23FastCuboidCanonicalParityTest {
 		verifyCubeParity(true);
 	}
 
+	@Test
+	void packedUvsRemappedMatchesFmaBitForBitAndCachesMru() {
+		ModelPart.Cube cube = new ModelPart.Cube(
+			0, 0, -4.0f, 0.0f, -4.0f, 8.0f, 8.0f, 8.0f,
+			0.0f, 0.0f, 0.0f, false, 64.0f, 64.0f, EnumSet.allOf(Direction.class));
+		CompiledCuboid c = CompiledCuboid.compile(cube.polygons);
+		assertNotNull(c);
+
+		float u0 = 0.125f, du = 0.25f, v0 = 0.0625f, dv = 0.5f;
+		long[] remappedA = c.packedUvsRemapped(u0, du, v0, dv);
+		assertEquals(c.packedUvs.length, remappedA.length);
+		for (int i = 0; i < remappedA.length; i++) {
+			float expectedU = fma(c.uvs[i * 2], du, u0);
+			float expectedV = fma(c.uvs[i * 2 + 1], dv, v0);
+			long expectedPacked = (floatToRawIntBits(expectedU) & 0xFFFFFFFFL)
+				| ((long) floatToRawIntBits(expectedV) << 32);
+			assertEquals(expectedPacked, remappedA[i], "Packed remapped UV mismatch at vertex " + i);
+		}
+		// Slot 0 MRU hit returns exact cached array.
+		org.junit.jupiter.api.Assertions.assertSame(remappedA, c.packedUvsRemapped(u0, du, v0, dv));
+		// Second distinct sprite populates slot 0 and keeps first in slot 1 (e.g. normal vs ender chest).
+		long[] remappedB = c.packedUvsRemapped(0.5f, 0.125f, 0.25f, 0.25f);
+		org.junit.jupiter.api.Assertions.assertNotSame(remappedA, remappedB);
+		org.junit.jupiter.api.Assertions.assertSame(remappedA, c.packedUvsRemapped(u0, du, v0, dv));
+		org.junit.jupiter.api.Assertions.assertSame(remappedB, c.packedUvsRemapped(0.5f, 0.125f, 0.25f, 0.25f));
+		// Signed zero vs +0.0f distinguishes raw float bits cleanly.
+		long[] negZero = c.packedUvsRemapped(-0.0f, du, v0, dv);
+		org.junit.jupiter.api.Assertions.assertNotSame(remappedA, negZero);
+	}
+
 	private static void verifyCubeParity(boolean mirror) {
 		ModelPart.Cube cube = new ModelPart.Cube(
 			12, 16, -3.5f, -5.0f, -2.25f, 7.0f, 10.0f, 4.5f,

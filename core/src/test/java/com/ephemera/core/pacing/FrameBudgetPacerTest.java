@@ -6,6 +6,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void extraSynchronousEditsRespectHighRefreshAndLateFrames() {
+		var budget = new FrameBudgetPacer();
+		long start = 10_000_000L;
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 480);
+		budget.beginFrameWork(start);
+		assertTrue(budget.allowAdditionalSyncCompile(start, start + 200_000L));
+		assertFalse(budget.allowAdditionalSyncCompile(start, start + 550_000L));
+		assertFalse(budget.allowAdditionalSyncCompile(start + 1_700_000L, start + 1_720_000L));
+		budget.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, 0);
+		assertTrue(budget.allowAdditionalSyncCompile(start, start + 999_999L));
+		assertFalse(budget.allowAdditionalSyncCompile(start, start + 1_000_000L));
+	}
+
+	@Test
 	void shortUploadFinishingAtThePresentCushionStopsTheNextTerrainTask() {
 		var budget = new FrameBudgetPacer();
 		long start = 1_000_000_000L;

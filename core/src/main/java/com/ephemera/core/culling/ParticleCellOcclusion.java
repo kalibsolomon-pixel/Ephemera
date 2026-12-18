@@ -158,6 +158,41 @@ public final class ParticleCellOcclusion {
         return result ? 3 : 2;
     }
 
+    /**
+     * Direct cell probe for callers that have already validated camera/terrain state, coordinate
+     * bounds, distance bounds, and missed the per-particle cache. Returns bit 0 = occluded,
+     * bit 1 = resolved (caller may write back {@link #lastResolvedKey()}/{@link #lastResolvedState()}).
+     * Budget-exhausted fail-open returns {@code 0} without polluting cache state.
+     */
+    public int queryPrecheckedCell(int bx, int by, int bz, long key) {
+        if (!cameraValid) return 0;
+        long ep = epoch;
+        if (lastEpoch == ep && lastKey == key) {
+            return lastHidden ? 3 : 2;
+        }
+        int slot = ((bx * 73428767 ^ by * 912931 ^ bz * 438289) & 4095) << 1;
+        long st = table[slot + 1];
+        if ((st >>> 1) == ep && table[slot] == key) {
+            boolean h = (st & 1L) != 0L;
+            lastEpoch = ep; lastKey = key; lastHidden = h;
+            return h ? 3 : 2;
+        }
+        if (frameProbesUsed >= frameProbeBudget) {
+            return 0;
+        }
+        frameProbesUsed++;
+        double cx = cameraX, cy = cameraY, cz = cameraZ;
+        double ax = Math.abs(bx + .5 - cx), ay = Math.abs(by + .5 - cy), az = Math.abs(bz + .5 - cz);
+        boolean result;
+        if (ax >= ay && ax >= az) result = probe(0, cx, cy, cz, bx, by, bz);
+        else if (ay >= az) result = probe(1, cy, cx, cz, by, bx, bz);
+        else result = probe(2, cz, cx, cy, bz, bx, by);
+        table[slot] = key;
+        table[slot + 1] = (ep << 1) | (result ? 1L : 0L);
+        lastEpoch = ep; lastKey = key; lastHidden = result;
+        return result ? 3 : 2;
+    }
+
     public static long packCellKey(int bx, int by, int bz) {
         return (((long) bx & 0x3FFFFFFL) << 38) | (((long) bz & 0x3FFFFFFL) << 12) | ((long) by & 0xFFFL);
     }

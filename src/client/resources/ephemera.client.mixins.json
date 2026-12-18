@@ -122,6 +122,7 @@
     "gui.FormattedBidiReorderMixin",
     "gui.FramerateLimitTrackerMixin",
     "gui.GlyphRenderStateFastMixin",
+    "gui.InventoryWarmupMixin",
     "gui.ItemCooldownsEmptyGuardMixin",
     "gui.ItemStackDurabilityFastMixin",
     "gui.GuiGraphicsExtractorMixin",

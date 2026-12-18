@@ -592,6 +592,21 @@ public final class EntityOcclusionManager {
         }
         return PARTICLES.isOccludedFast(x, y, z, radius, forwardDepth);
     }
+
+    /**
+     * Direct pre-checked cell probe for {@code ParticleCullingManager}: caller already verified
+     * snapshot validity, coordinate/radius/distance bounds, and missed the per-particle cache.
+     * Returns bit 0 = occluded, bit 1 = resolved (safe to memoize in group MRU).
+     */
+    public static int particleOccludedCellPrechecked(
+            ParticleOcclusionCacheAccess cache, int bx, int by, int bz, long cellKey) {
+        if (!frameActive || !cameraValid || PARTICLES.currentTerrainStamp() != terrainStamp) return 0;
+        int res = PARTICLES.queryPrecheckedCell(bx, by, bz, cellKey);
+        if ((res & 2) != 0 && cache != null) {
+            cache.ephemera$setOccCache(PARTICLES.lastResolvedKey(), PARTICLES.lastResolvedState());
+        }
+        return res;
+    }
     public static long terrainStamp() { return terrainStamp; }
     public static boolean sectionVisible(int x, int y, int z) {
         if (!ready() || frustum == null) return true;

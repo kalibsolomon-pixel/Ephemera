@@ -218,4 +218,27 @@ class ParticleCellOcclusionTest {
         assertEquals(3, r2);
         assertTrue(reads[0] > afterFirst);
     }
+
+    @Test
+    void queryPrecheckedCellMatchesCachedProbeAndRespectsBudget() {
+        int[] reads = {0};
+        ParticleCellOcclusion p = new ParticleCellOcclusion((x, y, z) -> {
+            reads[0]++;
+            return z == 5 && Math.abs(x) <= 20 && Math.abs(y - 130) <= 20;
+        });
+        p.setFrameProbeBudget(1);
+        assertTrue(p.prepareFrame(.5, 131.6, .5, 1, 1));
+        long key1 = ParticleCellOcclusion.packCellKey(0, 130, 12);
+        // First cell probes behind solid wall z == 5 -> returns 3 (occluded + resolved).
+        assertEquals(3, p.queryPrecheckedCell(0, 130, 12, key1));
+        int afterFirst = reads[0];
+        assertTrue(afterFirst > 0);
+        // Repeat hit uses MRU with zero additional world reads.
+        assertEquals(3, p.queryPrecheckedCell(0, 130, 12, key1));
+        assertEquals(afterFirst, reads[0]);
+        // Second cell exceeds frame probe budget -> fails open (0, no resolved bit, zero reads).
+        long key2 = ParticleCellOcclusion.packCellKey(2, 130, 12);
+        assertEquals(0, p.queryPrecheckedCell(2, 130, 12, key2));
+        assertEquals(afterFirst, reads[0]);
+    }
 }

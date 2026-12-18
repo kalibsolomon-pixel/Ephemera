@@ -90,7 +90,8 @@ public final class ChunkRenderBatcher {
 	private final RegionalChunkBatchPlan plan = new RegionalChunkBatchPlan();
 	private final InstanceBufferRing instanceRing = new InstanceBufferRing();
 	private final RegionSlots regionInstances = new RegionSlots();
-	private final ObjectArrayList<SectionMeshRenderCache> spriteSections = new ObjectArrayList<>();
+	private SectionMeshRenderCache[] spriteSectionsBuf = new SectionMeshRenderCache[256];
+	private int spriteSectionCount;
 
 	// Flat per-instance ChunkSectionInfo arrays packed into InstanceBufferRing (zero GC).
 	private int[] instX = new int[256];
@@ -253,8 +254,13 @@ public final class ChunkRenderBatcher {
 		if (meshCutoutTasks.length > 16384) {
 			meshCutoutTasks = new int[1024];
 		}
-		spriteSections.clear();
-		spriteSections.trim(256);
+		if (spriteSectionCount > 0) {
+			java.util.Arrays.fill(spriteSectionsBuf, 0, spriteSectionCount, null);
+			spriteSectionCount = 0;
+		}
+		if (spriteSectionsBuf.length > 1024) {
+			spriteSectionsBuf = new SectionMeshRenderCache[256];
+		}
 		regionInstances.reset();
 		TerrainTopology.bumpTopology();
 	}
@@ -525,9 +531,9 @@ public final class ChunkRenderBatcher {
 			RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS).requestIndexCount(maxIndices);
 		}
 		if (trackSprites && now - lastSpriteStamp >= SPRITE_RESTAMP_MS) {
-			Object[] caches = spriteSections.elements();
-			for (int i = 0, n = spriteSections.size(); i < n; i++) {
-				SectionMeshRenderCache c = (SectionMeshRenderCache) caches[i];
+			SectionMeshRenderCache[] caches = spriteSectionsBuf;
+			for (int i = 0, n = spriteSectionCount; i < n; i++) {
+				SectionMeshRenderCache c = caches[i];
 				VisibleSpriteTracker.markSection(c, now);
 				c.ephemera$setLastSpriteStampMs(now);
 			}
@@ -538,6 +544,286 @@ public final class ChunkRenderBatcher {
 			terrainTransformUbo, EMPTY_DRAW_GROUPS, maxIndices, updatedInst);
 		plan.bind(result);
 		return result;
+	}
+
+	// Scratch outputs shared between prepareRegionalVulkanTaskMeshLoop and emitRegionalFallbackLayers.
+	private int[] prepSolidTasks;
+	private int[] prepCutoutTasks;
+	private int prepSolidCount;
+	private int prepCutoutCount;
+	private int prepMeshSections;
+	private int prepActiveMeshMask;
+	private int prepFogCulled;
+	private int prepUnbakedCount;
+	private boolean prepUsedCpuDirCull;
+	private long prepLastRegionKey;
+	private int prepLastRegionInst;
+
+	private void maybeEnqueuePendingMeshUpload(SectionMeshRenderCache cache, float visibility,
+												double cx, double cy, double cz) {
+		if (cache.ephemera$isPendingMeshUpload()) {
+			return;
+		}
+		SectionLayout layout = cache.ephemera$layout();
+		if (layout != null && layout.hasCpuMeshlets()) {
+			double sdx = (layout.sectionX + 8.0) - cx;
+			double sdy = (layout.sectionY + 8.0) - cy;
+			double sdz = (layout.sectionZ + 8.0) - cz;
+			boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
+			enqueuePendingMeshUpload(cache, visibility, near);
+		}
+	}
+
+	private void stampAndRecordSprites(SectionMeshRenderCache cache, long now) {
+		if (now - cache.ephemera$lastSpriteStampMs() >= SPRITE_RESTAMP_MS) {
+			VisibleSpriteTracker.markSection(cache, now);
+			cache.ephemera$setLastSpriteStampMs(now);
+		}
+		int n = spriteSectionCount;
+		SectionMeshRenderCache[] buf = spriteSectionsBuf;
+		if (n == buf.length) {
+			buf = spriteSectionsBuf = java.util.Arrays.copyOf(buf, n * 2);
+		}
+		buf[n] = cache;
+		spriteSectionCount = n + 1;
+	}
+
+	private void emitRegionalFallbackLayers(SectionRenderDispatcher.RenderSection section,
+											SectionMeshRenderCache cache, int epoch, int mask,
+											float visibility, double cx, double cy, double cz, int cullMask) {
+		SectionDrawState state = cache.ephemera$drawState(epoch);
+		if (state == null) {
+			return;
+		}
+		SectionLayout layout = cache.ephemera$layout();
+		boolean regionShared = layout != null && layout.regionRelative && visibility == 1.0f;
+		if (!regionShared && visibility == 1.0f) {
+			prepUnbakedCount++;
+		}
+		int instIdx;
+		if (regionShared) {
+			long key = layout.regionKey;
+			if (key == prepLastRegionKey) {
+				instIdx = prepLastRegionInst;
+			} else {
+				instIdx = findOrAddRegionInstance(key, layout.originX, layout.originY, layout.originZ);
+				prepLastRegionKey = key;
+				prepLastRegionInst = instIdx;
+			}
+		} else {
+			BlockPos origin = layout == null ? section.getRenderOrigin() : null;
+			instIdx = layout != null
+				? addInstance(layout.originX, layout.originY, layout.originZ, visibility)
+				: addInstance(origin.getX(), origin.getY(), origin.getZ(), visibility);
+			if (visibility != 1.0f) {
+				trackFading(section, instIdx);
+			}
+		}
+		int custom = state.customIndexMask;
+		int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
+		if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
+			&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
+			&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
+			state.lastCamX = cx;
+			state.lastCamY = cy;
+			state.lastCamZ = cz;
+			state.validCamLayers = 0;
+		}
+		do {
+			int l = Integer.numberOfTrailingZeros(mask);
+			int bit = 1 << l;
+			mask &= mask - 1;
+			GpuBuffer vertexBuffer = state.vertexBuffers[l];
+			int baseVertex = state.baseVertices[l];
+			if ((custom & bit) != 0) {
+				plan.addIndexed(l, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
+					state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
+				continue;
+			}
+			QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
+			if (buckets != null) {
+				prepUsedCpuDirCull = true;
+				int spanOff = l * SectionDrawState.SPAN_STRIDE;
+				int n;
+				if ((state.validCamLayers & bit) != 0) {
+					n = state.cachedSpanCount[l];
+				} else {
+					int vm = buckets.visibleMask(cx - layout.sectionX, cy - layout.sectionY, cz - layout.sectionZ, CULL_MARGIN);
+					if (vm != state.cachedCullMask[l]) {
+						state.cachedCullMask[l] = vm;
+						state.cachedSpanCount[l] = buckets.spans(vm, state.cachedSpans, spanOff);
+					}
+					state.validCamLayers |= bit;
+					n = state.cachedSpanCount[l];
+				}
+				if (n == 1) {
+					int start = state.cachedSpans[spanOff];
+					plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
+						(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+				} else if (n > 1) {
+					plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
+				}
+			} else {
+				plan.addSequential(l, vertexBuffer, baseVertex, state.indexCounts[l], instIdx);
+			}
+		} while (mask != 0);
+	}
+
+	/**
+	 * Dedicated compact Vulkan Task+Mesh traversal loop for MC 26.3: avoids touching
+	 * {@link SectionDrawState}, {@link SectionLayout}, or instance tables for the 95%+ of sections
+	 * fully covered by GPU meshlets, keeping register pressure tiny for C2.
+	 */
+	private void prepareRegionalVulkanTaskMeshLoop(Object[] elements, int size, int epoch, int meshEpoch,
+												   long now, boolean trackSprites, int spriteGeneration,
+												   int cullMask, int[] solidTasks, int[] cutoutTasks) {
+		double cx = camX;
+		double cy = camY;
+		double cz = camZ;
+		double cxMin = cx + FOG_PADDING;
+		double cyMin = cy + FOG_PADDING;
+		double czMin = cz + FOG_PADDING;
+		double cxMax = cx - (16.0 + FOG_PADDING);
+		double cyMax = cy - (16.0 + FOG_PADDING);
+		double czMax = cz - (16.0 + FOG_PADDING);
+		double env = envEnd;
+		double rdVal = rdEnd;
+		boolean checkEnvFog = fogCull && env < Float.MAX_VALUE;
+		boolean checkRdFog = fogCull && rdVal < Float.MAX_VALUE;
+		boolean doFog = checkEnvFog || checkRdFog;
+		double envSq = checkEnvFog ? (env <= 0.0 ? 0.0 : env * env) : Double.POSITIVE_INFINITY;
+		double rdSq = checkRdFog ? (rdVal <= 0.0 ? 0.0 : rdVal * rdVal) : Double.POSITIVE_INFINITY;
+		long effectiveFadeMs = frameEffectiveFadeMs;
+		boolean fadeEnabled = effectiveFadeMs > 0L;
+		boolean smoothFade = frameSmoothFade;
+		MeshVisibilityBatch visBatch = visibilityBatch;
+
+		int solidCount = 0;
+		int cutoutCount = 0;
+		int meshSections = 0;
+		int activeMeshMask = 0;
+		int fogCulled = 0;
+		prepUnbakedCount = 0;
+		prepUsedCpuDirCull = false;
+		prepLastRegionKey = Long.MIN_VALUE;
+		prepLastRegionInst = -1;
+
+		for (int i = 0; i < size; i++) {
+			SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
+			SectionMeshSwapHook hook = (SectionMeshSwapHook) section;
+			SectionMeshRenderCache cache = hook.ephemera$compiledCache();
+			if (cache == null) {
+				continue;
+			}
+			int mask = cache.ephemera$readyMask(epoch);
+			if (mask == 0) {
+				continue;
+			}
+			VulkanMeshSectionHandle h = cache.ephemera$meshHandle();
+			boolean meshReady = h != null && !h.released && h.arenaEpoch == meshEpoch;
+			if (doFog) {
+				int ox, oy, oz;
+				if (meshReady) {
+					ox = h.sectionX;
+					oy = h.sectionY;
+					oz = h.sectionZ;
+				} else if (cache.ephemera$hasSectionCoords()) {
+					ox = cache.ephemera$sectionX();
+					oy = cache.ephemera$sectionY();
+					oz = cache.ephemera$sectionZ();
+				} else {
+					BlockPos origin = section.getRenderOrigin();
+					ox = origin.getX();
+					oy = origin.getY();
+					oz = origin.getZ();
+				}
+				double fMinX = ox - cxMin, fMaxX = ox - cxMax;
+				double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
+				double fMinZ = oz - czMin, fMaxZ = oz - czMax;
+				double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
+				double horizSq = dx * dx + dz * dz;
+				if (checkRdFog && horizSq >= rdSq) {
+					fogCulled++;
+					continue;
+				}
+				double fMinY = oy - cyMin, fMaxY = oy - cyMax;
+				double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
+				if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
+					fogCulled++;
+					continue;
+				}
+			}
+
+			float visibility = (!fadeEnabled || now - hook.ephemera$uploadedTime() >= effectiveFadeMs)
+				? 1.0f
+				: hook.ephemera$visibility(now, effectiveFadeMs, smoothFade);
+
+			if (meshReady) {
+				int handledLayers = h.layerMask & mask;
+				if (handledLayers != 0) {
+					meshSections++;
+					int prefix = h.slotPrefix;
+					if ((handledLayers & 1) != 0) {
+						int chunks = h.solidTaskChunks;
+						if (chunks == 1) {
+							if (solidCount == solidTasks.length) {
+								solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
+							}
+							solidTasks[solidCount++] = prefix;
+						} else if (chunks > 1) {
+							if (solidCount + chunks > solidTasks.length) {
+								solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
+							}
+							for (int c = 0; c < chunks; c++) {
+								solidTasks[solidCount++] = prefix | c;
+							}
+						}
+					}
+					if ((handledLayers & 2) != 0) {
+						int chunks = h.cutoutTaskChunks;
+						if (chunks == 1) {
+							if (cutoutCount == cutoutTasks.length) {
+								cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
+							}
+							cutoutTasks[cutoutCount++] = prefix;
+						} else if (chunks > 1) {
+							if (cutoutCount + chunks > cutoutTasks.length) {
+								cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
+							}
+							for (int c = 0; c < chunks; c++) {
+								cutoutTasks[cutoutCount++] = prefix | c;
+							}
+						}
+					}
+					activeMeshMask |= handledLayers;
+					if (h.lastVisibility != visibility || h.visibilityIndex >= 0) {
+						visBatch.add(h, visibility);
+					}
+					if (visibility < 1.0f) {
+						trackMeshFading(section, h);
+					}
+					mask &= ~handledLayers;
+				}
+			} else {
+				maybeEnqueuePendingMeshUpload(cache, visibility, cx, cy, cz);
+			}
+
+			if (mask != 0) {
+				emitRegionalFallbackLayers(section, cache, epoch, mask, visibility, cx, cy, cz, cullMask);
+			}
+
+			if (trackSprites && cache.ephemera$needsSpriteStamp(spriteGeneration)) {
+				stampAndRecordSprites(cache, now);
+			}
+		}
+
+		prepSolidTasks = solidTasks;
+		prepCutoutTasks = cutoutTasks;
+		prepSolidCount = solidCount;
+		prepCutoutCount = cutoutCount;
+		prepMeshSections = meshSections;
+		prepActiveMeshMask = activeMeshMask;
+		prepFogCulled = fogCulled;
 	}
 
 	private ChunkSectionsToRender prepareRegional(SectionRenderDispatcher dispatcher, int epoch,
@@ -559,7 +845,8 @@ public final class ChunkRenderBatcher {
 		instCount = 0;
 		plan.begin(sortTranslucent);
 		regionInstances.clear();
-		spriteSections.clear();
+		int prevSpriteSectionCount = spriteSectionCount;
+		spriteSectionCount = 0;
 		long lastRegionKey = Long.MIN_VALUE;
 		int lastRegionInst = -1;
 
@@ -613,226 +900,250 @@ public final class ChunkRenderBatcher {
 		// immediately, and the next frame drains uploads outside the dispatcher lock.
 		dispatcher.lock();
 		try {
-			for (int i = 0; i < size; i++) {
-				SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
-				SectionMeshRenderCache cache = useSwapHook
-					? ((SectionMeshSwapHook) section).ephemera$compiledCache()
-					: (section.getSectionMesh() instanceof SectionMeshRenderCache c ? c : null);
-				if (cache == null) {
-					continue;
-				}
-				SectionDrawState state = cache.ephemera$drawState(epoch);
-				int mask = state != null ? state.readyMask : 0;
-				if (mask == 0) {
-					continue;
-				}
-				BlockPos origin = null;
-				VulkanMeshSectionHandle existingMesh = meshEngine != null ? cache.ephemera$meshHandle() : null;
-				boolean meshReady = existingMesh != null && !existingMesh.released && existingMesh.arenaEpoch == meshEpoch;
-				SectionLayout layout = meshReady ? null : cache.ephemera$layout();
-				if (doFog) {
-					int ox, oy, oz;
-					if (meshReady) {
-						ox = existingMesh.sectionX;
-						oy = existingMesh.sectionY;
-						oz = existingMesh.sectionZ;
-					} else if (layout != null) {
-						ox = layout.sectionX;
-						oy = layout.sectionY;
-						oz = layout.sectionZ;
-					} else {
-						origin = section.getRenderOrigin();
-						ox = origin.getX();
-						oy = origin.getY();
-						oz = origin.getZ();
-					}
-					double fMinX = ox - cxMin, fMaxX = ox - cxMax;
-					double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
-					double fMinZ = oz - czMin, fMaxZ = oz - czMax;
-					double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
-					double horizSq = dx * dx + dz * dz;
-					if (checkRdFog && horizSq >= rdSq) {
-						fogCulled++;
+			if (meshEngine != null && meshTaskMode && useSwapHook) {
+				prepareRegionalVulkanTaskMeshLoop(elements, size, epoch, meshEpoch, now,
+					trackSprites, spriteGeneration, cullMask, solidTasks, cutoutTasks);
+				solidTasks = prepSolidTasks;
+				cutoutTasks = prepCutoutTasks;
+				solidCount = prepSolidCount;
+				cutoutCount = prepCutoutCount;
+				meshSections = prepMeshSections;
+				activeMeshMask = prepActiveMeshMask;
+				fogCulled = prepFogCulled;
+				unbakedCount = prepUnbakedCount;
+				usedCpuDirCull = prepUsedCpuDirCull;
+			} else {
+				for (int i = 0; i < size; i++) {
+					SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
+					SectionMeshRenderCache cache = useSwapHook
+						? ((SectionMeshSwapHook) section).ephemera$compiledCache()
+						: (section.getSectionMesh() instanceof SectionMeshRenderCache c ? c : null);
+					if (cache == null) {
 						continue;
 					}
-					double fMinY = oy - cyMin, fMaxY = oy - cyMax;
-					double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
-					if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
-						fogCulled++;
+					int mask = cache.ephemera$readyMask(epoch);
+					if (mask == 0) {
 						continue;
 					}
-				}
-
-				float visibility = fadeEnabled
-					? (useSwapHook
-						? ((SectionMeshSwapHook) section).ephemera$visibility(now, effectiveFadeMs, smoothFade)
-						: visibility(section, now))
-					: 1.0f;
-
-				// Vulkan VK_EXT_mesh_shader fast path for SOLID & CUTOUT.
-				if (meshEngine != null) {
-					VulkanMeshSectionHandle h = meshReady ? existingMesh : null;
-					if (layout != null && layout.hasCpuMeshlets() && !cache.ephemera$isPendingMeshUpload()) {
-						// Defer newly visible meshlets to the unlocked frame-head upload drain.
-						double sdx = (layout.sectionX + 8.0) - cx;
-						double sdy = (layout.sectionY + 8.0) - cy;
-						double sdz = (layout.sectionZ + 8.0) - cz;
-						boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
-						enqueuePendingMeshUpload(cache, visibility, near);
-					}
-					if (h != null) {
-						int handledLayers = h.layerMask & mask;
-						// The compute dispatch visits both baked layers of every task. Admit a
-						// section only if both fit even if the GPU culls none of its meshlets.
-						if (!meshTaskMode && (handledLayers != h.layerMask || solidCount >= computeGroupLimit
-							|| h.solidMeshletCount > computeMeshletLimit - computeSolidMeshlets
-							|| h.cutoutMeshletCount > computeMeshletLimit - computeCutoutMeshlets)) {
-							handledLayers = 0;
-						}
-						if (handledLayers != 0) {
-							meshSections++;
-							if (!meshTaskMode) {
-								computeSolidMeshlets += h.solidMeshletCount;
-								computeCutoutMeshlets += h.cutoutMeshletCount;
-								// Compute fallback emits at most one task per visible section.
-								solidTasks[solidCount++] = h.slot;
-							} else {
-								int prefix = h.slotPrefix;
-								if ((handledLayers & 1) != 0) {
-									int chunks = h.solidTaskChunks;
-									if (chunks == 1) {
-										if (solidCount == solidTasks.length) {
-											solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
-										}
-										solidTasks[solidCount++] = prefix;
-									} else if (chunks > 1) {
-										if (solidCount + chunks > solidTasks.length) {
-											solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
-										}
-										for (int c = 0; c < chunks; c++) {
-											solidTasks[solidCount++] = prefix | c;
-										}
-									}
-								}
-								if ((handledLayers & 2) != 0) {
-									int chunks = h.cutoutTaskChunks;
-									if (chunks == 1) {
-										if (cutoutCount == cutoutTasks.length) {
-											cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
-										}
-										cutoutTasks[cutoutCount++] = prefix;
-									} else if (chunks > 1) {
-										if (cutoutCount + chunks > cutoutTasks.length) {
-											cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
-										}
-										for (int c = 0; c < chunks; c++) {
-											cutoutTasks[cutoutCount++] = prefix | c;
-										}
-									}
-								}
-							}
-							activeMeshMask |= handledLayers;
-							visibilityBatch.add(h, visibility);
-							if (visibility < 1.0f) {
-								trackMeshFading(section, h);
-							}
-							mask &= ~handledLayers;
-						}
-					}
-				}
-
-				if (mask != 0) {
-					if (meshReady) {
-						layout = cache.ephemera$layout();
-					}
-					boolean regionShared = layout != null && layout.regionRelative && visibility == 1.0f;
-					if (!regionShared && visibility == 1.0f) {
-						unbakedCount++;
-					}
-
-					int instIdx;
-					if (regionShared) {
-						long key = layout.regionKey;
-						if (key == lastRegionKey) {
-							instIdx = lastRegionInst;
+					BlockPos origin = null;
+					VulkanMeshSectionHandle existingMesh = meshEngine != null ? cache.ephemera$meshHandle() : null;
+					boolean meshReady = existingMesh != null && !existingMesh.released && existingMesh.arenaEpoch == meshEpoch;
+					SectionLayout layout = meshReady ? null : cache.ephemera$layout();
+					if (doFog) {
+						int ox, oy, oz;
+						if (meshReady) {
+							ox = existingMesh.sectionX;
+							oy = existingMesh.sectionY;
+							oz = existingMesh.sectionZ;
+						} else if (layout != null) {
+							ox = layout.sectionX;
+							oy = layout.sectionY;
+							oz = layout.sectionZ;
 						} else {
-							instIdx = findOrAddRegionInstance(key, layout.originX, layout.originY, layout.originZ);
-							lastRegionKey = key;
-							lastRegionInst = instIdx;
-						}
-					} else {
-						if (origin == null && layout == null) {
 							origin = section.getRenderOrigin();
+							ox = origin.getX();
+							oy = origin.getY();
+							oz = origin.getZ();
 						}
-						instIdx = layout != null
-							? addInstance(layout.originX, layout.originY, layout.originZ, visibility)
-							: addInstance(origin.getX(), origin.getY(), origin.getZ(), visibility);
-						if (visibility != 1.0f) {
-							trackFading(section, instIdx);
-						}
-					}
-
-					int custom = state.customIndexMask;
-					int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
-					if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
-						&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
-						&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
-						state.lastCamX = cx;
-						state.lastCamY = cy;
-						state.lastCamZ = cz;
-						state.validCamLayers = 0;
-					}
-
-					do {
-						int l = Integer.numberOfTrailingZeros(mask);
-						int bit = 1 << l;
-						mask &= mask - 1;
-						GpuBuffer vertexBuffer = state.vertexBuffers[l];
-						int baseVertex = state.baseVertices[l];
-						if ((custom & bit) != 0) {
-							plan.addIndexed(l, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
-								state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
+						double fMinX = ox - cxMin, fMaxX = ox - cxMax;
+						double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
+						double fMinZ = oz - czMin, fMaxZ = oz - czMax;
+						double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
+						double horizSq = dx * dx + dz * dz;
+						if (checkRdFog && horizSq >= rdSq) {
+							fogCulled++;
 							continue;
 						}
-						QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
-						if (buckets != null) {
-							usedCpuDirCull = true;
-							int spanOff = l * SectionDrawState.SPAN_STRIDE;
-							int n;
-							if ((state.validCamLayers & bit) != 0) {
-								n = state.cachedSpanCount[l];
-							} else {
-								int vm = buckets.visibleMask(cx - layout.sectionX, cy - layout.sectionY, cz - layout.sectionZ, CULL_MARGIN);
-								if (vm != state.cachedCullMask[l]) {
-									state.cachedCullMask[l] = vm;
-									state.cachedSpanCount[l] = buckets.spans(vm, state.cachedSpans, spanOff);
-								}
-								state.validCamLayers |= bit;
-								n = state.cachedSpanCount[l];
+						double fMinY = oy - cyMin, fMaxY = oy - cyMax;
+						double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
+						if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
+							fogCulled++;
+							continue;
+						}
+					}
+
+					float visibility;
+					if (!fadeEnabled) {
+						visibility = 1.0f;
+					} else if (useSwapHook) {
+						SectionMeshSwapHook hook = (SectionMeshSwapHook) section;
+						visibility = (now - hook.ephemera$uploadedTime() >= effectiveFadeMs)
+							? 1.0f
+							: hook.ephemera$visibility(now, effectiveFadeMs, smoothFade);
+					} else {
+						visibility = visibility(section, now);
+					}
+
+					// Vulkan VK_EXT_mesh_shader fast path for SOLID & CUTOUT.
+					if (meshEngine != null) {
+						VulkanMeshSectionHandle h = meshReady ? existingMesh : null;
+						if (layout != null && layout.hasCpuMeshlets() && !cache.ephemera$isPendingMeshUpload()) {
+							// Defer newly visible meshlets to the unlocked frame-head upload drain.
+							double sdx = (layout.sectionX + 8.0) - cx;
+							double sdy = (layout.sectionY + 8.0) - cy;
+							double sdz = (layout.sectionZ + 8.0) - cz;
+							boolean near = (sdx * sdx + sdy * sdy + sdz * sdz) <= 2304.0;
+							enqueuePendingMeshUpload(cache, visibility, near);
+						}
+						if (h != null) {
+							int handledLayers = h.layerMask & mask;
+							// The compute dispatch visits both baked layers of every task. Admit a
+							// section only if both fit even if the GPU culls none of its meshlets.
+							if (!meshTaskMode && (handledLayers != h.layerMask || solidCount >= computeGroupLimit
+								|| h.solidMeshletCount > computeMeshletLimit - computeSolidMeshlets
+								|| h.cutoutMeshletCount > computeMeshletLimit - computeCutoutMeshlets)) {
+								handledLayers = 0;
 							}
-							if (n == 1) {
-								int start = state.cachedSpans[spanOff];
-								plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
-									(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
-							} else if (n > 1) {
-								plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
+							if (handledLayers != 0) {
+								meshSections++;
+								if (!meshTaskMode) {
+									computeSolidMeshlets += h.solidMeshletCount;
+									computeCutoutMeshlets += h.cutoutMeshletCount;
+									// Compute fallback emits at most one task per visible section.
+									solidTasks[solidCount++] = h.slot;
+								} else {
+									int prefix = h.slotPrefix;
+									if ((handledLayers & 1) != 0) {
+										int chunks = h.solidTaskChunks;
+										if (chunks == 1) {
+											if (solidCount == solidTasks.length) {
+												solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
+											}
+											solidTasks[solidCount++] = prefix;
+										} else if (chunks > 1) {
+											if (solidCount + chunks > solidTasks.length) {
+												solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
+											}
+											for (int c = 0; c < chunks; c++) {
+												solidTasks[solidCount++] = prefix | c;
+											}
+										}
+									}
+									if ((handledLayers & 2) != 0) {
+										int chunks = h.cutoutTaskChunks;
+										if (chunks == 1) {
+											if (cutoutCount == cutoutTasks.length) {
+												cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
+											}
+											cutoutTasks[cutoutCount++] = prefix;
+										} else if (chunks > 1) {
+											if (cutoutCount + chunks > cutoutTasks.length) {
+												cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
+											}
+											for (int c = 0; c < chunks; c++) {
+												cutoutTasks[cutoutCount++] = prefix | c;
+											}
+										}
+									}
+								}
+								activeMeshMask |= handledLayers;
+								if (h.lastVisibility != visibility || h.visibilityIndex >= 0) {
+									visibilityBatch.add(h, visibility);
+								}
+								if (visibility < 1.0f) {
+									trackMeshFading(section, h);
+								}
+								mask &= ~handledLayers;
+							}
+						}
+					}
+
+					if (mask != 0) {
+						SectionDrawState state = cache.ephemera$drawState(epoch);
+						if (state == null) {
+							continue;
+						}
+						if (meshReady) {
+							layout = cache.ephemera$layout();
+						}
+						boolean regionShared = layout != null && layout.regionRelative && visibility == 1.0f;
+						if (!regionShared && visibility == 1.0f) {
+							unbakedCount++;
+						}
+
+						int instIdx;
+						if (regionShared) {
+							long key = layout.regionKey;
+							if (key == lastRegionKey) {
+								instIdx = lastRegionInst;
+							} else {
+								instIdx = findOrAddRegionInstance(key, layout.originX, layout.originY, layout.originZ);
+								lastRegionKey = key;
+								lastRegionInst = instIdx;
 							}
 						} else {
-							plan.addSequential(l, vertexBuffer, baseVertex, state.indexCounts[l], instIdx);
+							if (origin == null && layout == null) {
+								origin = section.getRenderOrigin();
+							}
+							instIdx = layout != null
+								? addInstance(layout.originX, layout.originY, layout.originZ, visibility)
+								: addInstance(origin.getX(), origin.getY(), origin.getZ(), visibility);
+							if (visibility != 1.0f) {
+								trackFading(section, instIdx);
+							}
 						}
-					} while (mask != 0);
-				}
 
-				if (trackSprites && cache.ephemera$needsSpriteStamp(spriteGeneration)) {
-					if (now - cache.ephemera$lastSpriteStampMs() >= SPRITE_RESTAMP_MS) {
-						VisibleSpriteTracker.markSection(cache, now);
-						cache.ephemera$setLastSpriteStampMs(now);
+						int custom = state.customIndexMask;
+						int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
+						if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
+							&& Math.abs(cy - state.lastCamY) <= DIR_CULL_REUSE_RADIUS
+							&& Math.abs(cz - state.lastCamZ) <= DIR_CULL_REUSE_RADIUS)) {
+							state.lastCamX = cx;
+							state.lastCamY = cy;
+							state.lastCamZ = cz;
+							state.validCamLayers = 0;
+						}
+
+						do {
+							int l = Integer.numberOfTrailingZeros(mask);
+							int bit = 1 << l;
+							mask &= mask - 1;
+							GpuBuffer vertexBuffer = state.vertexBuffers[l];
+							int baseVertex = state.baseVertices[l];
+							if ((custom & bit) != 0) {
+								plan.addIndexed(l, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
+									state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
+								continue;
+							}
+							QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
+							if (buckets != null) {
+								usedCpuDirCull = true;
+								int spanOff = l * SectionDrawState.SPAN_STRIDE;
+								int n;
+								if ((state.validCamLayers & bit) != 0) {
+									n = state.cachedSpanCount[l];
+								} else {
+									int vm = buckets.visibleMask(cx - layout.sectionX, cy - layout.sectionY, cz - layout.sectionZ, CULL_MARGIN);
+									if (vm != state.cachedCullMask[l]) {
+										state.cachedCullMask[l] = vm;
+										state.cachedSpanCount[l] = buckets.spans(vm, state.cachedSpans, spanOff);
+									}
+									state.validCamLayers |= bit;
+									n = state.cachedSpanCount[l];
+								}
+								if (n == 1) {
+									int start = state.cachedSpans[spanOff];
+									plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
+										(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+								} else if (n > 1) {
+									plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
+								}
+							} else {
+								plan.addSequential(l, vertexBuffer, baseVertex, state.indexCounts[l], instIdx);
+							}
+						} while (mask != 0);
 					}
-					spriteSections.add(cache);
+
+					if (trackSprites && cache.ephemera$needsSpriteStamp(spriteGeneration)) {
+						stampAndRecordSprites(cache, now);
+					}
 				}
 			}
 		} finally {
 			dispatcher.unlock();
+		}
+		if (spriteSectionCount < prevSpriteSectionCount) {
+			java.util.Arrays.fill(spriteSectionsBuf, spriteSectionCount, prevSpriteSectionCount, null);
 		}
 		if (fadingCount < prevFadingCount) {
 			java.util.Arrays.fill(fadingSections, fadingCount, prevFadingCount, null);

@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
  * ({@code Ephemera-VkPresent}) through a lock-free single-producer / single-consumer job ring:
  * <ul>
  *   <li>{@code JOB_SUBMIT}: {@code VulkanQueue.Submission.close()} ({@code vkQueueSubmit2KHR}).</li>
- *   <li>{@code JOB_PRESENT_AND_ACQUIRE}: {@code vkQueuePresentKHR} + optional next-frame
+ *   <li>{@code JOB_PRESENT_AND_ACQUIRE}: {@code vkQueuePresentKHR} + next-frame
  *       {@code vkAcquireNextImageKHR}.</li>
  * </ul>
  *
@@ -111,7 +111,6 @@ public final class VulkanAsyncPresenter {
 	private static final long[] slotSwapchain = new long[RING_CAP];
 	private static final long[] slotPresentSem = new long[RING_CAP];
 	private static final int[] slotImageIndex = new int[RING_CAP];
-	private static final boolean[] slotPreAcquire = new boolean[RING_CAP];
 	private static final long[] slotAcquireSem = new long[RING_CAP];
 	private static final long[] slotPresentId = new long[RING_CAP];
 
@@ -202,17 +201,16 @@ public final class VulkanAsyncPresenter {
 	}
 
 	/**
-	 * Queues {@code vkQueuePresentKHR} (and optionally {@code vkAcquireNextImageKHR} for the next
-	 * frame) behind all earlier jobs. Render thread only; the caller must not touch
+	 * Queues {@code vkQueuePresentKHR} followed on success by {@code vkAcquireNextImageKHR} for
+	 * the next frame behind all earlier jobs. Render thread only; the caller must not touch
 	 * {@code presentQueue} or {@code swapchain} until {@link #harvest()} / {@link #awaitIdle()}.
 	 */
 	public static void dispatch(VkDevice device, VkQueue presentQueue, long swapchain,
 								long presentSemaphore, int presentImageIndex,
-								boolean preAcquire, long nextAcquireSemaphore, long presentId) {
+								long nextAcquireSemaphore, long presentId) {
 		checkAsyncError();
 		if (presentAcquirePending) {
-			// Unharvested earlier present: let it finish so its done flag cannot be mistaken for this job's.
-			awaitCondition(COND_PRESENT_DONE, 0L);
+			throw new IllegalStateException("Previous swapchain acquire has not been consumed");
 		}
 		presentAcquirePending = true;
 		presentAcquireDone = false;
@@ -227,7 +225,6 @@ public final class VulkanAsyncPresenter {
 		slotSwapchain[i] = swapchain;
 		slotPresentSem[i] = presentSemaphore;
 		slotImageIndex[i] = presentImageIndex;
-		slotPreAcquire[i] = preAcquire;
 		slotAcquireSem[i] = nextAcquireSemaphore;
 		slotPresentId[i] = presentId;
 		refreshArrivalRecording();
@@ -293,21 +290,6 @@ public final class VulkanAsyncPresenter {
 			awaitCondition(COND_IDLE, 0L);
 		}
 		checkAsyncError();
-	}
-
-	/** Drains all jobs and discards any unconsumed pre-acquired result (on resize/destroy). */
-	public static void awaitAndReset() {
-		try {
-			awaitIdle();
-		} finally {
-			presentAcquirePending = false;
-			presentAcquireDone = false;
-			outAcquired = false;
-		}
-	}
-
-	public static boolean hasResult() {
-		return presentAcquirePending;
 	}
 
 	/**
@@ -553,7 +535,7 @@ public final class VulkanAsyncPresenter {
 		slotQueue[i] = null;
 		try {
 			executePresentAndAcquire(device, queue, slotSwapchain[i], slotPresentSem[i], slotImageIndex[i],
-				slotPreAcquire[i], slotAcquireSem[i], slotPresentId[i]);
+				slotAcquireSem[i], slotPresentId[i]);
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter", t);
 			outPresentResult = VK12.VK_ERROR_DEVICE_LOST;
@@ -568,7 +550,7 @@ public final class VulkanAsyncPresenter {
 	}
 
 	private static void executePresentAndAcquire(VkDevice device, VkQueue queue, long swapchain, long presentSem,
-												 int imageIndex, boolean preAcquire, long acquireSem, long presentId) {
+												 int imageIndex, long acquireSem, long presentId) {
 		long block = presentBlock;
 		if (block == 0L) {
 			block = MemoryUtil.nmemCalloc(1, PRESENT_BLOCK_SIZE);
@@ -601,7 +583,7 @@ public final class VulkanAsyncPresenter {
 		outPresentResult = presRes;
 		outPresentNs = t1 - t0;
 
-		if (preAcquire && (presRes == VK12.VK_SUCCESS || presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR)) {
+		if (presRes == VK12.VK_SUCCESS || presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
 			long pIndex = block + ACQUIRE_INDEX_OFFSET;
 			MemoryUtil.memPutInt(pIndex, -1);
 			int acqRes = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, acquireSem, 0L, pIndex);

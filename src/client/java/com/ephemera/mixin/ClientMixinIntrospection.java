@@ -140,6 +140,24 @@ public final class ClientMixinIntrospection {
 				|| "hasBiomes".equals(methodName)
 				|| "getBiomeFabric".equals(methodName);
 		}
+		if ("net.minecraft.client.particle.TerrainParticle".equals(targetName)) {
+			// Both Fabric API TerrainParticle mixins only hook construction (tint filtering,
+			// particle factory redirect, and particle icon lookup); neither touches extract,
+			// getLayer, getLightCoords, getQuadSize, or UV getters.
+			if ("net.fabricmc.fabric.mixin.client.particle.TerrainParticleMixin".equals(mixinName)) {
+				return (methodName.startsWith("wrapOperation$")
+						&& (methodName.endsWith("$removeUntintableParticles")
+							|| methodName.contains("$removeUntintableParticles$mixinextras$bridge$")))
+					|| (methodName.startsWith("redirect$")
+						&& (methodName.endsWith("$constructTerrainParticle")
+							|| methodName.contains("$constructTerrainParticle$mixinextras$bridge$")));
+			}
+			if ("net.fabricmc.fabric.mixin.client.renderer.block.particle.TerrainParticleMixin".equals(mixinName)) {
+				return methodName.startsWith("redirect$")
+					&& (methodName.endsWith("$getParticleIconProxy")
+						|| methodName.contains("$getParticleIconProxy$mixinextras$bridge$"));
+			}
+		}
 		return false;
 	}
 

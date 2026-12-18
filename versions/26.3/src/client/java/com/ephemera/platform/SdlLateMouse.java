@@ -13,8 +13,8 @@ final class SdlLateMouse {
 	static void poll(SdlMouseMotionInvoker handler) {
 		SDL_PumpEvents();
 		try (var stack = MemoryStack.stackPush()) {
-			// Up to one 240 Hz frame of 8 kHz reports, with bounded work after a stall.
-			var events = SDL_Event.malloc(34, stack);
+			// Up to one 144 Hz frame of 8 kHz reports, with bounded work after a stall.
+			var events = SDL_Event.malloc(56, stack);
 			int count = readMotion(events);
 			for (int i = 0; i < count; i++) handler.ephemera$handleMotion(events.get(i));
 		}

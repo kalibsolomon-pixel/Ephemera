@@ -8,6 +8,9 @@ import org.jspecify.annotations.Nullable;
  * reuse, direct compiled-mesh lookup, and fast block-entity extraction depend on it.
  */
 public interface SectionMeshSwapHook {
+	/** Section upload timestamp in ms, used for inline settled-fade checks. */
+	long ephemera$uploadedTime();
+
 	/**
 	 * Vanilla {@code getVisibility(now, effectiveFadeMs)} (1 once {@code now - uploadedTime >=
 	 * effectiveFadeMs}, else the linear ramp), eased with {@code ChunkFadeMath.easeOutCubic}

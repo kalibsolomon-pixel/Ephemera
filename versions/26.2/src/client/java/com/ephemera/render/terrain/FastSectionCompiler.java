@@ -500,9 +500,12 @@ public final class FastSectionCompiler {
 		}
 
 		private void collectFrom(List<BakedQuad> quads) {
+			VisibleSpriteTracker.Generation g = generation;
+			boolean[] neverSkip = (g != null && g.fluidsScanned) ? g.neverSkip : null;
 			for (int i = 0, n = quads.size(); i < n; i++) {
 				int id = VisibleSpriteTracker.idOf(quads.get(i).materialInfo().sprite());
-				if (id < 0 || id >= spriteStamp.length || spriteStamp[id] == stamp) {
+				if (id < 0 || id >= spriteStamp.length || spriteStamp[id] == stamp
+					|| (neverSkip != null && id < neverSkip.length && neverSkip[id])) {
 					continue;
 				}
 				spriteStamp[id] = stamp;

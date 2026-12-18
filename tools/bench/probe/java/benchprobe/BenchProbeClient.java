@@ -12,6 +12,12 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.core.particles.ParticleTypes;
+import benchprobe.mixin.AttackInvoker;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.EntityHitResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -97,7 +103,19 @@ public final class BenchProbeClient implements ClientModInitializer {
 	// Camera motion modes during frame measurement
 	private static int motionMode = 0; // 0=none, 1=sweep, 2=flick, 3=flight, 4=frontier, 5=timed camera pan
 	private static long sweepStartNs = 0L;
-	private static final boolean MOTION = "motion".equals(SUITE);
+	private static final boolean FLIGHT = "flight".equals(SUITE);
+	private static final boolean COMBAT = "combat".equals(SUITE);
+	private static final boolean STRESS = FLIGHT || COMBAT;
+	private static final boolean MOTION = "motion".equals(SUITE) || STRESS;
+	private static final String FIRST_SCENE = STRESS ? SUITE : MOTION ? "camera_pan" : SCENE1_NAME;
+	private static final int POLL_HZ = Integer.getInteger("ephemera.bench.pollHz", 1000);
+	private static long lastPoll;
+	private static int lastX, lastY, dx, dy, swings, attacks, ungrabbed, hurtObserved;
+	private static LivingEntity attacked;
+	private static int positionPackets, movingSamples, repeatedSamples, lastTargetFrame = -2;
+	private static double renderedX, renderedY, renderedZ;
+	private static double attackX, attackZ, maxTargetDisplacement;
+	private static double startX, previousX, travel;
 	private static final int REFRESH_HZ = MOTION ? Integer.getInteger("ephemera.bench.refreshHz", 0) : 0;
 	private static final CameraPan CAMERA_PAN = MOTION ? new CameraPan() : null;
 	private static final long[] COMPLETION_DELTAS = MOTION ? new long[FRAME_DELTAS.length] : null;
@@ -249,12 +267,55 @@ public final class BenchProbeClient implements ClientModInitializer {
 		if (MOTION && measuringFrames) CAMERA_PAN.markTail(phase, System.nanoTime());
 	}
 
+	// Observe server corrections and the resulting rendered positions only for the
+	// mob under the crosshair at attack time. Never join samples across off-screen gaps.
+	public static void observeMovement(ClientboundMoveEntityPacket packet) {
+		if (measuringFrames && attacked != null && packet.hasPosition()
+				&& packet.getEntity(attacked.level()) == attacked) positionPackets++;
+	}
+
+	public static void observeTarget(Entity entity, EntityRenderState state) {
+		if (!measuringFrames || entity != attacked) return;
+		// Match the endpoints actually interpolated in EntityRenderer.extractRenderState.
+		if (lastTargetFrame + 1 == renderCount && (entity.xOld != entity.getX()
+				|| entity.yOld != entity.getY() || entity.zOld != entity.getZ())) {
+			movingSamples++;
+			if (state.x == renderedX && state.y == renderedY && state.z == renderedZ) repeatedSamples++;
+		}
+		lastTargetFrame = renderCount;
+		renderedX = state.x;
+		renderedY = state.y;
+		renderedZ = state.z;
+	}
+
+	public static int mouseDeltaX() { return dx; }
+	public static int mouseDeltaY() { return dy; }
+
 	public static void onMouseSample() {
+		dx = dy = 0;
 		if (!MOTION || !measuringFrames) return;
-		CAMERA_PAN.mouseSample(System.nanoTime(), ticked);
+		long now = System.nanoTime();
+		CAMERA_PAN.mouseSample(now, ticked);
 		ticked = false;
 		Minecraft mc = Minecraft.getInstance();
-		if (motionMode == 5 && mc.player != null) {
+		if (STRESS) {
+			if (!mc.hasSingleplayerServer() || mc.player == null || !mc.mouseHandler.isMouseGrabbed()) {
+				ungrabbed++;
+				return;
+			}
+			// Difference of integer positions is the sum of all reports since the last read.
+			// Vary report cadence independently of FPS, including zero-report frames.
+			long poll = (now - sceneMeasureStartNs) * POLL_HZ / 1_000_000_000L;
+			if (poll == lastPoll) return;
+			lastPoll = poll;
+			double t = (double) poll / POLL_HZ;
+			int x = CameraPan.trackingX(t);
+			int y = (int) Math.round(36 * Math.sin(5.9 * t) + 6 * Math.sin(31 * t));
+			dx = x - lastX;
+			dy = y - lastY;
+			lastX = x;
+			lastY = y;
+		} else if (motionMode == 5 && mc.player != null) {
 			// Apply this frame's delta before camera extraction, at the same point as input.
 			float yaw = CAMERA_PAN.advance(mc.getDeltaTracker().getGameTimeDeltaTicks());
 			mc.player.absSnapTo(0.5, 128.0, 0.5, yaw, 16.0f);
@@ -276,6 +337,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		ticked = true;
 		if (MOTION) motionTicks++;
 		Minecraft mc = Minecraft.getInstance();
+		if (STRESS && !mc.hasSingleplayerServer()) return;
 		if (phase == Phase.DONE) {
 			return;
 		}
@@ -343,13 +405,25 @@ public final class BenchProbeClient implements ClientModInitializer {
 				if (mc.player != null) {
 					mc.player.absSnapTo(0.5, 128.0, 0.5, 0.0f, 16.0f);
 				}
+				if (FLIGHT) {
+					mc.player.getAbilities().flying = true;
+					mc.player.onUpdateAbilities();
+				} else if (COMBAT) {
+					// A short lane and backstop let hits move the targets without losing them.
+					send(mc, "fill -5 127 -2 5 127 4 minecraft:stone");
+					send(mc, "fill -5 128 4 5 130 4 minecraft:glass");
+					for (int i = -3; i <= 3; i++) {
+						send(mc, "summon minecraft:cow " + (i + .5) + " 128 2.2 {Silent:1b}");
+					}
+					send(mc, "gamemode survival");
+				}
 				enter(Phase.SCENE1_SETTLE, now);
 			}
 			case SCENE1_SETTLE -> {
 				// Hold the pan's viewpoint during warmup. Creative players can otherwise
 				// fall to ground level and trigger a second visibility rebuild on frame one.
 				if (MOTION && mc.player != null) {
-					mc.player.absSnapTo(0.5, 128.0, 0.5, 0.0f, 16.0f);
+					mc.player.absSnapTo(0.5, 128.0, 0.5, FLIGHT ? -90.0f : 0.0f, 16.0f);
 				}
 				if (!MOTION && phaseTicks == 10) {
 					captureScreenshot(mc, "scene1_terrain_vista");
@@ -357,15 +431,30 @@ public final class BenchProbeClient implements ClientModInitializer {
 				if (phaseTicks >= (MOTION ? 100 : 30)) {
 					motionMode = MOTION ? 5 : 1;
 					sweepStartNs = now;
-					beginMeasure(MOTION ? "camera_pan" : SCENE1_NAME, now);
+					if (STRESS) startX = previousX = mc.player.getX();
+					beginMeasure(FIRST_SCENE, now);
 					enter(Phase.SCENE1_MEASURE, now);
 				}
 			}
 			case SCENE1_MEASURE -> {
+				if (STRESS) {
+					travel += Math.abs(mc.player.getX() - previousX);
+					previousX = mc.player.getX();
+				}
 				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
 					motionMode = 0;
-					endMeasure(MOTION ? "camera_pan" : SCENE1_NAME, now, null);
+					endMeasure(FIRST_SCENE, now, STRESS ? Map.of(
+						"syntheticPollHz", POLL_HZ, "syntheticReports", lastPoll,
+						"ungrabbedSamples", ungrabbed, "attackAttempts", swings, "targetedAttacks", attacks,
+						"targetHurtTicks", hurtObserved, "maxHurtDisplacementBlocks", maxTargetDisplacement,
+						"travelXBlocks", travel, "displacementXBlocks", mc.player.getX() - startX) : null);
 					enter(MOTION ? Phase.FINISH : Phase.SCENE2_SETUP, now);
+				} else if (STRESS) {
+					if (FLIGHT) {
+						mc.player.setDeltaMovement(4.8, 0, 0);
+					} else {
+						tickCombat(mc);
+					}
 				}
 			}
 			case SCENE2_SETUP -> {
@@ -690,6 +779,41 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 	}
 
+	private static void tickCombat(Minecraft mc) {
+		// Retain vertical motion, collisions and tick interpolation. Never steer at targets.
+		mc.player.setSprinting(true);
+		mc.player.setDeltaMovement(.28 * Math.cos(phaseTicks * Math.PI / 10),
+			mc.player.getDeltaMovement().y, 0);
+		if (phaseTicks % 40 == 36) {
+			// Replace targets that ran out of reach after knockback.
+			send(mc, "summon minecraft:cow 0.5 128 2.0 {Silent:1b,Motion:[0.08d,0.0d,0.0d]}");
+		}
+		if (phaseTicks % 8 == 0) {
+			send(mc, "setblock 4 128 2 " + (phaseTicks % 16 != 0 ? "minecraft:glowstone" : "minecraft:air"));
+		}
+		if (attacked != null && attacked.hurtTime > 0) {
+			hurtObserved++;
+			maxTargetDisplacement = Math.max(maxTargetDisplacement,
+				Math.hypot(attacked.getX() - attackX, attacked.getZ() - attackZ));
+		}
+		if (phaseTicks % 10 == 0 && mc.gameMode != null) {
+			attacked = null;
+			lastTargetFrame = -2;
+			if (mc.hitResult instanceof EntityHitResult hit && hit.getEntity() instanceof LivingEntity target) {
+				attacked = target;
+				attackX = target.getX();
+				attackZ = target.getZ();
+				attacks++;
+				for (int i = 0; i < 8; i++) {
+					mc.level.addParticle(ParticleTypes.CRIT, attackX, target.getY() + 1,
+						attackZ, Math.cos(i) * .2, .15, Math.sin(i) * .2);
+				}
+			}
+			((AttackInvoker) mc).ephemeraBench$startAttack();
+			swings++;
+		}
+	}
+
 	private static void tickStressParticles(Minecraft mc) {
 		if (!spawnStressParticles || mc.level == null) return;
 		for (int i = 0; i < 60; i++) {
@@ -789,7 +913,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			long[] sorted = Arrays.copyOf(FRAME_DELTAS, n);
 			Arrays.sort(sorted);
 			long totalNs = 0L;
-			long lateThresholdNs = CameraPan.lateThresholdNs(FPS_CAP);
+			long lateThresholdNs = CameraPan.lateThresholdNs(FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ);
 			int lateFrames = 0;
 			for (int i = 0; i < n; i++) {
 				totalNs += sorted[i];
@@ -814,8 +938,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 			row.put("maxMs", round3(maxMs));
 			row.put("onePercentLowFps", round2(onePctLow));
 			row.put("pointOnePercentLowFps", round2(pointOnePctLow));
-			if (FPS_CAP > 0) {
-				row.put("targetFps", FPS_CAP);
+			if (FPS_CAP > 0 || REFRESH_HZ > 0) {
+				row.put("targetFps", FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ);
 				row.put("lateFrameCount", lateFrames);
 				row.put("lateFramePct", round2((lateFrames * 100.0) / n));
 			}
@@ -863,14 +987,20 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("usedHeapMb", round2(usedHeapMb));
 		if (MOTION) {
 			row.put("unfocusedFrames", unfocusedFrames);
-			row.putAll(CAMERA_PAN.summary(FPS_CAP));
+			if (COMBAT) {
+				row.put("targetPositionPackets", positionPackets);
+				row.put("targetMovingSamples", movingSamples);
+				row.put("targetRepeatedPositions", repeatedSamples);
+				attacked = null;
+			}
+			row.putAll(CAMERA_PAN.summary(FPS_CAP, !STRESS));
 			int motionReference = FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ;
 			if (motionReference > 0 && completedIntervals == n && renderCount == n + 1) {
 				row.put("lateMotionReferenceHz", motionReference);
 				row.put("lateMotion", CAMERA_PAN.lateMotion(motionReference, FRAME_DELTAS, RENDER_DURATIONS, COMPLETION_DELTAS, n));
 			}
 			row.put("interpolation", CAMERA_PAN.interpolationSummary(COMPLETION_DELTAS, completedIntervals));
-			if (REFRESH_HZ > 0 && completedIntervals == n && CAMERA_PAN.matchesFrames(n)) {
+			if (!STRESS && REFRESH_HZ > 0 && completedIntervals == n && CAMERA_PAN.matchesFrames(n)) {
 				row.put("simulatedRefresh", CAMERA_PAN.sampleRefresh(COMPLETION_DELTAS, REFRESH_HZ));
 			}
 		}

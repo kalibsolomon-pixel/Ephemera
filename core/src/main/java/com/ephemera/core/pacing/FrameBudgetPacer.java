@@ -427,6 +427,13 @@ public final class FrameBudgetPacer {
 			: cappedPeriodDeadlineNs(nowNs, effectiveTargetFps);
 	}
 
+	/** Keep the first player edit immediate. Subsequent section rebuilds share the
+	 * current frame's remaining slack and at most a quarter of its period. */
+	public boolean allowAdditionalSyncCompile(long startNs, long nowNs) {
+		long limit = effectiveTargetFps > 0 ? Math.min(2_000_000L, 250_000_000L / effectiveTargetFps) : 1_000_000L;
+		return nowNs - startNs < limit && nowNs < cappedPeriodDeadlineNs(nowNs, effectiveTargetFps);
+	}
+
 	private long cappedPeriodDeadlineNs(long nowNs, int targetFps) {
 		if (targetFps <= 0) {
 			return Long.MAX_VALUE;

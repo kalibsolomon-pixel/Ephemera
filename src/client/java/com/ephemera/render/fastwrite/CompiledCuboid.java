@@ -4,6 +4,7 @@ import net.minecraft.client.model.geom.ModelPart;
 import org.joml.Vector3fc;
 
 import static java.lang.Float.floatToRawIntBits;
+import static org.joml.Math.fma;
 
 /**
  * Precompiled axis-aligned box description of a {@link ModelPart.Cube}, verified bit-for-bit
@@ -33,6 +34,60 @@ public final class CompiledCuboid {
 	final float[] uvs;
 	/** Little-endian packed UV pairs (4 longs per face: (vBits << 32) | (uBits & 0xFFFFFFFFL)). */
 	final long[] packedUvs;
+	/** Thread-safe 2-slot MRU cache of sprite-remapped packed UVs for SpriteExpander models (chests, beds, banners, shulkers). */
+	private volatile RemappedUvs remappedUvs0;
+	private volatile RemappedUvs remappedUvs1;
+
+	private static final class RemappedUvs {
+		final int u0Bits, duBits, v0Bits, dvBits;
+		final long[] packedUvs;
+
+		RemappedUvs(int u0Bits, int duBits, int v0Bits, int dvBits, long[] packedUvs) {
+			this.u0Bits = u0Bits;
+			this.duBits = duBits;
+			this.v0Bits = v0Bits;
+			this.dvBits = dvBits;
+			this.packedUvs = packedUvs;
+		}
+
+		boolean matches(int u0, int du, int v0, int dv) {
+			return this.u0Bits == u0 && this.duBits == du && this.v0Bits == v0 && this.dvBits == dv;
+		}
+	}
+
+	/**
+	 * Returns little-endian packed UVs remapped by {@code fma(u, du, u0)} and {@code fma(v, dv, v0)},
+	 * cached in a 2-slot immutable MRU keyed by exact raw float bits so atlas-expanded entity/block-entity
+	 * cuboids (chests, beds, banners, shields, shulkers, bells) use the 64-bit register-only entity emitter.
+	 */
+	long[] packedUvsRemapped(float u0, float du, float v0, float dv) {
+		int u0Bits = floatToRawIntBits(u0);
+		int duBits = floatToRawIntBits(du);
+		int v0Bits = floatToRawIntBits(v0);
+		int dvBits = floatToRawIntBits(dv);
+		RemappedUvs r0 = this.remappedUvs0;
+		if (r0 != null && r0.matches(u0Bits, duBits, v0Bits, dvBits)) {
+			return r0.packedUvs;
+		}
+		RemappedUvs r1 = this.remappedUvs1;
+		if (r1 != null && r1.matches(u0Bits, duBits, v0Bits, dvBits)) {
+			this.remappedUvs1 = r0;
+			this.remappedUvs0 = r1;
+			return r1.packedUvs;
+		}
+		float[] src = this.uvs;
+		int count = this.packedUvs.length;
+		long[] dst = new long[count];
+		for (int i = 0, uvOff = 0; i < count; i++, uvOff += 2) {
+			float ru = fma(src[uvOff], du, u0);
+			float rv = fma(src[uvOff + 1], dv, v0);
+			dst[i] = (floatToRawIntBits(ru) & 0xFFFFFFFFL) | ((long) floatToRawIntBits(rv) << 32);
+		}
+		RemappedUvs created = new RemappedUvs(u0Bits, duBits, v0Bits, dvBits, dst);
+		this.remappedUvs1 = r0;
+		this.remappedUvs0 = created;
+		return dst;
+	}
 	/** Original polygon array identity + snapshot fields for full mutation detection. */
 	private final ModelPart.Polygon[] sourcePolygons;
 	private final ModelPart.Polygon[] snapPolygons;

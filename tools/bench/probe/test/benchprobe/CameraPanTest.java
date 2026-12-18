@@ -7,6 +7,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CameraPanTest {
 	@Test
+	void trackingIncludesFlicksAndReversalsWithoutScoringThemAsPanErrors() {
+		for (int hz : new int[]{125, 1000, 8000}) {
+			var pan = new CameraPan();
+			for (int sample = 0; sample <= hz; sample++) {
+				pan.observe(CameraPan.trackingX((double) sample / hz) * .15f);
+			}
+			var summary = pan.summary(240, false);
+			assertTrue((double) summary.get("cameraDistanceDegrees") > 450);
+			assertTrue((int) summary.get("cameraDirectionChanges") >= 2);
+			assertFalse(summary.containsKey("cameraStepErrorP99Degrees"));
+		}
+	}
+
+	@Test
 	void lateInputSeparatesMouseWorkFromWorldExtractionAndPendingTasks() {
 		for (int invalid = 0; invalid <= 4; invalid++) {
 			var pan = new CameraPan();
@@ -274,6 +288,8 @@ class CameraPanTest {
 		assertEquals(3, timing.get("normalSamples"));
 		assertEquals(0.2, timing.get("tickMedianMs"));
 		assertEquals(0.2, timing.get("normalMedianMs"));
+		assertEquals(0.2, timing.get("medianMs"));
+		assertEquals(0.4, timing.get("p99Ms"));
 		assertEquals(0.2, timing.get("p99ChangeMs"));
 	}
 

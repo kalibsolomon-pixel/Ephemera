@@ -150,13 +150,14 @@ public final class VsyncEffectivenessMonitor {
 	}
 
 	/**
-	 * With FIFO latest-ready, the software cap provides the same stable deadlines just below
-	 * refresh (e.g. 230 on a 240 Hz VRR screen) as at refresh. Above refresh, several produced
-	 * images can compete for the same scanout. Don't assume a one-to-one cadence there.
+	 * A foreground software cap gives both backends a stable deadline, including
+	 * FIFO latest-ready with VSync enabled. Blocking VSync owns its own cadence.
+	 * Above refresh multiple submissions may compete for one scanout.
 	 */
-	public static boolean shouldSmoothRecovery(boolean fifoLatestReadyVsync, int targetFps, int refreshHz,
-											  boolean windowActive, boolean windowMinimized) {
-		return fifoLatestReadyVsync && targetFps > 0 && targetFps <= refreshHz && windowActive && !windowMinimized;
+	public static boolean shouldSmoothRecovery(boolean vsync, boolean activeFifoLatestReady, int targetFps,
+											  int refreshHz, boolean windowActive, boolean windowMinimized) {
+		return (!vsync || activeFifoLatestReady) && targetFps > 0 && targetFps <= refreshHz
+			&& windowActive && !windowMinimized;
 	}
 
 	/**

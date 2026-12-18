@@ -17,6 +17,39 @@ def write_run(base: Path, subdir: str, filename: str, scenes: dict) -> None:
     (d / filename).write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
 
 
+class MotionValidationTest(unittest.TestCase):
+    def test_strict_mode_requires_focused_complete_presentation(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        scene = {"unfocusedFrames": 0}
+        run = {"scenes": {"camera_pan": scene}}
+        self.assertFalse(run_bench.validation_errors(run, False))
+        self.assertTrue(run_bench.validation_errors(run, True))
+        display = {"displayInterval": {"samples": 60}, "unknownCount": 0}
+        trace = {"captureStatus": "ok", "presentation": display}
+        run["presentation"] = {"scenes": {"camera_pan": trace}}
+        self.assertFalse(run_bench.validation_errors(run, True))
+        for record, field, bad in [(scene, "unfocusedFrames", 1), (display, "unknownCount", 2),
+                                   (trace, "captureStatus", "no-display-timing"),
+                                   (display["displayInterval"], "samples", 0)]:
+            with patch.dict(record, {field: bad}):
+                self.assertTrue(run_bench.validation_errors(run, True))
+
+    def test_combat_requires_input_movement_and_observed_damage(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        scene = {"syntheticReports": 8000, "cameraDistanceDegrees": 460, "travelXBlocks": 3,
+                 "mouseSampleToCompletion": {"medianMs": 1.2}, "targetHurtTicks": 3,
+                 "targetPositionPackets": 10, "targetMovingSamples": 25,
+                 "unfocusedFrames": 0, "ungrabbedSamples": 0}
+        run = {"scenes": {"combat": scene}}
+        self.assertFalse(run_bench.validation_errors(run, False))
+        for field in ("syntheticReports", "travelXBlocks", "cameraDistanceDegrees",
+                      "mouseSampleToCompletion", "targetHurtTicks", "targetPositionPackets", "targetMovingSamples"):
+            with patch.dict(scene, {field: 0}):
+                self.assertTrue(run_bench.validation_errors(run, False))
+
+
 class FrameCapTest(unittest.TestCase):
     def test_borderless_flip_override_preserves_cap_and_other_settings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp, APPDATA=tmp):

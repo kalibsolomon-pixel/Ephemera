@@ -197,12 +197,13 @@ public final class FastCuboidWriter {
 		int[] cornerPacks = c.cornerPacks;
 		byte[] normalCodes = c.normalCodes;
 
-		if (layout == FastVertexLayout.ENTITY && !remapUv && FastVertexBuffer.LITTLE_ENDIAN) {
+		if (layout == FastVertexLayout.ENTITY && FastVertexBuffer.LITTLE_ENDIAN) {
 			long colorHi = ((long) packedColor) << 32;
 			long overlayAndLight = (packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32);
+			long[] packedUvs = remapUv ? c.packedUvsRemapped(u0, du, v0, dv) : c.packedUvs;
 			byte kind = c.canonicalKind;
 			if (kind == CompiledCuboid.CANONICAL_UNMIRRORED_6) {
-				emitCanonicalUnmirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+				emitCanonicalUnmirrored6Entity(address, packedUvs, cx0, cy0, cz0,
 					exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
 					colorHi, overlayAndLight,
 					normals[CompiledCuboid.POS_X] & 0x00FFFFFF, normals[CompiledCuboid.NEG_X] & 0x00FFFFFF,
@@ -212,7 +213,7 @@ public final class FastCuboidWriter {
 				return true;
 			}
 			if (kind == CompiledCuboid.CANONICAL_MIRRORED_6) {
-				emitCanonicalMirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+				emitCanonicalMirrored6Entity(address, packedUvs, cx0, cy0, cz0,
 					exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
 					colorHi, overlayAndLight,
 					normals[CompiledCuboid.POS_X] & 0x00FFFFFF, normals[CompiledCuboid.NEG_X] & 0x00FFFFFF,
@@ -239,7 +240,6 @@ public final class FastCuboidWriter {
 			pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
 			pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
 
-			long[] packedUvs = c.packedUvs;
 			for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4) {
 				int normal = normals[normalCodes[f]] & 0x00FFFFFF;
 				int pack = cornerPacks[f];
@@ -602,7 +602,7 @@ public final class FastCuboidWriter {
 		int packedLight = FastVertexBuffer.packUv(light);
 		int packedOverlay = FastVertexBuffer.packUv(overlay);
 		boolean isEntity = layout == FastVertexLayout.ENTITY;
-		boolean packedEntity = isEntity && !remapUv && FastVertexBuffer.LITTLE_ENDIAN;
+		boolean packedEntity = isEntity && FastVertexBuffer.LITTLE_ENDIAN;
 		long overlayAndLight = packedEntity ? ((packedOverlay & 0xFFFFFFFFL) | ((long) packedLight << 32)) : 0L;
 		long colorHi = packedEntity ? (((long) packedColor) << 32) : 0L;
 		float[] px = sc.px, py = sc.py, pz = sc.pz;
@@ -635,9 +635,10 @@ public final class FastCuboidWriter {
 			}
 
 			if (packedEntity) {
+				long[] packedUvs = remapUv ? c.packedUvsRemapped(u0, du, v0, dv) : c.packedUvs;
 				byte kind = c.canonicalKind;
 				if (kind == CompiledCuboid.CANONICAL_UNMIRRORED_6) {
-					emitCanonicalUnmirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+					emitCanonicalUnmirrored6Entity(address, packedUvs, cx0, cy0, cz0,
 						exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
 						colorHi, overlayAndLight,
 						normals[CompiledCuboid.POS_X], normals[CompiledCuboid.NEG_X],
@@ -645,7 +646,7 @@ public final class FastCuboidWriter {
 						normals[CompiledCuboid.POS_Z], normals[CompiledCuboid.NEG_Z]);
 					address += 24 * 36L;
 				} else if (kind == CompiledCuboid.CANONICAL_MIRRORED_6) {
-					emitCanonicalMirrored6Entity(address, c.packedUvs, cx0, cy0, cz0,
+					emitCanonicalMirrored6Entity(address, packedUvs, cx0, cy0, cz0,
 						exX, exY, exZ, eyX, eyY, eyZ, ezX, ezY, ezZ,
 						colorHi, overlayAndLight,
 						normals[CompiledCuboid.POS_X], normals[CompiledCuboid.NEG_X],
@@ -677,7 +678,6 @@ public final class FastCuboidWriter {
 					pxy[7] = (floatToRawIntBits(p3x + ezX) & 0xFFFFFFFFL) | (((long) floatToRawIntBits(p3y + ezY)) << 32);
 					pzc[7] = (floatToRawIntBits(p3z + ezZ) & 0xFFFFFFFFL) | colorHi;
 
-					long[] packedUvs = c.packedUvs;
 					for (int f = 0, puvOff = 0; f < faceCount; f++, puvOff += 4, address += faceStride) {
 						// The axis-normal packers already produce exactly 24 bits.
 						int normal = normals[normalCodes[f]];

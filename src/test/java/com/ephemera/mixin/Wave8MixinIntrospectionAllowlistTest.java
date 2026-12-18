@@ -107,6 +107,35 @@ final class Wave8MixinIntrospectionAllowlistTest {
 	}
 
 	@Test
+	void allowsFabricTerrainParticleConstructionMixinsOnly() {
+		String target = net.minecraft.client.particle.TerrainParticle.class.getName();
+		String pMixin = "net.fabricmc.fabric.mixin.client.particle.TerrainParticleMixin";
+		String rMixin = "net.fabricmc.fabric.mixin.client.renderer.block.particle.TerrainParticleMixin";
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, pMixin,
+			"wrapOperation$zba000$fabric-particles-v1$removeUntintableParticles"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, pMixin,
+			"wrapOperation$zba000$fabric-particles-v1$removeUntintableParticles$mixinextras$bridge$12"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, pMixin,
+			"redirect$zba000$fabric-particles-v1$constructTerrainParticle"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, pMixin,
+			"redirect$zba000$fabric-particles-v1$constructTerrainParticle$mixinextras$bridge$5"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, rMixin,
+			"redirect$zbb000$fabric-renderer-api-v1$getParticleIconProxy"));
+		assertTrue(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, rMixin,
+			"redirect$zbb000$fabric-renderer-api-v1$getParticleIconProxy$mixinextras$bridge$9"));
+		// Any other hook method, target class, or third-party mixin must still fail closed.
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, pMixin,
+			"handler$zba000$fabric-particles-v1$extract"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, rMixin,
+			"handler$zbb000$fabric-renderer-api-v1$getU0"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(
+			"net.minecraft.client.particle.SingleQuadParticle", pMixin,
+			"wrapOperation$zba000$fabric-particles-v1$removeUntintableParticles"));
+		assertFalse(ClientMixinIntrospection.isAllowedFabricMixinMethod(target, "com.example.TerrainParticleMixin",
+			"redirect$zbb000$example$getParticleIconProxy"));
+	}
+
+	@Test
 	void allowsVerifiedOrthogonalAuroraHooksAndFailsClosedOtherwise() throws Exception {
 		String entityRenderer = "net.minecraft.client.renderer.entity.EntityRenderer";
 		String textureManager = "net.minecraft.client.renderer.texture.TextureManager";
