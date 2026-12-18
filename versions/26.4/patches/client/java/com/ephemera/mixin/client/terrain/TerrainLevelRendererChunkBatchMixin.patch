@@ -1,0 +1,16 @@
+--- client/java/com/ephemera/mixin/client/terrain/TerrainLevelRendererChunkBatchMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/TerrainLevelRendererChunkBatchMixin.java
+@@ -33,6 +33,13 @@
+  */
+ @Mixin(LevelRenderer.class)
+ public abstract class TerrainLevelRendererChunkBatchMixin implements BakedOriginAware {
++	@Shadow @Final private net.minecraft.client.renderer.LevelTargetBundle targets;
++
++	@Override
++	public com.mojang.renderpearl.api.textures.GpuTextureView ephemera$waterMask() {
++		return targets.waterMask.get().getColorTextureView();
++	}
++
+ 	@Shadow
+ 	@Final
+ 	private TextureManager textureManager;

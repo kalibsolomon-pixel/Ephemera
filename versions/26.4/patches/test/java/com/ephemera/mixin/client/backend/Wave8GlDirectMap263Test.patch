@@ -1,0 +1,19 @@
+--- test/java/com/ephemera/mixin/client/backend/Wave8GlDirectMap263Test.java
++++ test/java/com/ephemera/mixin/client/backend/Wave8GlDirectMap263Test.java
+@@ -47,6 +47,7 @@
+ 
+ 	/** Counts GL map/unmap calls instead of touching a real GL context. */
+ 	private static final class RecordingDsa extends DirectStateAccess {
++		RecordingDsa() { super(null); }
+ 		final AtomicInteger mapBufferRangeCalls = new AtomicInteger();
+ 		final AtomicInteger unmapBufferCalls = new AtomicInteger();
+ 
+@@ -87,7 +88,7 @@
+ 		}
+ 
+ 		@Override
+-		public void bindFrameBufferTextures(int handle, int[] colorTextures, int[] depthStencilTextures, int colorAttachmentCount, int depthAttachment, int stencilAttachment) {}
++		public void bindFrameBufferTextures(int handle, int[] colorTextures, int[] depthStencilTextures, int colorAttachmentCount, int depthAttachment, int stencilAttachment, int width, int height) {}
+ 
+ 		@Override
+ 		public void blitFrameBuffers(int sourceHandle, int destHandle, int sourceX0, int sourceY0, int sourceX1, int sourceY1, int destX0, int destY0, int destX1, int destY1, int mask, int filter) {}

@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/terrain/TerrainTextureAtlasMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/TerrainTextureAtlasMixin.java
+@@ -116,7 +116,7 @@
+ 		int maxMip = this.maxMipLevel;
+ 		try {
+ 			for (int mip = 0; mip <= maxMip; mip++) {
+-				try (RenderPass pass = encoder.createRenderPass(label, views[mip], Optional.empty())) {
++				try (RenderPass pass = encoder.createRenderPass(label, net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY, views[mip])) {
+ 					RenderSystem.bindDefaultUniforms(pass);
+ 					for (int i = 0; i < dirtyCount; i++) {
+ 						SpriteContents.AnimationState st = dirty[i];

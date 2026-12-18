@@ -1,0 +1,41 @@
+--- client/java/com/ephemera/mixin/client/gui/GuiItemAtlasMixin.java
++++ client/java/com/ephemera/mixin/client/gui/GuiItemAtlasMixin.java
+@@ -108,36 +108,9 @@
+ 		return AtlasRow.fits(box.minX, box.minY, box.maxX, box.maxY);
+ 	}
+ 
+-	/**
+-	 * Routes EVERY {@code GuiItemAtlas.drawToSlot} clear on Vulkan (batched rows AND unbatched
+-	 * special/3D/reclaimed items) through the atlas's existing {@code textureView}/{@code depthTextureView}
+-	 * with a scoped {@code RenderArea}, avoiding vanilla's per-slot {@code vkCreateImageView} /
+-	 * {@code vkDestroyImageView} churn and transfer-sync barrier flushes.
+-	 */
+-	@ModifyVariable(method = "drawToSlot", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+-	private boolean ephemera$vulkanFastSlotClear(
+-		boolean clear,
+-		@Local(argsOnly = true, ordinal = 0) int x,
+-		@Local(argsOnly = true, ordinal = 1) int y
+-	) {
+-		if (clear && RenderPlatform.clearItemRow(textureView, depthTextureView,
+-				x * slotTextureSize, textureSize - (y + 1) * slotTextureSize,
+-				slotTextureSize * ephemera$row.width(), slotTextureSize)) {
+-			return false;
+-		}
+-		return clear;
+-	}
+-
+-	// 26.3 adds a trailing argument and moves CommandEncoder. Both versions have
+-	// one rectangular clear in drawToSlot, with width at argument six.
+-	@ModifyArg(method = "drawToSlot", at = @At(value = "INVOKE", target = "clearColorAndDepthTextures"),
+-		index = 6, require = 1, allow = 1)
+-	private int ephemera$clearRowWidth(int width) {
+-		return width * ephemera$row.width();
+-	}
+-
++	// RenderPearl uses a single render area for both the slot clear and the draw.
+ 	@ModifyArg(method = "drawToSlot", at = @At(value = "INVOKE",
+-		target = "Lcom/mojang/blaze3d/systems/RenderSystem;enableScissorForRenderTypeDraws(IIII)V"), index = 2)
++		target = "Lcom/mojang/renderpearl/api/commands/RenderPass$RenderArea;<init>(IIII)V"), index = 2)
+ 	private int ephemera$clipRowWidth(int width) {
+ 		return width * ephemera$row.width();
+ 	}

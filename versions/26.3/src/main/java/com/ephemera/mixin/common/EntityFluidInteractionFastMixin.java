@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.engine.common.FastChunkLookup;
 import java.util.List;
 import java.util.function.Predicate;
@@ -84,7 +85,7 @@ abstract class EntityFluidInteractionFastMixin {
 		)
 	)
 	private FluidState ephemera$readSectionFluid(BlockGetter getter, BlockPos pos) {
-		if (!(getter instanceof Level level) || level.isDebug()) {
+		if (!(getter instanceof Level level) || LevelAccess.isDebug(level)) {
 			return getter.getFluidState(pos);
 		}
 		int y = pos.getY();

@@ -1,0 +1,96 @@
+--- client/java/com/ephemera/mixin/client/backend/FrontendRenderPassMixin.java
++++ client/java/com/ephemera/mixin/client/backend/FrontendRenderPassMixin.java
+@@ -57,10 +57,11 @@
+  */
+ @Mixin(FrontendRenderPass.class)
+ abstract class FrontendRenderPassMixin {
+-	@Shadow @Final private GpuDeviceBackend device;
+ 	@Shadow @Final private RenderPassBackend backend;
+ 	@Shadow @Final private DeviceLimits deviceLimits;
+-	@Shadow @Final private List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>> colorAttachments;
++	@Shadow @Final private List<GpuTextureView> attachmentTextureViews;
++	@Shadow @Final private List<com.mojang.renderpearl.api.textures.GpuTexture> attachmentTextures;
++	@Shadow public abstract com.mojang.renderpearl.api.pipeline.RenderPassLayout.Subpass activeSubpass();
+ 	@Shadow private FrontendRenderPipeline boundPipeline;
+ 	@Shadow private boolean constantsPushed;
+ 	@Shadow @Final private GpuBufferSlice[] vertexBuffers;
+@@ -117,6 +118,28 @@
+ 			return !bridge.ephemera$isPipelineValid();
+ 		}
+ 		return false;
++	}
++
++	/**
++	 * @author Ephemera
++	 * @reason Input attachments must survive pipeline changes in the same uniform table
++	 *         as sampled images and buffers, including across transparency subpasses.
++	 */
++	@Overwrite
++	public void setUniform(String name, GpuTextureView view) {
++		if (view != null && !attachmentTextureViews.contains(view)) {
++			throw new IllegalArgumentException("TextureView that is not a RenderPass attachment cannot be bound as an input attachment");
++		}
++		if (!ephemera$cacheEnabled) {
++			setUniform(name, (Object) view);
++			return;
++		}
++		int idx = ephemera$findUniform(name);
++		if (view == null) {
++			if (idx >= 0) ephemera$removeUniform(idx, name);
++		} else {
++			ephemera$putUniform(idx, name, view);
++		}
+ 	}
+ 
+ 	@Unique
+@@ -230,7 +253,7 @@
+ 
+ 	@Inject(method = "<init>", at = @At("RETURN"))
+ 	private void ephemera$initCache(CallbackInfo ci) {
+-		if (FrontendGpuDevice.STRICT_VALIDATION || backend == null) {
++		if (backend == null) {
+ 			ephemera$cacheEnabled = false;
+ 			return;
+ 		}
+@@ -310,20 +333,8 @@
+ 				return;
+ 			}
+ 		}
+-		List<ColorTargetState> targets = frontend.colorTargetStates();
+-		int nAttach = colorAttachments.size();
+-		if (targets.size() != nAttach) {
+-			throw new IllegalStateException("Render pass color attachment count must match pipeline color target state count.");
+-		}
+-		for (int i = 0; i < nAttach; i++) {
+-			RenderPassDescriptor.Attachment<Optional<Vector4fc>> att = colorAttachments.get(i);
+-			if (att == null) {
+-				continue;
+-			}
+-			ColorTargetState cts = targets.get(i);
+-			if (cts == null || cts.format() != att.textureView().texture().getFormat()) {
+-				throw new IllegalStateException("Render pass color attachment " + i + " format doesn't match pipeline format.");
+-			}
++		if (!frontend.subpass().equals(activeSubpass())) {
++			throw new IllegalArgumentException("Pipeline is incompatible with the active subpass");
+ 		}
+ 		boundPipeline = frontend;
+ 		backend.setPipeline(frontend.backendRenderPipeline());
+@@ -344,6 +355,9 @@
+ 	 */
+ 	@Overwrite
+ 	public void setUniform(String name, GpuTextureView view, GpuSampler sampler) {
++		if (view != null && sampler != null && attachmentTextures.contains(view.texture())) {
++			throw new IllegalArgumentException("Texture that is a RenderPass attachment cannot be bound as a sampled texture");
++		}
+ 		if (ephemera$cacheEnabled) {
+ 			if (view == null && sampler == null) {
+ 				int idx = ephemera$findUniform(name);
+@@ -416,7 +430,7 @@
+ 			// Misaligned per the cached alignment: fall through to the vanilla check, which
+ 			// throws the exact vanilla message when the live alignment agrees.
+ 		}
+-		int align = this.device.getDeviceInfo().limits().minUniformOffsetAlignment();
++		int align = deviceLimits.minUniformOffsetAlignment();
+ 		if (slice.offset() % align > 0L) {
+ 			throw new IllegalArgumentException("Uniform buffer offset must be aligned to " + align);
+ 		}

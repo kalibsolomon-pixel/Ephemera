@@ -14,5 +14,5 @@ public interface PacketProcessorBudgetAccess {
 	 *
 	 * @return {@code true} if packets remain queued after the deadline expired
 	 */
-	boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting);
+	boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick);
 }

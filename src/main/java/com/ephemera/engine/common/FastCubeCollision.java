@@ -158,7 +158,7 @@ public final class FastCubeCollision {
 	 *         full solid block, or {@code -1} to fall back to vanilla {@code BlockCollisions}
 	 */
 	public static int tryNoBlockCollision(Level level, @Nullable Entity entity, AABB box) {
-		if (level.isDebug()) {
+		if (LevelAccess.isDebug(level)) {
 			return -1;
 		}
 		int x0 = Mth.floor(box.minX - EPS);
@@ -337,7 +337,7 @@ public final class FastCubeCollision {
 		double dz,
 		double[] out
 	) {
-		if (level.isDebug()) {
+		if (LevelAccess.isDebug(level)) {
 			return false;
 		}
 		double minX = dx < 0.0 ? boxMinX + dx : boxMinX;

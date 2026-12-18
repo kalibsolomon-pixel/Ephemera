@@ -8,6 +8,21 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FramePacketBudgetTest {
 	@Test
+	void fastUncappedTickYieldsAtChunkBoundariesButFinishesGameplayPackets() {
+		var frame = new FrameBudgetPacer();
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+		for (int i = 0; i < 20; i++) frame.beginFrameWork(1_000_000_000L + i * 1_550_000L);
+		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 2));
+		long deadline = 1_000_000_000L;
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 70, deadline + 2_000_000, deadline, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline, true));
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+	}
+
+	@Test
 	void expensiveFirstTaskUsesTheFrameSliceEvenWhenThereWereNoPackets() {
 		var budget = new FramePacketBudget();
 		var frame = new FrameBudgetPacer();

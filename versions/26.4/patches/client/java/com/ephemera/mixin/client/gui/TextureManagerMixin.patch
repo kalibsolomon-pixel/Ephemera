@@ -1,0 +1,40 @@
+--- client/java/com/ephemera/mixin/client/gui/TextureManagerMixin.java
++++ client/java/com/ephemera/mixin/client/gui/TextureManagerMixin.java
+@@ -69,11 +69,11 @@
+ 
+ 	@WrapOperation(
+ 		method = "getTexture",
+-		at = @At(value = "INVOKE", target = "Ljava/util/Map;get(Ljava/lang/Object;)Ljava/lang/Object;")
++		at = @At(value = "INVOKE", target = "Ljava/util/Map;computeIfAbsent(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;")
+ 	)
+-	private Object ephemera$lookupTextureMru(Map<?, ?> map, Object key, Operation<Object> original) {
++	private Object ephemera$lookupTextureMru(Map<?, ?> map, Object key, java.util.function.Function<?, ?> factory, Operation<Object> original) {
+ 		if (key == null || this.ephemera$closing || !ephemera$isOnRenderThread() || !ephemera$mruAllowed()) {
+-			return original.call(map, key);
++			return original.call(map, key, factory);
+ 		}
+ 		int epoch = this.ephemera$clearEpoch.get();
+ 		int set = ((System.identityHashCode(key) * 0x9E3779B9) >>> 27) & EPHEMERA$CACHE_SET_MASK;
+@@ -92,7 +92,7 @@
+ 				return this.ephemera$vals[s1];
+ 			}
+ 		}
+-		Object value = original.call(map, key);
++		Object value = original.call(map, key, factory);
+ 		if (value != null && !this.ephemera$closing && this.ephemera$clearEpoch.get() == epoch) {
+ 			int victim = this.ephemera$victim[set] & 1;
+ 			int slot = s0 + victim;
+@@ -103,12 +103,8 @@
+ 		return value;
+ 	}
+ 
+-	@Inject(method = "tick", at = @At("TAIL"))
+-	private void ephemera$countTextureTick(CallbackInfo ci) {
+-		GuiItemBakingManager.onTextureTick();
+-	}
+ 
+-	@Inject(method = {"register", "release"}, at = {@At("HEAD"), @At("TAIL")})
++	@Inject(method = {"registerProvider", "release"}, at = {@At("HEAD"), @At("TAIL")})
+ 	private void ephemera$invalidateGuiRetainedOnTextureChange(CallbackInfo ci) {
+ 		this.ephemera$clearEpoch.incrementAndGet();
+ 		GuiRetainedFrameInvalidator.bump();

@@ -1,0 +1,23 @@
+--- test/java/com/ephemera/render/gui/FastBidiTest.java
++++ test/java/com/ephemera/render/gui/FastBidiTest.java
+@@ -48,9 +48,9 @@
+ 		for (FormattedText text : samples) {
+ 			for (boolean defaultRtl : new boolean[] {false, true}) {
+ 				FormattedCharSequence fast = FastBidi.tryReorder(text, defaultRtl);
+-				assertNotNull(fast, "Expected fast path for: " + text.getString());
++				assertNotNull(fast, "Expected fast path for: " + text.getString(Integer.MAX_VALUE));
+ 				FormattedCharSequence vanilla = FormattedBidiReorder.reorder(text, defaultRtl);
+-				assertEquals(collect(vanilla), collect(fast), "Parity mismatch for: " + text.getString());
++				assertEquals(collect(vanilla), collect(fast), "Parity mismatch for: " + text.getString(Integer.MAX_VALUE));
+ 			}
+ 		}
+ 	}
+@@ -169,7 +169,7 @@
+ 				fastZeroFlags.add(idx == 0);
+ 				return true;
+ 			});
+-			assertEquals(vanillaZeroFlags, fastZeroFlags, "index==0 decoration boundary mismatch for: " + text.getString());
++			assertEquals(vanillaZeroFlags, fastZeroFlags, "index==0 decoration boundary mismatch for: " + text.getString(Integer.MAX_VALUE));
+ 		}
+ 	}
+ }

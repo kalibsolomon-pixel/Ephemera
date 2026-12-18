@@ -699,7 +699,8 @@ abstract class VulkanGpuSurfaceMixin {
 		if (ephemera$effectiveFifoLatestReady && ephemera$requestedUncapped && VulkanAsyncPresenter.isEnabled()) {
 			boolean ready = !swapchainOutOfDate && !swapchainSuboptimal && swapchain != 0L;
 			int hz = ready ? EphemeraPacerRuntime.latestReadyOverlapRefreshHz() : 0;
-			boolean overlap = ephemera$overlap.onPresent(hz > 0 ? System.nanoTime() : 0L, hz);
+			boolean overlap = ephemera$overlap.onPresent(hz > 0 ? System.nanoTime() : 0L, hz,
+				EphemeraPacerRuntime.lateRenderWithoutAcquireWait());
 			if (overlap != ephemera$uncappedMode) {
 				ephemera$uncappedMode = overlap;
 				VulkanAsyncPresenter.setSurfaceActive(overlap, ready);

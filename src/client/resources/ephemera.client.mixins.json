@@ -19,7 +19,6 @@
     "backend.PhaseSubmitGrouperPoolMixin",
     "backend.PreparedFrameListRecycleMixin",
     "backend.PreparedGroupSliceMixin",
-    "backend.RenderTypeScissorFastMixin",
     "backend.StagedVertexBufferBuilderPoolMixin",
     "backend.StagedVertexBufferDrawMixin",
     "backend.StagedVertexBufferEndDrawMixin",

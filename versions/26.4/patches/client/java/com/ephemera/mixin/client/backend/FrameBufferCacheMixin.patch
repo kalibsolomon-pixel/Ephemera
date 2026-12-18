@@ -1,0 +1,21 @@
+--- client/java/com/ephemera/mixin/client/backend/FrameBufferCacheMixin.java
++++ client/java/com/ephemera/mixin/client/backend/FrameBufferCacheMixin.java
+@@ -8,6 +8,7 @@
+ import com.mojang.renderpearl.backend.opengl.DirectStateAccess;
+ import com.mojang.renderpearl.backend.opengl.FrameBufferAttachment;
+ import com.mojang.renderpearl.backend.opengl.FrameBufferCache;
++import com.mojang.renderpearl.backend.opengl.GlStateManager;
+ import java.util.List;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.Unique;
+@@ -43,8 +44,8 @@
+ 
+ 	@WrapOperation(method = "destroyFbo", at = @At(value = "INVOKE",
+ 		target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_glDeleteFramebuffers(I)V"))
+-	private void ephemera$forgetDeletedFbo(int framebuffer, Operation<Void> original) {
++	private void ephemera$forgetDeletedFbo(GlStateManager state, int framebuffer, Operation<Void> original) {
+ 		ephemera$recentFramebuffers.remove(framebuffer);
+-		original.call(framebuffer);
++		original.call(state, framebuffer);
+ 	}
+ }

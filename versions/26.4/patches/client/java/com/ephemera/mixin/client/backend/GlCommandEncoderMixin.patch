@@ -1,0 +1,38 @@
+--- client/java/com/ephemera/mixin/client/backend/GlCommandEncoderMixin.java
++++ client/java/com/ephemera/mixin/client/backend/GlCommandEncoderMixin.java
+@@ -185,7 +185,7 @@
+ 				return false;
+ 			}
+ 		}
+-		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
++		int status = org.lwjgl.opengl.GL33C.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+ 		if (status == GL_TIMEOUT_EXPIRED) {
+ 			if (coalesceZero) {
+ 				ephemera$zeroPollChecked[slot] = currentSubmitIndex;
+@@ -194,7 +194,7 @@
+ 			return false;
+ 		}
+ 		if (status == GL_WAIT_FAILED) {
+-			throw new IllegalStateException("Failed to wait for frame completion: " + GlStateManager._getError());
++			throw new IllegalStateException("Failed to wait for frame completion: " + org.lwjgl.opengl.GL33C.glGetError());
+ 		}
+ 		GL33C.glDeleteSync(fence);
+ 		fences[slot] = 0L;
+@@ -251,7 +251,7 @@
+ 	}
+ 
+ 	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
+-		target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_texParameter(III)V"), require = 2)
++		target = "Lorg/lwjgl/opengl/GL33C;glTexParameteri(III)V"), require = 2)
+ 	private void ephemera$setMipParameter(int target, int parameter, int level, Operation<Void> original,
+ 			@Local GlTexture texture) {
+ 		if (ephemera$isSetupDispatchActive() && texture instanceof GlTextureMipState state) {
+@@ -266,7 +266,7 @@
+ 	}
+ 
+ 	@WrapOperation(method = "executeDrawIndirect", at = @At(value = "INVOKE",
+-		target = "Lcom/mojang/renderpearl/backend/opengl/GlStateManager;_glBindBuffer(II)V"), require = 1)
++		target = "Lorg/lwjgl/opengl/GL33C;glBindBuffer(II)V"), require = 1)
+ 	private void ephemera$bindDrawIndirectBuffer(int target, int handle, Operation<Void> original) {
+ 		if (target == GL_DRAW_INDIRECT_BUFFER && DispatchSettings.glDispatch()) {
+ 			GlStateCache.bindDrawIndirectBuffer(handle);

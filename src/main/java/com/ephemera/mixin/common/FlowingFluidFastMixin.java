@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.FastChunkLookup;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -147,7 +148,7 @@ abstract class FlowingFluidFastMixin {
 		double fx = 0.0;
 		double fz = 0.0;
 
-		Level world = (level instanceof Level lvl && !lvl.isDebug()) ? lvl : null;
+		Level world = (level instanceof Level lvl && !LevelAccess.isDebug(lvl)) ? lvl : null;
 		int baseCx = bx >> 4;
 		int baseCz = bz >> 4;
 		LevelChunk baseChunk = null;
@@ -200,7 +201,7 @@ abstract class FlowingFluidFastMixin {
 			}
 		}
 
-		boolean falling = Boolean.TRUE.equals(fluidState.getValue(FlowingFluid.FALLING));
+		boolean falling = LevelAccess.isFalling(fluidState);
 		double fy = 0.0;
 		if (falling) {
 			for (int i = 0; i < 4; i++) {

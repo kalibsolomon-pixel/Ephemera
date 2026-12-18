@@ -1,0 +1,55 @@
+--- client/java/com/ephemera/mixin/client/engine/RenderSetupFastMixin.java
++++ client/java/com/ephemera/mixin/client/engine/RenderSetupFastMixin.java
+@@ -11,7 +11,7 @@
+ import java.util.function.Supplier;
+ import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+ import net.minecraft.client.renderer.rendertype.RenderSetup;
+-import net.minecraft.client.renderer.texture.AbstractTexture;
++import net.minecraft.client.renderer.texture.TextureHandle;
+ import net.minecraft.client.renderer.texture.TextureManager;
+ import net.minecraft.resources.Identifier;
+ import org.spongepowered.asm.mixin.Final;
+@@ -76,13 +76,13 @@
+ 				GpuTextureView[] views = ephemera$cachedViews;
+ 				GpuSampler[] samplers = ephemera$cachedSamplers;
+ 				for (int i = 0; i < ids.length; i++) {
+-					AbstractTexture tex = textureManager.getTexture(ids[i]);
+-					if (tex.getTextureView() != views[i]) {
++					TextureHandle tex = textureManager.getTexture(ids[i]);
++					if (tex.textureView() != views[i]) {
+ 						match = false;
+ 						break;
+ 					}
+ 					GpuSampler custom = suppliers[i].get();
+-					GpuSampler resolved = custom != null ? custom : tex.getSampler();
++					GpuSampler resolved = custom != null ? custom : tex.sampler();
+ 					if (resolved != samplers[i]) {
+ 						match = false;
+ 						break;
+@@ -139,10 +139,10 @@
+ 			GpuTextureView[] views = ephemera$cachedViews;
+ 			GpuSampler[] samplers = ephemera$cachedSamplers;
+ 			for (int i = 0; i < n; i++) {
+-				AbstractTexture tex = textureManager.getTexture(ids[i]);
+-				GpuTextureView view = tex.getTextureView();
++				TextureHandle tex = textureManager.getTexture(ids[i]);
++				GpuTextureView view = tex.textureView();
+ 				GpuSampler custom = suppliers[i].get();
+-				GpuSampler sampler = custom != null ? custom : tex.getSampler();
++				GpuSampler sampler = custom != null ? custom : tex.sampler();
+ 				views[i] = view;
+ 				samplers[i] = sampler;
+ 				builder.add(new PreparedRenderType.Texture(names[i], view, sampler));
+@@ -167,10 +167,10 @@
+ 						throw new IllegalStateException("Unsupported RenderSetup texture binding: " + raw.getClass().getName(), e);
+ 					}
+ 				}
+-				AbstractTexture tex = textureManager.getTexture(loc);
++				TextureHandle tex = textureManager.getTexture(loc);
+ 				GpuSampler custom = samplerSup.get();
+ 				builder.add(new PreparedRenderType.Texture(
+-					entry.getKey(), tex.getTextureView(), custom != null ? custom : tex.getSampler()));
++					entry.getKey(), tex.textureView(), custom != null ? custom : tex.sampler()));
+ 			}
+ 		}
+ 

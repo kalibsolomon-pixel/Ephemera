@@ -1,0 +1,15 @@
+--- client/java/com/ephemera/mixin/client/terrain/TerrainChunkSectionsToRenderMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/TerrainChunkSectionsToRenderMixin.java
+@@ -25,10 +25,9 @@
+ 	@Inject(method = "renderLayers", at = @At("HEAD"), cancellable = true)
+ 	private void ephemera$renderRegionalLayers(ChunkSectionLayer[] layers, GpuSampler sampler, RenderPass pass,
+ 											   GpuTextureView blockAtlas, GpuTextureView lightmap,
+-											   @Nullable RenderPipeline separateOverride,
+-											   @Nullable RenderPipeline multiDrawOverride, CallbackInfo ci) {
++											   ChunkSectionsToRender.@Nullable ImprovedFogTextures fog, boolean wireframe, net.minecraft.client.renderer.oit.@Nullable OitStage stage, boolean waterMask, CallbackInfo ci) {
+ 		RegionalChunkBatchPlan plan = ChunkRenderBatcher.planFor((ChunkSectionsToRender) (Object) this);
+-		if (plan != null && plan.renderLayers(layers, sampler, pass, blockAtlas, lightmap, multiDrawOverride)) {
++		if (plan != null && plan.renderLayers(layers, sampler, pass, blockAtlas, lightmap, fog, wireframe, stage, waterMask)) {
+ 			ci.cancel();
+ 		}
+ 	}

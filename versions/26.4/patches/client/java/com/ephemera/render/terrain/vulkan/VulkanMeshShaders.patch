@@ -1,0 +1,74 @@
+--- client/java/com/ephemera/render/terrain/vulkan/VulkanMeshShaders.java
++++ client/java/com/ephemera/render/terrain/vulkan/VulkanMeshShaders.java
+@@ -501,7 +501,7 @@
+ 		        vColor[outV] = unpackUnorm4x8(raw.z);
+ 		        vec2 uv0 = vec2(float(raw.w & 0xFFFFu), float(raw.w >> 16u)) * (1.0 / 32768.0);
+ 		        vec2 uv2 = clamp(
+-		            vec2(float((raw.y >> 16u) & 0xFFu), float((raw.y >> 24u) & 0xFFu)) * (1.0 / 256.0) + (0.5 / 16.0),
++		            vec2(float((raw.y >> 16u) & 0xFFu), float((raw.y >> 24u) & 0xFFu)) * (1.0 / 255.0) + (0.5 / 16.0),
+ 		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
+ 		        );
+ 		        vTexAndLight[outV] = vec4(uv0, uv2);
+@@ -621,7 +621,7 @@
+ 		            }
+ 		        }
+ 		        vec2 uv2 = clamp(
+-		            vec2(blockLight, float((raw.y >> 24u) & 0xFFu)) * (1.0 / 256.0) + (0.5 / 16.0),
++		            vec2(blockLight, float((raw.y >> 24u) & 0xFFu)) * (1.0 / 255.0) + (0.5 / 16.0),
+ 		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
+ 		        );
+ 		        vTexAndLight[outV] = vec4(uv0, uv2);
+@@ -931,7 +931,7 @@
+ 		            }
+ 		        }
+ 		        vec2 uv2 = clamp(
+-		            vec2(blockLight, float((raw.y >> 24u) & 0xFFu)) * (1.0 / 256.0) + (0.5 / 16.0),
++		            vec2(blockLight, float((raw.y >> 24u) & 0xFFu)) * (1.0 / 255.0) + (0.5 / 16.0),
+ 		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
+ 		        );
+ 		        vTexAndLight[outV] = vec4(uv0, uv2);
+@@ -982,6 +982,21 @@
+ 			layout(location = 4) in float vertexVisibility;
+ 
+ 			layout(location = 0) out vec4 fragColor;
++			layout(set = 0, binding = 12) uniform sampler2D SkySampler;
++			layout(set = 0, binding = 13) uniform sampler2D CloudsSampler;
++			layout(set = 0, binding = 14) uniform sampler2D CloudsDepthSampler;
++			layout(set = 0, binding = 15) uniform sampler2D WaterMaskSampler;
++			layout(push_constant) uniform Environment {
++			    layout(offset = 8) int flags;
++			};
++
++			vec3 background(ivec2 pixel) {
++			    if ((flags & 1) == 0) return FogColor.rgb;
++			    vec3 sky = texelFetch(SkySampler, pixel, 0).rgb;
++			    if ((flags & 2) == 0 || texelFetch(CloudsDepthSampler, pixel, 0).r > gl_FragCoord.z) return sky;
++			    vec4 clouds = texelFetch(CloudsSampler, pixel, 0);
++			    return sky * (1.0 - clouds.a) + clouds.rgb;
++			}
+ 
+ 			float linear_fog_value(float vertexDistance, float fogStart, float fogEnd) {
+ 			    if (vertexDistance <= fogStart) {
+@@ -1055,13 +1070,20 @@
+ 			    vec2 texCoord0 = texAndLight.xy;
+ 			    vec4 texel = UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0 / vec2(TextureSize)) : sampleNearest(Sampler0, texCoord0, 1.0 / vec2(TextureSize));
+ 			    vec4 color = texel * vertexColor * textureLod(Sampler2, texAndLight.zw, 0.0);
+-			    color = mix(FogColor * vec4(1.0, 1.0, 1.0, color.a), color, vertexVisibility);
++			    ivec2 pixel = ivec2(gl_FragCoord.xy);
++			    if ((flags & 4) != 0 && gl_FragCoord.z <= texelFetch(WaterMaskSampler, pixel, 0).r) discard;
+ 			#ifdef ALPHA_CUTOUT
+ 			    if (color.a < ALPHA_CUTOUT) {
+ 			        discard;
+ 			    }
+ 			#endif
+-			    fragColor = apply_fog(color, sphericalVertexDistance, cylindricalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogColor);
++			    float env = linear_fog_value(sphericalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd);
++			    float rd = linear_fog_value(cylindricalVertexDistance, FogRenderDistanceStart, FogRenderDistanceEnd);
++			    float blend = max(rd, smoothstep(0.9, 1.0, env));
++			    vec3 backdrop = blend > 0.0 || vertexVisibility < 1.0 ? background(pixel) : FogColor.rgb;
++			    vec4 target = vec4(mix(FogColor.rgb, backdrop, blend), 1.0);
++			    fragColor = apply_fog(color, sphericalVertexDistance, cylindricalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, target);
++			    fragColor.rgb = mix(backdrop, fragColor.rgb, vertexVisibility);
+ 			}
+ 			""";
+ 		if (visualOptions != null && visualOptions.any()) {

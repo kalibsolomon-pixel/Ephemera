@@ -135,6 +135,11 @@ public final class VsyncEffectivenessMonitor {
 		return bypassed;
 	}
 
+	/** Latest Ready can block in acquire even with VSync off. */
+	public static boolean presentationPacesInput(boolean vsync, boolean bypassed, boolean latestReady, boolean async) {
+		return (vsync && !bypassed) || (latestReady && !async);
+	}
+
 	/**
 	 * Whether a VSync frame with an explicit sub-refresh FPS cap (such as the standard G-Sync/VRR
 	 * setup of VSync On + cap below refresh, or a 60 fps cap on a 144 Hz display) should use

@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+# Unified diff context lines start with a space, including before tabs and on empty lines.
+versions/*/patches/**/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

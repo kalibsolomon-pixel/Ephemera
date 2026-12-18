@@ -1,0 +1,35 @@
+--- client/java/com/ephemera/mixin/client/engine/CameraFluidFastMixin.java
++++ client/java/com/ephemera/mixin/client/engine/CameraFluidFastMixin.java
+@@ -46,7 +46,7 @@
+ 	 *         and stands down for BadOptimizations.
+ 	 */
+ 	@Overwrite
+-	public FogType getFluidInCamera() {
++	private FogType calculateFogType() {
+ 		if (!this.initialized) {
+ 			return FogType.NONE;
+ 		}
+@@ -54,9 +54,9 @@
+ 		Vec3 pos = this.position;
+ 		BlockPos.MutableBlockPos camBlock = this.blockPosition;
+ 		FluidState centerFluid = lvl.getFluidState(camBlock);
+-		if (centerFluid.is(FluidTags.WATER)
++		if (centerFluid.getType().getUseCameraPositionForFogDetection()
+ 			&& pos.y < (double) ((float) camBlock.getY() + centerFluid.getHeightForCamera(lvl, camBlock))) {
+-			return FogType.WATER;
++			return centerFluid.getType().getFogType();
+ 		}
+ 
+ 		double aspect = (double) this.projection.width() / (double) this.projection.height();
+@@ -103,9 +103,9 @@
+ 			}
+ 			probe.set(bx, by, bz);
+ 			FluidState fluid = lvl.getFluidState(probe);
+-			if (fluid.is(FluidTags.LAVA)) {
++			if (!fluid.isEmpty() && !fluid.getType().getUseCameraPositionForFogDetection()) {
+ 				if (wy <= (double) (fluid.getHeightForCamera(lvl, probe) + (float) by)) {
+-					return FogType.LAVA;
++					return fluid.getType().getFogType();
+ 				}
+ 			} else if (lvl.getBlockState(probe).is(Blocks.POWDER_SNOW)) {
+ 				return FogType.POWDER_SNOW;

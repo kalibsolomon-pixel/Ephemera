@@ -1,0 +1,20 @@
+--- client/java/com/ephemera/render/terrain/FastSectionCompiler.java
++++ client/java/com/ephemera/render/terrain/FastSectionCompiler.java
+@@ -166,14 +166,14 @@
+ 	}
+ 
+ 	static boolean isDefaultFluidHandler(Fluid type) {
+-		return (type == Fluids.WATER || type == Fluids.FLOWING_WATER
+-			|| type == Fluids.LAVA || type == Fluids.FLOWING_LAVA) && DEFAULT_RENDERER.test(type);
++		return (type == Fluids.WATER
++			|| type == Fluids.LAVA) && DEFAULT_RENDERER.test(type);
+ 	}
+ 
+ 	// Match FluidRenderer.isFaceOccludedByNeighbor for a full opposing face. A solid
+ 	// ceiling still leaves the top surface visible when the fluid is below full height.
+ 	static boolean hidesFluidFace(Fluid type, BlockState neighbor, Direction towardNeighbor) {
+-		return neighbor.getFluidState().getType().isSame(type)
++		return neighbor.getFluidState().getType() == type
+ 			|| (towardNeighbor != Direction.UP
+ 				&& neighbor.getFaceOcclusionShape(towardNeighbor.getOpposite()) == Shapes.block());
+ 	}

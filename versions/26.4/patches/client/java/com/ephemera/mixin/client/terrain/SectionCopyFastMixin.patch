@@ -1,0 +1,55 @@
+--- client/java/com/ephemera/mixin/client/terrain/SectionCopyFastMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/SectionCopyFastMixin.java
+@@ -15,7 +15,6 @@
+ import net.minecraft.world.level.chunk.Palette;
+ import net.minecraft.world.level.chunk.PalettedContainer;
+ import net.minecraft.world.level.chunk.SingleValuePalette;
+-import net.minecraft.world.level.levelgen.DebugLevelSource;
+ import org.jspecify.annotations.Nullable;
+ import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
+@@ -38,7 +37,6 @@
+ public abstract class SectionCopyFastMixin implements SectionCopyFastAccess {
+ 	@Shadow @Final private Map<BlockPos, BlockEntity> blockEntities;
+ 	@Shadow @Final private @Nullable PalettedContainer<BlockState> section;
+-	@Shadow @Final private boolean debug;
+ 
+ 	@Unique private @Nullable BlockState ephemera$singleState;
+ 	@Unique private @Nullable SimpleBitStorage ephemera$simpleStorage;
+@@ -51,9 +49,6 @@
+ 	@Inject(method = "<init>", at = @At("TAIL"))
+ 	private void ephemera$unwrapImmutableSnapshot(LevelChunk chunk, int sectionIndex, CallbackInfo ci) {
+ 		this.ephemera$hasBlockEntities = !this.blockEntities.isEmpty();
+-		if (this.debug) {
+-			return;
+-		}
+ 		PalettedContainer<BlockState> container = this.section;
+ 		if (container == null) {
+ 			this.ephemera$singleState = Blocks.AIR.defaultBlockState();
+@@ -89,9 +84,6 @@
+ 		BlockState single = this.ephemera$singleState;
+ 		if (single != null) {
+ 			return single;
+-		}
+-		if (this.debug) {
+-			return ephemera$debugState(x, y, z);
+ 		}
+ 		int idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
+ 		SimpleBitStorage sbs = this.ephemera$simpleStorage;
+@@ -132,16 +124,4 @@
+ 	public @Nullable BlockEntity getBlockEntity(BlockPos pos) {
+ 		return this.ephemera$hasBlockEntities ? this.blockEntities.get(pos) : null;
+ 	}
+-
+-	@Unique
+-	private static BlockState ephemera$debugState(int x, int y, int z) {
+-		BlockState state = null;
+-		if (y == 60) {
+-			state = Blocks.BARRIER.defaultBlockState();
+-		}
+-		if (y == 70) {
+-			state = DebugLevelSource.getBlockStateFor(x, z);
+-		}
+-		return state == null ? Blocks.AIR.defaultBlockState() : state;
+-	}
+ }

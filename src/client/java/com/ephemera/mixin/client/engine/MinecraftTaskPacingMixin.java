@@ -105,9 +105,8 @@ abstract class MinecraftTaskPacingMixin {
 		this.ephemera$taskDeadlineNs = Long.MAX_VALUE;
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
-		if (this.ephemera$ticksDueThisFrame > 0) {
-			// Frames about to run a 20 Hz simulation tick always drain all queued packets before
-			// tick() so combat/knockback/move packets are never split across ticks.
+		boolean tick = this.ephemera$ticksDueThisFrame > 0;
+		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame)) {
 			packetBudget.clearBacklog();
 			original.call(processor);
 			return;
@@ -131,7 +130,7 @@ abstract class MinecraftTaskPacingMixin {
 		}
 		long deadlineNs = nowNs + budgetNs;
 		this.ephemera$taskDeadlineNs = deadlineNs;
-		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting);
+		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting, tick);
 		this.ephemera$packetsDeferredThisFrame = hasRemaining;
 		if (hasRemaining) {
 			packetBudget.observeDrainResult(true, System.nanoTime());
@@ -150,19 +149,13 @@ abstract class MinecraftTaskPacingMixin {
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		int ticksDue = this.ephemera$ticksDueThisFrame;
 		this.ephemera$ticksDueThisFrame = 0;
-		if (ticksDue > 0) {
-			packetBudget.clearBacklog();
-			original.call(instance);
-			return;
-		}
-		if (!ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
-			packetBudget.clearBacklog();
-			original.call(instance);
-			return;
-		}
-		// Never allow queued client tasks to overtake deferred packets on the same frame:
-		// packets drain to completion first (within the wall-clock catch-up bound), then tasks run.
+		// Queued tasks must never overtake a deferred chunk, including on tick frames.
 		if (this.ephemera$packetsDeferredThisFrame) {
+			return;
+		}
+		if (ticksDue > 0 || !ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
+			packetBudget.clearBacklog();
+			original.call(instance);
 			return;
 		}
 		BlockableEventLoopInvoker loop = (BlockableEventLoopInvoker) (Object) instance;

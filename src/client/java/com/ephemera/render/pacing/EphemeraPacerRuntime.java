@@ -9,6 +9,7 @@ import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.core.pacing.SubMsTimerMath;
+import com.ephemera.core.pacing.UncappedMotion;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
@@ -87,6 +88,8 @@ public final class EphemeraPacerRuntime {
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
 	private static boolean uncappedTickSampling;
+	private static final UncappedMotion UNCAPPED_MOTION = new UncappedMotion();
+	private static boolean lateRender;
 	private static SubMsDeltaTrackerBridge renderTimer;
 	private static long renderOffsetNs;
 	private static float renderOffsetTicks;
@@ -247,6 +250,7 @@ public final class EphemeraPacerRuntime {
 
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
+		UNCAPPED_MOTION.reset();
 		VSYNC_MONITOR.reset();
 		VSYNC_QUANTIZER.reset();
 		vsyncBypassLogged = false;
@@ -344,10 +348,9 @@ public final class EphemeraPacerRuntime {
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			return BUDGET.effectiveTargetFps(now, activeLimit) > 0;
 		}
-		if (usesVsync(mc, managedAurora) && !VSYNC_MONITOR.isBypassed()) {
-			return true;
-		}
-		if (RenderPlatform.isVulkanFifoLatestReadyActive()) {
+		boolean latestReady = RenderPlatform.isVulkanFifoLatestReadyActive();
+		if (VsyncEffectivenessMonitor.presentationPacesInput(usesVsync(mc, managedAurora), VSYNC_MONITOR.isBypassed(),
+				latestReady, latestReady && RenderPlatform.isVulkanAsyncPresentActive())) {
 			return true;
 		}
 		int target = resolveTargetFps(nativeLimit, activeLimit, managedAurora);
@@ -387,6 +390,7 @@ public final class EphemeraPacerRuntime {
 		stage1Slept = false;
 		frameHadGameTick = false;
 		uncappedTickSampling = false;
+		lateRender = false;
 		clearTickSample();
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
@@ -587,13 +591,23 @@ public final class EphemeraPacerRuntime {
 		return mc.getDeltaTracker() == timer && canSampleInGame(mc);
 	}
 
-	public static long uncappedRenderOffsetNs(SubMsTimerMath.RenderDelay delay, float residual, long elapsedNs, boolean tick) {
-		return vsyncQuantizeActive
+	public static long uncappedRenderOffsetNs(SubMsTimerMath.RenderDelay delay, float residual, long gameNs, long nowNs, boolean tick) {
+		long elapsedNs = nowNs - gameNs;
+		long offset = vsyncQuantizeActive
 			? VSYNC_QUANTIZER.uncappedRenderOffsetNs(delay, residual, elapsedNs, tick)
 			: delay.offsetNs(residual, elapsedNs, tick);
+		if (vsyncQuantizeActive && (VSYNC_QUANTIZER.isFixedRefreshLocked() || VSYNC_QUANTIZER.errorNs() != 0)) {
+			UNCAPPED_MOTION.reset();
+			return offset;
+		}
+		return UNCAPPED_MOTION.sample(gameNs, nowNs, residual, offset, lastRefreshHz);
 	}
 
-	/** Compensate extra acquisition or tick work only for this render, leaving simulation time unchanged. */
+	public static boolean lateRenderWithoutAcquireWait() {
+		return lateRender && surfaceAcquireWaitNs == 0;
+	}
+
+	/** Positive offsets cover early work. Negative offsets spread catch-up after a late render. */
 	public static void applyRenderDelay(SubMsDeltaTrackerBridge timer, long offsetNs) {
 		renderOffsetNs = offsetNs;
 		renderOffsetTicks = renderOffsetNs / 50_000_000f;
@@ -601,7 +615,7 @@ public final class EphemeraPacerRuntime {
 	}
 
 	public static float renderPartialTick(SubMsDeltaTrackerBridge timer, float residual) {
-		return timer == renderTimer ? Math.min(1.0f, residual + renderOffsetTicks) : residual;
+		return timer == renderTimer ? Math.clamp(residual + renderOffsetTicks, 0.0f, 1.0f) : residual;
 	}
 
 	public static long renderOffsetNs() {
@@ -719,6 +733,7 @@ public final class EphemeraPacerRuntime {
 	 */
 	public static void onPrePresent() {
 		long now = System.nanoTime();
+		lateRender = UNCAPPED_MOTION.beforePresent(now);
 		finishCpuWork(now);
 		int target = prePresentTarget;
 		prePresentTarget = 0;
@@ -785,6 +800,7 @@ public final class EphemeraPacerRuntime {
 		}
 		if (!diagnosticsSampledThisFrame) {
 			// Nothing was presented (minimized/occluded surface) or the pre-present hook stood down.
+			UNCAPPED_MOTION.reset();
 			recordDiagnosticsFrame(now);
 		}
 		clearTickSample();

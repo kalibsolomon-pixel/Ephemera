@@ -1,0 +1,188 @@
+--- test/java/com/ephemera/mixin/client/backend/Wave8FrontendRenderPass263Test.java
++++ test/java/com/ephemera/mixin/client/backend/Wave8FrontendRenderPass263Test.java
+@@ -84,6 +84,8 @@
+ 
+ 	/** Records the backend calls the overwritten methods make. */
+ 	private static final class RecordingBackend implements RenderPassBackend {
++		@Override public void nextSubpass() {}
++		@Override public void setViewport(int x, int y, int width, int height) {}
+ 		final List<BackendRenderPipeline> pipelines = new ArrayList<>();
+ 		final List<Integer> uniformSlots = new ArrayList<>();
+ 		final List<Object> uniformValues = new ArrayList<>();
+@@ -247,8 +249,11 @@
+ 		final GpuFormat format;
+ 		boolean closed;
+ 
++		private final TestTexture texture;
++
+ 		TestView(GpuFormat format) {
+ 			this.format = format;
++			this.texture = new TestTexture(format);
+ 		}
+ 
+ 		@Override
+@@ -258,7 +263,7 @@
+ 
+ 		@Override
+ 		public GpuTexture texture() {
+-			return new TestTexture(format);
++			return texture;
+ 		}
+ 
+ 		@Override
+@@ -358,10 +363,15 @@
+ 		RENDER_THREAD_FIELD.set(null, Thread.currentThread());
+ 
+ 		backend = new RecordingBackend();
+-		pass = new FrontendRenderPassMixin() {};
++		pass = new FrontendRenderPassMixin() {
++			@Override public com.mojang.renderpearl.api.pipeline.RenderPassLayout.Subpass activeSubpass() {
++				return net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY.subpass(0);
++			}
++		};
+ 		setField("backend", backend);
++		setField("attachmentTextures", List.of());
++		setField("attachmentTextureViews", List.of());
+ 		setField("deviceLimits", new DeviceLimits(4, 256, 2048, 1L << 30, 4, 8, 1024));
+-		setField("device", fakeDevice(256));
+ 		setField("uniforms", new HashMap<String, Object>());
+ 		setField("vertexBuffers", new GpuBufferSlice[16]);
+ 		setField("indexBuffer", null);
+@@ -421,16 +431,14 @@
+ 			uniformIndices.put(names[i], slots[i]);
+ 		}
+ 		return new FrontendRenderPipeline(
+-			"test-pipeline", new TestBackendPipeline(), List.of(), uniformIndices, List.of(), targets, false, 0
++			"test-pipeline", new TestBackendPipeline(), it.unimi.dsi.fastutil.ints.IntList.of(), uniformIndices, List.of(), targets, false, 0,
++			net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY.subpass(0)
+ 		);
+ 	}
+ 
+ 	private void bindMatchingPipeline() {
+-		RenderPassDescriptor.Attachment<Optional<Vector4fc>> attachment =
+-			new RenderPassDescriptor.Attachment<>(new TestView(GpuFormat.RGBA8_UNORM), Optional.empty());
+-		setField("colorAttachments", Arrays.asList(attachment));
+ 		setField("boundPipeline", realPipeline(
+-			List.of(new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL)),
++			List.of(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_ALL)),
+ 			new String[] {"u"}, new int[] {5}
+ 		));
+ 	}
+@@ -440,14 +448,24 @@
+ 	}
+ 
+ 	@Test
++	void inputAttachmentsUseThePipelineReplayTable() {
++		TestView view = new TestView(GpuFormat.RGBA8_UNORM);
++		setField("attachmentTextureViews", List.of(view));
++		setField("attachmentTextures", List.of(view.texture()));
++		pass.setUniform("Bins0", view);
++		assertSame(view, ((Object[]) getField("ephemera$uVals"))[0]);
++		assertThrows(IllegalArgumentException.class, () -> pass.setUniform("Bins0", view, new TestSampler()));
++		assertThrows(IllegalArgumentException.class, () -> pass.setUniform("Bins1", new TestView(GpuFormat.RGBA8_UNORM)));
++		pass.setUniform("Bins0", (GpuTextureView) null);
++		assertEquals(0, getField("ephemera$uCount"));
++	}
++
++	@Test
+ 	void samePipelineRebindReturnsBeforeValidationAndBackend() {
+ 		FrontendRenderPipeline first = realPipeline(
+-			List.of(new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL)),
++			List.of(new ColorTargetState(Optional.empty(), ColorTargetState.WRITE_ALL)),
+ 			new String[] {"u"}, new int[] {5}
+ 		);
+-		setField("colorAttachments", Arrays.asList(
+-			new RenderPassDescriptor.Attachment<>(new TestView(GpuFormat.RGBA8_UNORM), Optional.empty())
+-		));
+ 		setField("boundPipeline", first);
+ 
+ 		// Rebinding the already-bound pipeline returns before validation and before the backend;
+@@ -465,30 +483,13 @@
+ 	}
+ 
+ 	@Test
+-	void attachmentCountMismatchThrowsVanillaMessage() {
+-		setField("colorAttachments", Arrays.asList(
+-			new RenderPassDescriptor.Attachment<>(new TestView(GpuFormat.RGBA8_UNORM), Optional.empty()),
+-			new RenderPassDescriptor.Attachment<>(new TestView(GpuFormat.RGBA8_UNORM), Optional.empty())
+-		));
+-		FrontendRenderPipeline pipeline = realPipeline(
+-			List.of(new ColorTargetState(Optional.empty(), GpuFormat.RGBA8_UNORM, ColorTargetState.WRITE_ALL)),
+-			new String[] {"u"}, new int[] {5}
+-		);
+-		IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> pass.setPipeline(pipeline));
+-		assertEquals("Render pass color attachment count must match pipeline color target state count.", thrown.getMessage());
+-	}
+-
+-	@Test
+-	void attachmentFormatMismatchThrowsVanillaMessageAtIndex() {
+-		setField("colorAttachments", Arrays.asList(
+-			new RenderPassDescriptor.Attachment<>(new TestView(GpuFormat.RGBA8_UNORM), Optional.empty())
+-		));
+-		FrontendRenderPipeline pipeline = realPipeline(
+-			List.of(new ColorTargetState(Optional.empty(), GpuFormat.R8_UNORM, ColorTargetState.WRITE_ALL)),
+-			new String[] {"u"}, new int[] {5}
+-		);
+-		IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> pass.setPipeline(pipeline));
+-		assertEquals("Render pass color attachment 0 format doesn't match pipeline format.", thrown.getMessage());
++	void rejectsPipelineForIncompatibleSubpass() {
++		FrontendRenderPipeline pipeline = new FrontendRenderPipeline(
++			"mismatch", new TestBackendPipeline(), it.unimi.dsi.fastutil.ints.IntList.of(),
++			new Object2IntOpenHashMap<>(), List.of(), List.of(), false, 0,
++			net.minecraft.client.renderer.RenderPassLayouts.COLOR_DEPTH.subpass(0));
++		assertThrows(IllegalArgumentException.class, () -> pass.setPipeline(pipeline));
++		assertTrue(backend.pipelines.isEmpty());
+ 	}
+ 
+ 	@Test
+@@ -562,10 +563,17 @@
+ 		pass.setUniform("u", view, sampler);
+ 
+ 		RecordingBackend otherBackend = new RecordingBackend();
+-		FrontendRenderPassMixin otherPass = new FrontendRenderPassMixin() {};
++		FrontendRenderPassMixin otherPass = new FrontendRenderPassMixin() {
++			@Override public com.mojang.renderpearl.api.pipeline.RenderPassLayout.Subpass activeSubpass() {
++				return net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY.subpass(0);
++			}
++		};
+ 		Field field = FrontendRenderPassMixin.class.getDeclaredField("backend");
+ 		field.setAccessible(true);
+ 		field.set(otherPass, otherBackend);
++		field = FrontendRenderPassMixin.class.getDeclaredField("attachmentTextures");
++		field.setAccessible(true);
++		field.set(otherPass, List.of());
+ 		field = FrontendRenderPassMixin.class.getDeclaredField("ephemera$cacheEnabled");
+ 		field.setAccessible(true);
+ 		field.set(otherPass, true);
+@@ -665,31 +673,8 @@
+ 		assertSame(slice, cachedValues()[0]);
+ 	}
+ 
+-	/** A {@link GpuDeviceBackend} proxy whose only real answer is the device info with the given alignment. */
+-	private GpuDeviceBackend fakeDevice(int alignment) {
+-		return (GpuDeviceBackend) Proxy.newProxyInstance(
+-			GpuDeviceBackend.class.getClassLoader(),
+-			new Class<?>[] {GpuDeviceBackend.class},
+-			(Object proxy, Method method, Object[] args) -> {
+-				if (method.getName().equals("getDeviceInfo")) {
+-					return new DeviceInfo(
+-						"test", "vendor", "driver", true, "gl", 1.0F,
+-						new DeviceLimits(4, alignment, 2048, 1L << 30, 4, 8, 1024),
+-						new DeviceFeatures(false, false, false, false, false, false, false, false),
+-						Set.of(), new HintsAndWorkarounds(false, false, false, false), DeviceType.OTHER
+-					);
+-				}
+-				if (method.getReturnType() == boolean.class) {
+-					return false;
+-				}
+-				return null;
+-			}
+-		);
+-	}
+-
+ 	@Test
+ 	void misalignedSliceThrowsVanillaMessageThroughTheLiveAlignment() {
+-		setField("device", fakeDevice(256));
+ 		GpuBufferSlice misaligned = new GpuBufferSlice(new TestBuffer(4096, GpuBuffer.USAGE_UNIFORM), 100L, 512L);
+ 
+ 		IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> pass.setUniform("u", misaligned));

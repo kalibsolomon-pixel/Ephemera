@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanInstanceMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanInstanceMixin.java
+@@ -20,7 +20,7 @@
+ @Mixin(VulkanInstance.class)
+ abstract class VulkanInstanceMixin {
+ 	@WrapOperation(
+-		method = "<init>(IZZ)V",
++		method = "<init>(Ljava/lang/String;IIZZ)V",
+ 		at = @At(
+ 			value = "INVOKE",
+ 			target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;create(IZLjava/util/Set;Ljava/util/Set;)Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;"

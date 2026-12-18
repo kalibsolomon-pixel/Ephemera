@@ -394,6 +394,13 @@ public final class FrameBudgetPacer {
 					long tightened = Math.max(UNCAPPED_STREAMING_MIN_BUDGET_NS, (computed * 65L) / 100L);
 					computed = Math.min(computed, tightened);
 				}
+				// A packet burst or a slow tick may have spent more than an entire
+				// ordinary frame before the first snapshot. Keep a progress slice,
+				// without charging unrelated work between snapshots and uploads.
+				if (completedFrames >= 8 && currentFrameWorkStartNs != 0
+						&& nowNs - currentFrameWorkStartNs > Math.max(2_000_000L, ewmaFrameNs * 1.5)) {
+					computed = Math.min(computed, MIN_UPLOAD_BUDGET_NS);
+				}
 			}
 			long clamped = Math.max(0L, Math.min(computed, maxBudgetNs));
 			frameStreamingBudgetNs = clamped;

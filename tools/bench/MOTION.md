@@ -29,8 +29,9 @@ normal presentation policy. Verify the selected Vulkan mode in the game log.
   when unlimited. The GC counter can change during concurrent collection.
   A tick or collection in the interval does not establish the cause of a delay.
   `withBoth` counts the overlap. The 32 longest intervals include the ending
-  render duration, completion interval after pacing, interpolation step, and
-  camera steps on that frame and the next. The script applies each turn when
+  render duration, completion interval after pacing, and interpolation and
+  camera steps on that frame and the next. Compare `interpolationMs` and
+  `nextInterpolationMs` to see how much movement followed a stall. The script applies each turn when
   Minecraft consumes input and samples yaw at the end of rendering. Check that
   `scriptedTurns` and `pairedTurns` both equal `cameraSteps + 1`, then check
   `maxYawErrorDegrees` for any mismatch between requested and rendered yaw.

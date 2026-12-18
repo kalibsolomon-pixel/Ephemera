@@ -268,7 +268,7 @@ public final class FastShadowCache {
 
     /** Exact alpha parity with the scan path: {@code clamp((pow - dy * 0.5) * 0.5 * brightness, 0, 1)}. */
     static float columnAlpha(float pow, float dy, float brightness) {
-        return Mth.clamp((pow - dy * 0.5f) * 0.5f * brightness, 0.0f, 1.0f);
+        return Math.clamp((pow - dy * 0.5f) * 0.5f * brightness, 0.0f, 1.0f);
     }
 
     private static int mixColKey(int bx, int bz, int y0, int y1, int skyDarken) {
@@ -682,7 +682,7 @@ public final class FastShadowCache {
         int light = cachedBrightness(clientLevel, pos, x, pos.getY(), z, clientLevel.getSkyDarken(), combinedEpoch);
         if (light > 3) {
             float power = strength - (float) (state.y - pos.getY()) * .5f;
-            float alpha = Mth.clamp(power * .5f * Lightmap.getBrightness(level.dimensionType(), light), 0, 1);
+            float alpha = Math.clamp(power * .5f * Lightmap.getBrightness(level.dimensionType(), light), 0, 1);
             float rx = (float) (x - state.x);
             float ry = (float) (pos.getY() - state.y);
             float rz = (float) (z - state.z);

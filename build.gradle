@@ -1,3 +1,8 @@
+buildscript {
+	repositories { mavenCentral() }
+	dependencies { classpath 'io.github.java-diff-utils:java-diff-utils:4.15' }
+}
+
 plugins {
 	id 'net.fabricmc.fabric-loom' version "${loom_version}"
 }
@@ -21,7 +26,9 @@ ext.fabric_api_version = selectedVersion.fabricApi
 if (selectedMinecraft != defaultMinecraft) {
 	layout.buildDirectory = file("build/minecraft-${selectedMinecraft}")
 }
-def versionOverlay = file("versions/${selectedMinecraft}/src")
+def overlayVersion = selectedVersion.overlay ?: selectedMinecraft
+def versionOverlay = file("versions/${overlayVersion}/src")
+def port = selectedVersion.port ? file("versions/${selectedVersion.port}") : null
 
 version = project.mod_version
 group = project.maven_group
@@ -43,10 +50,11 @@ loom {
 	['main', 'client', 'test'].each { name ->
 		def set = sourceSets.getByName(name)
 		set.java.srcDir(new File(versionOverlay, "${name}/java"))
-		set.resources.srcDir(new File(versionOverlay, "${name}/resources"))
+		if (port) set.resources.srcDir(new File(port, "src/${name}/resources"))
+		if (!port || name == 'test') set.resources.srcDir(new File(versionOverlay, "${name}/resources"))
 	}
 	// Per version: the widened targets differ (26.3 dropped SurfaceRules$SurfaceRule).
-	accessWidenerPath = new File(versionOverlay, 'main/resources/ephemera.accesswidener')
+	accessWidenerPath = new File(port ? new File(port, 'src') : versionOverlay, 'main/resources/ephemera.accesswidener')
 	enableTransitiveAccessWideners = true
 
 	runConfigs.configureEach {
@@ -70,11 +78,11 @@ loom {
 // (both dotted and descriptor/slash forms), so code fixed once in the base version flows to the
 // derived one. Files in versions/<ver>/src take precedence; `exclude` lists base files
 // (relative to src/) that cannot be derived.
-def deriveConfigFile = file("versions/${selectedMinecraft}/derive.json")
+def deriveConfigFile = file("versions/${overlayVersion}/derive.json")
 if (deriveConfigFile.isFile()) {
 	def deriveConfig = new groovy.json.JsonSlurper().parse(deriveConfigFile)
 	def baseSrc = file("versions/${deriveConfig.from}/src")
-	def renamesFile = file("versions/${selectedMinecraft}/renames.txt")
+	def renamesFile = file("versions/${overlayVersion}/renames.txt")
 	def renames = renamesFile.readLines().findAll { it.trim() && !it.startsWith('#') }.collect { line ->
 		def parts = line.trim().split(/\s+/)
 		def quote = { String s -> java.util.regex.Pattern.quote(s) }
@@ -133,6 +141,55 @@ if (deriveConfigFile.isFile()) {
 	}
 }
 
+// Apply the 26.4 package moves to the complete 26.3 source set (including tests).
+// Keep handwritten changes in the port directory, shared across patch releases.
+if (port) {
+	def renameFile = new File(port, 'renames.txt')
+	def excludeFile = new File(port, 'exclude.txt')
+	def exclusions = excludeFile.readLines().findAll { it.trim() && !it.startsWith('#') }.collect { "**/${it.trim()}.java" }
+	def moves = renameFile.readLines().findAll { it.trim() && !it.startsWith('#') }.collectMany {
+		def (a, b) = it.split(/\s+/)
+		[[a, b], [a.replace('.', '/'), b.replace('.', '/')]]
+	}
+	['main', 'client', 'test'].each { name ->
+		def javaSources = sourceSets.getByName(name).java
+		def inherited = javaSources.srcDirs
+		def overrides = new File(port, "src/${name}/java")
+		def adapt = tasks.register("adapt${name.capitalize()}Sources", Sync) {
+			if (name != 'test' && deriveConfigFile.isFile()) dependsOn "derive${name.capitalize()}Sources"
+			def patchDirs = [port, file("versions/${selectedMinecraft}")].unique().collect {
+				new File(it, "patches/${name}/java")
+			}
+			inputs.files(renameFile, excludeFile, buildFile, patchDirs.collect { fileTree(it) })
+			filteringCharset = 'UTF-8'
+			// Apply small, reviewed API changes without forking the full renderer.
+			doLast {
+				patchDirs.each { patches ->
+					fileTree(patches).matching { include '**/*.patch' }.each { delta ->
+						def relative = patches.toPath().relativize(delta.toPath()).toString()
+						def source = new File(destinationDir, relative.replaceFirst(/\.patch$/, '.java'))
+						def patch = com.github.difflib.UnifiedDiffUtils.parseUnifiedDiff(delta.readLines('UTF-8'))
+						def lines = patch.applyTo(source.readLines('UTF-8'))
+						source.setText(lines.join('\n') + '\n', 'UTF-8')
+					}
+				}
+			}
+			duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+			from(overrides)
+			from(inherited) {
+				exclude exclusions
+				include '**/*.java'
+				filter { String line ->
+					for (def pair : moves) line = line.replace(pair[0], pair[1])
+					line
+				}
+			}
+			into(layout.buildDirectory.dir("adapted/${name}/java"))
+		}
+		javaSources.setSrcDirs([adapt])
+	}
+}
+
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
@@ -167,8 +224,14 @@ tasks.withType(ProcessResources).configureEach {
 	inputs.property 'world_visual_ownership', worldVisuals
 	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
+	if (port) {
+		filesMatching('assets/ephemera/post_effect/video_settings.json') {
+			filter { String line -> line.replace('minecraft:core/screenquad', 'minecraft:core/screentriangle') }
+		}
+	}
+
 	filesMatching('fabric.mod.json') {
-		expand 'version': version, 'minecraft_version': mcVersion, 'world_visual_ownership': worldVisuals
+		expand 'version': version, 'minecraft_version': mcVersion, 'minecraft_dependency': (port ? mcVersion : '~' + mcVersion), 'world_visual_ownership': worldVisuals
 	}
 }
 

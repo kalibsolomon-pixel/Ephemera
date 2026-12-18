@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.RenderTypeScissorFastMixin",
     "terrain.CountedUniformStorageMixin",
     "backend.BufferBuilderDirectFinishMixin",
     "backend.CommandEncoderBackendAccessor",

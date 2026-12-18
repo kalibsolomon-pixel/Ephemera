@@ -1,0 +1,110 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanRenderPassMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanRenderPassMixin.java
+@@ -3,7 +3,6 @@
+ import com.ephemera.EphemeraCommon;
+ import com.ephemera.core.render.TransferRangeTracker;
+ import com.ephemera.render.backend.DispatchSettings;
+-import com.ephemera.render.backend.VulkanDescriptorPlan;
+ import com.ephemera.render.backend.VulkanEncoderBridge;
+ import com.ephemera.render.backend.VulkanRenderPassBridge;
+ import com.llamalad7.mixinextras.sugar.Local;
+@@ -55,7 +54,6 @@
+ 	@Shadow @Final @Mutable private VkCommandBuffer commandBuffer;
+ 	@Shadow @Final @Mutable private int outputWidth;
+ 	@Shadow @Final @Mutable private int outputHeight;
+-	@Shadow @Final @Mutable private boolean hasDepth;
+ 	@Shadow @Final @Mutable private Supplier<String> label;
+ 	@Shadow protected int pushedDebugGroups;
+ 	@Shadow private boolean anyDescriptorDirty;
+@@ -71,8 +69,6 @@
+ 
+ 	@Unique private boolean ephemera$cacheEnabled;
+ 	@Unique private VulkanRenderPipeline ephemera$boundPipeline;
+-	@Unique private VulkanRenderPipeline ephemera$planPipeline;
+-	@Unique private VulkanDescriptorPlan ephemera$descriptorPlan;
+ 	@Unique private long ephemera$vb0Handle;
+ 	@Unique private long ephemera$vb0Offset;
+ 	@Unique private long[] ephemera$vertexBindings;
+@@ -126,9 +122,9 @@
+ 		this.pipeline = vkPipeline;
+ 		this.anyDescriptorDirty = true;
+ 		this.uniforms.clear();
+-		this.uniforms.size(vkPipeline.uniforms().size());
++		this.uniforms.size(vkPipeline.maxUniformBinding() + 1);
+ 		VK12.vkCmdBindPipeline(this.commandBuffer, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS,
+-			this.hasDepth ? vkPipeline.withDepthPipeline() : vkPipeline.withoutDepthPipeline());
++			vkPipeline.vkPipeline());
+ 		if (ephemera$cacheEnabled) {
+ 			ephemera$boundPipeline = vkPipeline;
+ 		}
+@@ -156,28 +152,6 @@
+ 		}
+ 		uniforms.set(slot, value);
+ 		anyDescriptorDirty = true;
+-	}
+-
+-	/**
+-	 * @author Ephemera
+-	 * @reason Eliminates per-draw {@code CallbackInfo} allocations (called before every draw/indirect)
+-	 *         and pushes descriptors via pre-compiled off-heap native templates when dispatch caching is on.
+-	 */
+-	@Overwrite
+-	private void pushDescriptors() {
+-		if (!anyDescriptorDirty) {
+-			return;
+-		}
+-		VulkanRenderPipeline current = pipeline;
+-		if (current == null) {
+-			throw new AssertionError();
+-		}
+-		if (ephemera$planPipeline != current) {
+-			ephemera$descriptorPlan = VulkanDescriptorPlan.of(current);
+-			ephemera$planPipeline = current;
+-		}
+-		ephemera$descriptorPlan.push(commandBuffer, current.pipelineLayout(), device, encoder, uniforms, ephemera$cacheEnabled);
+-		anyDescriptorDirty = false;
+ 	}
+ 
+ 	/**
+@@ -272,7 +246,7 @@
+ 		}
+ 	}
+ 
+-	@Redirect(method = "<init>", at = @At(value = "INVOKE",
++	@Redirect(method = "setViewport", at = @At(value = "INVOKE",
+ 		target = "Lorg/lwjgl/vulkan/VkViewport;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkViewport$Buffer;"))
+ 	private VkViewport.Buffer ephemera$reuseViewportBuffer(int capacity, MemoryStack stack) {
+ 		if (capacity == 1 && RenderSystem.isOnRenderThread()) {
+@@ -361,7 +335,7 @@
+ 
+ 	@Override
+ 	public boolean ephemera$hasDepth() {
+-		return hasDepth;
++		return ephemera$depthVkFormat != 0;
+ 	}
+ 
+ 	@Override
+@@ -457,8 +431,6 @@
+ 		renderArea = null;
+ 		label = null;
+ 		ephemera$boundPipeline = null;
+-		ephemera$planPipeline = null;
+-		ephemera$descriptorPlan = null;
+ 		ephemera$knownVertexSlots = 0;
+ 		ephemera$indexType = null;
+ 		ephemera$scissorKnown = false;
+@@ -487,14 +459,11 @@
+ 		this.renderArea = area;
+ 		this.outputWidth = outWidth;
+ 		this.outputHeight = outHeight;
+-		this.hasDepth = depth;
+ 		this.label = passLabel;
+ 		this.pushedDebugGroups = 0;
+ 		this.pipeline = null;
+ 		this.anyDescriptorDirty = false;
+ 		this.ephemera$boundPipeline = null;
+-		this.ephemera$planPipeline = null;
+-		this.ephemera$descriptorPlan = null;
+ 		this.ephemera$knownVertexSlots = 0;
+ 		this.ephemera$indexType = null;
+ 		this.ephemera$scissorKnown = false;

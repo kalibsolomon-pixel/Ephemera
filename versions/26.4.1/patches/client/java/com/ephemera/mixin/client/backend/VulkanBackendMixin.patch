@@ -1,0 +1,10 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanBackendMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanBackendMixin.java
+@@ -40,7 +40,6 @@
+ 		Set<FeatureSet> sets = original.call();
+ 		if (!EphemeraCommon.config().backendVulkanModernGpu
+ 			|| debugOptions.useValidationLayers()
+-			|| debugOptions.useLabels()
+ 			|| "1".equals(System.getenv("ENABLE_VULKAN_RENDERDOC_CAPTURE"))
+ 			|| Boolean.getBoolean("ephemera.vulkan.checkpoints")) {
+ 			return sets;

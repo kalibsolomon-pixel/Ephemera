@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
@@ -265,7 +266,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.loading"));
 		toggles(r, c, "loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
 		r.add(new SettingRow.Header("ephemera.section.engine"));
-		toggles(r, c, "engineFastMath", "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
+		toggles(r, c, "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
 			"engineFastEntityLookup", "engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
 			"engineWorkerPriorityIsolation", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
 			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
@@ -581,15 +582,34 @@ enum SettingsTab {
 			+ "Visuals: Shaders=" + shaderPack + " | DynamicLights=" + dynamicLights + " | HeldWorldLight=" + heldWorldLight;
 	}
 
-	/** Counts enabled modified options on this tab (matching Reset Page; cached on screen, never called per frame). */
-	int modifiedCount(EphemeraConfig c, VanillaVideoOptions vanilla) {
-		int count = 0;
-		for (SettingRow row : rows(c, vanilla)) {
-			if (row instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()) {
-				count++;
+	/** One screen visit. Bindings read live values even when navigation rebuilds the rows. */
+	static final class Changes {
+		private record OpeningValue(Binding<?> binding, Object value) {}
+
+		private final List<OpeningValue> opening = new ArrayList<>();
+		private Integer badge;
+
+		Changes(List<SettingRow> rows) {
+			for (SettingRow row : rows) {
+				if (row instanceof SettingRow.OptionRow<?> option) {
+					opening.add(new OpeningValue(option.binding, option.binding.get()));
+				}
 			}
 		}
-		return count;
+
+		void refresh() {
+			int count = 0;
+			for (OpeningValue option : opening) {
+				if (!Objects.equals(option.binding().get(), option.value())) {
+					count++;
+				}
+			}
+			badge = count == 0 ? null : count;
+		}
+
+		Integer badge() {
+			return badge;
+		}
 	}
 
 	private static void toggles(List<SettingRow> rows, EphemeraConfig c, String... fields) {

@@ -32,6 +32,18 @@ public final class FramePacketBudget {
 	public static final long GAMEPLAY_TAIL_EXTRA_NS = 1_500_000L;
 	public static final int MAX_GAMEPLAY_TAIL_PACKETS = 64;
 
+	/** Only split a single simulation tick's queue when there are many render frames per tick. */
+	public static boolean sliceTickBurst(FrameBudgetPacer frame, int ticksDue) {
+		return ticksDue == 1 && frame.owner() == FrameBudgetPacer.PacerOwner.EPHEMERA
+			&& frame.effectiveTargetFps() == 0 && frame.meanFrameMs() > 0 && frame.meanFrameMs() <= 4.0;
+	}
+
+	public static boolean shouldYieldAtDeadline(boolean heavy, int tail, long nowNs, long deadlineNs, boolean tick) {
+		// The tick must see the entire contiguous batch of movement/combat updates.
+		if (tick && !heavy) return false;
+		return shouldYieldAtDeadline(heavy, tail, nowNs, deadlineNs);
+	}
+
 	/**
 	 * Decides whether the packet drainer should yield before processing the next queued packet
 	 * once the base frame deadline has elapsed.

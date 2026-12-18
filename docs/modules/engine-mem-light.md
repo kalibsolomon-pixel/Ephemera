@@ -13,7 +13,6 @@ Names are relative to `com.ephemera.mixin.common`. Use the same combined config 
 | `StateHolderMixin` | `memoryCompactBlockStates \|\| memoryDeduplicateShapes` | `ferritecore` | Canonicalizes identical `propertyValues` tuples across `StateHolder` instances. |
 | `ArrayVoxelShapeMixin` | `memoryDeduplicateShapes` | `ferritecore` | Deduplicates immutable axis coordinate `DoubleList`s in `ArrayVoxelShape`. |
 | `BlockShapeMixin` | `memoryDeduplicateShapes` | `ferritecore`, `lithium` | Answers `Block.isShapeFullBlock` directly for the empty and full-block singletons. |
-| `CompactTrigMixin` | `engineFastMath` | `lithium` | Samples the 4096-float sine table in `Mth.sin(double)` and `cos(double)`. |
 | `ChunkModuloMixin` | `engineFastChunkLookup` | `lithium` | Masks positive power-of-two divisors in integer `Mth.positiveModulo`. Other divisors retain Java floor-mod semantics. |
 | `LevelChunkIndexMixin` | `engineFastChunkLookup` | `lithium` | Caches the minimum section of concrete vanilla level chunks for block/fluid reads and block writes. Subclasses use their virtual index method. |
 | `PaletteIndexAccessor` | `engineFastChunkLookup` | `lithium` | Invokes the protected linear-index getter on `PalettedContainer`. |
@@ -53,7 +52,7 @@ Names are relative to `com.ephemera.mixin.client`.
 
 ## Implementation details
 
-- The pure Java sources are `FastMath` and `FastLightQueue`, with corresponding JUnit classes `FastMathTest` and `FastLightQueueTest`. Trig interpolation preserves the game's 16-bit phase quantization. The hot table occupies 16 KiB. Vanilla's private 256 KiB table stays available for the disabled path and other code using it.
+- `ChunkMath` handles integer modulo and section indexing for Fast Chunk Lookup. `ChunkMathTest` covers boundary values and all 4096 section positions. `FastLightQueueTest` covers the lighting queue.
 - The common helpers are `StateInterning`, `StateCacheKey` and `StateCacheView`. Each interning table has 2048 slots. Sharing requires matching geometry, axis coordinates and concrete vanilla shape type, or matching canonical field identities and flags for whole caches. Collisions evict a candidate. State support and face arrays are shared only after construction. In 26.2, visual shapes are context-dependent method results. Empty component patches already use `DataComponentPatch.EMPTY` in the builder and codec.
 - Level chunks already mask local coordinates, and `Strategy.getIndex` uses shifts. The section mixin specializes the fixed 16³ block palette. Biome palettes retain their own strategy. Lighting uses the game's packed block positions and mutable scratch position, preserves both 64-bit words of each work item, and retains vanilla storage publication and invalidation. Each engine selects its queue implementation at construction so pending work stays in one FIFO.
 - The client helpers are `ReleasableSprite`, `LightmapInputs` and `DebugEntryText`. Mip level zero remains available for transparency and later mip generation. Vulkan stages the pixel data in `VulkanCommandEncoder.writeToTexture`. Animated sprites build their GPU animation state before the release hook. The loading mixins operate on presentation timing only.
@@ -62,4 +61,4 @@ Names are relative to `com.ephemera.mixin.client`.
 
 The worker compiler compiled 37 Java files and reported `CHECK OK (engine-mem-light)`. All six JUnit tests passed. Isolated Fabric Knot probes applied the mixins to 25 target classes on the 26.2 client jar and the 11 common targets on the extracted dedicated-server jar. Both environments bootstrapped the block registry. The 32,167 states with a cache used approximately 6,500 distinct cache objects in each probe.
 
-In both environments, block and sky light matched the disabled path at 221,184 sampled positions across three waves with light addition, opacity changes and removal spanning positive and negative chunk and section boundaries. The probes verified every 16-bit trig phase with the mixin enabled and disabled. GPU rendering, FPS changes and live network latency require separate integration measurements.
+In both environments, block and sky light matched the disabled path at 221,184 sampled positions across three waves with light addition, opacity changes and removal spanning positive and negative chunk and section boundaries. GPU rendering, FPS changes and live network latency require separate integration measurements.

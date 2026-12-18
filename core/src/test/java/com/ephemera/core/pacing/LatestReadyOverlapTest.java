@@ -6,6 +6,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class LatestReadyOverlapTest {
 	@Test
+	void oneLateRenderDoesNotForceTwelveSynchronousFrames() {
+		var overlap = new LatestReadyOverlap();
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 13; i++) overlap.onPresent(t += 1_550_000, 240);
+		assertTrue(overlap.onPresent(t += 9_850_000, 240, true));
+		assertTrue(overlap.onPresent(t += 1_550_000, 240));
+		assertFalse(overlap.onPresent(t += 9_850_000, 240, false), "Acquisition stalled");
+		for (int i = 0; i < 13; i++) overlap.onPresent(t += 1_550_000, 240);
+		assertTrue(overlap.onPresent(t += 9_850_000, 240, true));
+		assertFalse(overlap.onPresent(t += 9_850_000, 240, true), "Sustained slow rendering");
+	}
+
+	@Test
 	void uncappedPanOnlyOverlapsAfterTheDriverStopsBlocking() {
 		var overlap = new LatestReadyOverlap();
 		long t = 1_000_000_000L;

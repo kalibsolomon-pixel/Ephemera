@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.EntityClassIndex;
 import com.ephemera.engine.common.FastChunkLookup;
@@ -302,7 +303,7 @@ abstract class EntityFastTickMixin {
 			return original.call(from, to, collector, visited, remainingSteps);
 		}
 		Level lvl = this.level;
-		if (lvl == null || lvl.isDebug()) {
+		if (lvl == null || LevelAccess.isDebug(lvl)) {
 			return original.call(from, to, collector, visited, remainingSteps);
 		}
 		if (lvl instanceof ServerLevel sl

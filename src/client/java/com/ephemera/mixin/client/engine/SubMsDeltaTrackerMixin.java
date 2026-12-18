@@ -141,8 +141,8 @@ abstract class SubMsDeltaTrackerMixin implements SubMsDeltaTrackerBridge {
 		if ((ephemera$sampleTick || ephemera$sampleOrdinaryFrame) && !paused && !frozen
 				&& EphemeraPacerRuntime.canSampleRenderDelay(this, ephemera$sampleTick)) {
 			long offset = EphemeraPacerRuntime.uncappedRenderOffsetNs(ephemera$renderDelay, deltaTickResidual,
-				nowNs - ephemera$lastGameWallNs, ephemera$sampleTick);
-			if (offset > 0) EphemeraPacerRuntime.applyRenderDelay(this, offset);
+				ephemera$lastGameWallNs, nowNs, ephemera$sampleTick);
+			if (offset != 0) EphemeraPacerRuntime.applyRenderDelay(this, offset);
 		} else {
 			ephemera$renderDelay.reset();
 		}

@@ -1,0 +1,19 @@
+--- client/java/com/ephemera/render/gui/GuiItemBlitCache.java
++++ client/java/com/ephemera/render/gui/GuiItemBlitCache.java
+@@ -1,6 +1,6 @@
+ package com.ephemera.render.gui;
+ 
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import net.minecraft.client.gui.GuiPipeline;
+ import java.util.Arrays;
+ import net.minecraft.client.gui.navigation.ScreenRectangle;
+ import net.minecraft.client.gui.render.TextureSetup;
+@@ -52,7 +52,7 @@
+ 				return hit;
+ 			}
+ 		}
+-		var state = new BlitRenderState((RenderPipeline) pipeline, texture, pose, x0, y0, x1, y1,
++		var state = new BlitRenderState((GuiPipeline) pipeline, texture, pose, x0, y0, x1, y1,
+ 			u0, u1, v0, v1, color, clip, bounds);
+ 		if (cache) previous[index] = state;
+ 		return state;

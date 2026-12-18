@@ -1,0 +1,34 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.ephemera.mixin.common.worldgen",
+  "compatibilityLevel": "JAVA_25",
+  "plugin": "com.ephemera.mixin.EphemeraCommonMixinPlugin",
+  "mixins": [
+    "AnyOfRuleTestFastMixin",
+    "AquiferFastMixin",
+    "BeardifierFastMixin",
+    "BiomeManagerFastMixin",
+    "BlenderFastMixin",
+    "BlendingDataFastMixin",
+    "ChunkGeneratorBiomePoolMixin",
+    "CubicSplineFastMixin",
+    "FeaturePlacerFastMixin",
+    "GradientNoiseFastMixin",
+    "MaterialRuleContextPoolMixin",
+    "MultiNoiseBiomeSourcePoolMixin",
+    "NoiseChunkCloseMixin",
+    "OreVeinRuleFastMixin",
+    "PerlinNoiseFastMixin",
+    "PlacedFeatureFastMixin",
+    "RandomStatePoolMixin",
+    "SamplerContextCacheCellAccessor",
+    "SamplerContextCloseMixin",
+    "SmearedPerlinNoiseFastMixin",
+    "VerticalGradientFastMixin",
+    "XoroshiroPositionalFastMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

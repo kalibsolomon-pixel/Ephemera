@@ -123,6 +123,8 @@ class CameraPanTest {
 		assertEquals(true, worst.get("tick"));
 		assertEquals(2f, worst.get("stepDegrees"));
 		assertEquals(4f, worst.get("nextStepDegrees"));
+		assertEquals(6.25, worst.get("nextInterpolationMs"));
+		assertFalse(((java.util.Map<?, ?>) events.getLast()).containsKey("nextInterpolationMs"));
 		assertFalse(((java.util.Map<?, ?>) events.getLast()).containsKey("nextStepDegrees"));
 	}
 

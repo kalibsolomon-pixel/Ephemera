@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/engine/LoadingFadeMixin.java
++++ client/java/com/ephemera/mixin/client/engine/LoadingFadeMixin.java
+@@ -7,7 +7,7 @@
+ 
+ @Mixin(LoadingOverlay.class)
+ abstract class LoadingFadeMixin {
+-    @ModifyConstant(method = "extractRenderState", constant = @Constant(floatValue = 1000f))
++    @ModifyConstant(method = "fadeOutAnim", constant = @Constant(floatValue = 1000f))
+     private float ephemera$fadeOutDuration(float duration) {
+         return EphemeraCommon.config().loadingNonBlockingReload ? 75f : duration;
+     }

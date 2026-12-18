@@ -1,0 +1,13 @@
+--- client/java/com/ephemera/mixin/client/ui/HudDiagnosticsMixin.java
++++ client/java/com/ephemera/mixin/client/ui/HudDiagnosticsMixin.java
+@@ -25,8 +25,8 @@
+ 		return EPHEMERA$EQUIPMENT_SLOTS;
+ 	}
+ 
+-	@Inject(method = "extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/DeltaTracker;)V", at = @At("TAIL"))
+-	private void ephemera$diagnosticsOverlay(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker, CallbackInfo ci) {
++	@Inject(method = "extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V", at = @At("TAIL"))
++	private void ephemera$diagnosticsOverlay(GuiGraphicsExtractor graphics, CallbackInfo ci) {
+ 		DiagnosticsHud.render(graphics);
+ 	}
+ }

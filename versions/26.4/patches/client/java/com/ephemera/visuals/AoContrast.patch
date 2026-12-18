@@ -1,0 +1,20 @@
+--- client/java/com/ephemera/visuals/AoContrast.java
++++ client/java/com/ephemera/visuals/AoContrast.java
+@@ -24,15 +24,8 @@
+ 		}
+ 		int[] table = lut(strength);
+ 		for (int corner = 0; corner < 4; corner++) {
+-			int argb = quad.getColor(corner);
+-			if (argb == 0xFFFFFFFF) {
+-				// Unoccluded full-white corner: table[255] == 255, skip 3 LUT lookups and writeback.
+-				continue;
+-			}
+-			int r = table[(argb >> 16) & 0xFF];
+-			int g = table[(argb >> 8) & 0xFF];
+-			int b = table[argb & 0xFF];
+-			quad.setColor(corner, (argb & 0xFF000000) | (r << 16) | (g << 8) | b);
++			int brightness = quad.getBrightness(corner);
++			quad.setBrightness(corner, (short) table[Math.clamp(brightness, 0, 255)]);
+ 		}
+ 	}
+ 

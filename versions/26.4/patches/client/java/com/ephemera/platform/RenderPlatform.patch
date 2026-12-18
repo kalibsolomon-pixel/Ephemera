@@ -1,0 +1,44 @@
+--- client/java/com/ephemera/platform/RenderPlatform.java
++++ client/java/com/ephemera/platform/RenderPlatform.java
+@@ -7,7 +7,6 @@
+ import com.ephemera.mixin.client.engine.SdlMouseMotionInvoker;
+ import com.ephemera.render.backend.RenderThreadTextureBindings;
+ import com.ephemera.render.backend.VulkanAsyncPresenter;
+-import com.ephemera.render.backend.VulkanDescriptorPlan;
+ import com.ephemera.render.backend.VulkanLowLatencyRuntime;
+ import com.ephemera.render.backend.VulkanModernCapabilities;
+ import com.ephemera.render.fastwrite.FastGlyphWriter;
+@@ -61,10 +60,10 @@
+ 	/** Use the atlas's existing views and restrict Vulkan's attachment clears to the updated slots. */
+ 	public static boolean clearItemRow(GpuTextureView color, GpuTextureView depth, int x, int y, int width, int height) {
+ 		if (!(color instanceof VulkanGpuTextureView) || !(depth instanceof VulkanGpuTextureView)) return false;
+-		var pass = RenderPassDescriptor.builder(CLEAR_ITEM_ROW_LABEL)
+-			.withColorAttachment(color, CLEAR_COLOR_OPT)
+-			.withDepthAttachment(depth, CLEAR_DEPTH_ZERO)
+-			.withRenderArea(new RenderPass.RenderArea(x, y, width, height)).build();
++		var builder = RenderPassDescriptor.builder(CLEAR_ITEM_ROW_LABEL, net.minecraft.client.renderer.RenderPassLayouts.COLOR_DEPTH);
++		builder.withAttachment(color, GuiRenderer.CLEAR_COLOR);
++		builder.withAttachment(depth, 0.0f);
++		var pass = builder.build(new RenderPass.RenderArea(x, y, width, height));
+ 		RenderSystem.getDevice().createCommandEncoder().createRenderPass(pass).close();
+ 		return true;
+ 	}
+@@ -80,9 +79,6 @@
+ 	public static void onResourceReloadComplete() {
+ 		TextureSetupCache.clear();
+ 		RenderThreadTextureBindings.INSTANCE.clear();
+-		if (RenderSystem.isOnRenderThread()) {
+-			VulkanDescriptorPlan.clearRenderThreadCache();
+-		}
+ 		AnisotropyService.clearCache();
+ 		ShaderPatchService.clearTextCache();
+ 		VulkanMeshTerrainEngine.get().prewarm();
+@@ -275,7 +271,7 @@
+ 
+ 	/** Standard (non-multidraw) terrain pipeline for {@code layer}. */
+ 	public static RenderPipeline terrainPipeline(ChunkSectionLayer layer) {
+-		return layer.pipeline(false);
++		return layer.pipeline(false, false, false, false, null, false);
+ 	}
+ 
+ 	/** True on 26.3: {@code Globals} UBO packs {@code GlintAlpha}/{@code GameTime} into the vec3 tail pads. */

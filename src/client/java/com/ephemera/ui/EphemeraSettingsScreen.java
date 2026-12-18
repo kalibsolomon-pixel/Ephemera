@@ -180,14 +180,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private boolean restartRequiredCached;
 	private ShaderSettings cachedCurrentShaders = ShaderSettings.from(cfg);
 	private boolean cachedMeshShadersActive;
-	private final Map<SettingsTab, Integer> modifiedCounts = new EnumMap<>(SettingsTab.class);
+	private final Map<SettingsTab, SettingsTab.Changes> tabChanges = new EnumMap<>(SettingsTab.class);
 	private List<ToolbarButton> cachedToolbarButtons;
 	private int cachedToolbarFrameW = -1;
 	private boolean cachedToolbarResetArmed;
 	private boolean cachedToolbarShadersDirty;
 	private boolean cachedToolbarSearching;
 	private boolean cachedToolbarDirty;
-	private boolean cachedToolbarPageModified;
 	private int cachedToolbarUndoCount;
 	private int toolbarStatusX;
 	private int toolbarStatusW;
@@ -250,9 +249,11 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		// default, so fullscreen players are not permanently "modified".
 		FullscreenModeBinding.captureOpeningMode(minecraft);
 		this.rows = tab.rows(cfg, vanilla);
+		for (SettingsTab t : TABS) {
+			tabChanges.put(t, new SettingsTab.Changes(t == tab ? rows : t.rows(cfg, vanilla)));
+		}
 		this.lastCommittedState = captureState();
 		refreshCachedGates();
-		refreshModifiedCounts();
 	}
 
 	/** True while the screen deliberately opens vanilla Video Settings, so it is not replaced. */
@@ -335,7 +336,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		}
 		recomputeDirty();
 		refreshCachedGates();
-		refreshModifiedCounts();
+		refreshChangeBadges();
 		cachedToolbarButtons = null;
 		cachedTipRow = null;
 		clampScroll();
@@ -478,10 +479,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		afterBulkChange();
 	}
 
-	private boolean pageModified() {
-		if (!searching()) {
-			return modifiedCounts.getOrDefault(tab, 0) > 0;
-		}
+	private boolean pageCanReset() {
 		for (SettingRow row : rows) {
 			if (row instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()) {
 				return true;
@@ -564,7 +562,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		applyDisplayRuntime();
 		recomputeDirty();
 		refreshCachedGates();
-		refreshModifiedCounts();
+		refreshChangeBadges();
 		cachedToolbarButtons = null;
 		layoutRows();
 		clampScroll();
@@ -667,33 +665,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		restartRequiredCached = !pendingRestartFields.isEmpty() || videoRestartRequired();
 	}
 
-	/** Recomputes per-tab modified option counts outside the per-frame render loop. */
-	private void refreshModifiedCounts() {
-		modifiedCounts.clear();
-		for (SettingsTab t : TABS) {
-			int n = t.modifiedCount(cfg, vanilla);
-			if (n > 0) {
-				modifiedCounts.put(t, n);
-			}
-		}
-	}
-
-	/** Updates only the active tab's modified count directly from {@link #rows} without rebuilding all tabs. */
-	private void refreshCurrentTabModifiedCount() {
-		if (searching()) {
-			refreshModifiedCounts();
-			return;
-		}
-		int count = 0;
-		for (SettingRow row : rows) {
-			if (row instanceof SettingRow.OptionRow<?> option && option.enabled() && option.binding.modified()) {
-				count++;
-			}
-		}
-		if (count > 0) {
-			modifiedCounts.put(tab, count);
-		} else {
-			modifiedCounts.remove(tab);
+	/** A preset or a search result can change options on other tabs. */
+	private void refreshChangeBadges() {
+		for (SettingsTab.Changes changes : tabChanges.values()) {
+			changes.refresh();
 		}
 	}
 
@@ -893,12 +868,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			lastCommittedState = captureState();
 		}
 		recomputeDirty();
+		refreshChangeBadges();
+		cachedToolbarButtons = null;
 		if (binding.isVanilla()) {
 			refreshCachedGates();
-			// A preset changes several Quality options, and those options can switch the preset to Custom.
-			if (tab == SettingsTab.QUALITY || tab == SettingsTab.VISUALS) refreshModifiedCounts();
-			else refreshCurrentTabModifiedCount();
-			cachedToolbarButtons = null;
 			showGpuWarningIfNeeded();
 			return;
 		}
@@ -908,8 +881,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			GuiFeatures.init();
 		}
 		refreshCachedGates();
-		refreshCurrentTabModifiedCount();
-		cachedToolbarButtons = null;
 		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")) {
 			applyDisplayRuntime();
 		}
@@ -1170,7 +1141,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 					selected ? colors.selection : UiTheme.withAlpha(colors.card, anim),
 					selected ? colors.selectionBorder : 0);
 			}
-			Integer found = searching() ? matches.get(t) : modifiedCounts.get(t);
+			Integer found = searching() ? matches.get(t) : tabChanges.get(t).badge();
 			RailLabel cached = railLabels[t.ordinal()];
 			if (cached == null || !Objects.equals(cached.count(), found)) {
 				String badge = found == null ? "" : Integer.toString(found);
@@ -1652,7 +1623,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	 */
 	private List<ToolbarButton> toolbarButtons() {
 		boolean search = searching();
-		boolean pageMod = !search && pageModified();
 		int undoCount = undoStack.size();
 		if (cachedToolbarButtons != null
 			&& frameW == cachedToolbarFrameW
@@ -1660,10 +1630,10 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			&& shadersDirty == cachedToolbarShadersDirty
 			&& search == cachedToolbarSearching
 			&& dirty == cachedToolbarDirty
-			&& pageMod == cachedToolbarPageModified
 			&& undoCount == cachedToolbarUndoCount) {
 			return cachedToolbarButtons;
 		}
+		boolean pageMod = !search && pageCanReset();
 		Component done = DONE;
 		Component undo = undoCount > 1
 			? Component.translatable("ephemera.ui.undoCount", undoCount)
@@ -1716,7 +1686,6 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		cachedToolbarShadersDirty = shadersDirty;
 		cachedToolbarSearching = search;
 		cachedToolbarDirty = dirty;
-		cachedToolbarPageModified = pageMod;
 		cachedToolbarUndoCount = undoCount;
 		return buttons;
 	}
@@ -1993,7 +1962,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "guiHudFrameCache",
 			"memoryCompactBlockStates", "memoryFreeSpriteMipmaps", "memoryDeduplicateShapes",
 			"memoryDeduplicateModels", "memoryTrimNativeBuffers", "loadingNonBlockingReload",
-			"engineFastMath", "engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
+			"engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
 			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
 			"engineLightmapCaching", "engineIdleShortCircuits",
 			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",

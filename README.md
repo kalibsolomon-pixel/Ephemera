@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>Clean-room, MIT-licensed full-stack Minecraft performance engine for Fabric</strong><br />
-  Native <strong>Vulkan (<code>VK_EXT_mesh_shader</code>)</strong> &amp; <strong>OpenGL 3.3 Core</strong> &middot; Minecraft <strong>26.2 &amp; 26.3</strong> &middot; Java 25 &middot; Client + Dedicated Server (<code>environment: "*"</code>)
+  Native <strong>Vulkan (<code>VK_EXT_mesh_shader</code>)</strong> &amp; <strong>OpenGL 3.3 Core</strong> &middot; Minecraft <strong>26.2, 26.3, 26.4 &amp; 26.4.1</strong> &middot; Java 25 &middot; Client + Dedicated Server (<code>environment: "*"</code>)
 </p>
 
 <p align="center">
   <a href="https://github.com/kalibsolomon-pixel/Ephemera/releases/latest"><img src="https://img.shields.io/github/v/release/kalibsolomon-pixel/Ephemera?style=flat-square&color=2dd4bf&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Minecraft-26.2%20%7C%2026.3-3b82f6?style=flat-square" alt="Minecraft 26.2 and 26.3" />
+  <img src="https://img.shields.io/badge/Minecraft-26.2%20%7C%2026.3%20%7C%2026.4%20%7C%2026.4.1-3b82f6?style=flat-square" alt="Minecraft 26.2, 26.3, 26.4 and 26.4.1" />
   <img src="https://img.shields.io/badge/Loader-Fabric%200.20+-a78bfa?style=flat-square" alt="Fabric 0.20+" />
   <img src="https://img.shields.io/badge/Java-25+-f59e0b?style=flat-square" alt="Java 25+" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34d399?style=flat-square" alt="MIT License" /></a>
@@ -161,7 +161,7 @@ Every common optimization runs on **both clients and dedicated servers**:
 
 - **Memory Deduplication &amp; Leak Guards**: Interns identical `BlockState` caches, property tuples, `VoxelShape` coordinate lists, and baked model quads; releases unused upper sprite mipmaps after atlas upload; trims bloated off-heap `ByteBufferBuilder` allocations; and sweeps world-scoped caches on disconnect/reload.
 - **Lighting Engine**: Expands `LightEngine` and `DataLayerStorageMap` lookup caches to 8 slots, uses separate flat ring FIFOs (`FastLightQueue`), and fast-paths uniform light `DataLayer` reads — bit-verified against vanilla across 221,184 sampled positions.
-- **Worldgen, Storage &amp; Networking**: Compact 16 KiB sine table (`FastMath`), power-of-two chunk modulo &amp; cached minimum section index, `PalettedContainer` scratch-array pooling, `LinearPalette` primitive index cache, fast noise/aquifer/beardifier/biome/material-system paths (on both 26.2 and 26.3), Netty flush consolidation (256-request threshold), and fast `VarInt` / `VarLong` codecs.
+- **Worldgen, Storage &amp; Networking**: Power-of-two chunk modulo &amp; cached minimum section index, `PalettedContainer` scratch-array pooling, `LinearPalette` primitive index cache, fast noise/aquifer/beardifier/biome/material-system paths (on both 26.2 and 26.3), Netty flush consolidation (256-request threshold), and fast `VarInt` / `VarLong` codecs.
 
 ### 7. Built-In Visual Enhancements &amp; Full-Page Video Settings
 
@@ -184,7 +184,7 @@ Ephemera builds per-version runtime JARs from one shared codebase (`ephemera-<ve
 | [`:core`](core/src/main/java/com/ephemera/core) | Pure Java 25 algorithms with **zero** Minecraft/Fabric/LWJGL/Mixin imports (enforced by `:core:verifyLayering` and backed by 46 JUnit test suites) |
 | [`src/main`](src/main/java/com/ephemera) | Common (`*`) chunk storage, block-state/shape interning, lighting, worldgen, and networking mixins |
 | [`src/client`](src/client/java/com/ephemera) | Shared client culling, GUI/text/item caches, frame pacing, Win32 display runtime, visuals, settings UI, and `ObjectShare` bridges |
-| [`versions/26.2`](versions/26.2) &amp; [`versions/26.3`](versions/26.3) | Version overlays bridging Blaze3D (26.2 / GLFW) and RenderPearl (26.3 / SDL3 + OIT) via `RenderPlatform` and build-time class derivation (`derive.json`). See [docs/multi-version.md](docs/multi-version.md). |
+| [`versions/`](versions) | Minecraft overlays for Blaze3D (26.2), RenderPearl (26.3) and packed terrain with explicit render passes (26.4 and 26.4.1). See [docs/multi-version.md](docs/multi-version.md). |
 
 Detailed technical module specifications live in [`docs/modules/`](docs/modules):
 [terrain-eng.md](docs/modules/terrain-eng.md) &middot; [backend-fastwrite.md](docs/modules/backend-fastwrite.md) &middot; [culling-entities.md](docs/modules/culling-entities.md) &middot; [gui-text-items.md](docs/modules/gui-text-items.md) &middot; [engine-mem-light.md](docs/modules/engine-mem-light.md) &middot; [visuals-ui.md](docs/modules/visuals-ui.md)
@@ -215,7 +215,7 @@ When paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Cl
 ## Installation, Building &amp; Benchmarking
 
 ### Installation
-1. Install **Fabric Loader 0.20.0+** for **Minecraft 26.2 or 26.3** (Java 25+).
+1. Install **Fabric Loader 0.20.0+** for **Minecraft 26.2, 26.3, 26.4 or 26.4.1** (Java 25+).
 2. Download the matching `ephemera-<version>-mc<minecraft>.jar` from [GitHub Releases](https://github.com/kalibsolomon-pixel/Ephemera/releases/latest) and place it in your `mods/` folder.
 3. *(Optional)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; General &rarr; Graphics API**.
 
@@ -225,13 +225,19 @@ When paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Cl
 # Build & test default target (Minecraft 26.2)
 ./gradlew check build
 
-# Build & test Minecraft 26.3
+# Build & test the other targets individually
 ./gradlew -Pephemera.minecraft=26.3 check build
+./gradlew -Pephemera.minecraft=26.4 check build
+./gradlew -Pephemera.minecraft=26.4.1 check build
 ```
 
 Output JARs:
 - `build/libs/ephemera-<version>-mc26.2.jar`
 - `build/minecraft-26.3/libs/ephemera-<version>-mc26.3.jar`
+- `build/minecraft-26.4/libs/ephemera-<version>-mc26.4.jar`
+- `build/minecraft-26.4.1/libs/ephemera-<version>-mc26.4.1.jar`
+
+Choose the exact Minecraft patch version. The Vulkan and OpenGL startup APIs differ between 26.4 and 26.4.1.
 
 ### Running the Benchmark Suite
 

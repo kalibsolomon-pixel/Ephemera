@@ -105,6 +105,12 @@ jobs:
           fi
 
           mkdir -p release-bundle
+          # Carry the release commit's player-facing notes into the published release.
+          git log -1 --format=%B | awk -v heading="What's new:" '
+            $0 == heading { notes = 1; next }
+            notes && /^- / { print; next }
+            notes { exit }
+          ' > release-bundle/whats-new.md
           : > release-bundle/SHA256SUMS.txt
           : > release-bundle/manifest.tsv
           versions_list=()
@@ -135,7 +141,8 @@ jobs:
             echo "No supported Minecraft versions found in gradle/minecraft-versions.json" >&2
             exit 1
           fi
-          joined="$(IFS=', '; echo "${versions_list[*]}")"
+          joined="$(printf '%s, ' "${versions_list[@]}")"
+          joined="${joined%, }"
           echo "mc_versions=$joined" >> "$GITHUB_OUTPUT"
       - name: Hand off verified artifacts
         uses: actions/upload-artifact@v7
@@ -165,6 +172,14 @@ jobs:
           (cd release-bundle && sha256sum -c SHA256SUMS.txt)
           tag="v${{ inputs.version }}"
           {
+            if [[ -s release-bundle/whats-new.md ]]; then
+              echo "## What's new"
+              echo ""
+              cat release-bundle/whats-new.md
+              echo ""
+              echo "## Downloads"
+              echo ""
+            fi
             echo "Ephemera ${{ inputs.version }} for Minecraft ${{ needs.validate.outputs.mc_versions }}."
             echo ""
             echo "Source commit: \`${{ needs.validate.outputs.source_sha }}\`"

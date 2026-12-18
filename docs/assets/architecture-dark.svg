@@ -48,7 +48,7 @@
 <rect x="168.0" y="206" width="133.0" height="21" rx="5" fill="#1f2633" stroke="#21262d"/>
 <text x="234.5" y="220" text-anchor="middle" class="code">EphemeraFramePacer</text>
 <rect x="309.0" y="206" width="178.5" height="21" rx="5" fill="#1f2633" stroke="#21262d"/>
-<text x="398.2" y="220" text-anchor="middle" class="code">FastMath / FastLightQueue</text>
+<text x="398.2" y="220" text-anchor="middle" class="code">ChunkMath / FastLightQueue</text>
 <rect x="495.5" y="206" width="139.5" height="21" rx="5" fill="#1f2633" stroke="#21262d"/>
 <text x="565.2" y="220" text-anchor="middle" class="code">ShaderSourcePatcher</text>
 <line x1="250" y1="238" x2="250" y2="256" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arr)"/>

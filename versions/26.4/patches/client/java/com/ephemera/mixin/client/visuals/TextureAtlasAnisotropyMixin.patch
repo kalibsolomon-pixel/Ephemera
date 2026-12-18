@@ -1,0 +1,32 @@
+--- client/java/com/ephemera/mixin/client/visuals/TextureAtlasAnisotropyMixin.java
++++ client/java/com/ephemera/mixin/client/visuals/TextureAtlasAnisotropyMixin.java
+@@ -1,7 +1,7 @@
+ package com.ephemera.mixin.client.visuals;
+ 
+ import com.ephemera.visuals.AnisotropyService;
+-import net.minecraft.client.renderer.texture.AbstractTexture;
++import net.minecraft.client.renderer.texture.TextureResources;
+ import net.minecraft.client.renderer.texture.SpriteLoader;
+ import net.minecraft.client.renderer.texture.TextureAtlas;
+ import net.minecraft.resources.Identifier;
+@@ -13,7 +13,8 @@
+ 
+ /** Gives the block atlas its configured anisotropic sampler every time the atlas is (re)uploaded. */
+ @Mixin(TextureAtlas.class)
+-public abstract class TextureAtlasAnisotropyMixin extends AbstractTexture {
++public abstract class TextureAtlasAnisotropyMixin {
++	@Shadow public abstract TextureResources getTexture();
+ 	@Shadow
+ 	public abstract Identifier location();
+ 
+@@ -21,7 +22,9 @@
+ 	@Inject(method = "upload", at = @At("TAIL"))
+ 	private void ephemera$anisotropicSampler(SpriteLoader.Preparations preparations, CallbackInfo ci) {
+ 		if (TextureAtlas.LOCATION_BLOCKS.equals(location())) {
+-			this.sampler = AnisotropyService.resolve(this.sampler);
++			if ((Object) getTexture() instanceof com.ephemera.visuals.AtlasSamplerAccess access) {
++				access.ephemera$setSampler(AnisotropyService.resolve(getTexture().sampler()));
++			}
+ 		}
+ 	}
+ }

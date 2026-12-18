@@ -198,6 +198,10 @@ current pose. A slow tick no longer shifts movement into the next short frame. T
 simulation clock and mouse input unchanged. The correction requires focused gameplay at the normal
 tick rate and turns off during capture or a detected refresh lock.
 
+If a frame stalls after the camera was sampled, the next render can spread part of the catch-up
+movement over several frames. The adjustment stays within the current pair of poses and is
+limited to one display refresh interval. It leaves mouse deltas, game ticks and the FPS limit alone.
+
 On wider screens the timer preview compares movement steps at an example frame rate matching
 the display. At 240 FPS a whole-millisecond clock alternates between 4 and 5 ms steps, while the
 precise clock advances about 4.17 ms each time. The highlighted row follows the switch.
@@ -262,7 +266,10 @@ Releasing the cursor clears the session. Minecraft 26.3 uses SDL and leaves this
   current page's defaults.
 - **Changed only** (Ctrl+M outside the search box) shows options with non-default values or pending restarts
   and shader reloads. Press it again to return to the previous page. The shortcut also works when the window
-  is too short for the button. The numbers beside page names normally count options that differ from defaults.
+  is too short for the button.
+- Outside search and filters, the number beside each page counts settings that differ from when you opened
+  Video Settings. Restoring a setting to its opening value removes it from the count. Zero counts stay hidden,
+  and each visit starts fresh.
 - **Search** (click the bar or Ctrl+F) matches every word against option names, descriptions, sections, and page names
   across all pages. The sidebar counts matches on each page. Click a matching page to jump to its results,
   then again to open it. Esc clears the search.

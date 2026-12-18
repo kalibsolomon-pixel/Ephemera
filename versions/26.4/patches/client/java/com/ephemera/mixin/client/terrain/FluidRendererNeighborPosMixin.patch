@@ -1,0 +1,13 @@
+--- client/java/com/ephemera/mixin/client/terrain/FluidRendererNeighborPosMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/FluidRendererNeighborPosMixin.java
+@@ -105,8 +105,8 @@
+ 		boolean vanilla = false;
+ 		if (fluidState != null) {
+ 			Object type = fluidState.getType();
+-			vanilla = type == Fluids.WATER || type == Fluids.FLOWING_WATER
+-				|| type == Fluids.LAVA || type == Fluids.FLOWING_LAVA;
++			vanilla = type == Fluids.WATER
++				|| type == Fluids.LAVA;
+ 		}
+ 		EPHEMERA_SCRATCH.get().vanillaFluid = vanilla;
+ 		return fluidState;

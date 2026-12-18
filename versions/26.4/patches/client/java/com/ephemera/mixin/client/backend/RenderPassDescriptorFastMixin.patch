@@ -1,0 +1,17 @@
+--- client/java/com/ephemera/mixin/client/backend/RenderPassDescriptorFastMixin.java
++++ client/java/com/ephemera/mixin/client/backend/RenderPassDescriptorFastMixin.java
+@@ -18,10 +18,10 @@
+ @Mixin(RenderPassDescriptor.Builder.class)
+ abstract class RenderPassDescriptorFastMixin {
+ 	@Redirect(
+-		method = "<init>(Ljava/util/function/Supplier;)V",
+-		at = @At(value = "NEW", target = "()Ljava/util/ArrayList;")
++		method = "<init>(Ljava/util/function/Supplier;Lcom/mojang/renderpearl/api/pipeline/RenderPassLayout;)V",
++		at = @At(value = "NEW", target = "()Lit/unimi/dsi/fastutil/objects/ReferenceArrayList;")
+ 	)
+-	private ArrayList<?> ephemera$lazyColorAttachments() {
+-		return new ArrayList<>(0);
++	private it.unimi.dsi.fastutil.objects.ReferenceArrayList<?> ephemera$lazyColorAttachments() {
++		return new it.unimi.dsi.fastutil.objects.ReferenceArrayList<>(2);
+ 	}
+ }

@@ -78,7 +78,6 @@ public final class EphemeraConfig {
 	public boolean loadingSkipTitleFade = true;
 	public boolean loadingSkipLevelLoadDelay = true;
 	public boolean loadingFastIpPing = true;
-	public boolean engineFastMath = false;
 	public boolean engineFastLighting = true;
 	public boolean engineFastChunkLookup = true;
 	public boolean engineFastCollisions = true;

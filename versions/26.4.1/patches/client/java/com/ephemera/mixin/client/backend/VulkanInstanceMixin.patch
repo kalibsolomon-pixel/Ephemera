@@ -1,0 +1,27 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanInstanceMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanInstanceMixin.java
+@@ -20,13 +20,13 @@
+ @Mixin(VulkanInstance.class)
+ abstract class VulkanInstanceMixin {
+ 	@WrapOperation(
+-		method = "<init>(Ljava/lang/String;IIZZ)V",
++		method = "<init>(Ljava/lang/String;IIZ)V",
+ 		at = @At(
+ 			value = "INVOKE",
+-			target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;create(IZLjava/util/Set;Ljava/util/Set;)Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;"
++			target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;create(ILjava/util/Set;Ljava/util/Set;)Lcom/mojang/renderpearl/backend/vulkan/VulkanDebug;"
+ 		)
+ 	)
+-	private VulkanDebug ephemera$enableSurfaceCapabilities2(int debugVerbosity, boolean useLabels,
++	private VulkanDebug ephemera$enableSurfaceCapabilities2(int debugVerbosity,
+ 															Set<String> supportedExtensions,
+ 															Set<String> enabledExtensions,
+ 															Operation<VulkanDebug> original) {
+@@ -35,6 +35,6 @@
+ 			enabledExtensions.add(KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+ 			VulkanModernCapabilities.noteSurfaceCapabilities2Enabled();
+ 		}
+-		return original.call(debugVerbosity, useLabels, supportedExtensions, enabledExtensions);
++		return original.call(debugVerbosity, supportedExtensions, enabledExtensions);
+ 	}
+ }

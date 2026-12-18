@@ -1,0 +1,46 @@
+--- client/java/com/ephemera/render/gui/GuiBlitCache.java
++++ client/java/com/ephemera/render/gui/GuiBlitCache.java
+@@ -1,6 +1,6 @@
+ package com.ephemera.render.gui;
+ 
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import net.minecraft.client.gui.GuiPipeline;
+ import com.mojang.renderpearl.api.textures.GpuTextureView;
+ import java.util.Arrays;
+ import java.util.Objects;
+@@ -105,7 +105,7 @@
+ 		ScreenRectangle clip
+ 	) {
+ 		if (cache == null || texture == null) {
+-			return new BlitRenderState((RenderPipeline) pipeline, texture, pose, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
++			return new BlitRenderState((GuiPipeline) pipeline, texture, pose, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+ 		}
+ 		int u0b = Float.floatToRawIntBits(u0);
+ 		int u1b = Float.floatToRawIntBits(u1);
+@@ -133,7 +133,7 @@
+ 			}
+ 		}
+ 		BlitRenderState created = new BlitRenderState(
+-			(RenderPipeline) pipeline, texture, pose, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
++			(GuiPipeline) pipeline, texture, pose, x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+ 		if (texturesOpen(texture)) {
+ 			cache.blits[slot + 1] = cache.blits[slot];
+ 			cache.blitEpochs[slot + 1] = cache.blitEpochs[slot];
+@@ -156,7 +156,7 @@
+ 	) {
+ 		if (cache == null || texture == null) {
+ 			return new TiledBlitRenderState(
+-				(RenderPipeline) pipeline, texture, pose, tileWidth, tileHeight,
++				(GuiPipeline) pipeline, texture, pose, tileWidth, tileHeight,
+ 				x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+ 		}
+ 		int u0b = Float.floatToRawIntBits(u0);
+@@ -186,7 +186,7 @@
+ 			}
+ 		}
+ 		TiledBlitRenderState created = new TiledBlitRenderState(
+-			(RenderPipeline) pipeline, texture, pose, tileWidth, tileHeight,
++			(GuiPipeline) pipeline, texture, pose, tileWidth, tileHeight,
+ 			x0, y0, x1, y1, u0, u1, v0, v1, color, clip);
+ 		if (texturesOpen(texture)) {
+ 			cache.tiled[slot + 1] = cache.tiled[slot];

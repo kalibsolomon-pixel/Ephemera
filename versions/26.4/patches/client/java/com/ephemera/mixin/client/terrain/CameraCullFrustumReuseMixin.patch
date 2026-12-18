@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/terrain/CameraCullFrustumReuseMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/CameraCullFrustumReuseMixin.java
+@@ -37,7 +37,7 @@
+ 	@Unique @Nullable private Frustum ephemera$reusableFrustum;
+ 
+ 	@Redirect(
+-		method = "prepareCullFrustum",
++		method = "createCullFrustum",
+ 		at = @At(
+ 			value = "NEW",
+ 			target = "(Lorg/joml/Matrix4fc;Lorg/joml/Matrix4f;)Lnet/minecraft/client/renderer/culling/Frustum;"

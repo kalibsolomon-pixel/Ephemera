@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/backend/GlRenderPassMixin.java
++++ client/java/com/ephemera/mixin/client/backend/GlRenderPassMixin.java
+@@ -47,7 +47,7 @@
+ 			return;
+ 		}
+ 		if (pipeline == null || pipeline != glPipeline) {
+-			int count = glPipeline.program().uniformCount();
++			int count = glPipeline.program().maxUniformBinding() + 1;
+ 			uniforms.clear();
+ 			uniforms.size(count);
+ 			dirtyUniforms.clear();

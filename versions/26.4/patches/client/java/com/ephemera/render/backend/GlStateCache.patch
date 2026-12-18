@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/render/backend/GlStateCache.java
++++ client/java/com/ephemera/render/backend/GlStateCache.java
+@@ -146,7 +146,7 @@
+ 
+ 	public static void bindDrawIndirectBuffer(int handle) {
+ 		if (boundDrawIndirectBuffer != handle) {
+-			GlStateManager._glBindBuffer(GL_DRAW_INDIRECT_BUFFER, handle);
++			org.lwjgl.opengl.GL33C.glBindBuffer(GL_DRAW_INDIRECT_BUFFER, handle);
+ 		}
+ 		boundDrawIndirectBuffer = handle;
+ 	}

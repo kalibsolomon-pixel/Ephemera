@@ -18,6 +18,20 @@ import org.spongepowered.asm.mixin.injection.At;
 abstract class TextFeatureRendererCacheMixin {
 	@WrapOperation(
 		method = "renderText",
+		at = @At(value = "INVOKE",
+			target = "Lnet/minecraft/client/gui/Font;prepare8xTextOutline(Lnet/minecraft/util/FormattedCharSequence;FFI)Lnet/minecraft/client/gui/Font$PreparedText;")
+	)
+	private static Font.PreparedText ephemera$cacheOutline(Font font, FormattedCharSequence seq, float x, float y,
+			int color, Operation<Font.PreparedText> original) {
+		Font.PreparedText cached = WorldPreparedTextCache.lookupOutline(font, seq, x, y, color);
+		if (cached != null) return cached;
+		Font.PreparedText built = original.call(font, seq, x, y, color);
+		WorldPreparedTextCache.storeOutline(font, seq, x, y, color, built);
+		return built;
+	}
+
+	@WrapOperation(
+		method = "renderText",
 		at = @At(
 			value = "INVOKE",
 			target = "Lnet/minecraft/client/gui/Font;prepareText(Lnet/minecraft/util/FormattedCharSequence;FFIZZI)Lnet/minecraft/client/gui/Font$PreparedText;"

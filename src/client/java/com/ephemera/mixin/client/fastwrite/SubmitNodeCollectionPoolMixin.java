@@ -26,9 +26,10 @@ abstract class SubmitNodeCollectionPoolMixin {
 	}
 
 	@Redirect(
-		method = {"submitShadow", "submitNameTag", "submitLeash", "submitMovingBlock"},
+		// 26.3 moves the text matrix copy from submitText into submitTextPart.
+		method = {"submitShadow", "submitNameTag", "submitLeash", "submitMovingBlock", "submitText", "submitTextPart"},
 		at = @At(value = "NEW", target = "(Lorg/joml/Matrix4fc;)Lorg/joml/Matrix4f;"),
-		require = 5
+		require = 6
 	)
 	private Matrix4f ephemera$poolMatrixCopy(Matrix4fc matrix) {
 		return FrameSubmitMatrixPool.copyMatrix4f(matrix);

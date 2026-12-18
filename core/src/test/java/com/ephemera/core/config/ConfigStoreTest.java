@@ -14,6 +14,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class ConfigStoreTest {
 	@Test
+	void removedOptionsAreIgnoredAndDroppedOnSave(@TempDir Path dir) throws Exception {
+		Path path = dir.resolve("ephemera.json");
+		Files.writeString(path, """
+			{"engineFastMath": true, "engineFastChunkLookup": false}
+			""");
+		ConfigStore store = new ConfigStore(path);
+		EphemeraConfig config = store.load();
+		assertFalse(config.engineFastChunkLookup);
+		store.save(config);
+		assertFalse(Files.readString(path).contains("engineFastMath"));
+		assertFalse(store.load().engineFastChunkLookup);
+	}
+
+	@Test
 	void corruptJsonIsBackedUpPreservingOriginalBytes(@TempDir Path dir) throws Exception {
 		Path cfgPath = dir.resolve("ephemera.json");
 		String broken = "{ \"visualAoStrength\": 1.2, BROKEN";

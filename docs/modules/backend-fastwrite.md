@@ -45,9 +45,13 @@ Add each name below to the client mixin list. Names are relative to `com.ephemer
 | | NVIDIA | AMD (Windows) |
 | --- | --- | --- |
 | Low latency (`backendVulkanLowLatency`) | Driver-native NVIDIA Reflex through `VK_NV_low_latency2` + `VK_KHR_present_id` (`VulkanNativeLowLatency`). Reflex = Reflex On, Ultra = Reflex On + Boost. Runs on every frame, including VSync, G-SYNC, and FPS-capped frames. | Ephemera's emulated Reflex (`VulkanReflexController`, GPU timestamps) or Ultra 1-frame-in-flight; uncapped, non-VSync frames only. |
-| Tear-free uncapped (`backendVulkanMailboxUncapped`) | `MAILBOX` (driver exposes it): full uncapped FPS, latest frame per refresh. | No `MAILBOX` on Windows, so `FIFO_LATEST_READY` (tear-free, latest frame, paced to refresh). |
+| Tear-free uncapped (`backendVulkanMailboxUncapped`) | `MAILBOX` (driver exposes it): full uncapped FPS, latest frame per refresh. | When `MAILBOX` is unavailable, `FIFO_LATEST_READY` can run freely or block on image acquisition. |
 | VSync | `FIFO` upgraded to `FIFO_LATEST_READY` where the driver exposes it. | Same. |
 | Borderless (`borderlessFlipOptimization`) | Exact-size window + `VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT` for independent flip / VRR. Needs the driver's "Vulkan/OpenGL present method" on Auto or "Prefer layered on DXGI swapchain", and "G-SYNC for windowed and full screen" for VRR. | Same; FreeSync works in independent flip. |
+
+With VSync off and Unlimited selected, FIFO Latest Ready enables emulated Reflex once sustained
+fast frames allow asynchronous presentation. An isolated slow render can keep that overlap for
+one frame if image acquisition did not block. A second slow frame restores synchronous acquisition.
 
 The native path is probed at device creation (rolled back with the other optional extensions if `vkCreateDevice`
 fails), the swapchain is created latency-enabled (retried without it if the driver refuses), and any failed sleep,

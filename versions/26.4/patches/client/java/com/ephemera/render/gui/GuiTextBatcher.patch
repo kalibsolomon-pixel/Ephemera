@@ -1,0 +1,74 @@
+--- client/java/com/ephemera/render/gui/GuiTextBatcher.java
++++ client/java/com/ephemera/render/gui/GuiTextBatcher.java
+@@ -1,6 +1,6 @@
+ package com.ephemera.render.gui;
+ 
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import net.minecraft.client.gui.GuiPipeline;
+ import com.mojang.renderpearl.api.pipeline.ShaderType;
+ import com.mojang.blaze3d.systems.RenderSystem;
+ import com.mojang.renderpearl.api.textures.FilterMode;
+@@ -21,7 +21,7 @@
+ 
+ /**
+  * Render-thread replacement for vanilla's per-glyph {@code GlyphRenderState} emission in
+- * {@code GuiRenderer.prepareText}. Collapses each contiguous {@code (RenderPipeline, GpuTextureView)}
++ * {@code GuiRenderer.prepareText}. Collapses each contiguous {@code (GuiPipeline, GpuTextureView)}
+  * run of a {@link GuiTextRenderState} into one pooled {@link GuiElementRenderState}, eliminating the
+  * per-character {@code GlyphRenderState} / visitor allocations and the per-character
+  * {@code addElementToMesh} / {@code TextureSetup} / {@code Matrix4f.mul} overhead.
+@@ -45,10 +45,10 @@
+ 	private int activeOffsetX;
+ 	private int activeOffsetY;
+ 	private ScreenRectangle activeScissor;
+-	private RenderPipeline runPipeline;
++	private GuiPipeline runPipeline;
+ 	private GpuTextureView runTexture;
+ 	private int runStart;
+-	private RenderPipeline lastFilterPipeline;
++	private GuiPipeline lastFilterPipeline;
+ 	private GpuSampler lastFilterSampler;
+ 
+ 	public void emit(GuiRenderState renderState, GuiTextRenderState textState) {
+@@ -85,7 +85,7 @@
+ 		if (renderable == null) {
+ 			return;
+ 		}
+-		RenderPipeline pipeline = renderable.guiPipeline();
++		GuiPipeline pipeline = renderable.guiPipeline();
+ 		GpuTextureView texture = renderable.textureView();
+ 		if (glyphCount > runStart && (pipeline != runPipeline || texture != runTexture)) {
+ 			flushRun();
+@@ -117,7 +117,7 @@
+ 		if (runPipeline == lastFilterPipeline && lastFilterSampler != null) {
+ 			sampler = lastFilterSampler;
+ 		} else {
+-			FilterMode filter = AURORA_SDF_FRAGMENT.equals(runPipeline.getShaders().get(ShaderType.FRAGMENT)) ? FilterMode.LINEAR : FilterMode.NEAREST;
++			FilterMode filter = AURORA_SDF_FRAGMENT.equals(runPipeline.pipeline().getShaders().get(ShaderType.FRAGMENT)) ? FilterMode.LINEAR : FilterMode.NEAREST;
+ 			sampler = RenderSystem.getSamplerCache().getClampToEdge(filter);
+ 			lastFilterPipeline = runPipeline;
+ 			lastFilterSampler = sampler;
+@@ -159,12 +159,12 @@
+ 		private int offsetX;
+ 		private int offsetY;
+ 		private ScreenRectangle scissor;
+-		private RenderPipeline pipeline;
++		private GuiPipeline pipeline;
+ 		private TextureSetup textureSetup;
+ 		private int start;
+ 		private int end;
+ 
+-		void set(Matrix3x2fc pose, int offsetX, int offsetY, ScreenRectangle scissor, RenderPipeline pipeline, TextureSetup textureSetup, int start, int end) {
++		void set(Matrix3x2fc pose, int offsetX, int offsetY, ScreenRectangle scissor, GuiPipeline pipeline, TextureSetup textureSetup, int start, int end) {
+ 			this.pose = pose;
+ 			this.offsetX = offsetX;
+ 			this.offsetY = offsetY;
+@@ -211,7 +211,7 @@
+ 		}
+ 
+ 		@Override
+-		public RenderPipeline pipeline() {
++		public GuiPipeline pipeline() {
+ 			return pipeline;
+ 		}
+ 

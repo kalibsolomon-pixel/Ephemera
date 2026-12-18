@@ -1,0 +1,14 @@
+--- client/java/com/ephemera/mixin/client/fastwrite/BufferBuilderFastWriteMixin.java
++++ client/java/com/ephemera/mixin/client/fastwrite/BufferBuilderFastWriteMixin.java
+@@ -45,11 +45,4 @@
+ 			VertexConsumer.super.putBakedQuad(pose, quad, instance);
+ 		}
+ 	}
+-
+-	@Override
+-	public void putBlockBakedQuad(float x, float y, float z, BakedQuad quad, QuadInstance instance) {
+-		if (!FastQuadWriter.writeBlock(this, x, y, z, quad, instance)) {
+-			VertexConsumer.super.putBlockBakedQuad(x, y, z, quad, instance);
+-		}
+-	}
+ }

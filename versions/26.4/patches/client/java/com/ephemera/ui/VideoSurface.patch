@@ -1,0 +1,68 @@
+--- client/java/com/ephemera/ui/VideoSurface.java
++++ client/java/com/ephemera/ui/VideoSurface.java
+@@ -2,8 +2,10 @@
+ 
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.gui.GuiGraphicsExtractor;
+-import net.minecraft.client.renderer.pipeline.RenderPipelines;
+-import net.minecraft.client.renderer.texture.DynamicTexture;
++import net.minecraft.client.gui.GuiPipeline;
++import net.minecraft.client.renderer.texture.TextureResources;
++import net.minecraft.client.renderer.texture.ExternalTextureProvider;
++import com.mojang.blaze3d.platform.NativeImage;
+ import net.minecraft.resources.Identifier;
+ 
+ /** Nine-slice rounded surfaces. Only the corner coverage depends on radius, never on size or theme. */
+@@ -11,6 +13,7 @@
+ 	private static final int MAX_RADIUS = 10;
+ 	private static final Identifier MASK = Identifier.fromNamespaceAndPath("ephemera", "settings/corners");
+ 	private static int scale;
++	private static TextureResources mask;
+ 
+ 	private VideoSurface() {}
+ 
+@@ -36,21 +39,23 @@
+ 
+ 	private static void register(int guiScale) {
+ 		scale = guiScale;
+-		var texture = new DynamicTexture("Ephemera settings corners", atlasWidth(), atlasHeight(), false);
+-		var pixels = texture.getPixels();
+-		for (int r = 1; r <= MAX_RADIUS; r++) {
+-			int radius = r * scale;
+-			for (int y = -radius; y < radius; y++) {
+-				for (int x = -radius; x < radius; x++) {
+-					int solid = coverage(x, y, radius);
+-					int rim = solid - coverage(x, y, radius - scale);
+-					pixels.setPixel(x + radius, row(r) + y + radius, solid << 24 | 0xffffff);
+-					pixels.setPixel(x + 3 * radius, row(r) + y + radius, rim << 24 | 0xffffff);
++		try (var pixels = new NativeImage(atlasWidth(), atlasHeight(), false)) {
++			for (int r = 1; r <= MAX_RADIUS; r++) {
++				int radius = r * scale;
++				for (int y = -radius; y < radius; y++) {
++					for (int x = -radius; x < radius; x++) {
++						int solid = coverage(x, y, radius);
++						int rim = solid - coverage(x, y, radius - scale);
++						pixels.setPixel(x + radius, row(r) + y + radius, solid << 24 | 0xffffff);
++						pixels.setPixel(x + 3 * radius, row(r) + y + radius, rim << 24 | 0xffffff);
++					}
+ 				}
+ 			}
++			TextureResources next = TextureResources.from2dImage(() -> "Ephemera settings corners", pixels);
++			Minecraft.getInstance().getTextureManager().registerProvider(MASK, new ExternalTextureProvider(next));
++			if (mask != null) mask.close();
++			mask = next;
+ 		}
+-		texture.upload();
+-		Minecraft.getInstance().getTextureManager().register(MASK, texture);
+ 	}
+ 
+ 	/** A centered one-unit stroke splits its two boundary pixels equally on odd GUI scales. */
+@@ -103,7 +108,7 @@
+ 	private static void corners(GuiGraphicsExtractor g, int x, int y, int w, int h, int r, int u, int color) {
+ 		for (int i = 0; i < 4; i++) {
+ 			int dx = i & 1, dy = i >> 1;
+-			g.blit(RenderPipelines.GUI_TEXTURED, MASK, x + dx * (w - r), y + dy * (h - r),
++			g.blit(GuiPipeline.TEXTURED, MASK, x + dx * (w - r), y + dy * (h - r),
+ 				u + dx * r * scale, row(r) + dy * r * scale, r, r, r * scale, r * scale, atlasWidth(), atlasHeight(), color);
+ 		}
+ 	}

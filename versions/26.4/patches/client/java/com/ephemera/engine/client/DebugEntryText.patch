@@ -1,0 +1,36 @@
+--- client/java/com/ephemera/engine/client/DebugEntryText.java
++++ client/java/com/ephemera/engine/client/DebugEntryText.java
+@@ -2,8 +2,7 @@
+ 
+ import java.util.*;
+ import java.util.function.Consumer;
+-import net.minecraft.client.gui.components.debug.DebugScreenDisplayer;
+-import net.minecraft.resources.Identifier;
++import net.minecraft.client.gui.components.debug.*;
+ 
+ /** Replay just the text commands into this frame's live overlay collector. */
+ public final class DebugEntryText implements DebugScreenDisplayer {
+@@ -17,15 +16,19 @@
+         commands.add(out -> out.addPriorityLine(text));
+     }
+ 
+-    @Override public void addLine(String text) {
+-        commands.add(out -> out.addLine(text));
++    @Override public void addFactToGroup(DebugGroup group, String name, Consumer<DebugFact> builder) {
++        commands.add(out -> out.addFactToGroup(group, name, builder));
+     }
+ 
+-    @Override public void addToGroup(Identifier group, String text) {
++    @Override public void addToGroup(DebugGroup group, DebugCustomRenderer renderer) {
++        commands.add(out -> out.addToGroup(group, renderer));
++    }
++
++    @Override public void addToGroup(DebugGroup group, String text) {
+         commands.add(out -> out.addToGroup(group, text));
+     }
+ 
+-    @Override public void addToGroup(Identifier group, Collection<String> lines) {
++    @Override public void addToGroup(DebugGroup group, Collection<String> lines) {
+         List<String> copy = new ArrayList<>(lines);
+         commands.add(out -> out.addToGroup(group, copy));
+     }

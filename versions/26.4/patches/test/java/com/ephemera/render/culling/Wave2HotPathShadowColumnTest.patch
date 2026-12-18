@@ -1,0 +1,11 @@
+--- test/java/com/ephemera/render/culling/Wave2HotPathShadowColumnTest.java
++++ test/java/com/ephemera/render/culling/Wave2HotPathShadowColumnTest.java
+@@ -118,7 +118,7 @@
+         for (float pow : new float[] {0.0f, 0.25f, 0.9f, 2.0f}) {
+             for (float dy : new float[] {0.0f, 0.5f, 1.25f, 9.0f}) {
+                 for (float bri : new float[] {0.25f, 0.8f, 1.0f}) {
+-                    float expected = Mth.clamp((pow - dy * 0.5f) * 0.5f * bri, 0.0f, 1.0f);
++                    float expected = Math.clamp((pow - dy * 0.5f) * 0.5f * bri, 0.0f, 1.0f);
+                     assertEquals(expected, FastShadowCache.columnAlpha(pow, dy, bri), 0.0f,
+                         "emit-path alpha must be bit-identical to the scan-path formula");
+                 }

@@ -1,0 +1,79 @@
+--- client/java/com/ephemera/render/terrain/RegionalChunkBatchPlan.java
++++ client/java/com/ephemera/render/terrain/RegionalChunkBatchPlan.java
+@@ -571,13 +571,13 @@
+ 	 */
+ 	public boolean renderLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
+ 								GpuTextureView blockAtlas, GpuTextureView lightmap,
+-								@Nullable RenderPipeline multiDrawOverride) {
++								ChunkSectionsToRender.@Nullable ImprovedFogTextures fog, boolean wireframe, net.minecraft.client.renderer.oit.@Nullable OitStage stage, boolean waterMask) {
+ 		GpuBufferSlice transformUbo = this.terrainTransformUbo;
+ 		if (!built || transformUbo == null) {
+ 			return false;
+ 		}
+ 		try {
+-			if (!executeLayers(groupLayers, sampler, pass, blockAtlas, lightmap, transformUbo, multiDrawOverride)) {
++			if (!executeLayers(groupLayers, sampler, pass, blockAtlas, lightmap, transformUbo, fog, wireframe, stage, waterMask)) {
+ 				owner = null;
+ 				built = false;
+ 				return false;
+@@ -593,7 +593,7 @@
+ 
+ 	private boolean executeLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
+ 								  GpuTextureView blockAtlas, GpuTextureView lightmap,
+-								  GpuBufferSlice transformUbo, @Nullable RenderPipeline multiDrawOverride) {
++								  GpuBufferSlice transformUbo, ChunkSectionsToRender.@Nullable ImprovedFogTextures fog, boolean wireframe, net.minecraft.client.renderer.oit.@Nullable OitStage stage, boolean waterMask) {
+ 		RenderSystem.AutoStorageIndexBuffer sequential = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+ 		GpuBuffer sequentialBuffer = maxIndicesRequired == 0 ? null : sequential.getBuffer();
+ 		IndexType sequentialType = maxIndicesRequired == 0 ? null : sequential.type();
+@@ -609,12 +609,16 @@
+ 
+ 		for (ChunkSectionLayer chunkLayer : groupLayers) {
+ 			if (meshEngine.hasLayerDraw(chunkLayer)) {
+-				if (multiDrawOverride != null) {
++				if (wireframe || stage != null) {
+ 					// Opaque sections were stripped into the mesh engine during prepareRegional;
+ 					// custom pipeline overrides (e.g. wireframe/debug) must fall back to vanilla draw.
+ 					return false;
+ 				}
+-				if (!meshEngine.drawLayer(pass, chunkLayer, blockAtlas, sampler, lightmap, lightmapSampler, meshDescriptorsPushed)) {
++				if (!meshEngine.drawLayer(pass, chunkLayer, blockAtlas, sampler, lightmap, lightmapSampler,
++						meshDescriptorsPushed, fog, waterMask)) {
++					// This plan omitted the opaque meshlets from its indexed commands. Rebuild
++					// with the native renderer next frame if a mod changes the pass layout.
++					TerrainFeatures.disableMultiDraw(new IllegalStateException("Incompatible opaque render pass"));
+ 					return false;
+ 				}
+ 				meshDescriptorsPushed = true;
+@@ -629,12 +633,20 @@
+ 				pass.setUniform("TerrainUniform", transformUbo);
+ 				pass.setUniform("Sampler0", blockAtlas, sampler);
+ 				pass.setUniform("Sampler2", lightmap, lightmapSampler);
++				if (fog != null) {
++					var nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
++					pass.setUniform("SkySampler", fog.skyView(), nearest);
++					if (fog.cloudsView() != null) {
++						pass.setUniform("CloudsSampler", fog.cloudsView(), nearest);
++						pass.setUniform("CloudsDepthSampler", fog.cloudsDepthView(), nearest);
++					}
++				}
+ 				uniformsBound = true;
+ 			}
+-			RenderPipeline pipeline = multiDrawOverride != null ? multiDrawOverride : chunkLayer.pipeline(true);
+-			pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
++			RenderPipeline pipeline = chunkLayer.pipeline(true, fog != null, fog != null && fog.cloudsView() != null, wireframe, stage, waterMask);
++			pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
+ 			if (!instanceBound) {
+-				pass.setVertexBuffer(1, instances);
++				pass.setVertexBuffer(0, instances);
+ 				instanceBound = true;
+ 			}
+ 			GpuBuffer boundVertex = null;
+@@ -648,7 +660,7 @@
+ 					continue;
+ 				}
+ 				if (b.vertexBuffer != boundVertex) {
+-					pass.setVertexBuffer(0, b.vertexSlice);
++					pass.setUniform("TerrainVertexBuffer", b.vertexSlice);
+ 					boundVertex = b.vertexBuffer;
+ 				}
+ 				GpuBuffer indexBuffer = b.indexBuffer != null ? b.indexBuffer : sequentialBuffer;

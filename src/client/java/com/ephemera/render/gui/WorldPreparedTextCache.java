@@ -18,6 +18,8 @@ import net.minecraft.util.FormattedCharSequence;
 public final class WorldPreparedTextCache {
 	private static final int SETS = WorldTextCachePolicy.SLOT_COUNT;
 	private static final int SLOTS = SETS * 2;
+	// Normal text uses bits 0 and 1 for drop shadow and empty glyphs.
+	private static final int OUTLINE = 4;
 
 	private static final Font[] FONTS = new Font[SLOTS];
 	private static final FormattedCharSequence[] SEQS = new FormattedCharSequence[SLOTS];
@@ -36,6 +38,15 @@ public final class WorldPreparedTextCache {
 	private static boolean deferred;
 
 	private WorldPreparedTextCache() {}
+
+	public static Font.PreparedText lookupOutline(Font font, FormattedCharSequence seq, float x, float y, int color) {
+		return lookup(font, seq, x, y, color, OUTLINE, 0);
+	}
+
+	public static void storeOutline(Font font, FormattedCharSequence seq, float x, float y, int color,
+			Font.PreparedText prepared) {
+		store(font, seq, x, y, color, OUTLINE, 0, prepared);
+	}
 
 	public static void beginFrame() {
 		frameCounter++;
@@ -97,12 +108,16 @@ public final class WorldPreparedTextCache {
 		boolean includeEmpty,
 		int backgroundColor
 	) {
+		return lookup(font, seq, x, y, color, WorldTextCachePolicy.packFlags(dropShadow, includeEmpty), backgroundColor);
+	}
+
+	private static Font.PreparedText lookup(Font font, FormattedCharSequence seq, float x, float y,
+			int color, int flags, int backgroundColor) {
 		if (font == null || seq == null || !GuiFeatures.get().fastLtrText || !RenderSystem.isOnRenderThread()) {
 			return null;
 		}
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
-		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
 		byte flagsByte = (byte) flags;
 		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
 		int s0 = set << 1;
@@ -131,6 +146,11 @@ public final class WorldPreparedTextCache {
 		int backgroundColor,
 		Font.PreparedText prepared
 	) {
+		store(font, seq, x, y, color, WorldTextCachePolicy.packFlags(dropShadow, includeEmpty), backgroundColor, prepared);
+	}
+
+	private static void store(Font font, FormattedCharSequence seq, float x, float y,
+			int color, int flags, int backgroundColor, Font.PreparedText prepared) {
 		if (deferred || font == null || seq == null || prepared == null
 			|| !GuiFeatures.get().fastLtrText
 			|| !RenderSystem.isOnRenderThread()
@@ -140,7 +160,6 @@ public final class WorldPreparedTextCache {
 		}
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
-		int flags = WorldTextCachePolicy.packFlags(dropShadow, includeEmpty);
 		byte flagsByte = (byte) flags;
 		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
 		int s0 = set << 1;

@@ -6,6 +6,26 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void uncappedPacketSpikeLeavesOnlyAProgressSliceForStreaming() {
+		var frame = new FrameBudgetPacer();
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 32; i++, t += 1_550_000) {
+			frame.beginFrameWork(t);
+			frame.endFrameWork(t + 1_300_000);
+		}
+		frame.beginFrameWork(t);
+		frame.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, t + 3_500_000);
+		assertTrue(frame.frameStreamingBudgetNs() <= 500_000);
+		assertTrue(frame.allowStreamingWork(1));
+		frame.recordStreamingWork(510_000);
+		assertFalse(frame.allowStreamingWork(1));
+		frame.beginFrameWork(t + 5_000_000);
+		frame.resolveStreamingDeadlineNs(4, true, Long.MAX_VALUE, t + 5_100_000);
+		assertEquals(1_000_000, frame.frameStreamingBudgetNs());
+	}
+
+	@Test
 	void extraSynchronousEditsRespectHighRefreshAndLateFrames() {
 		var budget = new FrameBudgetPacer();
 		long start = 10_000_000L;

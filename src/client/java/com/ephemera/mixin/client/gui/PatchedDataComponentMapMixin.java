@@ -67,7 +67,7 @@ abstract class PatchedDataComponentMapMixin implements GuiPatchSnapshot {
 			Integer dmgObj = this.get(DataComponents.DAMAGE);
 			if (dmgObj != null) {
 				computed |= EPHEMERA$FLAG_DAMAGEABLE;
-				if (Mth.clamp(dmgObj, 0, maxDmg) > 0) {
+				if (Math.clamp(dmgObj, 0, maxDmg) > 0) {
 					computed |= EPHEMERA$FLAG_DAMAGED;
 				}
 			}

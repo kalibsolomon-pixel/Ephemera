@@ -19,6 +19,39 @@ class VideoInputTest implements SettingRow.Host {
 	@Override public void changed(Binding<?> binding) { changes++; }
 
 	@Test
+	void sidebarCountsDistinctChangesSinceOpeningAndStartsFreshOnReentry() {
+		var threads = new Binding.Config<Integer>(config, "chunkBuilderThreads", Object::toString);
+		var pacer = new Binding.Config<Boolean>(config, "framePacerEnabled", Object::toString);
+		threads.set(2);
+		List<SettingRow> rows = List.of(new SettingRow.Choice<>(threads, List.of(0, 1, 2, 3)),
+			new SettingRow.Toggle(pacer));
+		var visit = new SettingsTab.Changes(rows);
+		visit.refresh();
+		assertNull(visit.badge());
+		assertTrue(threads.modified(), "Saved preferences can still be reset to defaults");
+
+		threads.set(3);
+		visit.refresh();
+		assertEquals(1, visit.badge());
+		threads.set(threads.defaultValue());
+		visit.refresh();
+		assertEquals(1, visit.badge(), "Resetting to defaults is still one change");
+		pacer.set(!pacer.get());
+		visit.refresh();
+		assertEquals(2, visit.badge());
+		threads.set(2);
+		visit.refresh();
+		assertEquals(1, visit.badge());
+
+		var reopened = new SettingsTab.Changes(rows);
+		reopened.refresh();
+		assertNull(reopened.badge());
+		pacer.set(!pacer.get());
+		visit.refresh();
+		assertNull(visit.badge(), "Restoring all opening values hides the badge");
+	}
+
+	@Test
 	void primaryClickTogglesAndActivatesActions() {
 		var toggle = new SettingRow.Toggle(new Binding.Config<>(config, "framePacerEnabled", Object::toString));
 		boolean initial = config.framePacerEnabled;

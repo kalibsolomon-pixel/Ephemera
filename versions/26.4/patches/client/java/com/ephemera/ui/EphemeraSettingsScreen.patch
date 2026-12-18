@@ -1,0 +1,42 @@
+--- client/java/com/ephemera/ui/EphemeraSettingsScreen.java
++++ client/java/com/ephemera/ui/EphemeraSettingsScreen.java
+@@ -844,7 +844,7 @@
+ 	}
+ 
+ 	private void click() {
+-		minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
++		minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK));
+ 	}
+ 
+ 	@Override
+@@ -974,16 +974,18 @@
+ 	}
+ 
+ 	@Override
+-	public void extractBackground(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
++	public void extractBackground(GuiGraphicsExtractor g) {
+ 		if (!minecraft.isWindowActive() || minecraft.level == null) endPreview();
+ 		if (previewInput != NO_PREVIEW) return;
+-		if (minecraft.level == null) extractPanorama(g, partialTick);
++		if (minecraft.level == null) extractPanorama(g);
+ 		extractBlurredBackground(g);
+ 		g.fill(0, 0, width, height, colors.backdrop);
+ 	}
+ 
+ 	@Override
+-	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
++	public void extractRenderState(GuiGraphicsExtractor g) {
++		int mouseX = g.mouseX(), mouseY = g.mouseY();
++		float partialTick = g.partialTicks();
+ 		if (VideoPalette.refresh()) {
+ 			searchBox.setTextColor(colors.text);
+ 		}
+@@ -1029,7 +1031,7 @@
+ 		renderRail(g, mouseX, mouseY, rowTipPending);
+ 		renderRows(g, mouseX, mouseY);
+ 		renderToolbar(g, mouseX, mouseY, rowTipPending);
+-		super.extractRenderState(g, mouseX, mouseY, partialTick);
++		super.extractRenderState(g);
+ 		renderRowTooltip(g, dragged != null || scrollDragging ? null : described);
+ 		if (railTipShown != null) {
+ 			renderMiniTip(g, mouseX, mouseY, Component.translatable(railTipShown.subtitleKey()), railTip.alpha);

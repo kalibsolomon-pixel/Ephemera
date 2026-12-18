@@ -1,0 +1,53 @@
+--- client/java/com/ephemera/visuals/AnisotropyService.java
++++ client/java/com/ephemera/visuals/AnisotropyService.java
+@@ -1,7 +1,6 @@
+ package com.ephemera.visuals;
+ 
+ import com.ephemera.EphemeraClient;
+-import com.ephemera.mixin.client.visuals.AbstractTextureAccessor;
+ import com.mojang.renderpearl.backend.opengl.GlSampler;
+ import com.mojang.renderpearl.api.device.GpuDevice;
+ import com.mojang.blaze3d.systems.RenderSystem;
+@@ -9,7 +8,7 @@
+ import com.mojang.renderpearl.api.textures.FilterMode;
+ import com.mojang.renderpearl.api.textures.GpuSampler;
+ import net.minecraft.client.Minecraft;
+-import net.minecraft.client.renderer.texture.AbstractTexture;
++import net.minecraft.client.renderer.texture.TextureHandle;
+ import net.minecraft.client.renderer.texture.TextureAtlas;
+ 
+ import java.lang.invoke.MethodHandle;
+@@ -169,13 +168,13 @@
+ 		if (mc == null || mc.getTextureManager() == null) {
+ 			return;
+ 		}
+-		AbstractTexture atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+-		if (atlas == null || atlas.getSampler() == null) {
+-			return;
+-		}
+-		GpuSampler resolved = resolve(atlas.getSampler());
+-		if (resolved != atlas.getSampler()) {
+-			((AbstractTextureAccessor) atlas).ephemera$setSampler(resolved);
++		TextureHandle atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
++		if (atlas == null || atlas.sampler() == null) {
++			return;
++		}
++		GpuSampler resolved = resolve(atlas.sampler());
++		if (resolved != atlas.sampler()) {
++			if (atlas instanceof AtlasSamplerAccess access) access.ephemera$setSampler(resolved);
+ 		}
+ 	}
+ 
+@@ -201,9 +200,9 @@
+ 		try {
+ 			Minecraft mc = Minecraft.getInstance();
+ 			if (mc != null && mc.getTextureManager() != null) {
+-				AbstractTexture atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+-				if (atlas != null && atlas.getSampler() != null) {
+-					live = atlas.getSampler();
++				TextureHandle atlas = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
++				if (atlas != null && atlas.sampler() != null) {
++					live = atlas.sampler();
+ 				}
+ 			}
+ 		} catch (Throwable ignored) {}

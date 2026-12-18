@@ -58,6 +58,7 @@ public final class EntityOcclusionManager {
     private static final DirectMappedSweepCache BOX_QUERIES = new DirectMappedSweepCache(1024);
     private static final SectionBlockCache SECTIONS = new SectionBlockCache();
     private static final CullingBounds BOUNDS = new CullingBounds();
+    private static final DisplayTextBounds TEXT_BOUNDS = new DisplayTextBounds();
     private static final OpaqueLayerSweep SWEEP = new OpaqueLayerSweep(EntityOcclusionManager::isOpaqueUnchecked);
     private static final ParticleCellOcclusion PARTICLES = new ParticleCellOcclusion(EntityOcclusionManager::isOpaqueUnchecked);
     private static final int MAX_SWEEP_TESTS_PER_FRAME = 1536;
@@ -345,26 +346,8 @@ public final class EntityOcclusionManager {
                         || Math.abs(tr1.x()) > 2.0f || Math.abs(tr1.y()) > 2.0f || Math.abs(tr1.z()) > 2.0f) {
                     return false;
                 }
-                int lineWidth = Math.max(1, trs.lineWidth());
-                String raw = trs.text().getString();
-                int estLines = 1;
-                int segChars = 0;
-                int maxSegChars = 0;
-                for (int i = 0, len = raw.length(); i < len; i++) {
-                    if (raw.charAt(i) == '\n') {
-                        estLines += 1 + (segChars * 9) / lineWidth;
-                        if (segChars > maxSegChars) maxSegChars = segChars;
-                        segChars = 0;
-                    } else {
-                        segChars++;
-                    }
-                }
-                estLines += (segChars * 9) / lineWidth;
-                if (segChars > maxSegChars) maxSegChars = segChars;
-                double halfW = Math.max(0.75, (Math.min(lineWidth, Math.max(20, maxSegChars * 9)) * 0.0125 + 0.25) * maxScale);
-                double textH = Math.max(0.75, (estLines * 0.25 + 0.35) * maxScale);
                 // Account for arbitrary left/right/billboard rotation around the anchor without shrinking.
-                double reach = Math.hypot(halfW, textH);
+                double reach = TEXT_BOUNDS.reach(trs.text(), trs.lineWidth(), maxScale);
                 double minTx = Math.min(tr0.x(), tr1.x()), maxTx = Math.max(tr0.x(), tr1.x());
                 double minTy = Math.min(tr0.y(), tr1.y()), maxTy = Math.max(tr0.y(), tr1.y());
                 double minTz = Math.min(tr0.z(), tr1.z()), maxTz = Math.max(tr0.z(), tr1.z());

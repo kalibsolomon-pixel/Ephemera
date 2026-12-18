@@ -6,6 +6,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class VsyncEffectivenessMonitorTest {
 	@Test
+	void reflexCanControlFreeRunningLatestReadyOnlyAfterAsyncHandoff() {
+		assertTrue(VsyncEffectivenessMonitor.presentationPacesInput(false, false, true, false));
+		assertFalse(VsyncEffectivenessMonitor.presentationPacesInput(false, false, true, true));
+		assertTrue(VsyncEffectivenessMonitor.presentationPacesInput(true, false, true, true));
+		assertTrue(VsyncEffectivenessMonitor.presentationPacesInput(true, false, false, false));
+		assertFalse(VsyncEffectivenessMonitor.presentationPacesInput(false, false, false, false));
+	}
+
+	@Test
 	void fifoLatestReadyUncappedDefersToPresentAndNeverAutoCapsToRefresh() {
 		// FIFO_LATEST_READY with Unlimited cap: yield to the presentation engine, even if the
 		// fast-frame detector would report "bypassed" (present() never blocks in that mode).

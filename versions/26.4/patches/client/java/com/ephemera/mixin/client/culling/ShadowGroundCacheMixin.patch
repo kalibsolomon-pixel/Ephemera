@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/culling/ShadowGroundCacheMixin.java
++++ client/java/com/ephemera/mixin/client/culling/ShadowGroundCacheMixin.java
+@@ -34,7 +34,7 @@
+      *         radius/strength math and falling back to vanilla's loop when disabled or off-thread.
+      */
+     @Overwrite
+-    private void extractShadow(S state, Minecraft minecraft, Level level) {
++    public void extractShadow(S state, Minecraft minecraft, Level level) {
+         state.shadowPieces.clear();
+         if (minecraft.options.entityShadows().get() && !state.isInvisible) {
+             float shadowRadius = Math.min(this.getShadowRadius(state), 32.0f);

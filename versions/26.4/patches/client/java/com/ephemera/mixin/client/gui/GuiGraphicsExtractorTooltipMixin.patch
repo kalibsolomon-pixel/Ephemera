@@ -1,0 +1,25 @@
+--- client/java/com/ephemera/mixin/client/gui/GuiGraphicsExtractorTooltipMixin.java
++++ client/java/com/ephemera/mixin/client/gui/GuiGraphicsExtractorTooltipMixin.java
+@@ -31,7 +31,7 @@
+ 		ClientTooltipPositioner positioner,
+ 		@Nullable Identifier style,
+ 		boolean focused,
+-		boolean showBackground
++		int titleLines
+ 	) {
+ 		throw new AssertionError();
+ 	}
+@@ -48,11 +48,10 @@
+ 		Optional<TooltipComponent> image,
+ 		int x,
+ 		int y,
+-		@Nullable Identifier style,
+-		boolean showBackground
++		@Nullable Identifier style
+ 	) {
+ 		this.setTooltipForNextFrameInternal(
+-			font, GuiTooltipCache.convertComponents(lines, image), x, y, DefaultTooltipPositioner.INSTANCE, style, false, showBackground
++			font, GuiTooltipCache.convertComponents(lines, image), x, y, DefaultTooltipPositioner.INSTANCE, style, false, 0
+ 		);
+ 	}
+ }

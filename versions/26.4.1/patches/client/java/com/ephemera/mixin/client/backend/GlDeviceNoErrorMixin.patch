@@ -1,0 +1,10 @@
+--- client/java/com/ephemera/mixin/client/backend/GlDeviceNoErrorMixin.java
++++ client/java/com/ephemera/mixin/client/backend/GlDeviceNoErrorMixin.java
+@@ -26,7 +26,6 @@
+ 		boolean allowed = debugOptions != null
+ 			&& debugOptions.logLevel() == 0
+ 			&& !debugOptions.synchronousLogs()
+-			&& !debugOptions.useLabels()
+ 			&& EphemeraCommon.config().backendGlNoErrorContext
+ 			&& !DispatchSettings.externalShaderPack();
+ 		if (allowed) {

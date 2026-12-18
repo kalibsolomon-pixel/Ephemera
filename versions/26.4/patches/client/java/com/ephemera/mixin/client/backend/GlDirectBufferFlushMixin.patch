@@ -1,0 +1,20 @@
+--- client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java
++++ client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java
+@@ -67,7 +67,7 @@
+ 	@Unique private boolean ephemera$viewCacheDisabled;
+ 
+ 	protected GlDirectBufferFlushMixin(int usage, long size, int handle, boolean canPersistentMap) {
+-		super(usage, size, handle, canPersistentMap);
++		super(null, usage, size, handle, canPersistentMap);
+ 	}
+ 
+ 	/**
+@@ -106,6 +106,8 @@
+ 		int refBefore = this.mappingRefCount;
+ 		this.mappingRefCount = refBefore + 1;
+ 		if (this.mappedBuffer == null) {
++			// Mapping on a worker requires a current GL context. Unit-test buffers have no device.
++			if (this.device != null) this.device.ensureCurrent();
+ 			GlStateManager.clearGlErrors();
+ 			this.mappedBuffer = this.dsa.mapBufferRange(this.handle(), 0L, this.size(), this.mappingFlags, this.usage());
+ 			if (this.mappedBuffer == null) {

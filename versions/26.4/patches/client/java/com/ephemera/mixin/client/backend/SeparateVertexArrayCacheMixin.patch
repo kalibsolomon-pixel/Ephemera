@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/backend/SeparateVertexArrayCacheMixin.java
++++ client/java/com/ephemera/mixin/client/backend/SeparateVertexArrayCacheMixin.java
+@@ -54,7 +54,7 @@
+ 		int vaoId = ((VertexArrayIdAccess) this).ephemera$vertexArrayId();
+ 		boolean dispatch = DispatchSettings.glDispatch();
+ 		if (!dispatch || !GlStateCache.isVertexArrayBound(vaoId)) {
+-			GlStateManager._glBindVertexArray(vaoId);
++			org.lwjgl.opengl.GL33C.glBindVertexArray(vaoId);
+ 		}
+ 		int active = this.ephemera$activeMask;
+ 		if (active == 0) {

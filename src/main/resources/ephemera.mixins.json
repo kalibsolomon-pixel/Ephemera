@@ -21,7 +21,6 @@
     "ClimateRTreeFastMixin",
     "ClimateRTreeNodeFastMixin",
     "CollisionGetterFastMixin",
-    "CompactTrigMixin",
     "ConnectionFlushMixin",
     "CubeVoxelShapeFastMixin",
     "EntityEquipmentFastMixin",

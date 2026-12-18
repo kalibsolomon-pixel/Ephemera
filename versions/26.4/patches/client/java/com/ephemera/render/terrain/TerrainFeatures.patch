@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/render/terrain/TerrainFeatures.java
++++ client/java/com/ephemera/render/terrain/TerrainFeatures.java
+@@ -203,7 +203,7 @@
+ 				LOGGER.info("Ephemera regional multi-draw unavailable on {}: drawIndirect={}, multiDrawIndirect={}, nonZeroFirstInstance={}",
+ 					device.getDeviceInfo().backendName(), features.drawIndirect(), features.multiDrawIndirect(), features.nonZeroFirstInstance());
+ 			} else {
+-				LOGGER.info("Ephemera regional multi-draw active on {} (native 26.3 MULTIDRAW_TERRAIN + region instancing)",
++				LOGGER.info("Ephemera regional multi-draw active on {} (packed terrain with per-layer instances)",
+ 					device.getDeviceInfo().backendName());
+ 			}
+ 		}

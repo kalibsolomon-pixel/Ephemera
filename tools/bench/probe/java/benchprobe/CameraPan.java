@@ -171,7 +171,10 @@ final class CameraPan {
 			row.put("gc", gcIntervals[i]);
 			row.put("tick", crossedTick[i]);
 			row.put("stepDegrees", steps[i]);
-			if (i + 1 < n) row.put("nextStepDegrees", steps[i + 1]);
+			if (i + 1 < n) {
+				row.put("nextStepDegrees", steps[i + 1]);
+				row.put("nextInterpolationMs", interpolationNs[i + 1] / 1e6);
+			}
 			events.add(row);
 		}
 		return Map.of("lateCount", late, "withGc", gc, "withTick", ticks, "withBoth", both, "events", events);

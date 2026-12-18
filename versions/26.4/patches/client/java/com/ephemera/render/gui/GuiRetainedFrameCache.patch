@@ -1,0 +1,29 @@
+--- client/java/com/ephemera/render/gui/GuiRetainedFrameCache.java
++++ client/java/com/ephemera/render/gui/GuiRetainedFrameCache.java
+@@ -4,7 +4,7 @@
+ import com.ephemera.mixin.ClientMixinIntrospection;
+ import com.ephemera.mixin.client.gui.GuiTextRenderStateAccess;
+ import com.ephemera.mixin.client.gui.TrackingItemStackRenderStateAccess;
+-import com.mojang.blaze3d.pipeline.RenderPipeline;
++import net.minecraft.client.gui.GuiPipeline;
+ import com.mojang.renderpearl.api.textures.GpuSampler;
+ import com.mojang.renderpearl.api.textures.GpuTextureView;
+ import java.util.Arrays;
+@@ -74,7 +74,7 @@
+ 	// Elements (flat deep-copied arrays)
+ 	private int elemCount;
+ 	private byte[] elemKind = new byte[64];
+-	private RenderPipeline[] elemPipeline = new RenderPipeline[64];
++	private GuiPipeline[] elemPipeline = new GuiPipeline[64];
+ 	private GpuTextureView[] elemTex0 = new GpuTextureView[64];
+ 	private GpuTextureView[] elemTex1 = new GpuTextureView[64];
+ 	private GpuTextureView[] elemTex2 = new GpuTextureView[64];
+@@ -609,7 +609,7 @@
+ 		int idx = elemCount;
+ 		ensureElemCap(idx + 1);
+ 		int off = idx * 25;
+-		RenderPipeline pipeline;
++		GuiPipeline pipeline;
+ 		TextureSetup ts;
+ 		Matrix3x2fc pose;
+ 		ScreenRectangle scissor;

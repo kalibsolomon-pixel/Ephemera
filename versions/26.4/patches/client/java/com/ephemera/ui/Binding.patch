@@ -1,0 +1,31 @@
+--- client/java/com/ephemera/ui/Binding.java
++++ client/java/com/ephemera/ui/Binding.java
+@@ -158,7 +158,14 @@
+ 				if (Language.getInstance().has(override)) return Component.translatable(override);
+ 			}
+ 			Tooltip tooltip = access.ephemera$tooltip().apply(get());
+-			return tooltip == null ? null : ((TooltipAccessor) tooltip).ephemera$message();
++			if (tooltip == null) return null;
++			var access = (TooltipAccessor) tooltip;
++			var text = access.ephemera$title() == null ? Component.empty() : access.ephemera$title().copy();
++			for (var line : access.ephemera$messages()) {
++				if (!text.getString().isEmpty()) text.append("\n");
++				text.append(line);
++			}
++			return text;
+ 		}
+ 
+ 		@Override
+@@ -168,11 +175,7 @@
+ 
+ 		@Override
+ 		void set(T value) {
+-			if (option.values() instanceof OptionInstance.CycleableValueSet<T> cycle && !(option.values() instanceof OptionInstance.SliderableValueSet)) {
+-				cycle.valueSetter().set(option, value);
+-			} else {
+-				option.set(value);
+-			}
++			option.set(value);
+ 		}
+ 
+ 		@Override

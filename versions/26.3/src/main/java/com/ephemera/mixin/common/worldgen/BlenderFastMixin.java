@@ -107,7 +107,7 @@ abstract class BlenderFastMixin {
 			return initialDensity;
 		}
 		double avgDensity = acc.weightedDensity / acc.totalWeight;
-		double alpha = Mth.clamp(acc.closestDist / 3.0, 0.0, 1.0);
+		double alpha = Math.clamp(acc.closestDist / 3.0, 0.0, 1.0);
 		return (float) Mth.lerp(alpha, avgDensity, (double) initialDensity);
 	}
 
@@ -238,7 +238,7 @@ abstract class BlenderFastMixin {
 		}
 		float closestDist = (float) Math.sqrt(bestDistSq);
 		float shift = ephemera$shiftNoise(quartX, quartZ);
-		float blended = Mth.clamp((closestDist + shift) / (float) (range + 1), 0.0f, 1.0f);
+		float blended = Math.clamp((closestDist + shift) / (float) (range + 1), 0.0f, 1.0f);
 		return blended > 0.5f ? null : closestBiome;
 	}
 }

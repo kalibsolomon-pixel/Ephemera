@@ -1,0 +1,149 @@
+--- client/java/com/ephemera/render/terrain/vulkan/VulkanMeshTerrainEngine.java
++++ client/java/com/ephemera/render/terrain/vulkan/VulkanMeshTerrainEngine.java
+@@ -63,7 +63,10 @@
+ import org.lwjgl.vulkan.VkPipelineLayoutCreateInfo;
+ import org.lwjgl.vulkan.VkPipelineMultisampleStateCreateInfo;
+ import org.lwjgl.vulkan.VkPipelineRasterizationStateCreateInfo;
+-import org.lwjgl.vulkan.VkPipelineRenderingCreateInfoKHR;
++import net.minecraft.client.renderer.RenderPassLayouts;
++import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
++import com.ephemera.render.terrain.BakedOriginAware;
++import com.mojang.renderpearl.api.textures.FilterMode;
+ import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
+ import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
+ import org.lwjgl.vulkan.VkPushConstantRange;
+@@ -468,12 +471,14 @@
+ 	public boolean drawLayer(RenderPass pass, ChunkSectionLayer layer,
+ 							 GpuTextureView atlas, GpuSampler atlasSampler,
+ 							 GpuTextureView lightmap, GpuSampler lightmapSampler,
+-							 boolean descriptorsAlreadyPushed) {
++							 boolean descriptorsAlreadyPushed, ChunkSectionsToRender.@Nullable ImprovedFogTextures fog,
++							 boolean waterMask) {
+ 		if (!hasLayerDraw(layer)) {
+ 			return false;
+ 		}
+ 		try {
+-			if (!(pass instanceof RenderPassBackendAccessor access)
++			if (pass.activeSubpass().renderPassLayout() != RenderPassLayouts.COLOR_DEPTH || pass.activeSubpass().index() != 0
++					|| !(pass instanceof RenderPassBackendAccessor access)
+ 				|| !(access.ephemera$backend() instanceof VulkanRenderPassBridge rp)
+ 				|| !rp.ephemera$hasDepth() || rp.ephemera$device() != device || rp.ephemera$encoder() != frameBridge) {
+ 				return false;
+@@ -513,6 +518,7 @@
+ 			if (!descriptorsAlreadyPushed) {
+ 				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
+ 					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
++				pushEnvironment(cmd, fog, waterMask, vkLightmap);
+ 			}
+ 
+ 			int layerIdx = layer == ChunkSectionLayer.SOLID ? 0 : 1;
+@@ -643,7 +649,11 @@
+ 		int bindingCount = taskShaderMode ? 12 : 10;
+ 
+ 		try (MemoryStack stack = MemoryStack.stackPush()) {
+-			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingCount, stack);
++			VkDescriptorSetLayoutBinding.Buffer bindings = VkDescriptorSetLayoutBinding.calloc(bindingCount + 4, stack);
++			for (int i = 0; i < 4; i++) {
++				bindings.get(bindingCount + i).binding(12 + i).descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++					.descriptorCount(1).stageFlags(fragStage);
++			}
+ 			bindings.get(0).binding(0).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(taskShaderMode ? taskStage : meshStage);
+ 			bindings.get(1).binding(1).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(fragStage);
+ 			bindings.get(2).binding(2).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(taskShaderMode ? fragStage : (meshStage | fragStage));
+@@ -667,10 +677,9 @@
+ 			checkVk(VK12.vkCreateDescriptorSetLayout(dev, dsInfo, null, out), "vkCreateDescriptorSetLayout(mesh)");
+ 			meshSetLayout = out.get(0);
+ 
+-			VkPushConstantRange.Buffer pcRange = VkPushConstantRange.calloc(1, stack)
+-				.stageFlags(taskShaderMode ? taskStage : meshStage)
+-				.offset(0)
+-				.size(8);
++			VkPushConstantRange.Buffer pcRange = VkPushConstantRange.calloc(2, stack);
++			pcRange.get(0).stageFlags(taskShaderMode ? taskStage : meshStage).offset(0).size(8);
++			pcRange.get(1).stageFlags(fragStage).offset(8).size(4);
+ 			VkPipelineLayoutCreateInfo plInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+ 				.sType$Default()
+ 				.pSetLayouts(stack.longs(meshSetLayout))
+@@ -714,13 +723,13 @@
+ 			colorFormat, depthFormat, key, false,
+ 			(cf, df, vk) -> {
+ 				long activeMeshModule = resolveMeshShaderModule(dev, vk.heldWorldLight());
+-				RenderPipeline solidTemplate = ChunkSectionLayer.SOLID.pipeline(false);
+-				RenderPipeline cutoutTemplate = ChunkSectionLayer.CUTOUT.pipeline(false);
++				RenderPipeline solidTemplate = ChunkSectionLayer.SOLID.pipeline(false, false, false, false, null, false);
++				RenderPipeline cutoutTemplate = ChunkSectionLayer.CUTOUT.pipeline(false, false, false, false, null, false);
+ 				float cutoutThreshold = parseAlphaCutout(cutoutTemplate, 0.1f);
+ 				long builtSolid = 0L;
+ 				try {
+-					builtSolid = buildMeshGraphicsPipeline(dev, activeMeshModule, solidTemplate, 0.0f, visualOpts, cf, df);
+-					long builtCutout = buildMeshGraphicsPipeline(dev, activeMeshModule, cutoutTemplate, cutoutThreshold, visualOpts, cf, df);
++					builtSolid = buildMeshGraphicsPipeline(dev, activeMeshModule, solidTemplate, 0.0f, visualOpts, vkDev.renderpassCache().getRenderPass(RenderPassLayouts.COLOR_DEPTH));
++					long builtCutout = buildMeshGraphicsPipeline(dev, activeMeshModule, cutoutTemplate, cutoutThreshold, visualOpts, vkDev.renderpassCache().getRenderPass(RenderPassLayouts.COLOR_DEPTH));
+ 					return new VulkanMeshPipelinePolicy.PipelinePair(builtSolid, builtCutout);
+ 				} catch (Throwable t) {
+ 					if (builtSolid != 0L) {
+@@ -760,7 +769,7 @@
+ 	}
+ 
+ 	private long buildMeshGraphicsPipeline(VkDevice dev, long activeMeshModule, RenderPipeline template, float alphaCutout,
+-										   ShaderSourcePatcher.Options visualOpts, int colorFormat, int depthFormat) {
++										   ShaderSourcePatcher.Options visualOpts, long renderPass) {
+ 		String fragGlsl = VulkanMeshShaders.buildFragmentGlsl(alphaCutout, visualOpts);
+ 		long fragModule = VulkanMeshShaders.compileShaderModule(dev,
+ 			alphaCutout > 0.0f ? "ephemera_terrain_cutout.frag" : "ephemera_terrain_solid.frag",
+@@ -812,11 +821,6 @@
+ 				.sType$Default()
+ 				.pDynamicStates(stack.ints(VK12.VK_DYNAMIC_STATE_VIEWPORT, VK12.VK_DYNAMIC_STATE_SCISSOR));
+ 
+-			VkPipelineRenderingCreateInfoKHR rendering = VkPipelineRenderingCreateInfoKHR.calloc(stack)
+-				.sType$Default()
+-				.pColorAttachmentFormats(stack.ints(colorFormat))
+-				.depthAttachmentFormat(depthFormat);
+-
+ 			VkGraphicsPipelineCreateInfo.Buffer gpInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack)
+ 				.sType$Default()
+ 				.pStages(stages)
+@@ -827,7 +831,7 @@
+ 				.pMultisampleState(msaa)
+ 				.pDynamicState(dynamic)
+ 				.layout(meshPipelineLayout)
+-				.pNext(rendering);
++				.renderPass(renderPass).subpass(0);
+ 
+ 			LongBuffer out = stack.callocLong(1);
+ 			int result = VK12.vkCreateGraphicsPipelines(dev, pipelineCache, gpInfo, null, out);
+@@ -869,6 +873,34 @@
+ 				MemoryUtil.memPutAddress(w.address() + VkWriteDescriptorSet.PBUFFERINFO, bufs.address(i));
+ 			}
+ 			KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, computePipelineLayout, 0, writes);
++		}
++	}
++
++	// The opaque pass owns these views. Push valid placeholders for optional, statically
++	// referenced samplers and tell the fragment stage which views belong to this frame.
++	private void pushEnvironment(VkCommandBuffer cmd, ChunkSectionsToRender.@Nullable ImprovedFogTextures fog,
++								 boolean waterMask, VulkanGpuTextureView placeholder) {
++		boolean clouds = fog != null && fog.cloudsView() != null;
++		int flags = (fog != null ? 1 : 0) | (clouds ? 2 : 0) | (waterMask ? 4 : 0);
++		var sampler = (VulkanGpuSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
++		try (MemoryStack stack = MemoryStack.stackPush()) {
++			var images = VkDescriptorImageInfo.calloc(4, stack);
++			var writes = VkWriteDescriptorSet.calloc(4, stack);
++			for (int i = 0; i < 4; i++) {
++				GpuTextureView view = switch (i) {
++					case 0 -> fog != null ? fog.skyView() : placeholder;
++					case 1 -> clouds ? fog.cloudsView() : placeholder;
++					case 2 -> clouds ? fog.cloudsDepthView() : placeholder;
++					default -> waterMask ? ((BakedOriginAware) Minecraft.getInstance().levelRenderer).ephemera$waterMask() : placeholder;
++				};
++				images.get(i).sampler(sampler.vkSampler()).imageView(((VulkanGpuTextureView) view).vkImageView())
++					.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
++				var write = writes.get(i).sType$Default().dstBinding(12 + i).descriptorCount(1)
++					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++				MemoryUtil.memPutAddress(write.address() + VkWriteDescriptorSet.PIMAGEINFO, images.address(i));
++			}
++			KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK12.VK_PIPELINE_BIND_POINT_GRAPHICS, meshPipelineLayout, 0, writes);
++			VK12.vkCmdPushConstants(cmd, meshPipelineLayout, VK12.VK_SHADER_STAGE_FRAGMENT_BIT, 8, stack.ints(flags));
+ 		}
+ 	}
+ 

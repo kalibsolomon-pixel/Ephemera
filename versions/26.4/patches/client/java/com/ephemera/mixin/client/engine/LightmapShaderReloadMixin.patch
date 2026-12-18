@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/engine/LightmapShaderReloadMixin.java
++++ client/java/com/ephemera/mixin/client/engine/LightmapShaderReloadMixin.java
+@@ -8,7 +8,7 @@
+ 
+ @Mixin(ShaderManager.class)
+ abstract class LightmapShaderReloadMixin {
+-    @Inject(method = "apply(Lcom/mojang/renderpearl/api/device/GpuDevice;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("RETURN"))
++    @Inject(method = "apply(Lcom/mojang/blaze3d/pipeline/PipelineBuilder;Lnet/minecraft/client/renderer/ShaderManager$PendingResults;)V", at = @At("RETURN"))
+     private void ephemera$invalidateLightmap(CallbackInfo ci) {
+         // Also expire captures made before a temporary config toggle.
+         LightmapInputs.shadersReloaded();

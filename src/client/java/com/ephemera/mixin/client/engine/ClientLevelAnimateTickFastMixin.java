@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.engine;
 
+import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.client.ClientChunkCacheFastAccess;
 import com.ephemera.engine.client.ClientChunkStorageFastLookup;
@@ -133,7 +134,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 			return;
 		}
 		ClientLevel self = (ClientLevel) (Object) this;
-		if (self.isDebug()) {
+		if (LevelAccess.isDebug(self)) {
 			if (this.ephemera$biomeCacheValid) {
 				Arrays.fill(this.ephemera$prevGrid, null);
 				this.ephemera$biomeCacheValid = false;

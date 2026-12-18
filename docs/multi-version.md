@@ -12,7 +12,7 @@ Each Minecraft version gets its own jar (`ephemera-<version>-mc<minecraft>.jar`)
   `versions/<minecraft>/src/{main,client}/{java,resources}` and is added to the matching
   source set only for that version. `core/` and `api/` never touch Minecraft and are shared
   as-is (the `core:verifyLayering` check enforces this).
-- Shared code reaches version-specific code only through
+- Shared code reaches version-specific APIs through adapters such as
   `com.ephemera.platform.RenderPlatform`, which every version's overlay provides with the same
   static signatures (GPU device, window refresh rate, render-cache invalidation, entity culling
   boxes, Aurora fast-write handles).
@@ -30,6 +30,23 @@ Each Minecraft version gets its own jar (`ephemera-<version>-mc<minecraft>.jar`)
 - `verifyMixinConfigs` (part of `check`) fails the build when a mixin source file is not
   listed in exactly one config for the selected version, or a listed mixin has no source.
 
+## Minecraft 26.4 and 26.4.1
+
+Both builds start with the 26.3 overlay, including its derived 26.2 sources. The
+`adaptMainSources`, `adaptClientSources` and `adaptTestSources` tasks apply the
+package moves in `versions/26.4/renames.txt` and omit the superseded classes in
+`exclude.txt`. Complete replacements and versioned resources live under
+`versions/26.4/src`. Smaller API changes live under `versions/26.4/patches`,
+in unified diffs against the renamed Java sources. The 26.4.1 patches apply last.
+Edit the source or patch files and run both builds to check that every hunk still
+matches. Gradle regenerates `build/minecraft-<version>/adapted/` on demand.
+
+The terrain renderer reads packed face records and a shared baked-quad table.
+Each draw uses its own pair of texel offsets. Directional culling reorders only
+opaque face records. Vulkan devices with mesh shaders and push descriptors can
+use meshlets in the opaque color and depth pass. Other devices use the indexed
+path. Minecraft handles descriptor allocation for its own render pipelines.
+
 ## Testing another version in game
 
 ```
@@ -41,12 +58,14 @@ Copy a world into `<scratch dir>/saves/` first and set `onboardAccessibility:fal
 changed is logged as `Mixin apply for mod ephemera failed ...` (the configs are not
 `required`, so the game keeps running without it).
 
-## Status (2026-11-22)
+## Status
 
 | Minecraft | Status | State |
 |---|---|---|
 | 26.2 | supported | Full feature set (188 mixins applied, 3 stood down, 0 failed). |
 | 26.3 | supported | Full feature parity on OpenGL & Vulkan (197 mixins applied, 3 stood down, 0 failed; 0 GL errors under `glDebugVerbosity:4`; OIT & classic transparency, SDL `KHR_no_error`, regional multi-draw, Vulkan `VK_EXT_mesh_shader` Task+Mesh, fast-write, and worldgen optimizations active). |
+| 26.4 | supported | Packed terrain, OpenGL multi-draw, Vulkan Task+Mesh and the updated Video Settings screen. |
+| 26.4.1 | supported | Shares the 26.4 renderer and adapts graphics device startup to 26.4.1. |
 | 26.1.2 | porting | Not started: about 1,060 compile errors against shared `src/`, mostly the Vulkan mesh terrain and backend code. |
 
 ### 26.3 performance vs 26.2 (2026-11-22)

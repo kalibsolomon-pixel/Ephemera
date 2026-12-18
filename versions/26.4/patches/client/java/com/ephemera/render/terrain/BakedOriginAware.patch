@@ -1,0 +1,8 @@
+--- client/java/com/ephemera/render/terrain/BakedOriginAware.java
++++ client/java/com/ephemera/render/terrain/BakedOriginAware.java
+@@ -6,4 +6,5 @@
+  * when the chunk batcher is bypassed.
+  */
+ public interface BakedOriginAware {
++	com.mojang.renderpearl.api.textures.GpuTextureView ephemera$waterMask();
+ }

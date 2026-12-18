@@ -1,0 +1,10 @@
+# Replaced by the new material system and batched ore placement.
+MaterialColumnFastMixin
+MaterialSystemFastMixin
+OreFeatureFastMixin
+# RenderPearl now owns pipeline warmup, scissor state and descriptor allocation.
+ItemPipelineWarmupMixin
+ItemPipelineWarmupTest
+RenderTypeScissorFastMixin
+GlStateManagerBindTrackingMixin
+VulkanDescriptorPlan

@@ -61,7 +61,6 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		return switch (simpleName) {
 			case "BlockStateCacheMixin", "BlockStateMixin", "StateHolderMixin", "BlocksInterningTrimMixin" -> cfg.memoryCompactBlockStates || cfg.memoryDeduplicateShapes;
 			case "BlockShapeMixin", "ArrayVoxelShapeMixin", "VoxelShapeHashMixin" -> cfg.memoryDeduplicateShapes;
-			case "CompactTrigMixin" -> cfg.engineFastMath;
 			case "ChunkModuloMixin", "LevelChunkIndexMixin", "LevelRandValueAccess", "SectionStateMixin", "FluidAccess", "FluidStateFastMixin",
 				 "FlowingFluidFastMixin", "EntityFluidInteractionFastMixin", "EntityFluidTrackerMixin",
 				 "LegacyRandomSourceAccessor", "ServerChunkCacheFastMixin", "ServerLevelTickChunkFastMixin" -> cfg.engineFastChunkLookup;
@@ -124,7 +123,6 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("ArrayVoxelShapeMixin", "ferritecore");
 		registerYield("VoxelShapeHashMixin", "ferritecore", "lithium", "radium", "canary");
 		registerYield("BlockShapeMixin", "ferritecore", "lithium", "radium", "canary");
-		registerYield("CompactTrigMixin", "lithium", "radium", "canary");
 		registerYield("ChunkModuloMixin", "lithium", "radium", "canary");
 		registerYield("LevelChunkIndexMixin", "lithium", "radium", "canary");
 		registerYield("SectionStateMixin", "lithium", "radium", "canary");

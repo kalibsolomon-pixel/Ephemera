@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/render/terrain/SectionDrawState.java
++++ client/java/com/ephemera/render/terrain/SectionDrawState.java
+@@ -113,7 +113,7 @@
+ 		if (sizes == null) {
+ 			sizes = new int[LAYER_COUNT];
+ 			for (int l = 0; l < LAYER_COUNT; l++) {
+-				sizes[l] = RenderPlatform.terrainPipeline(LAYERS[l]).getVertexFormatBinding(0).getVertexSize();
++				sizes[l] = net.minecraft.client.renderer.BindGroupLayouts.TERRAIN_VERTEX_TEXEL_FORMAT.blockSize();
+ 			}
+ 			vertexSizes = sizes;
+ 		}

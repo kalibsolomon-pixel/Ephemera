@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/compat/AuroraSdfCellMixin.java
++++ client/java/com/ephemera/mixin/client/compat/AuroraSdfCellMixin.java
+@@ -34,7 +34,7 @@
+ 			int pw = 256;
+ 			int ph = 256;
+ 			if (this.page != null) {
+-				var tex = this.page.getTexture();
++				var tex = this.page.texture.texture();
+ 				if (tex != null) {
+ 					pw = Math.max(1, tex.getWidth(0));
+ 					ph = Math.max(1, tex.getHeight(0));

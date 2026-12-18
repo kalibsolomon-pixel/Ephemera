@@ -1,0 +1,6 @@
+com.mojang.renderpearl.api.pipeline.RenderPipeline com.mojang.blaze3d.pipeline.RenderPipeline
+com.mojang.renderpearl.api.pipeline.ShaderSource com.mojang.blaze3d.pipeline.ShaderSource
+com.mojang.renderpearl.api.vertex.VertexFormat com.mojang.blaze3d.vertex.VertexFormat
+com.mojang.renderpearl.frontend.shaders.GlslCompiler com.mojang.blaze3d.pipeline.GlslCompiler
+com.mojang.blaze3d.systems.ScissorState com.mojang.renderpearl.util.ScissorState
+net.minecraft.client.renderer.RenderPipelines net.minecraft.client.renderer.pipeline.RenderPipelines

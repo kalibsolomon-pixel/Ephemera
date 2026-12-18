@@ -1,0 +1,14 @@
+--- client/java/com/ephemera/mixin/client/gui/InventoryTexturePreloadMixin.java
++++ client/java/com/ephemera/mixin/client/gui/InventoryTexturePreloadMixin.java
+@@ -17,8 +17,8 @@
+ 	@Inject(method = "registerTextures", at = @At("TAIL"))
+ 	private static void ephemera$registerInventoryTextures(TextureManager textures, CallbackInfo ci) {
+ 		if (!GuiFeatures.get().layerIndexing) return;
+-		textures.registerForNextReload(AbstractContainerScreen.INVENTORY_LOCATION);
+-		textures.registerForNextReload(Identifier.withDefaultNamespace("textures/misc/enchanted_glint_armor.png"));
+-		textures.registerForNextReload(Identifier.withDefaultNamespace("textures/misc/enchanted_glint_item.png"));
++		textures.registerProvider(AbstractContainerScreen.INVENTORY_LOCATION, net.minecraft.client.renderer.texture.TextureProvider2d.INSTANCE);
++		textures.registerProvider(Identifier.withDefaultNamespace("textures/misc/enchanted_glint_armor.png"), net.minecraft.client.renderer.texture.TextureProvider2d.INSTANCE);
++		textures.registerProvider(Identifier.withDefaultNamespace("textures/misc/enchanted_glint_item.png"), net.minecraft.client.renderer.texture.TextureProvider2d.INSTANCE);
+ 	}
+ }

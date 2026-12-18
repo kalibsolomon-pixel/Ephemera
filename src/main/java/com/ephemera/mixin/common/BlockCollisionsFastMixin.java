@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.EphemeraCommon;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -94,7 +95,7 @@ abstract class BlockCollisionsFastMixin {
 		}
 		LevelChunk chunk = (LevelChunk) getter;
 		if (chunk != this.ephemera$lastChunk) {
-			if (chunk.getLevel().isDebug()) {
+			if (LevelAccess.isDebug(chunk.getLevel())) {
 				return original.call(getter, blockPos);
 			}
 			this.ephemera$lastChunk = chunk;

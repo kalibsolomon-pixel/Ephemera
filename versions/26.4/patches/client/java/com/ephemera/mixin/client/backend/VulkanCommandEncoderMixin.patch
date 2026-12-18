@@ -1,0 +1,435 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanCommandEncoderMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanCommandEncoderMixin.java
+@@ -7,7 +7,6 @@
+ import com.ephemera.platform.RenderPlatform;
+ import com.ephemera.platform.Win32DisplayRuntime;
+ import com.ephemera.render.backend.VulkanAsyncPresenter;
+-import com.ephemera.render.backend.VulkanDescriptorPlan;
+ import com.ephemera.render.backend.VulkanDiagTracker;
+ import com.ephemera.render.backend.VulkanEncoderBridge;
+ import com.ephemera.render.backend.VulkanLowLatencyRuntime;
+@@ -47,7 +46,6 @@
+ import org.lwjgl.system.MemoryStack;
+ import org.lwjgl.system.MemoryUtil;
+ import org.lwjgl.vulkan.EXTMeshShader;
+-import org.lwjgl.vulkan.KHRDynamicRendering;
+ import org.lwjgl.vulkan.KHRSynchronization2;
+ import org.lwjgl.vulkan.VK10;
+ import org.lwjgl.vulkan.VK12;
+@@ -59,9 +57,6 @@
+ import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
+ import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
+ import org.lwjgl.vulkan.VkQueueFamilyProperties;
+-import org.lwjgl.vulkan.VkRect2D;
+-import org.lwjgl.vulkan.VkRenderingAttachmentInfo;
+-import org.lwjgl.vulkan.VkRenderingInfo;
+ import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
+ import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
+@@ -178,27 +173,7 @@
+ 	@Unique private long ephemera$lastObservedArrivalId = Long.MIN_VALUE;
+ 	@Unique private final long[] ephemera$awaitBlockSubmitId = new long[]{-1L, -1L, -1L, -1L};
+ 	@Unique private final long[] ephemera$awaitBlockReturnNs = new long[4];
+-	// Lazy dynamic render-pass coalescing (defers vkCmdEndRenderingKHR across identical attachment passes).
+-	@Unique private VulkanRenderPass ephemera$suspendedPass;
+ 	@Unique private VulkanRenderPass ephemera$pooledPass;
+-	@Unique private GpuTextureView ephemera$suspendedColorView;
+-	@Unique private GpuTextureView ephemera$suspendedDepthView;
+-	@Unique private RenderPass.RenderArea ephemera$suspendedRenderArea;
+-	@Unique private boolean ephemera$activeSingleColor;
+-	@Unique private GpuTextureView ephemera$activeColorView;
+-	@Unique private GpuTextureView ephemera$activeDepthView;
+-	@Unique private RenderPass.RenderArea ephemera$activeRenderArea;
+-	// Render-thread persistent off-heap scratch structs for createRenderPass (eliminates per-pass
+-	// LWJGL VkRenderingAttachmentInfo$Buffer, VkRenderingInfo, VkRect2D wrapper allocations).
+-	@Unique private static final int EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS = 8;
+-	@Unique private static long ephemera$rpScratchAddr;
+-	@Unique private static VkRect2D ephemera$rpRect;
+-	@Unique private static VkRenderingInfo ephemera$rpRenderingInfo;
+-	@Unique private static VkRenderingAttachmentInfo ephemera$rpDepthAttachment;
+-	@Unique private static VkRenderingAttachmentInfo.Buffer[] ephemera$rpColorBuffers;
+-	@Unique private static long ephemera$rpColorBaseAddr;
+-	@Unique private static long ephemera$rpDepthAddr;
+-	@Unique private static long ephemera$rpInfoAddr;
+ 
+ 	@Override
+ 	public VulkanDevice ephemera$device() {
+@@ -207,7 +182,6 @@
+ 
+ 	@Override
+ 	public VkCommandBuffer ephemera$commandBuffer() {
+-		ephemera$finishSuspendedPass();
+ 		ephemera$graphicsReads.markUntracked();
+ 		return commandBuffer();
+ 	}
+@@ -362,116 +336,6 @@
+ 			int res = VK12.vkGetSemaphoreCounterValue(device.vkDevice(), submitSemaphore, pVal);
+ 			return res == VK12.VK_SUCCESS ? pVal.get(0) : -1L;
+ 		}
+-	}
+-
+-	// --- Lazy dynamic render-pass coalescing & barrier flush ---
+-
+-	@Unique
+-	private void ephemera$finishSuspendedPass() {
+-		VulkanRenderPass suspended = ephemera$suspendedPass;
+-		if (suspended == null) {
+-			return;
+-		}
+-		ephemera$suspendedPass = null;
+-		ephemera$suspendedColorView = null;
+-		ephemera$suspendedDepthView = null;
+-		ephemera$suspendedRenderArea = null;
+-		if (currentCommandBuffer != null) {
+-			KHRDynamicRendering.vkCmdEndRenderingKHR(currentCommandBuffer);
+-			device.instance().debug().endDebugGroup(currentCommandBuffer);
+-		}
+-		if (suspended instanceof VulkanRenderPassBridge bridge) {
+-			if (ephemera$pooledPass == null && RenderSystem.isOnRenderThread() && bridge.ephemera$canPool()) {
+-				bridge.ephemera$parkForPool();
+-				ephemera$pooledPass = suspended;
+-			} else {
+-				bridge.ephemera$releaseBindings();
+-			}
+-		}
+-		ephemera$pendingGraphics = true;
+-	}
+-
+-	@Unique
+-	private static boolean ephemera$ensureRenderPassScratch() {
+-		if (ephemera$rpScratchAddr != 0L) {
+-			return true;
+-		}
+-		int rectSize = (VkRect2D.SIZEOF + 15) & ~15;
+-		int infoSize = (VkRenderingInfo.SIZEOF + 15) & ~15;
+-		int attSize = (VkRenderingAttachmentInfo.SIZEOF + 15) & ~15;
+-		int colorBytes = VkRenderingAttachmentInfo.SIZEOF * EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS;
+-		long total = rectSize + infoSize + attSize + colorBytes;
+-		long addr = MemoryUtil.nmemCalloc(1L, total);
+-		if (addr == 0L) {
+-			return false;
+-		}
+-		long infoAddr = addr + rectSize;
+-		long depthAddr = infoAddr + infoSize;
+-		long colorAddr = depthAddr + attSize;
+-		ephemera$rpRect = VkRect2D.create(addr);
+-		ephemera$rpRenderingInfo = VkRenderingInfo.create(infoAddr);
+-		ephemera$rpDepthAttachment = VkRenderingAttachmentInfo.create(depthAddr);
+-		VkRenderingAttachmentInfo.Buffer[] bufs = new VkRenderingAttachmentInfo.Buffer[EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS + 1];
+-		for (int i = 1; i <= EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS; i++) {
+-			bufs[i] = VkRenderingAttachmentInfo.create(colorAddr, i);
+-		}
+-		ephemera$rpInfoAddr = infoAddr;
+-		ephemera$rpDepthAddr = depthAddr;
+-		ephemera$rpColorBaseAddr = colorAddr;
+-		ephemera$rpColorBuffers = bufs;
+-		ephemera$rpScratchAddr = addr;
+-		return true;
+-	}
+-
+-	@Redirect(
+-		method = "createRenderPass",
+-		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRect2D;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRect2D;")
+-	)
+-	private VkRect2D ephemera$reuseRenderPassRect(MemoryStack stack) {
+-		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+-			MemoryUtil.memSet(ephemera$rpScratchAddr, 0, VkRect2D.SIZEOF);
+-			return ephemera$rpRect;
+-		}
+-		return VkRect2D.calloc(stack);
+-	}
+-
+-	@Redirect(
+-		method = "createRenderPass",
+-		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo$Buffer;")
+-	)
+-	private VkRenderingAttachmentInfo.Buffer ephemera$reuseColorAttachments(int capacity, MemoryStack stack) {
+-		if (capacity >= 1 && capacity <= EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS
+-			&& RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+-			MemoryUtil.memSet(ephemera$rpColorBaseAddr, 0, (long) capacity * VkRenderingAttachmentInfo.SIZEOF);
+-			VkRenderingAttachmentInfo.Buffer buf = ephemera$rpColorBuffers[capacity];
+-			buf.position(0).limit(capacity);
+-			return buf;
+-		}
+-		return VkRenderingAttachmentInfo.calloc(capacity, stack);
+-	}
+-
+-	@Redirect(
+-		method = "createRenderPass",
+-		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingInfo;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingInfo;")
+-	)
+-	private VkRenderingInfo ephemera$reuseRenderingInfo(MemoryStack stack) {
+-		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+-			MemoryUtil.memSet(ephemera$rpInfoAddr, 0, VkRenderingInfo.SIZEOF);
+-			return ephemera$rpRenderingInfo;
+-		}
+-		return VkRenderingInfo.calloc(stack);
+-	}
+-
+-	@Redirect(
+-		method = "createRenderPass",
+-		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;calloc(Lorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkRenderingAttachmentInfo;")
+-	)
+-	private VkRenderingAttachmentInfo ephemera$reuseDepthAttachment(MemoryStack stack) {
+-		if (RenderSystem.isOnRenderThread() && ephemera$ensureRenderPassScratch()) {
+-			MemoryUtil.memSet(ephemera$rpDepthAddr, 0, VkRenderingAttachmentInfo.SIZEOF);
+-			return ephemera$rpDepthAttachment;
+-		}
+-		return VkRenderingAttachmentInfo.calloc(stack);
+ 	}
+ 
+ 	@Redirect(
+@@ -486,31 +350,26 @@
+ 		RenderPass.RenderArea area,
+ 		int outWidth,
+ 		int outHeight,
+-		boolean depth,
+ 		Supplier<String> label
+ 	) {
+ 		VulkanRenderPass pooled = ephemera$pooledPass;
+ 		if (pooled != null && RenderSystem.isOnRenderThread()) {
+ 			ephemera$pooledPass = null;
+ 			if (pooled instanceof VulkanRenderPassBridge bridge
+-				&& bridge.ephemera$tryReinit(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, depth, label)) {
++				&& bridge.ephemera$tryReinit(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, false, label)) {
+ 				return pooled;
+ 			}
+ 			if (pooled instanceof VulkanRenderPassBridge bridge) {
+ 				bridge.ephemera$releaseBindings();
+ 			}
+ 		}
+-		return new VulkanRenderPass(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, depth, label);
+-	}
+-
+-	// Keep the wrappers small so HotSpot can inline the continuation. Resuming a pass
+-	// needs neither a cancellable callback nor an argument array for the vanilla call.
++		return new VulkanRenderPass(dev, enc, cmdBuf, cpStorage, area, outWidth, outHeight, label);
++	}
++
+ 	@WrapMethod(method = "createRenderPass")
+ 	private RenderPassBackend ephemera$openPass(RenderPassDescriptor descriptor, Operation<RenderPassBackend> original) {
+-		VulkanRenderPass resumed = ephemera$coalesceOrFlushBeforeRenderPass(descriptor);
+-		if (resumed != null) {
+-			return resumed;
+-		}
++		// RenderPass2 requires explicit attachment loads, stores and subpass transitions.
++		ephemera$flushBarriers();
+ 		RenderPassBackend pass = original.call(descriptor);
+ 		if (!(pass instanceof VulkanRenderPassBridge)) {
+ 			ephemera$graphicsReads.markUntracked();
+@@ -518,75 +377,9 @@
+ 		return pass;
+ 	}
+ 
+-	@Unique
+-	private VulkanRenderPass ephemera$coalesceOrFlushBeforeRenderPass(RenderPassDescriptor descriptor) {
+-		List<RenderPassDescriptor.Attachment<java.util.Optional<org.joml.Vector4fc>>> colors = descriptor.colorAttachments();
+-		boolean singleColor = colors != null && colors.size() == 1
+-			&& colors.get(0) != null && colors.get(0).textureView() != null;
+-		GpuTextureView cView = singleColor ? colors.get(0).textureView() : null;
+-		boolean cNoClear = singleColor && colors.get(0).clearValue().isEmpty();
+-		RenderPassDescriptor.Attachment<java.util.OptionalDouble> dAtt = descriptor.depthAttachment();
+-		GpuTextureView dView = dAtt != null ? dAtt.textureView() : null;
+-		boolean dNoClear = dAtt == null || dAtt.clearValue().isEmpty();
+-		RenderPass.RenderArea area = RenderPlatform.renderArea(descriptor);
+-
+-		VulkanRenderPass suspended = ephemera$suspendedPass;
+-		if (suspended != null) {
+-			if (!ephemera$transfers.pending() && singleColor && cNoClear && dNoClear
+-				&& cView == ephemera$suspendedColorView
+-				&& dView == ephemera$suspendedDepthView
+-				&& Objects.equals(area, ephemera$suspendedRenderArea)
+-				&& currentCommandBuffer != null) {
+-				ephemera$suspendedPass = null;
+-				ephemera$suspendedColorView = null;
+-				ephemera$suspendedDepthView = null;
+-				ephemera$suspendedRenderArea = null;
+-				currentRenderPass = suspended;
+-				ephemera$activeSingleColor = true;
+-				ephemera$activeColorView = cView;
+-				ephemera$activeDepthView = dView;
+-				ephemera$activeRenderArea = area;
+-				if (suspended instanceof VulkanRenderPassBridge bridge) {
+-					bridge.ephemera$prepareForReuse();
+-				}
+-				if (VulkanDiagTracker.ENABLED) {
+-					VulkanDiagTracker.recordRenderPass(true);
+-				}
+-				return suspended;
+-			}
+-			ephemera$finishSuspendedPass();
+-		}
+-		if (VulkanDiagTracker.ENABLED) {
+-			VulkanDiagTracker.recordRenderPass(false);
+-		}
+-		ephemera$activeSingleColor = singleColor;
+-		ephemera$activeColorView = cView;
+-		ephemera$activeDepthView = dView;
+-		ephemera$activeRenderArea = area;
+-		ephemera$flushBarriers();
+-		return null;
+-	}
+-
+ 	@Inject(method = "endCommandBuffer", at = @At("HEAD"))
+ 	private void ephemera$flushBeforeEndCommandBuffer(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		ephemera$flushBarriers();
+-	}
+-
+-	@Inject(method = {"waitSemaphore", "signalSemaphore", "execute", "writeTimestamp"}, at = @At("HEAD"))
+-	private void ephemera$finishSuspendedBeforeQueueOp(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+-	}
+-
+-	/**
+-	 * MC 26.2 {@code VulkanGpuTexture.<init>} records an {@code UNDEFINED -> GENERAL} image layout
+-	 * barrier directly onto {@code textureInitCommandBuffer()} (which delegates to {@code commandBuffer()}).
+-	 * End any lazily suspended dynamic render pass first so the barrier is never recorded illegally
+-	 * inside an open {@code vkCmdBeginRenderingKHR} (VUID-vkCmdPipelineBarrier-renderPass-06189).
+-	 */
+-	@Inject(method = "textureInitCommandBuffer", at = @At("HEAD"), require = 0)
+-	private void ephemera$finishSuspendedBeforeTextureInit(CallbackInfoReturnable<VkCommandBuffer> cir) {
+-		ephemera$finishSuspendedPass();
+ 	}
+ 
+ 	/**
+@@ -693,7 +486,6 @@
+ 
+ 	@Inject(method = "submit", at = @At("HEAD"))
+ 	private void ephemera$diagSubmitStart(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		VulkanLowLatencyRuntime.registerEncoder(this);
+ 		// Fallback end timestamp if a frame submitted without blitFromTexture (e.g. minimized/headless).
+ 		if (ephemera$tsStartWritten) {
+@@ -929,7 +721,6 @@
+ 	/** {@code destroy()} closes the submission + waits the queue; {@code getTimestampNow()} submits directly. */
+ 	@Inject(method = "destroy", at = @At("HEAD"))
+ 	private void ephemera$drainAsyncQueueOnDestroy(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		VulkanLowLatencyRuntime.unregisterEncoder(this);
+ 		VulkanAsyncPresenter.awaitIdle();
+ 		VulkanAsyncPresenter.resetSubmittedIndex();
+@@ -937,7 +728,6 @@
+ 
+ 	@Inject(method = "getTimestampNow", at = @At("HEAD"))
+ 	private void ephemera$drainAsyncQueueOnTimestamp(CallbackInfoReturnable<Long> cir) {
+-		ephemera$finishSuspendedPass();
+ 		VulkanAsyncPresenter.awaitIdle();
+ 	}
+ 
+@@ -961,9 +751,6 @@
+ 		if (scratch != 0L) {
+ 			ephemera$scratch = 0L;
+ 			MemoryUtil.nmemFree(scratch);
+-		}
+-		if (RenderSystem.isOnRenderThread()) {
+-			VulkanDescriptorPlan.clearRenderThreadCache();
+ 		}
+ 	}
+ 
+@@ -1077,13 +864,8 @@
+ 		}
+ 	}
+ 
+-	// --- Render pass end: lazily suspend compatible passes or release pooled bindings & defer barrier ---
+-
+ 	@WrapMethod(method = "submitRenderPass")
+ 	private void ephemera$closePass(Operation<Void> original) {
+-		if (ephemera$trySuspendPass()) {
+-			return;
+-		}
+ 		VulkanRenderPass closing = currentRenderPass;
+ 		original.call();
+ 		if (closing instanceof VulkanRenderPassBridge bridge) {
+@@ -1094,25 +876,6 @@
+ 				bridge.ephemera$releaseBindings();
+ 			}
+ 		}
+-	}
+-
+-	@Unique
+-	private boolean ephemera$trySuspendPass() {
+-		if (currentRenderPass != null
+-			&& ephemera$activeSingleColor
+-			&& currentCommandBuffer != null
+-			&& VulkanModernCapabilities.modernSyncActive()
+-			&& VulkanModernCapabilities.get().checkpointsBypassed()
+-			&& currentRenderPass instanceof VulkanRenderPassBridge bridge
+-			&& bridge.ephemera$canSuspend()) {
+-			ephemera$suspendedPass = currentRenderPass;
+-			ephemera$suspendedColorView = ephemera$activeColorView;
+-			ephemera$suspendedDepthView = ephemera$activeDepthView;
+-			ephemera$suspendedRenderArea = ephemera$activeRenderArea;
+-			currentRenderPass = null;
+-			return true;
+-		}
+-		return false;
+ 	}
+ 
+ 	@WrapOperation(
+@@ -1159,7 +922,6 @@
+ 
+ 	@Inject(method = "writeToBuffer", at = @At("HEAD"), cancellable = true)
+ 	private void ephemera$syncBeforeWriteBuffer(GpuBufferSlice slice, ByteBuffer data, CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		if (!VulkanModernCapabilities.modernSyncActive()) {
+ 			return;
+ 		}
+@@ -1209,7 +971,6 @@
+ 	@Inject(method = "writeToTexture", at = @At("HEAD"))
+ 	private void ephemera$syncBeforeWriteTexture(GpuTexture texture, ByteBuffer data, int mip, int depthOrLayer,
+ 												 int x, int y, int width, int height, CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		if (VulkanModernCapabilities.modernSyncActive()) {
+ 			// Whole image: sub-rectangle writes share one layout and are not split by range.
+ 			long handle = texture instanceof VulkanGpuTexture vk ? vk.vkImage() : 0L;
+@@ -1234,7 +995,6 @@
+ 	 */
+ 	@Inject(method = "copyToBuffer", at = @At("HEAD"), cancellable = true)
+ 	private void ephemera$syncBeforeCopyBuffer(GpuBufferSlice src, GpuBufferSlice dst, CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		if (!VulkanModernCapabilities.modernSyncActive()) {
+ 			return;
+ 		}
+@@ -1281,20 +1041,9 @@
+ 		"clearColorAndDepthTextures"},
+ 		at = @At("HEAD"))
+ 	private void ephemera$syncBeforeDependentTransfer(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		if (VulkanModernCapabilities.modernSyncActive()) {
+ 			ephemera$flushBarriers();
+ 		}
+-	}
+-
+-	/**
+-	 * Sub-rectangle {@code clearColorAndDepthTextures} opens a pass on temporary {@code GpuTextureView}s
+-	 * and closes those views before returning; finish any suspended pass immediately so closed views
+-	 * are never kept alive inside an open {@code vkCmdBeginRenderingKHR}.
+-	 */
+-	@Inject(method = "clearColorAndDepthTextures", at = @At("RETURN"))
+-	private void ephemera$finishSuspendedAfterRectClear(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 	}
+ 
+ 	@WrapOperation(
+@@ -1314,18 +1063,17 @@
+ 	// --- GPU-to-CPU readback (screenshots / pixel reads): flush first, then narrow transfer->host barrier ---
+ 
+ 	@Inject(
+-		method = "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",
++		method = "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JIIIII)V",
+ 		at = @At("HEAD")
+ 	)
+ 	private void ephemera$syncBeforeReadback(CallbackInfo ci) {
+-		ephemera$finishSuspendedPass();
+ 		if (VulkanModernCapabilities.modernSyncActive()) {
+ 			ephemera$flushBarriers();
+ 		}
+ 	}
+ 
+ 	@WrapOperation(
+-		method = "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JLjava/lang/Runnable;IIIII)V",
++		method = "copyTextureToBuffer(Lcom/mojang/renderpearl/api/textures/GpuTexture;Lcom/mojang/renderpearl/api/buffers/GpuBuffer;JIIIII)V",
+ 		at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/backend/vulkan/VulkanCommandEncoder;memoryBarrier(Lorg/lwjgl/system/MemoryStack;)V")
+ 	)
+ 	private void ephemera$narrowReadbackBarrier(VulkanCommandEncoder self, MemoryStack stack, Operation<Void> original) {

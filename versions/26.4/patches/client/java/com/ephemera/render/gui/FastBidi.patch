@@ -1,0 +1,12 @@
+--- client/java/com/ephemera/render/gui/FastBidi.java
++++ client/java/com/ephemera/render/gui/FastBidi.java
+@@ -173,8 +173,7 @@
+ 		}
+ 		try {
+ 			collector.reset(defaultRtl);
+-			text.visit(collector, Style.EMPTY);
+-			if (collector.rejected) {
++			if (text.visit(collector, Boolean.FALSE, Style.EMPTY).isPresent() || collector.rejected) {
+ 				return null;
+ 			}
+ 			int count = collector.count;

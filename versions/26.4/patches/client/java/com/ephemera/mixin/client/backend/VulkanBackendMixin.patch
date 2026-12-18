@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/backend/VulkanBackendMixin.java
++++ client/java/com/ephemera/mixin/client/backend/VulkanBackendMixin.java
+@@ -29,7 +29,7 @@
+ @Mixin(VulkanBackend.class)
+ abstract class VulkanBackendMixin {
+ 	private static final String CREATE_DEVICE =
+-		"createDevice(Lcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;";
++		"createDevice(Ljava/lang/String;ILcom/mojang/renderpearl/api/device/GpuDebugOptions;)Lcom/mojang/renderpearl/api/device/GpuDevice;";
+ 
+ 	@WrapOperation(
+ 		method = CREATE_DEVICE,

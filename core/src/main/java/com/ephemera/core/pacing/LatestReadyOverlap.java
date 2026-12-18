@@ -10,17 +10,24 @@ public final class LatestReadyOverlap {
 	private long previousNs;
 	private int refreshHz;
 	private int fast;
+	private boolean toleratedStall;
 
 	public void reset() {
 		previousNs = 0;
 		refreshHz = fast = 0;
+		toleratedStall = false;
 	}
 
 	/** A zero rate opts out immediately, including cap changes without a new surface. */
 	public boolean onPresent(long nowNs, int eligibleRefreshHz) {
+		return onPresent(nowNs, eligibleRefreshHz, false);
+	}
+
+	public boolean onPresent(long nowNs, int eligibleRefreshHz, boolean lateRender) {
 		long elapsed = nowNs - previousNs;
 		if (eligibleRefreshHz <= 0 || refreshHz != eligibleRefreshHz || elapsed <= 0) {
 			fast = 0;
+			toleratedStall = false;
 			refreshHz = eligibleRefreshHz;
 			previousNs = nowNs;
 			return false;
@@ -30,7 +37,17 @@ public final class LatestReadyOverlap {
 		// Require twice refresh to enter. A return to near-refresh timing
 		// puts acquisition back before input on subsequent frames.
 		if (fast == FAST_INTERVALS) {
-			if (elapsed < period * 3 / 4) return true;
+			if (elapsed < period * 3 / 4) {
+				toleratedStall = false;
+				return true;
+			}
+			// One known render stall says nothing about swapchain backpressure.
+			// Require a fast return immediately afterwards to stay asynchronous.
+			if (lateRender && !toleratedStall && elapsed > period * 3 / 2) {
+				toleratedStall = true;
+				return true;
+			}
+			toleratedStall = false;
 			fast = 0;
 		} else if (elapsed < period / 2) {
 			fast++;

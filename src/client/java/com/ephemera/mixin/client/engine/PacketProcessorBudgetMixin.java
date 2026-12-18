@@ -9,6 +9,7 @@ import java.util.Queue;
 import java.util.function.BooleanSupplier;
 import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -24,10 +25,9 @@ import org.spongepowered.asm.mixin.Unique;
  * callers while leaving vanilla {@link PacketProcessor#processQueuedPackets()} completely
  * untouched for the integrated/dedicated server thread and all non-gameplay callers.
  *
- * <p>When the base frame deadline elapses mid-queue, yields immediately before heavy chunk/light
- * packets (preserving chunk-flight smoothing and strict FIFO order) while allowing a bounded tail
- * of lightweight gameplay/combat/entity packets to finish atomically on the same frame so
- * multiplayer entity motion and combat updates do not visibly split across high-FPS frames.
+ * <p>After the deadline, yield at chunk boundaries. On a simulation tick finish the contiguous
+ * gameplay batch. Between ticks, also yield before spawning another entity and limit the tail
+ * of lightweight packets. No packet can bypass a deferred entry.
  */
 @Mixin(PacketProcessor.class)
 abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess {
@@ -65,7 +65,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	}
 
 	@Unique
-	private static boolean ephemera$isHeavyChunkPacket(Object entry) {
+	private static boolean ephemera$isHeavyPacket(Object entry, boolean tick) {
 		MethodHandle getter = EPHEMERA$PACKET;
 		if (getter == null || entry == null) {
 			return true;
@@ -76,7 +76,9 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 		} catch (Throwable t) {
 			return true;
 		}
-		return packet instanceof ClientboundLevelChunkWithLightPacket
+		// Spawn waves are expensive, but retain vanilla entity ordering on simulation ticks.
+		return (!tick && packet instanceof ClientboundAddEntityPacket)
+			|| packet instanceof ClientboundLevelChunkWithLightPacket
 			|| packet instanceof ClientboundLightUpdatePacket
 			|| packet instanceof ClientboundForgetLevelChunkPacket
 			|| packet instanceof ClientboundChunksBiomesPacket
@@ -89,7 +91,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	}
 
 	@Override
-	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting) {
+	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
 		MethodHandle handle = EPHEMERA$HANDLE;
 		if (handle == null || deadlineNs == Long.MAX_VALUE) {
 			this.processQueuedPackets();
@@ -128,8 +130,8 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 				if (next == null) {
 					return false;
 				}
-				boolean heavy = ephemera$isHeavyChunkPacket(next);
-				if (FramePacketBudget.shouldYieldAtDeadline(heavy, gameplayTailPackets, nowNs, deadlineNs)) {
+				boolean heavy = ephemera$isHeavyPacket(next, tick);
+				if (FramePacketBudget.shouldYieldAtDeadline(heavy, gameplayTailPackets, nowNs, deadlineNs, tick)) {
 					return !this.closed && !this.packetsToBeHandled.isEmpty();
 				}
 				gameplayTailPackets++;

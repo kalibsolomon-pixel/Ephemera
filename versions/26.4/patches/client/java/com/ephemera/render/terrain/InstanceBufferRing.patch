@@ -1,0 +1,65 @@
+--- client/java/com/ephemera/render/terrain/InstanceBufferRing.java
++++ client/java/com/ephemera/render/terrain/InstanceBufferRing.java
+@@ -9,18 +9,9 @@
+ import org.jspecify.annotations.Nullable;
+ import org.lwjgl.system.MemoryUtil;
+ 
+-/**
+- * Four rotating GPU vertex buffers holding 26.3's 16-byte per-instance {@code ChunkSectionInfo}
+- * entries ({@code ivec3 ChunkPosition, float ChunkVisibility}) bound to vertex buffer slot 1.
+- *
+- * <p>With region-relative baking, settled sections in the same 16x8x16-section region share a
+- * single 16-byte entry, keeping uploads tiny (typically &lt; 1 KB) and enabling zero-upload reuse
+- * across steady frames. Persistent mapping writes straight into mapped memory without a staging
+- * copy or transfer barrier. Otherwise entries go through a {@code MemoryUtil.memAlloc} staging
+- * buffer that is freed explicitly when it grows and on {@link #close}, never left to the GC cleaner.
+- */
++/** Rotating per-layer instance buffers. Each instance addresses both streams of a packed section. */
+ final class InstanceBufferRing {
+-	static final int BYTES_PER_ENTRY = 16;
++	static final int BYTES_PER_ENTRY = com.mojang.blaze3d.vertex.DefaultVertexFormat.CHUNK_DATA_INSTANCED.getVertexSize();
+ 	private static final int FRAMES = 4;
+ 	private static final int MIN_BYTES = 4096;
+ 
+@@ -30,8 +21,8 @@
+ 	private int frame;
+ 	private @Nullable ByteBuffer staging;
+ 
+-	/** Uploads {@code count} packed {@code (x, y, z, visibility)} entries into the next ring slot. */
+-	@Nullable GpuBufferSlice upload(int[] xs, int[] ys, int[] zs, float[] vis, int count) {
++	/** Uploads {@code count} packed {@code (x, y, z, visibility, faceStart, bakedStart)} entries into the next ring slot. */
++	@Nullable GpuBufferSlice upload(int[] xs, int[] ys, int[] zs, float[] vis, int[] starts, int[] baked, int count) {
+ 		int bytes = count * BYTES_PER_ENTRY;
+ 		if (bytes <= 0) {
+ 			return null;
+@@ -41,11 +32,11 @@
+ 		GpuBuffer buffer = next(current, bytes);
+ 		if (mapped) {
+ 			try (GpuBufferSlice.MappedView view = buffer.map(0L, bytes, false, true)) {
+-				writeEntries(view.data(), xs, ys, zs, vis, count);
++				writeEntries(view.data(), xs, ys, zs, vis, starts, baked, count);
+ 			}
+ 		} else {
+ 			ByteBuffer data = staging(bytes);
+-			writeEntries(data, xs, ys, zs, vis, count);
++			writeEntries(data, xs, ys, zs, vis, starts, baked, count);
+ 			data.position(0).limit(bytes);
+ 			// Both backends copy the bytes out before returning (glBufferSubData / transient staging).
+ 			current.createCommandEncoder().writeToBuffer(buffer.slice(0L, bytes), data);
+@@ -73,13 +64,15 @@
+ 		}
+ 	}
+ 
+-	private static void writeEntries(ByteBuffer out, int[] xs, int[] ys, int[] zs, float[] vis, int count) {
++	static void writeEntries(ByteBuffer out, int[] xs, int[] ys, int[] zs, float[] vis, int[] starts, int[] baked, int count) {
+ 		int p = 0;
+ 		for (int i = 0; i < count; i++, p += BYTES_PER_ENTRY) {
+ 			out.putInt(p, xs[i]);
+ 			out.putInt(p + 4, ys[i]);
+ 			out.putInt(p + 8, zs[i]);
+ 			out.putFloat(p + 12, vis[i]);
++			out.putInt(p + 16, starts[i]);
++			out.putInt(p + 20, baked[i]);
+ 		}
+ 	}
+ 

@@ -1,0 +1,10 @@
+--- client/java/com/ephemera/mixin/client/ui/TooltipAccessor.java
++++ client/java/com/ephemera/mixin/client/ui/TooltipAccessor.java
+@@ -7,5 +7,6 @@
+ 
+ @Mixin(Tooltip.class)
+ public interface TooltipAccessor {
+-	@Accessor("message") Component ephemera$message();
++	@Accessor("title") Component ephemera$title();
++	@Accessor("messages") java.util.List<Component> ephemera$messages();
+ }

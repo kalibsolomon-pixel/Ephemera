@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/render/terrain/FluidSurface.java
++++ client/java/com/ephemera/render/terrain/FluidSurface.java
+@@ -28,7 +28,7 @@
+ 		for (int dx = -1; dx <= 1; dx++) {
+ 			for (int dz = -1; dz <= 1; dz++) {
+ 				var state = region.getBlockState(cursor.set(above.getX() + dx, above.getY(), above.getZ() + dz));
+-				if (!state.getFluidState().getType().isSame(type) && !state.isSolidRender()) return true;
++				if (state.getFluidState().getType() != type && !state.isSolidRender()) return true;
+ 			}
+ 		}
+ 		return false;
