@@ -8,6 +8,7 @@ import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.core.diagnostics.InputCadence;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.diagnostics.MotionTiming;
+import com.ephemera.core.diagnostics.StutterRecorder;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.culling.EphemeraVisibilityService;
@@ -20,19 +21,21 @@ import java.lang.management.ManagementFactory;
 import java.util.Locale;
 import java.util.function.ToIntFunction;
 
-/**
- * Live frame statistics for the settings screen and the diagnostics HUD. Frames are only sampled
- * while a consumer is watching (HUD enabled or the Diagnostics tab open), so the idle cost is one
- * volatile read per frame.
- */
+/** Gameplay-only statistics. Extra probes are enabled only by the recorder or HUD. */
 public final class VisualsDiagnostics {
-	private static final float[] snapshotFrames = new float[600];
-	private static final FrameMetrics METRICS = new FrameMetrics(snapshotFrames.length);
+	private static final int HUD_FRAMES = 4096;
+	private static final float[] snapshotFrames = new float[262144];
+	private static final FrameMetrics METRICS = new FrameMetrics(snapshotFrames.length, StutterRecorder.WINDOW_NS);
+	private static StutterRecorder recorder;
+	private static StutterRecorder.Capture pinned, latest;
+	private static long packetNs, pipelineNs, mouseNs;
+	private static java.lang.ref.WeakReference<Object> level;
+	private static boolean playing;
 	private static final InputCadence INPUT = new InputCadence();
 	private static String inputJitter;
 	private static final MotionTiming MOTION = new MotionTiming();
 	private static double motionStepMs = Double.NaN;
-	private static FrameHitches hitches;
+	private static final FrameHitches HITCHES = new FrameHitches();
 	private static FrameHitches.Snapshot hitchSnapshot;
 	private static final long SNAPSHOT_INTERVAL_NS = 250_000_000L;
 
@@ -42,7 +45,7 @@ public final class VisualsDiagnostics {
 	private static long cachedAtNs;
 	private static boolean cacheInitialized;
 	private static String backend;
-	/** Sampling state as of the previous {@link #onFrame(long)}; drives fresh-window resets. */
+	/** Whether the preceding frame collected detailed timings. */
 	private static boolean wasSampling;
 
 	private VisualsDiagnostics() {}
@@ -50,23 +53,51 @@ public final class VisualsDiagnostics {
 	/** A screen or overlay calls this while it needs live data; pair with {@link #release()}. */
 	public static void acquire() {
 		viewers++;
+		cacheInitialized = false;
 	}
 
 	public static void release() {
 		if (viewers > 0) {
 			viewers--;
+			cacheInitialized = false;
 		}
 	}
 
-	public static boolean wantsFrames() {
-		return viewers > 0 || VisualsRuntime.cfg().diagnosticsHudOverlay;
+	public static boolean recording() {
+		return recorder != null;
+	}
+
+	public static void packetsProcessed(long elapsedNs) {
+		packetNs += elapsedNs;
+	}
+
+	public static void pipelineCompiled(long elapsedNs) {
+		pipelineNs += elapsedNs;
+	}
+
+	public static boolean pinCapture() {
+		if (recorder == null || !playing) return false;
+		pinned = recorder.capture();
+		return true;
+	}
+
+	public static boolean pinned() {
+		return pinned != null;
+	}
+
+	public static StutterRecorder.Capture capture() {
+		if (pinned != null) return pinned;
+		if (recorder == null) return null;
+		if (latest == null) latest = recorder.capture();
+		return latest;
 	}
 
 	/** Called immediately before Minecraft consumes mouse movement. Ignore menus and lost focus. */
 	public static void onMouseSample(Minecraft mc) {
 		if (wasSampling && mc.level != null && mc.isWindowActive() && mc.mouseHandler.isMouseGrabbed()
 				&& mc.gui.screen() == null && mc.gui.overlay() == null && !mc.isPaused()) {
-			INPUT.sampled(System.nanoTime());
+			mouseNs = System.nanoTime();
+			INPUT.sampled(mouseNs);
 		}
 	}
 
@@ -74,50 +105,72 @@ public final class VisualsDiagnostics {
 		if (wasSampling) motionStepMs = elapsedMs;
 	}
 
-	/** Called once per rendered frame; samples the clock only while a consumer is watching. */
 	public static void onFrame() {
-		onFrame(0L);
+		onFrame(0L, 0L);
 	}
 
-	/**
-	 * Called exactly once per rendered frame with the frame's present-cadence timestamp
-	 * ({@code System.nanoTime()} ticks), or {@code 0} to read the clock only while sampling.
-	 */
-	public static void onFrame(long timestampNs) {
-		boolean wants = wantsFrames();
-		if (wants != wasSampling) {
-			wasSampling = wants;
-			if (wants) {
-				// Fresh window only when sampling actually starts. Opening the settings screen while
-				// the HUD overlay is already watching must not wipe the live stats it is showing, and
-				// a fresh start must not fold the idle gap into its first sample (a stale
-				// lastFrameNs would otherwise record a multi-minute "frame").
-				METRICS.reset();
-				INPUT.reset();
-				MOTION.reset();
-				motionStepMs = Double.NaN;
-				if (hitches == null) hitches = new FrameHitches();
-				else hitches.reset();
-				hitchSnapshot = null;
-				inputJitter = null;
-				cacheInitialized = false;
-			}
+	/** One present-cadence timestamp per frame, or zero for the fallback HUD hook. */
+	public static void onFrame(long timestampNs, long acquireNs) {
+		Minecraft mc = Minecraft.getInstance();
+		Object currentLevel = mc == null ? null : mc.level;
+		if (currentLevel == null ? level != null : level == null || !level.refersTo(currentLevel)) {
+			level = currentLevel == null ? null : new java.lang.ref.WeakReference<>(currentLevel);
+			METRICS.reset();
+			wasSampling = playing = cacheInitialized = false;
+			recorder = null;
+			pinned = latest = null;
+			resetDetails();
 		}
-		if (wants) {
+		var cfg = VisualsRuntime.cfg();
+		boolean enabled = currentLevel != null && cfg.stutterRecorder;
+		if (enabled != recording()) {
+			recorder = enabled ? new StutterRecorder() : null;
+			pinned = latest = null;
+		}
+		boolean details = currentLevel != null && (enabled || cfg.diagnosticsHudOverlay);
+		if (details != wasSampling) {
+			wasSampling = details;
+			resetDetails();
+		}
+		boolean gameplay = currentLevel != null && mc.isWindowActive() && mc.gui.screen() == null
+			&& mc.gui.overlay() == null && !mc.isPaused();
+		if (gameplay != playing) {
+			playing = gameplay;
+			cacheInitialized = false;
+			METRICS.suspend();
+			HITCHES.suspend();
+			MOTION.suspend();
+			INPUT.frame(0);
+			if (recorder != null) recorder.suspend();
+		}
+		if (playing) {
 			long now = timestampNs != 0L ? timestampNs : System.nanoTime();
 			METRICS.recordTimestamp(now);
-			INPUT.frame(now);
-			Minecraft mc = Minecraft.getInstance();
-			if (mc != null && mc.level != null && mc.isWindowActive() && mc.gui.screen() == null
-					&& mc.gui.overlay() == null && !mc.isPaused()) {
-				hitches.frame(now, targetFps(mc), EphemeraPacerRuntime.detectedRefreshRate(mc), GcCounters.count());
+			if (details) {
+				INPUT.frame(now);
+				int target = targetFps(mc), refresh = EphemeraPacerRuntime.detectedRefreshRate(mc);
+				long gc = GcCounters.count();
+				HITCHES.frame(now, target, refresh, gc);
 				MOTION.frame(now, motionStepMs, EphemeraPacerRuntime.renderOffsetNs());
-			} else {
-				hitches.suspend();
-				MOTION.suspend();
+				if (recorder != null) {
+					int rate = target > 0 && refresh > 0 ? Math.min(target, refresh) : Math.max(target, refresh);
+					recorder.frame(now, rate, gc, packetNs, EphemeraPacerRuntime.budget().frameStreamingSpentNs(),
+						acquireNs, pipelineNs, mouseNs);
+					latest = null;
+				}
 			}
-			motionStepMs = Double.NaN;
 		}
+		packetNs = pipelineNs = mouseNs = 0;
+		motionStepMs = Double.NaN;
+	}
+
+	private static void resetDetails() {
+		INPUT.reset();
+		MOTION.reset();
+		HITCHES.reset();
+		hitchSnapshot = null;
+		inputJitter = null;
+		cacheInitialized = false;
 	}
 
 	/** Resolve the JVM counters only when sampling gameplay. Negative means unavailable. */
@@ -158,10 +211,10 @@ public final class VisualsDiagnostics {
 
 	public static FrameMetrics.Snapshot snapshot() {
 		long now = System.nanoTime();
-		if (!cacheInitialized || now - cachedAtNs >= SNAPSHOT_INTERVAL_NS) {
-			cached = METRICS.snapshot();
-			hitchSnapshot = hitches == null ? null : hitches.snapshot();
-			METRICS.copyRecentMs(snapshotFrames, snapshotFrames.length);
+		if (!cacheInitialized || (playing && now - cachedAtNs >= SNAPSHOT_INTERVAL_NS)) {
+			cached = viewers > 0 ? METRICS.snapshot() : METRICS.snapshot(HUD_FRAMES);
+			hitchSnapshot = HITCHES.snapshot();
+			if (viewers > 0) METRICS.copyRecentMs(snapshotFrames, cached.samples());
 			double jitter = INPUT.p99Ms();
 			inputJitter = Double.isFinite(jitter) ? String.format(Locale.ROOT, "%.2f ms", jitter) : null;
 			cachedText = null;
@@ -195,7 +248,7 @@ public final class VisualsDiagnostics {
 	}
 
 	public static FrameHitches.Timeline gameplayTimeline() {
-		return hitches == null ? null : hitches.timeline();
+		return HITCHES.timeline();
 	}
 
 	public static String hitchText() {
@@ -214,10 +267,10 @@ public final class VisualsDiagnostics {
 		FrameMetrics.Snapshot s = snapshot();
 		if (cachedText == null) {
 			cachedText = s.samples() == 0 ? new FrameText("...", "...", "...", "...", "...")
-				: new FrameText(String.format(Locale.ROOT, "%.0f avg / %d now", s.avgFps(), Minecraft.getInstance().getFps()),
+				: new FrameText(String.format(Locale.ROOT, "%.0f avg", s.avgFps()),
 					String.format(Locale.ROOT, "%.2f ms", s.medianMs()),
 					String.format(Locale.ROOT, "%.0f fps", s.onePercentLowFps()),
-					String.format(Locale.ROOT, "%.0f fps", s.pointOnePercentLowFps()),
+					s.hasPointOnePercentLow() ? String.format(Locale.ROOT, "%.0f fps", s.pointOnePercentLowFps()) : "...",
 					String.format(Locale.ROOT, "%.2f ms", s.p99Ms()));
 		}
 		return cachedText;

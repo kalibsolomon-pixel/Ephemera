@@ -6,6 +6,7 @@ import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.core.diagnostics.StutterRecorder;
 import com.ephemera.core.memory.MemoryPressurePolicy;
 import com.ephemera.core.visuals.StandDownPolicy;
 import com.ephemera.platform.RenderPlatform;
@@ -358,13 +359,23 @@ enum SettingsTab {
 	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.live"));
 		r.add(SettingRow.frametimeGraph());
+		toggles(r, c, "stutterRecorder");
+		r.add(new SettingRow.Stat("ephemera.stat.recording", SettingsTab::captureStatus, () -> colors.text)
+			.hintWhen(() -> {
+				var capture = VisualsDiagnostics.capture();
+				return capture == null || capture.worst().isEmpty()
+					? Component.translatable("ephemera.tooltip.stutterRecorder")
+					: Component.literal(captureReport(capture, VisualsDiagnostics.pinned()));
+			}));
 		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.fps", () -> VisualsDiagnostics.frameText().fps(), () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.median", () -> VisualsDiagnostics.frameText().median(), () -> colors.text));
 		r.add(new SettingRow.Stat("ephemera.stat.onePercentLow", () -> VisualsDiagnostics.frameText().onePercentLow(),
 			() -> lowColor(VisualsDiagnostics.snapshot().onePercentLowFps())));
 		r.add(new SettingRow.Stat("ephemera.stat.pointOnePercentLow", () -> VisualsDiagnostics.frameText().pointOnePercentLow(),
-			() -> lowColor(VisualsDiagnostics.snapshot().pointOnePercentLowFps())));
+			() -> VisualsDiagnostics.snapshot().hasPointOnePercentLow()
+				? lowColor(VisualsDiagnostics.snapshot().pointOnePercentLowFps()) : colors.secondary)
+			.hintWhen(() -> Component.translatable("ephemera.stat.low.hint")));
 		r.add(new SettingRow.Stat("ephemera.stat.p99", () -> VisualsDiagnostics.frameText().p99(), () -> {
 			var snap = VisualsDiagnostics.snapshot();
 			if (snap.samples() == 0) {
@@ -420,7 +431,7 @@ enum SettingsTab {
 			() -> colors.text));
 		r.add(new SettingRow.Header("ephemera.section.health"));
 		r.add(new SettingRow.Stat("ephemera.stat.mixins",
-			() -> text("ephemera.status.mixins", MixinHealth.applied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()),
+			() -> text("ephemera.status.mixins", MixinHealth.confirmedApplied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()),
 			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : UiTheme.GOOD));
 		r.add(new SettingRow.Stat("ephemera.stat.failedMixins", () -> names(MixinHealth.failed().keySet()),
 			() -> MixinHealth.hasAnyFailure() ? UiTheme.BAD : colors.secondary));
@@ -532,6 +543,35 @@ enum SettingsTab {
 		return results;
 	}
 
+	private static String captureStatus() {
+		var capture = VisualsDiagnostics.capture();
+		if (capture == null) return text("ephemera.stat.inputJitter.idle");
+		String state = text(VisualsDiagnostics.pinned() ? "ephemera.recorder.saved" : "ephemera.recorder.recent");
+		return text("ephemera.recorder.summary", state, capture.count(), Math.round(capture.seconds()));
+	}
+
+	static String captureReport(StutterRecorder.Capture capture, boolean pinned) {
+		var result = new StringBuilder(String.format(Locale.ROOT, "%s recording (%.1f s), %d long frames",
+			pinned ? "Pinned" : "Recent", capture.seconds(), capture.count()));
+		for (var hitch : capture.worst()) {
+			result.append(String.format(Locale.ROOT, "\n%.1f s ago, %.2f ms", hitch.agoSeconds(), hitch.frameMs()));
+			int start = result.length();
+			if (hitch.gc()) result.append(" | GC observed");
+			appendTiming(result, "packets", hitch.packetMs());
+			appendTiming(result, "terrain", hitch.terrainMs());
+			appendTiming(result, "image wait", hitch.acquireMs());
+			appendTiming(result, "pipeline compilation", hitch.pipelineMs());
+			if (result.length() == start) result.append(" | no clear contributor");
+			if (hitch.inputAgeMs() >= 0) result.append(String.format(Locale.ROOT, " | input age %.2f ms", hitch.inputAgeMs()));
+		}
+		if (capture.count() > 0) result.append("\nTimings can overlap. Input age ends at the game frame boundary.");
+		return result.toString();
+	}
+
+	private static void appendTiming(StringBuilder result, String name, float ms) {
+		if (ms >= 0.1f) result.append(String.format(Locale.ROOT, " | %s %.2f ms", name, ms));
+	}
+
 	/** Builds a concise, plain-text diagnostics report suitable for pasting into support channels. */
 	static String buildDiagnosticsReport(EphemeraConfig c) {
 		String ephemeraVersion = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("unknown");
@@ -542,12 +582,14 @@ enum SettingsTab {
 		int modCount = FabricLoader.getInstance().getAllMods().size();
 		VisualsDiagnostics.FrameText ft = VisualsDiagnostics.frameText();
 		String shaderPack = VisualsRuntime.externalShadersActive() ? "Active" : "None";
-		String mixins = MixinHealth.applied().size() + " applied, "
+		String mixins = MixinHealth.confirmedApplied().size() + " applied, "
 			+ MixinHealth.stoodDown().size() + " stood down, "
 			+ MixinHealth.failed().size() + " failed";
 		String failed = MixinHealth.hasAnyFailure() ? String.join(", ", MixinHealth.failed().keySet()) : "None";
 		String jitter = VisualsDiagnostics.inputJitter();
 		var peak = VisualsDiagnostics.motionPeak();
+		var capture = VisualsDiagnostics.capture();
+		var snapshot = VisualsDiagnostics.snapshot();
 		return formatDiagnosticsReport(
 			ephemeraVersion, mcVersion, VisualsDiagnostics.backendName(),
 			os, javaVer, cpuThreads, modCount,
@@ -557,7 +599,10 @@ enum SettingsTab {
 			CaptureOptimizationService.statusLabel(),
 			mixins, failed, shaderPack,
 			dynamicLightsStatus(), heldWorldLightStatus()
-		) + (jitter == null ? "" : "\nInput timing jitter (p99): " + jitter)
+		) + String.format(Locale.ROOT, "\nGameplay window %.1f s (%d frames)",
+			snapshot.samples() * snapshot.meanMs() / 1000, snapshot.samples())
+			+ (capture == null ? "" : "\n" + captureReport(capture, VisualsDiagnostics.pinned()))
+			+ (jitter == null ? "" : "\nInput timing jitter (p99): " + jitter)
 			+ (peak == null ? "" : "\nPeak motion gap  " + milliseconds(peak.gapMs())
 				+ " (frame " + milliseconds(peak.frameMs()) + ", motion " + milliseconds(peak.motionMs()) + ")")
 			+ (VisualsDiagnostics.gameplayHitches() == null ? "" : "\nLong frames (10 s)  " + VisualsDiagnostics.hitchText());

@@ -1035,7 +1035,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			renderMiniTip(g, mouseX, mouseY, Component.translatable(railTipShown.subtitleKey()), railTip.alpha);
 		} else if (healthTipShown) {
 			Component healthText = Component.literal(VisualsDiagnostics.backendName() + "\n").append(Component.translatable("ephemera.status.mixins",
-				MixinHealth.applied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()));
+				MixinHealth.confirmedApplied().size(), MixinHealth.stoodDown().size(), MixinHealth.failed().size()));
 			renderMiniTip(g, mouseX, mouseY, healthText, healthTip.alpha);
 		}
 

@@ -407,7 +407,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		if (pacer == null) {
 			pacer = this.ephemera$frameBudget = EphemeraPacerRuntime.budget();
 		}
-		if (this.ephemera$nonPlayerBudgetExhausted) {
+		if (this.ephemera$nonPlayerBudgetExhausted || pacer.drainingStaging()) {
 			pacer.recordSnapshotThrottled();
 			return false;
 		}

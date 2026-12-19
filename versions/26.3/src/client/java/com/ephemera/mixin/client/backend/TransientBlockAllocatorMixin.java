@@ -13,18 +13,16 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 26.3 warm block retention and zero-alloc rotation for {@link TransientBlockAllocator}: retains up
- * to 2 non-suboptimal warm blocks in {@code freeBlocks} across submits with 10-second wall-clock
+ * to 16 non-suboptimal warm blocks in {@code freeBlocks} across submits with 10-second wall-clock
  * idle eviction, preserves 26.3's {@code suboptimal()} retirement frees and full drain on
  * {@code close()}, and pools retirement tasks + lists instead of cloning two
  * {@code ReferenceArrayList}s per frame.
  */
 @Mixin(TransientBlockAllocator.class)
 abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Allocator.Block> {
-	@Unique private static final int EPHEMERA$MAX_WARM_BLOCKS = 2;
 	@Unique private static final long EPHEMERA$IDLE_EVICT_NS = 10_000_000_000L;
 
 	@Shadow @Final private long blockSize;
@@ -53,11 +51,6 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 		ephemera$freeAll();
 	}
 
-	@Inject(method = "allocateBlock", at = @At("HEAD"))
-	private void ephemera$noteReuse(CallbackInfoReturnable<T> cir) {
-		ephemera$hasIdleSince = false;
-	}
-
 	/**
 	 * @author Ephemera
 	 * @reason Preserves warm-block retention + 26.3 {@code suboptimal()} retirement while replacing
@@ -79,24 +72,17 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 				this.allocator.free(this.freeBlocks.get(i));
 			}
 			this.freeBlocks.clear();
-		} else if (this.freeBlocks.isEmpty()) {
+		} else if (!TransientRetireSupport.hasIdleBlocks(freeBlocks.size(), !usedBlocks.isEmpty())) {
 			ephemera$hasIdleSince = false;
 		} else {
-			ephemera$trimToWarmCap();
-			if (this.freeBlocks.isEmpty()) {
-				ephemera$hasIdleSince = false;
-			} else {
-				long now = System.nanoTime();
-				if (!ephemera$hasIdleSince) {
-					ephemera$hasIdleSince = true;
-					ephemera$idleSinceNs = now;
-				} else if (now - ephemera$idleSinceNs >= EPHEMERA$IDLE_EVICT_NS
-						&& TransientEvictionPacer.tryClaimFrameEviction()) {
-					this.allocator.free(this.freeBlocks.pop());
-					if (this.freeBlocks.isEmpty()) {
-						ephemera$hasIdleSince = false;
-					}
-				}
+			long now = System.nanoTime();
+			if (!ephemera$hasIdleSince) {
+				ephemera$hasIdleSince = true;
+				ephemera$idleSinceNs = now;
+			} else if (now - ephemera$idleSinceNs >= EPHEMERA$IDLE_EVICT_NS
+					&& TransientEvictionPacer.tryClaimFrameEviction()) {
+				allocator.free(freeBlocks.pop());
+				if (freeBlocks.isEmpty()) ephemera$hasIdleSince = false;
 			}
 		}
 
@@ -152,7 +138,9 @@ abstract class TransientBlockAllocatorMixin<T extends TransientBlockAllocator.Al
 
 	@Unique
 	private void ephemera$trimToWarmCap() {
-		while (freeBlocks.size() > EPHEMERA$MAX_WARM_BLOCKS) {
+		if (freeBlocks.size() <= 2) return;
+		int limit = TransientRetireSupport.warmBlockLimit(blockSize);
+		while (freeBlocks.size() > limit) {
 			allocator.free(freeBlocks.pop());
 		}
 	}

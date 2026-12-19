@@ -17,6 +17,18 @@ import org.junit.jupiter.api.Test;
 
 final class WaveLPoolsTest {
 	@Test
+	void uploadBurstsKeepABoundedReserveThatCanShrinkDuringNormalPlay() {
+		assertEquals(16, TransientRetireSupport.warmBlockLimit(512 * 1024));
+		assertEquals(16, TransientRetireSupport.warmBlockLimit(64 * 1024));
+		assertEquals(8, TransientRetireSupport.warmBlockLimit(1024 * 1024));
+		assertEquals(2, TransientRetireSupport.warmBlockLimit(8 * 1024 * 1024));
+		assertFalse(TransientRetireSupport.hasIdleBlocks(2, true));
+		assertTrue(TransientRetireSupport.hasIdleBlocks(3, true));
+		assertTrue(TransientRetireSupport.hasIdleBlocks(1, false));
+		assertFalse(TransientRetireSupport.hasIdleBlocks(0, false));
+	}
+
+	@Test
 	void singleByteBufferListSupportsRepeatedIterationAndClearsRef() {
 		SingleByteBufferList list = new SingleByteBufferList();
 		ByteBuffer buf = ByteBuffer.allocate(16);

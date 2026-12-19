@@ -8,7 +8,38 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FramePacketBudgetTest {
 	@Test
-	void fastUncappedTickYieldsAtChunkBoundariesButFinishesGameplayPackets() {
+	void predictedOverrunOnlyDefersHeavyPacketsAndPreservesGameplayTails() {
+		long deadline = 1_000_000L, reserve = 100_000L;
+		assertFalse(FramePacketBudget.shouldDeferNext(true, 0, 899_999, deadline, false, reserve));
+		assertTrue(FramePacketBudget.shouldDeferNext(true, 0, 900_000, deadline, true, reserve));
+		assertFalse(FramePacketBudget.shouldDeferNext(false, 0, 900_000, deadline, false, reserve));
+		assertFalse(FramePacketBudget.shouldDeferNext(false, 99, deadline, deadline, true, reserve));
+		assertTrue(FramePacketBudget.shouldDeferNext(false, 99, deadline, deadline, false, reserve));
+	}
+
+	@Test
+	void heavyPacketReserveDecaysWithBacklogAndCannotConsumeTheSlice() {
+		var budget = new FramePacketBudget();
+		long start = 1_000_000_000L;
+		assertEquals(0, budget.heavyReserveNs(400_000L, start));
+		budget.observeHeavyPacketCost(50_000L, start);
+		assertEquals(50_000, budget.heavyReserveNs(400_000L, start));
+		budget.observeHeavyPacketCost(9_000_000L, start);
+		budget.observeDrainResult(true, start);
+		assertEquals(200_000, budget.heavyReserveNs(400_000L, start));
+		assertEquals(100_000, budget.heavyReserveNs(400_000L, start + 7_500_000L));
+		assertEquals(0, budget.heavyReserveNs(400_000L, start + 15_000_000L));
+		budget.clearBacklog();
+		assertEquals(200_000, budget.heavyReserveNs(400_000L, start + 50_000_000L));
+		assertEquals(0, budget.heavyReserveNs(400_000L, start + 100_000_000L));
+		budget.observeHeavyPacketCost(60_000L, start + 110_000_000L);
+		assertEquals(60_000, budget.heavyReserveNs(400_000L, start + 110_000_000L));
+		budget.reset();
+		assertEquals(0, budget.heavyReserveNs(400_000L, start + 110_000_000L));
+	}
+
+	@Test
+	void fastTickYieldsAtChunkBoundariesButFinishesGameplayPackets() {
 		var frame = new FrameBudgetPacer();
 		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
@@ -19,7 +50,25 @@ final class FramePacketBudgetTest {
 		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 70, deadline + 2_000_000, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline, true));
 		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
+		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 2));
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 60);
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+	}
+
+	@Test
+	void cappedTickSlicingRequiresBothHighRefreshAndMeasuredThroughput() {
+		for (int fps : new int[]{120, 144, 240, 360}) {
+			var frame = new FrameBudgetPacer();
+			frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, fps);
+			for (int i = 0; i < 50; i++) frame.beginFrameWork(1_000_000_000L + i * 6_000_000L);
+			assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
+			frame.setActiveOwner(FrameBudgetPacer.PacerOwner.AURORA, fps);
+			assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+			frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, fps);
+			for (int i = 0; i < 50; i++) frame.beginFrameWork(1_300_000_000L + i * 16_000_000L);
+			assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+		}
 	}
 
 	@Test
@@ -126,8 +175,8 @@ final class FramePacketBudgetTest {
 		assertEquals(1L, budget.deferredFrames());
 		assertEquals(0L, budget.backlogAgeNs(t0));
 
-		// Still below 15 ms -> base budget
-		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, budget.computeBudgetNs(0, 0L, t0 + 10_000_000L));
+		// Between 5 and 15 ms the allowance rises gradually.
+		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 3 / 2, budget.computeBudgetNs(0, 0L, t0 + 10_000_000L));
 		// >= 15 ms -> 2x
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 2L, budget.computeBudgetNs(0, 0L, t0 + 15_000_000L));
 		// >= 30 ms -> 4x
@@ -181,7 +230,7 @@ final class FramePacketBudgetTest {
 		FramePacketBudget budget = new FramePacketBudget();
 		long t0 = 5_000_000_000L;
 		budget.observeDrainResult(true, t0);
-		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 2L, budget.computeBudgetNs(0, 0L, t0 + 20_000_000L));
+		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 3L, budget.computeBudgetNs(0, 0L, t0 + 22_500_000L));
 		budget.clearBacklog();
 		assertEquals(0L, budget.backlogAgeNs(t0 + 21_000_000L));
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, budget.computeBudgetNs(0, 0L, t0 + 21_000_000L));

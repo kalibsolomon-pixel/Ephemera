@@ -186,6 +186,7 @@
     "ui.OptionInstanceAccessor",
     "ui.OptionsStartupAccessor",
     "ui.OptionsSubScreenAccessor",
+    "ui.StutterCaptureMixin",
     "ui.TooltipAccessor",
     "ui.VideoSettingsScreenMixin",
     "visuals.BlockEntityLightMixin",

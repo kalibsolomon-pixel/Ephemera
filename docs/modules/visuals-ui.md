@@ -283,7 +283,19 @@ Releasing the cursor clears the session. Minecraft 26.3 uses SDL and leaves this
 - Diagnostics page: backend (OpenGL/Vulkan), FPS, median, p99, 1% / 0.1% low (`FrameMetrics`), `MixinHealth` summary and
   failed mixins, visible sections and occluded entities / block entities (`EphemeraApi.visibility()`), shader-pack state,
   dynamic light emitters.
-- `diagnosticsHudOverlay` draws a compact top-left readout (hidden while F3 is open).
+- The Diagnostics page uses the last 30 seconds of active gameplay (up to 262,144 frames).
+  Menus, pauses and focus changes freeze the readings. The HUD uses at most the latest 4,096
+  frames to bound sorting time while playing. The 0.1% low appears after 1,000 frames.
+- Enable **Stutter Recorder** under **Video Settings > Diagnostics**. Press **Ctrl+Shift+F8**
+  during play to pin the five longest frames from the last 30 seconds. Hover over **Long Frame Details**
+  to inspect the recording or use **Copy Diagnostics Report**. Press the shortcut again to replace the
+  pinned recording. Disabling the recorder or leaving the level clears it. All data stays in memory.
+- A long frame exceeds 1.5 periods at the slower of the display refresh rate and the active cap.
+  The recorder falls back to 60 Hz if neither is known. It reports GC overlap, packet handling,
+  terrain work, swapchain image acquisition, render-thread pipeline compilation and the time
+  from a mouse sample to the frame boundary when available. Timings may overlap. Input age
+  excludes physical input and display delays. No packets, mouse coordinates or world data are saved.
+- The optional Diagnostics HUD Overlay is hidden while F3 is open.
 - If Sodium (or another mod) replaces the video screen before it reaches `Gui.setScreen`, its screen wins; Ephemera stays
   reachable through the settings bridge (`openConfigScreen`).
 

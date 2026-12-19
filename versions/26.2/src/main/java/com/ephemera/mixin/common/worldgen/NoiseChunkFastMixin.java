@@ -1,7 +1,9 @@
 package com.ephemera.mixin.common.worldgen;
 
+import com.ephemera.engine.worldgen.ChunkDensityMapper;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseChunk;
+import net.minecraft.world.level.levelgen.NoiseRouter;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -9,6 +11,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.List;
@@ -39,6 +42,13 @@ abstract class NoiseChunkFastMixin {
 
 	@Unique private NoiseInterpolatorAccess[] ephemera$interps;
 	@Unique private final Function<DensityFunction, DensityFunction> ephemera$wrapFn = this::wrapNew;
+
+	@Redirect(method = "<init>", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/world/level/levelgen/NoiseRouter;mapAll(Lnet/minecraft/world/level/levelgen/DensityFunction$Visitor;)Lnet/minecraft/world/level/levelgen/NoiseRouter;"),
+		require = 0)
+	private NoiseRouter ephemera$wrapRouter(NoiseRouter router, DensityFunction.Visitor wrap) {
+		return new ChunkDensityMapper(wrap).map(router);
+	}
 
 	/**
 	 * @author Ephemera

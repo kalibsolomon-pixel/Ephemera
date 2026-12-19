@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -100,6 +101,20 @@ abstract class MinecraftTaskPacingMixin {
 		)
 	)
 	private void ephemera$paceQueuedPackets(PacketProcessor processor, Operation<Void> original) {
+		if (!VisualsDiagnostics.recording()) {
+			ephemera$drainPackets(processor, original);
+			return;
+		}
+		long start = System.nanoTime();
+		try {
+			ephemera$drainPackets(processor, original);
+		} finally {
+			VisualsDiagnostics.packetsProcessed(System.nanoTime() - start);
+		}
+	}
+
+	@Unique
+	private void ephemera$drainPackets(PacketProcessor processor, Operation<Void> original) {
 		this.ephemera$packetsDeferredThisFrame = false;
 		this.ephemera$escalatedThisFrame = false;
 		this.ephemera$taskDeadlineNs = Long.MAX_VALUE;
@@ -130,7 +145,7 @@ abstract class MinecraftTaskPacingMixin {
 		}
 		long deadlineNs = nowNs + budgetNs;
 		this.ephemera$taskDeadlineNs = deadlineNs;
-		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting, tick);
+		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(nowNs, deadlineNs, this.ephemera$keepBudgeting, tick);
 		this.ephemera$packetsDeferredThisFrame = hasRemaining;
 		if (hasRemaining) {
 			packetBudget.observeDrainResult(true, System.nanoTime());

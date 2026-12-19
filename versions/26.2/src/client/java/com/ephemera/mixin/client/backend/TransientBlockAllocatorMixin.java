@@ -13,10 +13,9 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Retains up to 2 warm blocks in {@link TransientBlockAllocator#freeBlocks} across frame submits
+ * Retains a bounded reserve in {@link TransientBlockAllocator#freeBlocks} across frame submits
  * instead of freeing all free blocks on every {@code rotate()} and unconditionally popping/freeing
  * one regular used block on retirement (eliminating steady-state {@code vmaCreateBuffer} /
  * {@code vmaDestroyBuffer} churn), AND pools retirement tasks + lists so {@code rotate()} allocates
@@ -24,7 +23,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(TransientBlockAllocator.class)
 abstract class TransientBlockAllocatorMixin<T> {
-	@Unique private static final int EPHEMERA$MAX_WARM_BLOCKS = 2;
 	@Unique private static final long EPHEMERA$IDLE_EVICT_NS = 10_000_000_000L;
 
 	@Shadow @Final private long blockSize;
@@ -53,11 +51,6 @@ abstract class TransientBlockAllocatorMixin<T> {
 		ephemera$freeAll();
 	}
 
-	@Inject(method = "allocateBlock", at = @At("HEAD"))
-	private void ephemera$noteReuse(CallbackInfoReturnable<T> cir) {
-		ephemera$hasIdleSince = false;
-	}
-
 	/**
 	 * @author Ephemera
 	 * @reason Preserves warm-block retention + 10 s idle eviction while replacing per-frame
@@ -79,24 +72,17 @@ abstract class TransientBlockAllocatorMixin<T> {
 				this.allocator.free(this.freeBlocks.get(i));
 			}
 			this.freeBlocks.clear();
-		} else if (this.freeBlocks.isEmpty()) {
+		} else if (!TransientRetireSupport.hasIdleBlocks(freeBlocks.size(), !usedBlocks.isEmpty())) {
 			ephemera$hasIdleSince = false;
 		} else {
-			ephemera$trimToWarmCap();
-			if (this.freeBlocks.isEmpty()) {
-				ephemera$hasIdleSince = false;
-			} else {
-				long now = System.nanoTime();
-				if (!ephemera$hasIdleSince) {
-					ephemera$hasIdleSince = true;
-					ephemera$idleSinceNs = now;
-				} else if (now - ephemera$idleSinceNs >= EPHEMERA$IDLE_EVICT_NS
-						&& TransientEvictionPacer.tryClaimFrameEviction()) {
-					this.allocator.free(this.freeBlocks.pop());
-					if (this.freeBlocks.isEmpty()) {
-						ephemera$hasIdleSince = false;
-					}
-				}
+			long now = System.nanoTime();
+			if (!ephemera$hasIdleSince) {
+				ephemera$hasIdleSince = true;
+				ephemera$idleSinceNs = now;
+			} else if (now - ephemera$idleSinceNs >= EPHEMERA$IDLE_EVICT_NS
+					&& TransientEvictionPacer.tryClaimFrameEviction()) {
+				allocator.free(freeBlocks.pop());
+				if (freeBlocks.isEmpty()) ephemera$hasIdleSince = false;
 			}
 		}
 
@@ -131,7 +117,7 @@ abstract class TransientBlockAllocatorMixin<T> {
 				|| EphemeraCommon.config().terrainVulkanMeshShaders
 				|| EphemeraCommon.config().backendGlDispatchCache);
 		if (!used.isEmpty()) {
-			if (!retainEnabled || this.freeBlocks.size() + used.size() > EPHEMERA$MAX_WARM_BLOCKS) {
+			if (!retainEnabled) {
 				this.allocator.free(used.pop());
 			}
 			for (int i = 0, n = used.size(); i < n; i++) {
@@ -150,7 +136,9 @@ abstract class TransientBlockAllocatorMixin<T> {
 
 	@Unique
 	private void ephemera$trimToWarmCap() {
-		while (freeBlocks.size() > EPHEMERA$MAX_WARM_BLOCKS) {
+		if (freeBlocks.size() <= 2) return;
+		int limit = TransientRetireSupport.warmBlockLimit(blockSize);
+		while (freeBlocks.size() > limit) {
 			allocator.free(freeBlocks.pop());
 		}
 	}

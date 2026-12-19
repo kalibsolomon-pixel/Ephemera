@@ -1351,7 +1351,7 @@ abstract class SettingRow {
 				summary = s.samples() == 0 ? "" : Component.translatable("ephemera.hud.graphSummary",
 					String.format(Locale.ROOT, "%.0f", s.avgFps()),
 					String.format(Locale.ROOT, "%.0f", s.onePercentLowFps()),
-					String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps()),
+					s.hasPointOnePercentLow() ? String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps()) : "...",
 					String.format(Locale.ROOT, "%.1f", s.p99Ms()),
 					String.format(Locale.ROOT, "%.1f", peakMs)).getString();
 			}

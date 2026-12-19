@@ -12,19 +12,34 @@ public final class FrameMetrics {
 
 	private final long[] frameNanos;
 	private final long[] scratch;
+	private final long windowNs;
+	private long durationNs;
 	private int cursor;
 	private int count;
 	private long lastFrameNs;
 
 	public FrameMetrics(int capacity) {
+		this(capacity, Long.MAX_VALUE);
+	}
+
+	/** Count active gameplay time only. Capacity also bounds memory on uncapped clients. */
+	public FrameMetrics(int capacity, long windowNs) {
+		if (capacity < 1 || windowNs <= 0) throw new IllegalArgumentException();
+		this.windowNs = windowNs;
 		this.frameNanos = new long[capacity];
 		this.scratch = new long[capacity];
 	}
 
 	public void reset() {
+		durationNs = 0;
 		cursor = 0;
 		count = 0;
 		lastFrameNs = 0L;
+	}
+
+	/** Rebase the next timestamp without discarding the last gameplay distribution. */
+	public void suspend() {
+		lastFrameNs = 0;
 	}
 
 	public void recordTimestamp(long nowNs) {
@@ -33,10 +48,17 @@ public final class FrameMetrics {
 			// An implausible gap is a pause in sampling, not a frame time: rebase the origin so it
 			// never poisons the rolling window with a multi-second spike.
 			if (dt > 0L && dt <= MAX_PLAUSIBLE_DT_NS) {
+				if (count == frameNanos.length) {
+					durationNs -= frameNanos[cursor];
+					count--;
+				}
 				frameNanos[cursor] = dt;
 				cursor = (cursor + 1) % frameNanos.length;
-				if (count < frameNanos.length) {
-					count++;
+				durationNs += dt;
+				count++;
+				while (count > 1 && durationNs > windowNs) {
+					durationNs -= frameNanos[(cursor + frameNanos.length - count) % frameNanos.length];
+					count--;
 				}
 			}
 		}
@@ -77,11 +99,17 @@ public final class FrameMetrics {
 	}
 
 	public Snapshot snapshot() {
-		if (count == 0) {
-			return Snapshot.EMPTY;
-		}
-		int n = count;
-		System.arraycopy(frameNanos, 0, scratch, 0, n);
+		return snapshot(frameNanos.length);
+	}
+
+	/** Limit sorting cost for the live HUD. The paused settings screen can use the full window. */
+	public Snapshot snapshot(int maxFrames) {
+		int n = Math.min(count, maxFrames);
+		if (n <= 0) return Snapshot.EMPTY;
+		int first = (cursor + frameNanos.length - n) % frameNanos.length;
+		int contiguous = Math.min(n, frameNanos.length - first);
+		System.arraycopy(frameNanos, first, scratch, 0, contiguous);
+		if (n > contiguous) System.arraycopy(frameNanos, 0, scratch, contiguous, n - contiguous);
 		Arrays.sort(scratch, 0, n);
 
 		long totalNs = 0L;
@@ -137,6 +165,11 @@ public final class FrameMetrics {
 		double onePercentLowFps,
 		double pointOnePercentLowFps
 	) {
+		/** With fewer samples the 0.1% tail is just a single worst frame. */
+		public boolean hasPointOnePercentLow() {
+			return samples > 1000;
+		}
+
 		public static final Snapshot EMPTY = new Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0);
 	}
 }

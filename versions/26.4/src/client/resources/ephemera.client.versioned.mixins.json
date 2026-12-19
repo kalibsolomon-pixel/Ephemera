@@ -6,6 +6,7 @@
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
     "backend.BaseGpuBufferSliceMixin",
+    "backend.PipelineTimingMixin",
     "backend.BufferBuilderDirectFinishMixin",
     "backend.CommandEncoderBackendAccessor",
     "backend.DestructionQueueFastMixin",

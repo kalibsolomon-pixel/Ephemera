@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.terrain.TerrainUploadQueue;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.StagingUploadBudget;
 import com.ephemera.mixin.client.backend.StagingBufferUsageAccessor;
@@ -202,6 +203,9 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		remainingBudget = StagingUploadBudget.limit(remainingBudget, capped, stagingOffset, stagingCap,
 			StagingFlushState.isEmergencyFlush());
 		boolean emergency = remainingBudget == Integer.MAX_VALUE;
+		if (!emergency && stagingOffset >= stagingCap / 2) {
+			budget.requestStagingDrain();
+		}
 		// Cross-layer fairness: a section only swaps its compiled mesh once EVERY layer with
 		// staged draws has uploaded, so rotate which layer is admitted first each frame instead
 		// of always draining SOLID first (which would pin staging handles on CUTOUT/TRANSLUCENT).
@@ -299,6 +303,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	@Inject(method = "dispose", at = @At("HEAD"))
 	private void ephemera$releaseBatcher(CallbackInfo ci) {
 		Arrays.fill(EPHEMERA$ROTATED_LAYERS, null);
+		TerrainUploadQueue.clearEdits();
 		UberGpuBufferHysteresis.clear();
 		ChunkRenderBatcher.get().release();
 		ExecutorService pool = ephemera$dedicatedChunkPool;

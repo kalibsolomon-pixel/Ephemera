@@ -195,7 +195,7 @@ public final class EphemeraPacerRuntime {
 
 	private static void recordDiagnosticsFrame(long timestampNs) {
 		diagnosticsSampledThisFrame = true;
-		VisualsDiagnostics.onFrame(timestampNs);
+		VisualsDiagnostics.onFrame(timestampNs, surfaceAcquireWaitNs);
 	}
 
 	/**
@@ -778,9 +778,7 @@ public final class EphemeraPacerRuntime {
 		}
 		if (!diagnosticsSampledThisFrame) {
 			// VSync, uncapped, post-swap and Aurora frames: the swap/present return is the cadence.
-			// While nothing is watching this never reads the clock.
-			recordDiagnosticsFrame(afterPresentNs != 0L || !VisualsDiagnostics.wantsFrames()
-				? afterPresentNs : System.nanoTime());
+			recordDiagnosticsFrame(afterPresentNs);
 		}
 	}
 

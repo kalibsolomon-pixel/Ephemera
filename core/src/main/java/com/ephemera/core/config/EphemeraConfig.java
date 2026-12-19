@@ -139,6 +139,8 @@ public final class EphemeraConfig {
 
 	// --- Diagnostics ---
 	public boolean diagnosticsHudOverlay = false;
+	/** Opt-in detailed frame timings. Stored in memory only. */
+	public boolean stutterRecorder = false;
 	/** Live color-coded frametime sparkline under the diagnostics HUD text. */
 	public boolean diagnosticsHudGraph = true;
 	public DiagnosticsHudCorner diagnosticsHudCorner = DiagnosticsHudCorner.TOP_LEFT;

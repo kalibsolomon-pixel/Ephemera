@@ -45,6 +45,7 @@ public final class FrameBudgetPacer {
 	private long throttledUploadCount;
 	private long completedFrames;
 	private long frameSequence;
+	private long drainStagingFrame = -1;
 
 	// Unified per-frame chunk-streaming budget shared across section snapshots and Vulkan mesh uploads.
 	// Uncapped frames budget ACTUAL streaming work spent (so unrelated CPU work between stages never
@@ -73,6 +74,7 @@ public final class FrameBudgetPacer {
 	private int frameStreamingItemsAtClock = -1;
 
 	public void reset() {
+		drainStagingFrame = -1;
 		lastFrameStartNs = 0L;
 		currentFrameWorkStartNs = 0L;
 		lastCadenceRefNs = 0L;
@@ -703,5 +705,14 @@ public final class FrameBudgetPacer {
 	 */
 	public long frameSequence() {
 		return frameSequence;
+	}
+
+	/** Stop feeding the append-only staging arena while its last handles retire. */
+	public void requestStagingDrain() {
+		drainStagingFrame = frameSequence + 1;
+	}
+
+	public boolean drainingStaging() {
+		return frameSequence == drainStagingFrame;
 	}
 }

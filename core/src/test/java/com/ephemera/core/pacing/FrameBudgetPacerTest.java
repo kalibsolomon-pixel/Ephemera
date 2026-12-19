@@ -6,6 +6,22 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void drainingStagingRequiresRenewedPressureEveryFrame() {
+		var pacer = new FrameBudgetPacer();
+		pacer.beginFrameWork(1);
+		pacer.requestStagingDrain();
+		assertFalse(pacer.drainingStaging());
+		pacer.beginFrameWork(4_000_001);
+		assertTrue(pacer.drainingStaging());
+		pacer.beginFrameWork(8_000_001);
+		assertFalse(pacer.drainingStaging());
+		pacer.requestStagingDrain();
+		pacer.reset();
+		pacer.beginFrameWork(12_000_001);
+		assertFalse(pacer.drainingStaging());
+	}
+
+	@Test
 	void uncappedPacketSpikeLeavesOnlyAProgressSliceForStreaming() {
 		var frame = new FrameBudgetPacer();
 		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);

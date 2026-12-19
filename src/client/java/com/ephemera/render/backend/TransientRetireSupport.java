@@ -13,6 +13,16 @@ public final class TransientRetireSupport {
 
 	private TransientRetireSupport() {}
 
+	/** Keep retired blocks for the next upload burst. Never grow a pool speculatively. */
+	public static int warmBlockLimit(long blockSize) {
+		return blockSize <= 0 ? 2 : (int) Math.clamp((8L << 20) / blockSize, 2L, 16L);
+	}
+
+	/** Only unused capacity ages out. Two ready blocks cover normal alternating submits. */
+	public static boolean hasIdleBlocks(int free, boolean usedThisSubmit) {
+		return free > (usedThisSubmit ? 2 : 0);
+	}
+
 	@FunctionalInterface
 	public interface RetireHandler<T> {
 		void retire(ReferenceArrayList<T> used, ReferenceArrayList<T> special);

@@ -88,6 +88,27 @@ Each feature also has a fail-soft latch (`TerrainFeatures.disable*`, including `
    - a visible section containing an untracked (non-vanilla) model;
    - the batcher hasn't run for 250 ms.
 
+### Choosing uploads when a layer exceeds its budget
+
+When a vertex or index buffer has more staged work than the layer can admit,
+`TerrainUploadQueue` ranks the eligible sections. It favors nearby sections and
+those in front of the camera. For a player camera it projects movement five
+ticks ahead, up to 32 blocks. Other cameras use their current position.
+
+The last 32 player edits get priority for up to 250 ms. Once a deferred upload
+has waited 100 ms, the oldest work takes precedence even over a fresh edit.
+The time until an edit appears also depends on compilation and rendering.
+The dispatcher still rotates layers and defers matching vertex and index data
+together. Work that fits the budget skips ranking entirely.
+
+Once the staging arena is half full, the next frame pauses new background
+snapshots so uploads can release their handles and Minecraft can reuse the
+arena. Player edits bypass the pause. Above 65% and 80% occupancy, larger
+batches help clear the queue. Only a failed append requests a full drain.
+Retired transient buffers can be reused for later bursts. For 512 KiB blocks
+the reserve tops out at 16 per allocator and unused capacity starts to shrink
+after ten seconds.
+
 ## Wave 2: regional multi-draw indirect + 7-bucket directional culling
 
 Wave-1 JFR on `terrain_vista_rd20` found three costs:

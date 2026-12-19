@@ -329,7 +329,7 @@ public final class DiagnosticsHud {
 			set(1, 0, hudText("ephemera.hud.fps", String.format(Locale.ROOT, "%.0f", s.avgFps())), UiTheme.TEXT);
 			set(1, 1, hudText("ephemera.hud.onePercentLow", String.format(Locale.ROOT, "%.0f", s.onePercentLowFps())),
 				UiTheme.lowFpsColor(s.onePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
-			set(1, 2, hudText("ephemera.hud.pointOnePercentLow", String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps())),
+			set(1, 2, hudText("ephemera.hud.pointOnePercentLow", s.hasPointOnePercentLow() ? String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps()) : "..."),
 				UiTheme.lowFpsColor(s.pointOnePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
 			SEG_COUNT[1] = 3;
 			set(2, 0, hudText("ephemera.hud.medianMs", String.format(Locale.ROOT, "%.2f", s.medianMs())), UiTheme.TEXT);

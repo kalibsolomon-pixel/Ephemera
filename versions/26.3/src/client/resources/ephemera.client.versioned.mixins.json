@@ -8,6 +8,7 @@
     "backend.RenderTypeScissorFastMixin",
     "backend.ItemPipelineWarmupMixin",
     "backend.BaseGpuBufferSliceMixin",
+    "backend.PipelineTimingMixin",
     "backend.BufferBuilderDirectFinishMixin",
     "backend.CommandEncoderBackendAccessor",
     "backend.DestructionQueueFastMixin",

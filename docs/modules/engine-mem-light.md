@@ -57,6 +57,30 @@ Names are relative to `com.ephemera.mixin.client`.
 - Level chunks already mask local coordinates, and `Strategy.getIndex` uses shifts. The section mixin specializes the fixed 16³ block palette. Biome palettes retain their own strategy. Lighting uses the game's packed block positions and mutable scratch position, preserves both 64-bit words of each work item, and retains vanilla storage publication and invalidation. Each engine selects its queue implementation at construction so pending work stays in one FIFO.
 - The client helpers are `ReleasableSprite`, `LightmapInputs` and `DebugEntryText`. Mip level zero remains available for transparency and later mip generation. Vulkan stages the pixel data in `VulkanCommandEncoder.writeToTexture`. Animated sprites build their GPU animation state before the release hook. The loading mixins operate on presentation timing only.
 
+### Client packet bursts
+
+With frame pacing enabled, packet processing and queued client tasks share a
+time budget during gameplay. Before starting a heavy chunk or lighting update,
+the client reserves up to half the slice using recent heavy packet costs.
+The estimate expires after 100 ms. Movement packets leave it unchanged.
+The reserve shrinks to zero over 15 ms of backlog. Lightweight movement and
+combat updates keep their existing allowance and packets stay in arrival order.
+
+After 5 ms of backlog the budget grows gradually, reaching twice its normal
+size at 15 ms and four times its size at 30 ms. At 40 ms the next drain runs
+without a limit. A single simulation tick can yield at a heavy packet when
+Ephemera controls pacing and the client is either uncapped at 4 ms per frame
+or faster, or both capped and running at 120 FPS or higher. Catch-up ticks
+still drain the queue fully.
+The server continues to use Minecraft's original packet processor.
+
+### Terrain generation on Minecraft 26.2
+
+When preparing the noise router for a chunk, the fast world generation option
+visits shared vanilla density functions once. The lookup uses object identity
+and lasts for one traversal. Custom nodes and their ancestors are revisited.
+Minecraft 26.3 and later use a different noise implementation.
+
 ## Verification
 
 The worker compiler compiled 37 Java files and reported `CHECK OK (engine-mem-light)`. All six JUnit tests passed. Isolated Fabric Knot probes applied the mixins to 25 target classes on the 26.2 client jar and the 11 common targets on the extracted dedicated-server jar. Both environments bootstrapped the block registry. The 32,167 states with a cache used approximately 6,500 distinct cache objects in each probe.

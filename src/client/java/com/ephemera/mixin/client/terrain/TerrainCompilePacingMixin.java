@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.terrain.TerrainUploadQueue;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -72,6 +73,7 @@ abstract class TerrainCompilePacingMixin {
             return;
         }
         long now = System.nanoTime();
+        TerrainUploadQueue.edited(section.getSectionNode(), now);
         // Player edits bypass the shared streaming budget (non-player streaming can exhaust it)
         // and are bounded only by their own per-frame guard.
         if (ephemera$syncCompilesThisFrame == 0 || EphemeraPacerRuntime.budget().allowAdditionalSyncCompile(ephemera$compileStartNs, now)) {

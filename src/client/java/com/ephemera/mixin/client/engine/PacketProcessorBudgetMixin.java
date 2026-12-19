@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.core.pacing.FramePacketBudget;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -25,7 +26,7 @@ import org.spongepowered.asm.mixin.Unique;
  * callers while leaving vanilla {@link PacketProcessor#processQueuedPackets()} completely
  * untouched for the integrated/dedicated server thread and all non-gameplay callers.
  *
- * <p>After the deadline, yield at chunk boundaries. On a simulation tick finish the contiguous
+ * <p>Near the deadline, reserve time for expensive packets and yield at chunk boundaries. On a simulation tick finish the contiguous
  * gameplay batch. Between ticks, also yield before spawning another entity and limit the tail
  * of lightweight packets. No packet can bypass a deferred entry.
  */
@@ -91,7 +92,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	}
 
 	@Override
-	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
+	public boolean ephemera$processQueuedPacketsBudgeted(long startNs, long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
 		MethodHandle handle = EPHEMERA$HANDLE;
 		if (handle == null || deadlineNs == Long.MAX_VALUE) {
 			this.processQueuedPackets();
@@ -100,6 +101,8 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 		if (this.closed || this.packetsToBeHandled.isEmpty()) {
 			return false;
 		}
+		FramePacketBudget budget = EphemeraPacerRuntime.packetBudget();
+		long previousNs = startNs;
 		int gameplayTailPackets = 0;
 		while (!this.closed) {
 			Object entry = this.packetsToBeHandled.poll();
@@ -125,16 +128,22 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 			// Enforce the shared deadline (which includes packet #1's cost) before polling packet #2;
 			// quiet frames with 0 or 1 packet never read System.nanoTime() here.
 			long nowNs = System.nanoTime();
-			if (nowNs >= deadlineNs) {
+			// A run of tiny movement packets says nothing about the next chunk update.
+			if (ephemera$isHeavyPacket(entry, tick)) {
+				budget.observeHeavyPacketCost(nowNs - previousNs, nowNs);
+			}
+			previousNs = nowNs;
+			long reserveNs = budget.heavyReserveNs(deadlineNs - startNs, nowNs);
+			if (nowNs >= deadlineNs - reserveNs) {
 				Object next = this.packetsToBeHandled.peek();
 				if (next == null) {
 					return false;
 				}
 				boolean heavy = ephemera$isHeavyPacket(next, tick);
-				if (FramePacketBudget.shouldYieldAtDeadline(heavy, gameplayTailPackets, nowNs, deadlineNs, tick)) {
+				if (FramePacketBudget.shouldDeferNext(heavy, gameplayTailPackets, nowNs, deadlineNs, tick, reserveNs)) {
 					return !this.closed && !this.packetsToBeHandled.isEmpty();
 				}
-				gameplayTailPackets++;
+				if (nowNs >= deadlineNs) gameplayTailPackets++;
 			}
 		}
 		return false;
