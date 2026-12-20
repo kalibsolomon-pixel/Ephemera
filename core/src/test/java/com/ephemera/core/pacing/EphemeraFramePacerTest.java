@@ -1441,33 +1441,6 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
-	void alternatingSimulationBurstsFitWithoutReadingTheMouseEarlyOnQuickTicks() {
-		var ops = new FakeWaitOps(10_000_000_000L);
-		ops.precise = true;
-		var pacer = new EphemeraFramePacer(ops);
-		long normalLead = 0L;
-		for (int frame = 0; frame <= 96; frame++) {
-			boolean tick = frame % 12 == 0;
-			pacer.paceTwoStageHead(240, true, tick ? 0L : Long.MAX_VALUE, 500, false, true, true);
-			long target = pacer.latchedTargetPresentNs();
-			long start = ops.nowNs;
-			boolean heavy = frame >= 24 && frame % 24 == 0;
-			long work = heavy ? 2_250_000L : tick ? 300_000L : 0L;
-			ops.nowNs += work;
-			if (tick) {
-				pacer.paceBufferedTick(start, 500);
-				if (frame >= 60 && !heavy) assertEquals(normalLead, target - ops.nowNs, 100_000.0);
-			} else {
-				normalLead = target - ops.nowNs;
-			}
-			ops.nowNs += 650_000L;
-			if (heavy && frame >= 72) assertTrue(ops.nowNs <= target, "missed present on frame " + frame);
-			pacer.observeCpuWork(work + 650_000L, tick);
-			pacer.paceTwoStagePrePresent(240, 500, false);
-		}
-	}
-
-	@Test
 	void expensiveRenderingAloneDoesNotFundAnExtraInputPark() {
 		var ops = new FakeWaitOps(10_000_000_000L);
 		ops.precise = true;

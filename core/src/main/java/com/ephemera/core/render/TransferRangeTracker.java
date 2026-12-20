@@ -18,6 +18,8 @@ public final class TransferRangeTracker {
 	private final long[] starts;
 	private final long[] ends;
 	private final boolean[] writes;
+	// Hints only. Entries can collide or survive clear(), so validate against the live table.
+	private final int[] readHints = new int[16];
 	private int count;
 	private boolean untracked;
 
@@ -99,10 +101,21 @@ public final class TransferRangeTracker {
 		}
 		long start = offset;
 		long end = end(offset, length);
+		// Rebinding a uniform or vertex buffer often repeats a read already covered by
+		// this barrier window. Never widen a range or accept a write through a hint.
+		int hint = 0;
+		if (!write) {
+			hint = (int) ((handle * 0x9E3779B97F4A7C15L) >>> 60);
+			int i = readHints[hint];
+			if (i < count && handles[i] == handle && !writes[i] && starts[i] <= start && end <= ends[i]) {
+				return;
+			}
+		}
 		// Merge into an existing entry for the same resource and access kind when the ranges touch:
 		// consecutive heap uploads collapse into one entry and the table rarely fills.
 		for (int i = 0; i < count; i++) {
 			if (handles[i] == handle && writes[i] == write && start <= ends[i] && starts[i] <= end) {
+				if (!write) readHints[hint] = i;
 				if (start < starts[i]) {
 					starts[i] = start;
 				}
@@ -116,6 +129,7 @@ public final class TransferRangeTracker {
 		starts[count] = start;
 		ends[count] = end;
 		writes[count] = write;
+		if (!write) readHints[hint] = count;
 		count++;
 	}
 

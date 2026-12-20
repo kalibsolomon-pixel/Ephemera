@@ -34,11 +34,8 @@ public final class FramePacketBudget {
 
 	/** Only split a single simulation tick's queue when there are many render frames per tick. */
 	public static boolean sliceTickBurst(FrameBudgetPacer frame, int ticksDue) {
-		if (ticksDue != 1 || frame.owner() != FrameBudgetPacer.PacerOwner.EPHEMERA) return false;
-		int cap = frame.effectiveTargetFps();
-		double ms = frame.meanFrameMs();
-		// Require measured headroom too. A high configured cap doesn't guarantee a fast client.
-		return ms > 0 && (cap == 0 ? ms <= 4.0 : cap >= 120 && ms <= 1000.0 / 120);
+		return ticksDue == 1 && frame.owner() == FrameBudgetPacer.PacerOwner.EPHEMERA
+			&& frame.effectiveTargetFps() == 0 && frame.meanFrameMs() > 0 && frame.meanFrameMs() <= 4.0;
 	}
 
 	public static boolean shouldYieldAtDeadline(boolean heavy, int tail, long nowNs, long deadlineNs, boolean tick) {
@@ -69,33 +66,6 @@ public final class FramePacketBudget {
 		}
 		return gameplayTailPackets >= MAX_GAMEPLAY_TAIL_PACKETS
 			|| (nowNs - deadlineNs) >= GAMEPLAY_TAIL_EXTRA_NS;
-	}
-
-	// A prediction may stop a heavy entry early, never split a movement batch. Stop
-	// reserving as the backlog ages so the hard catch-up deadline remains a last resort.
-	private static final long COST_LIFETIME_NS = 100_000_000L;
-	private long heavyCostNs;
-	private long lastHeavyNs;
-
-	public void observeHeavyPacketCost(long elapsedNs, long nowNs) {
-		if (elapsedNs <= 0) return;
-		long sample = Math.min(elapsedNs, CAPPED_MAX_BUDGET_NS);
-		heavyCostNs = heavyCostNs == 0 || nowNs - lastHeavyNs >= COST_LIFETIME_NS
-			? sample : (heavyCostNs * 3 + sample) / 4;
-		lastHeavyNs = nowNs;
-	}
-
-	/** A predicted overrun can only defer heavy work. Never take time from combat updates. */
-	public static boolean shouldDeferNext(boolean heavy, int tail, long nowNs, long deadlineNs,
-										  boolean tick, long reserveNs) {
-		return heavy ? nowNs >= deadlineNs - reserveNs : shouldYieldAtDeadline(false, tail, nowNs, deadlineNs, tick);
-	}
-
-	public long heavyReserveNs(long sliceNs, long nowNs) {
-		if (heavyCostNs == 0 || nowNs - lastHeavyNs >= COST_LIFETIME_NS) return 0;
-		long age = backlogAgeNs(nowNs);
-		if (age >= BACKLOG_STEP1_AGE_NS) return 0;
-		return Math.min(heavyCostNs, sliceNs / 2) * (BACKLOG_STEP1_AGE_NS - age) / BACKLOG_STEP1_AGE_NS;
 	}
 
 	private long backlogSinceNs;
@@ -141,8 +111,7 @@ public final class FramePacketBudget {
 	}
 
 	public void reset() {
-		clearBacklog();
-		heavyCostNs = lastHeavyNs = 0L;
+		backlogSinceNs = 0L;
 		deferredFrames = 0L;
 		escalationDrains = 0L;
 	}
@@ -154,7 +123,7 @@ public final class FramePacketBudget {
 
 	/** Records an unbounded escalation catch-up drain and clears the active backlog timer. */
 	public void recordEscalationDrain() {
-		clearBacklog();
+		backlogSinceNs = 0L;
 		escalationDrains++;
 	}
 
@@ -196,15 +165,13 @@ public final class FramePacketBudget {
 		if (ageNs >= BACKLOG_DRAIN_AGE_NS) {
 			return Long.MAX_VALUE;
 		}
-		// Ramp up between the old 2x and 4x steps. Preserve the normal slice for
-		// short bursts and the 40 ms failsafe for acknowledgements behind chunk data.
-		if (ageNs >= BACKLOG_STEP2_AGE_NS) return base * 4L;
-		if (ageNs >= BACKLOG_STEP1_AGE_NS) {
-			return 2 * base + 2 * base * (ageNs - BACKLOG_STEP1_AGE_NS)
-				/ (BACKLOG_STEP2_AGE_NS - BACKLOG_STEP1_AGE_NS);
+		if (ageNs >= BACKLOG_STEP2_AGE_NS) {
+			return base * 4L;
 		}
-		long start = 5_000_000L;
-		return ageNs <= start ? base : base + base * (ageNs - start) / (BACKLOG_STEP1_AGE_NS - start);
+		if (ageNs >= BACKLOG_STEP1_AGE_NS) {
+			return base * 2L;
+		}
+		return base;
 	}
 
 	/**
@@ -215,7 +182,7 @@ public final class FramePacketBudget {
 	 */
 	public void observeDrainResult(boolean hasRemaining, long nowNs) {
 		if (!hasRemaining) {
-			clearBacklog();
+			backlogSinceNs = 0L;
 			return;
 		}
 		deferredFrames++;

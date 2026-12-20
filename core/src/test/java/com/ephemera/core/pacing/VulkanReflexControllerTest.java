@@ -8,6 +8,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanReflexControllerTest {
 	@Test
+	void isolatedSubmitStallKeepsTheNextInputQueueShallow() {
+		var ctrl = new VulkanReflexController();
+		long now = 1_000_000_000L;
+		long gpuEnd = now;
+		for (int i = 1; i <= 50; i++) {
+			long wait = ctrl.computePreInputWaitNs(now, false, now >= gpuEnd);
+			long poll = now + wait;
+			long enqueue = poll + 400_000L;
+			now = poll + (i == 41 ? 1_800_000L : 450_000L);
+			long queued = Math.max(0L, gpuEnd - now);
+			long idle = Math.max(0L, now - gpuEnd);
+			if (i > 41) {
+				assertEquals(0L, idle, "recovery must keep the GPU fed");
+				assertTrue(queued < 200_000L, "extra queue time after stall: " + queued);
+			}
+			gpuEnd = Math.max(gpuEnd, now) + 700_000L;
+			ctrl.observeSubmitArrival(i, ctrl.provisionalArrivalNs(enqueue), true, poll, false, 0L, false);
+			ctrl.observeSubmitArrival(i, now, false, poll, false, 0L, false);
+			ctrl.observeHardwareGpuSample(700_000L, idle, wait > 0L, now);
+		}
+	}
+
+	@Test
+	void sustainedCpuSlowdownStillCancelsPreInputWait() {
+		var ctrl = new VulkanReflexController();
+		long now = 1_000_000_000L;
+		for (int i = 1; i <= 6; i++) {
+			long poll = now;
+			now += i <= 4 ? 450_000L : 1_800_000L;
+			ctrl.observeHardwareGpuSample(700_000L, 0L, false, now);
+			ctrl.observeSubmitArrival(i, now, false, poll, false, 0L, false);
+		}
+		assertEquals(0L, ctrl.computePreInputWaitNs(now, false, false));
+	}
+
+	@Test
 	void locksOntoGpuStartWithNearZeroIdleAndShallowQueue() {
 		VulkanReflexController ctrl = new VulkanReflexController();
 		long cpuLeadNs = 460_000L; // pollEvents + render + worker submit

@@ -9,6 +9,33 @@ final class Wave3BackendVulkanBarrierRangeTest {
 	private static final long OTHER = 0x2000L;
 
 	@Test
+	void repeatedReadsPreserveGapsAndRecheckReusedSlots() {
+		TransferRangeTracker t = new TransferRangeTracker();
+		t.recordRead(OTHER, 0, 8);
+		t.recordRead(HEAP, 64, 32);
+		t.recordRead(HEAP, 68, 8);
+		t.recordRead(HEAP, 80, 32);
+		t.recordRead(HEAP, 128, 16);
+		assertEquals(3, t.size());
+		assertTrue(t.conflicts(HEAP, 111, 1, true));
+		assertFalse(t.conflicts(HEAP, 112, 16, true));
+		assertFalse(t.conflicts(HEAP, 64, 80, false));
+
+		t.clear();
+		t.recordRead(HEAP, 128, 16);
+		assertTrue(t.conflicts(HEAP, 128, 16, true));
+		t.clear();
+		t.recordWrite(HEAP, 128, 16);
+		t.recordRead(HEAP, 128, 16);
+		assertEquals(2, t.size());
+		t.clear();
+		t.recordRead(OTHER, 128, 16);
+		t.recordRead(OTHER, 192, 16);
+		t.recordRead(HEAP, 128, 16);
+		assertTrue(t.conflicts(HEAP, 128, 16, true));
+	}
+
+	@Test
 	void disjointWritesToOneBufferCoalesce() {
 		TransferRangeTracker t = new TransferRangeTracker();
 		assertFalse(t.pending());

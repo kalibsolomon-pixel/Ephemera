@@ -29,6 +29,30 @@ class OpaqueLayerSweepTest {
         assertTrue(new OpaqueLayerSweep((x, y, z) -> x == -5).isOccluded(0, 1, 0, .25, 1.5, .25,
                 -10, 0, -1, -9, 3, 1));
     }
+    @Test void noWholeVoxelBetweenBoundsUsesNoProbes() {
+        OpaqueLayerSweep sweep = new OpaqueLayerSweep((x, y, z) -> true);
+        assertFalse(sweep.isOccluded(0, 0, 0, .25, 1, 1, 1.5, 0, 0, 2, 1, 1));
+        assertEquals(0, sweep.lastTestsUsed());
+        assertFalse(sweep.isOccluded(2, 0, 0, 3, 1, 1, 4, 0, 0, 5, 1, 1));
+        assertEquals(0, sweep.lastTestsUsed());
+    }
+
+    @Test void oppositeSlopesIncludeAllFourCornersInBothDirections() {
+        // At x=4.5 both projected ranges span [3.5, 5.5], with opposite slopes.
+        OpaqueLayerSweep solid = new OpaqueLayerSweep((x, y, z) ->
+                x == 4 && y >= 3 && y <= 5 && z >= 3 && z <= 5);
+        assertTrue(solid.isOccluded(0, 0, 8, 1, 1, 9, 8, 8, 0, 9, 9, 1));
+        assertTrue(solid.isOccluded(8, 8, 0, 9, 9, 1, 0, 0, 8, 1, 1, 9));
+        for (int holeY : new int[]{3, 5}) {
+            for (int holeZ : new int[]{3, 5}) {
+                OpaqueLayerSweep gap = new OpaqueLayerSweep((x, y, z) ->
+                        x == 4 && (y != holeY || z != holeZ));
+                assertFalse(gap.isOccluded(0, 0, 8, 1, 1, 9, 8, 8, 0, 9, 9, 1));
+                assertFalse(gap.isOccluded(8, 8, 0, 9, 9, 1, 0, 0, 8, 1, 1, 9));
+            }
+        }
+    }
+
     @Test void allThreeAxisPermutationsWork() {
         assertTrue(new OpaqueLayerSweep((x, y, z) -> y == 4).isOccluded(0, 0, 0, .25, .25, .25,
                 -1, 8, -1, 1, 9, 1));

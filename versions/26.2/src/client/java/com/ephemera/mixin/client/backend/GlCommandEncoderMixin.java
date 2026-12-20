@@ -1,12 +1,15 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.core.render.GlVendor;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlEncoderBridge;
+import com.ephemera.render.backend.GlFrameWait;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.GlSharedFence;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.ephemera.render.backend.GlUniformEntrySet;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -21,8 +24,10 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import net.minecraft.SharedConstants;
+import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL30C;
 import org.lwjgl.opengl.GL33C;
+import org.lwjgl.system.Platform;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -51,6 +56,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L};
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private GlSharedFence ephemera$cachedFence;
+	@Unique private GlFrameWait ephemera$frameWait;
 	@Unique private static long ephemera$mipGeneration;
 	@Unique private static boolean ephemera$previouslyEnabled;
 	@Unique private Object ephemera$drawBuffersPass;
@@ -66,6 +72,9 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
+		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
+			ephemera$frameWait = new GlFrameWait(GlStateManager::_glClientWaitSync, System::nanoTime);
+		}
 		GlStateCache.invalidateAll();
 		GlRenderPassPool.clearTextureCache();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
@@ -214,7 +223,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 				return false;
 			}
 		}
-		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+		int status = timeoutNs == Long.MAX_VALUE && ephemera$frameWait != null
+				&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe())
+			? ephemera$frameWait.await(fence)
+			: GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
 		if (status == GL_TIMEOUT_EXPIRED) {
 			if (coalesceZero) {
 				ephemera$zeroPollChecked[slot] = currentSubmitIndex;

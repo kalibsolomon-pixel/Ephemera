@@ -51,9 +51,10 @@ public final class OpaqueLayerSweep {
         if (gap1 - gap0 < 1 || remaining <= 0) return false;
         int first = (int) Math.ceil(gap0 + EPSILON);
         int last = (int) Math.floor(gap1 - EPSILON) - 1;
+        if (last < first) return false;
         // Center-to-center ray lies strictly inside both endpoint volumes; any separating opaque
         // layer MUST block it, so testing that single center voxel first rejects open-air layers
-        // before doing 16 perspective divisions and a full rectangle sweep.
+        // before doing any perspective divisions and a full rectangle sweep.
         double cc = (c0 + c1) * 0.5, tc = (t0 + t1) * 0.5;
         double invSpan = 1.0 / (tc - cc);
         double cca = (ca0 + ca1) * 0.5, dca = ((ta0 + ta1) * 0.5 - cca) * invSpan;
@@ -74,11 +75,16 @@ public final class OpaqueLayerSweep {
             };
             if (!midOpaque) continue;
 
-            // Perspective extrema are at endpoint corners: each is linear-fractional in c/t.
-            double a0 = projected(p, c0, c1, t0, t1, ca0, ta0, true);
-            double a1 = projected(p, c0, c1, t0, t1, ca1, ta1, false);
-            double b0 = projected(p, c0, c1, t0, t1, cb0, tb0, true);
-            double b1 = projected(p, c0, c1, t0, t1, cb1, tb1, false);
+            // The four edges share the same camera-to-target fractions. Keep the
+            // original divisions so rounding at integer voxel boundaries is unchanged.
+            double f00 = (p - c0) / (t0 - c0), f10 = (p - c1) / (t0 - c1);
+            double f01 = (p - c0) / (t1 - c0), f11 = (p - c1) / (t1 - c1);
+            double lo = Math.min(Math.min(f00, f10), Math.min(f01, f11));
+            double hi = Math.max(Math.max(f00, f10), Math.max(f01, f11));
+            double a0 = projected(ca0, ta0, lo, hi);
+            double a1 = projected(ca1, ta1, hi, lo);
+            double b0 = projected(cb0, tb0, lo, hi);
+            double b1 = projected(cb1, tb1, hi, lo);
             int ia0 = fastFloor(a0 - EPSILON), ia1 = fastFloor(a1 + EPSILON);
             int ib0 = fastFloor(b0 - EPSILON), ib1 = fastFloor(b1 + EPSILON);
             long cells = ((long) ia1 - ia0 + 1) * ((long) ib1 - ib0 + 1);
@@ -106,14 +112,8 @@ public final class OpaqueLayerSweep {
         return v < i ? i - 1 : i;
     }
 
-    private static double projected(double p, double c0, double c1, double t0, double t1,
-                                    double c, double t, boolean min) {
-        double result = min ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
-        for (int i = 0; i < 4; i++) {
-            double ca = (i & 1) == 0 ? c0 : c1, ta = (i & 2) == 0 ? t0 : t1;
-            double v = c + (t - c) * ((p - ca) / (ta - ca));
-            result = min ? Math.min(result, v) : Math.max(result, v);
-        }
-        return result;
+    private static double projected(double c, double t, double increasing, double decreasing) {
+        // Interpolation is monotone in the fraction. Reversing the edge swaps its extrema.
+        return c + (t - c) * (t >= c ? increasing : decreasing);
     }
 }

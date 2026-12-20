@@ -105,7 +105,6 @@ public final class EphemeraFramePacer {
 	private double tickWorkHighNs;
 	private long bufferedTickNs;
 	private long previousTickWorkNs;
-	private long penultimateTickWorkNs;
 	private long bufferedTickTargetNs;
 	private long bufferedInputWakeNs;
 	private long expectedHeavyTickNs;
@@ -138,7 +137,7 @@ public final class EphemeraFramePacer {
 		interpolationNs = 0L;
 		interpolationTargetNs = 0L;
 		bufferedTickNs = 0L;
-		previousTickWorkNs = penultimateTickWorkNs = 0L;
+		previousTickWorkNs = 0L;
 		bufferedInputWakeNs = 0L;
 		expectedHeavyTickNs = 0L;
 		advancedTickWake = false;
@@ -357,8 +356,8 @@ public final class EphemeraFramePacer {
 			long period = 1_000_000_000L / targetFps;
 			if (nonTickWorkHighNs >= period) nonTickWorkHighNs = 0.0;
 			if (tickWorkHighNs >= period) tickWorkHighNs = 0.0;
-			if (bufferedTickNs >= period || previousTickWorkNs >= period || penultimateTickWorkNs >= period) {
-				bufferedTickNs = previousTickWorkNs = penultimateTickWorkNs = 0L;
+			if (bufferedTickNs >= period || previousTickWorkNs >= period) {
+				bufferedTickNs = previousTickWorkNs = 0L;
 			}
 			presentBlockHighNs = 0.0;
 			// An active two-stage schedule already knows when the previous frame was due.
@@ -407,7 +406,7 @@ public final class EphemeraFramePacer {
 			tickBase = Math.max(tickBase, nonTickBase + bufferedTickNs);
 		} else {
 			bufferedTickNs = 0L;
-			previousTickWorkNs = penultimateTickWorkNs = 0L;
+			previousTickWorkNs = 0L;
 		}
 		// Include observed driver present-block latency (e.g. GL glfwSwapBuffers) capped to 25% of period
 		// so blocking swaps do not eat into Stage 2 slack on the following frame.
@@ -625,7 +624,7 @@ public final class EphemeraFramePacer {
 		long wake = bufferedInputWakeNs;
 		bufferedInputWakeNs = 0L;
 		if (workNs <= 0L) {
-			previousTickWorkNs = penultimateTickWorkNs = 0L;
+			previousTickWorkNs = 0L;
 			return 0L;
 		}
 		// A simulation that missed its refresh still predicts the next tick. Bound
@@ -636,11 +635,9 @@ public final class EphemeraFramePacer {
 		long spareNs = bufferedTickNs - workNs;
 		bufferedTickNs = bufferedTickNs == 0L ? Math.min(sample, 1_000_000L)
 			: Math.round(estimateTickWork(bufferedTickNs, sample));
-		// Recurring updates may land every other tick. Require two expensive samples
-		// in three ticks so a single hitch cannot push input earlier for a whole burst.
-		long recent = Math.max(previousTickWorkNs, penultimateTickWorkNs);
-		bufferedTickNs = Math.max(bufferedTickNs, Math.min(recent, sample));
-		penultimateTickWorkNs = previousTickWorkNs;
+		// Two consecutive expensive simulations justify waking earlier on the
+		// next tick. The smaller cost keeps a single stall out of this fast path.
+		bufferedTickNs = Math.max(bufferedTickNs, Math.min(previousTickWorkNs, sample));
 		previousTickWorkNs = sample;
 		bufferedTickTargetNs = stage1StableSampleNs;
 		if (now >= wake) return 0L;

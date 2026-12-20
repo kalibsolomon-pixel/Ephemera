@@ -55,6 +55,7 @@ public final class VulkanReflexController {
 	private long emaCpuLeadNonTickNs = 500_000L;
 	private long emaCpuLeadTickNs = 900_000L;
 	private boolean hasCpuLeadNonTick;
+	private boolean lastNonTickOverGpuBudget;
 	private boolean hasCpuLeadTick;
 	private boolean hasGpuTiming;
 
@@ -89,6 +90,7 @@ public final class VulkanReflexController {
 		emaCpuLeadNonTickNs = 500_000L;
 		emaCpuLeadTickNs = 900_000L;
 		hasCpuLeadNonTick = false;
+		lastNonTickOverGpuBudget = false;
 		hasCpuLeadTick = false;
 		hasGpuTiming = false;
 		marginNs = INITIAL_MARGIN_NS;
@@ -218,7 +220,10 @@ public final class VulkanReflexController {
 				fallbackDelayNs = 0L;
 				// GPU retirement can update this streak between the provisional and
 				// measured arrivals. Only a confirmed discontinuity can reset it here.
-				if (!estimated) noIdleStreak = 0;
+				if (!estimated) {
+					noIdleStreak = 0;
+					lastNonTickOverGpuBudget = false;
+				}
 				return;
 			}
 		}
@@ -253,10 +258,16 @@ public final class VulkanReflexController {
 						hasCpuLeadNonTick = true;
 					} else {
 						long clamped = Math.min(cpuLeadNs, Math.max(1_500_000L, emaCpuLeadNonTickNs << 1));
+						// A delayed submit can already raise the idle safety margin. Limit its
+						// influence on input timing until a second measured non-tick overrun.
+						if (hasGpuTiming && !lastNonTickOverGpuBudget && emaCpuLeadNonTickNs < emaGpuBusyNs) {
+							clamped = Math.min(clamped, emaGpuBusyNs);
+						}
 						emaCpuLeadNonTickNs = clamped > emaCpuLeadNonTickNs
 							? ((emaCpuLeadNonTickNs * 3L + clamped) >>> 2)
 							: ((emaCpuLeadNonTickNs * 7L + clamped) >>> 3);
 					}
+					lastNonTickOverGpuBudget = hasGpuTiming && cpuLeadNs > emaGpuBusyNs;
 				}
 			}
 		}

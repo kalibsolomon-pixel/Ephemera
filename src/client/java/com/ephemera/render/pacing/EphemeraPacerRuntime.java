@@ -235,6 +235,11 @@ public final class EphemeraPacerRuntime {
 		return RenderPlatform.isVulkanAsyncPresentActive();
 	}
 
+	/** Free-running foreground gameplay only. Capped, VSync and capture frames keep driver waits. */
+	public static boolean allowGlFrameProbe() {
+		return uncappedTickSampling && canSampleInGame(Minecraft.getInstance());
+	}
+
 	/** Only foreground, uncapped gameplay may move Latest Ready acquisition off-thread. */
 	public static int latestReadyOverlapRefreshHz() {
 		if (!uncappedTickSampling || !vsyncQuantizeActive || RenderPlatform.isVulkanNativeLowLatencyActive()
