@@ -1543,6 +1543,20 @@ final class EphemeraFramePacerTest {
 	}
 
 	@Test
+	void preTickAndPostTickChecksUseTheSameFrameWorkStart() {
+		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
+		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);
+		long poll = ops.nowNs;
+		assertFalse(EphemeraFramePacer.inputPollDue(499_999));
+		assertTrue(EphemeraFramePacer.inputPollDue(500_000));
+		ops.nowNs += 800_000;
+		assertTrue(EphemeraFramePacer.inputPollDue(ops.nowNs - poll));
+		ops.nowNs += 150_000; // A short tick after the optional pre-tick poll.
+		assertTrue(pacer.shouldRefreshMouseInput(true, poll));
+		assertFalse(pacer.shouldRefreshMouseInput(false, poll));
+	}
+
+	@Test
 	void constantMouseTurnTracksPresentIntervalsAcrossEarlyTickWakes() {
 		FakeWaitOps ops = new FakeWaitOps(10_000_000_000L);
 		EphemeraFramePacer pacer = new EphemeraFramePacer(ops);

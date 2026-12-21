@@ -118,6 +118,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlSurfaceMixin", "vulkanmod");
 		registerYield("GpuSurfacePresentModeMixin", "vulkanmod");
 		registerYield("MouseBufferedRawInputMixin", "ixeris");
+		registerYield("SdlMotionEventMixin", "ixeris");
+		registerYield("SdlMouseInputMixin", "ixeris");
 		registerYield("GlTextureBindingAccess", "sodium", "vulkanmod");
 		registerYield("GlTextureMixin", "sodium", "vulkanmod");
 		registerYield("GpuDeviceCommandEncoderCacheMixin", "vulkanmod");

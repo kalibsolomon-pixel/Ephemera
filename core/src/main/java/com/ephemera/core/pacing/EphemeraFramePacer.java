@@ -658,10 +658,13 @@ public final class EphemeraFramePacer {
 		return tickWorkHighNs / 1_000_000.0;
 	}
 
-	/** Tick frames wake earlier. Refresh event-driven motion if at least half a millisecond
-	 * of simulation has elapsed since the post-wait poll. Ordinary frames skip the clock read. */
+	/** Both checks measure work since the frame started after any input wait. */
+	public static boolean inputPollDue(long elapsedNs) {
+		return elapsedNs >= 500_000L;
+	}
+
 	public boolean shouldRefreshMouseInput(boolean hadGameTick, long frameWorkStartNs) {
-		return hadGameTick && frameWorkStartNs != 0L && ops.nanoTime() - frameWorkStartNs >= 500_000L;
+		return hadGameTick && frameWorkStartNs != 0L && inputPollDue(ops.nanoTime() - frameWorkStartNs);
 	}
 
 	/**

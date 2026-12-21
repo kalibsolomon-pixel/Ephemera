@@ -75,6 +75,7 @@
     "engine.LocalPlayerClearanceMixin",
     "engine.BlockableEventLoopInvoker",
     "engine.MinecraftFramePacingMixin",
+    "engine.KeyboardTimingMixin",
     "engine.MinecraftMemoryGuardMixin",
     "engine.MinecraftTaskPacingMixin",
     "engine.MobClientTickFastMixin",

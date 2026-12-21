@@ -6,6 +6,7 @@ import com.ephemera.core.diagnostics.FrameBudget;
 import com.ephemera.core.diagnostics.FrameHitches;
 import com.ephemera.core.diagnostics.FrameMetrics;
 import com.ephemera.core.diagnostics.InputCadence;
+import com.ephemera.core.diagnostics.InputTiming;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.diagnostics.MotionTiming;
 import com.ephemera.core.diagnostics.StutterRecorder;
@@ -32,6 +33,8 @@ public final class VisualsDiagnostics {
 	private static java.lang.ref.WeakReference<Object> level;
 	private static boolean playing;
 	private static final InputCadence INPUT = new InputCadence();
+	private static final InputTiming TIMING = new InputTiming();
+	private static InputTiming.Snapshot inputTiming;
 	private static String inputJitter;
 	private static final MotionTiming MOTION = new MotionTiming();
 	private static double motionStepMs = Double.NaN;
@@ -65,6 +68,15 @@ public final class VisualsDiagnostics {
 
 	public static boolean recording() {
 		return recorder != null;
+	}
+
+	public static InputTiming inputProbe() {
+		return wasSampling && playing ? TIMING : null;
+	}
+
+	public static InputTiming.Snapshot inputTiming() {
+		snapshot();
+		return inputTiming;
 	}
 
 	public static void packetsProcessed(long elapsedNs) {
@@ -166,6 +178,7 @@ public final class VisualsDiagnostics {
 
 	private static void resetDetails() {
 		INPUT.reset();
+		TIMING.reset();
 		MOTION.reset();
 		HITCHES.reset();
 		hitchSnapshot = null;
@@ -216,6 +229,7 @@ public final class VisualsDiagnostics {
 			hitchSnapshot = HITCHES.snapshot();
 			if (viewers > 0) METRICS.copyRecentMs(snapshotFrames, cached.samples());
 			double jitter = INPUT.p99Ms();
+			inputTiming = TIMING.snapshot();
 			inputJitter = Double.isFinite(jitter) ? String.format(Locale.ROOT, "%.2f ms", jitter) : null;
 			cachedText = null;
 			cachedAtNs = now;

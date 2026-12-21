@@ -63,6 +63,8 @@
     "engine.PreparedRenderTypeDrawFastMixin",
     "engine.MinecraftSdlEventHandlerAccessor",
     "engine.SdlMouseMotionInvoker",
+    "engine.SdlMotionEventMixin",
+    "engine.SdlMouseInputMixin",
     "engine.RenderSetupFastMixin",
     "engine.RenderSetupTextureBindingAccess",
     "engine.RenderTypeFeatureRendererPrepareIterMixin",

@@ -1,6 +1,7 @@
 package com.ephemera.platform;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.diagnostics.InputTiming;
 import com.ephemera.core.platform.RawMouseResampler;
 import com.ephemera.core.platform.Win32RawMouseParser;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -62,6 +63,25 @@ public final class Win32BufferedRawMouse {
 
 	/** Atomic packed relative motion: high 32 bits = signed int dx, low 32 bits = signed int dy. */
 	private static final AtomicLong PENDING_XY = new AtomicLong();
+	private static final Motion MOTION = new Motion();
+	private static volatile BatchTiming timing;
+
+	// One monitor per diagnostics session. An old reader cannot stamp a new session.
+	private static final class BatchTiming {
+		long latestNs;
+		long deferredNs;
+	}
+
+	/** Render-thread view. Valid only until the next sample. */
+	public static final class Motion {
+		private double dx, dy;
+
+		private Motion() {}
+
+		public double dx() { return dx; }
+		public double dy() { return dy; }
+	}
+
 	// One instance per grab so a late packet can never leak a fraction into the next session.
 	private static volatile RawMouseResampler resampler;
 	/** Monotonic sync generation bumped by activate, deactivate, and reassert requests. */
@@ -112,6 +132,15 @@ public final class Win32BufferedRawMouse {
 		reassertArmed = true;
 	}
 
+	public static void markDeferred() {
+		BatchTiming session = timing;
+		if (session != null) session.deferredNs = System.nanoTime();
+	}
+
+	private static void stopTiming() {
+		timing = null;
+	}
+
 	public static boolean consumeNeedsGlfwRestore() {
 		if (needsGlfwRestore) {
 			needsGlfwRestore = false;
@@ -121,7 +150,7 @@ public final class Win32BufferedRawMouse {
 	}
 
 	/** Atomically drains and returns packed {@code (dx, dy)} so diagonal mouse motion can never tear across frames. */
-	public static long takePendingXY() {
+	static long takePendingXY() {
 		// Avoid an atomic write on idle frames. A packet arriving after an empty read
 		// remains queued for the next frame, just as it would after an empty exchange.
 		return PENDING_XY.get() == 0L ? 0L : PENDING_XY.getAndSet(0L);
@@ -136,10 +165,42 @@ public final class Win32BufferedRawMouse {
 	}
 
 	/** The default direct path takes no lock and reads no extra clock. */
-	public static RawMouseResampler sampleMotion() {
+	public static Motion sampleMotion(InputTiming probe) {
 		RawMouseResampler active = resampler;
-		if (active != null) active.sample(System.nanoTime(), EphemeraPacerRuntime.mouseFrameDeadlineNs());
-		return active;
+		return sampleMotion(probe, active, active == null ? 0 : EphemeraPacerRuntime.mouseFrameDeadlineNs());
+	}
+
+	static Motion sampleMotion(InputTiming probe, RawMouseResampler active, long deadlineNs) {
+		BatchTiming session = timing;
+		if (probe == null) {
+			if (session != null) stopTiming();
+			return drain(active, deadlineNs, active == null ? 0 : System.nanoTime());
+		}
+		if (session == null) timing = session = new BatchTiming();
+		long batch, now;
+		Motion result;
+		synchronized (session) {
+			now = System.nanoTime();
+			result = drain(active, deadlineNs, now);
+			batch = session.latestNs;
+			session.latestNs = 0;
+		}
+		if (batch != 0) probe.motion(batch, now, session.deferredNs != 0 && batch >= session.deferredNs);
+		session.deferredNs = 0;
+		return result;
+	}
+
+	private static Motion drain(RawMouseResampler active, long deadlineNs, long now) {
+		if (active != null) {
+			active.sample(now, deadlineNs);
+			MOTION.dx = active.dx();
+			MOTION.dy = active.dy();
+		} else {
+			long packed = takePendingXY();
+			MOTION.dx = unpackDx(packed);
+			MOTION.dy = unpackDy(packed);
+		}
+		return MOTION;
 	}
 
 	/** Atomically adds {@code (dx, dy)} into {@link #PENDING_XY} with int saturation. */
@@ -168,6 +229,7 @@ public final class Win32BufferedRawMouse {
 			return;
 		}
 		PENDING_XY.set(0L);
+		stopTiming();
 		resampler = EphemeraCommon.config().windowsMouseResampling ? new RawMouseResampler() : null;
 		requestSync(true);
 	}
@@ -198,6 +260,7 @@ public final class Win32BufferedRawMouse {
 	 * and the high-priority input thread applies {@code RIDEV_REMOVE} in FIFO generation order.
 	 */
 	public static void deactivateAsync() {
+		stopTiming();
 		resampler = null;
 		PENDING_XY.set(0L);
 		if (!started) {
@@ -216,6 +279,7 @@ public final class Win32BufferedRawMouse {
 	 * an out-of-order {@code RIDEV_REMOVE} or observe a stale {@code registered == true}.
 	 */
 	public static void deactivate() {
+		stopTiming();
 		resampler = null;
 		PENDING_XY.set(0L);
 		if (!started) {
@@ -525,12 +589,24 @@ public final class Win32BufferedRawMouse {
 				return;
 			}
 			if (registered && desiredRegistered && appliedGen >= activationGen) {
-				if (active != null) {
-					if (batch.hasMotion()) active.add(batch, System.nanoTime());
-				} else if (batch.dx != 0L || batch.dy != 0L) {
-					addPendingXY(batch.dx, batch.dy);
-				}
+				deliverMotion(batch, active);
 			}
+		}
+	}
+
+	static void deliverMotion(Win32RawMouseParser.BatchResult batch, RawMouseResampler active) {
+		if (!batch.hasMotion()) return;
+		BatchTiming session = timing;
+		if (session == null) {
+			if (active != null) active.add(batch, System.nanoTime());
+			else addPendingXY(batch.dx, batch.dy);
+			return;
+		}
+		long deliveredNs = System.nanoTime();
+		synchronized (session) {
+			session.latestNs = deliveredNs;
+			if (active != null) active.add(batch, deliveredNs);
+			else addPendingXY(batch.dx, batch.dy);
 		}
 	}
 
@@ -545,6 +621,7 @@ public final class Win32BufferedRawMouse {
 	/** Package-private test seams for verifying registration generation & handoff invariants without Win32 hooks. */
 	static void resetStateForTest() {
 		synchronized (SYNC_LOCK) {
+			stopTiming();
 			resampler = null;
 			PENDING_XY.set(0L);
 			TARGET_GEN.set(0L);

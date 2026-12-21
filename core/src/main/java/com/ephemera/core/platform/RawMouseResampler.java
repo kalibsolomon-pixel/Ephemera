@@ -3,7 +3,7 @@ package com.ephemera.core.platform;
 /**
  * Interpolate recent reports of a continuous turn. At 1 kHz and 240 Hz a steady mouse
  * otherwise delivers alternating groups of four and five reports. Never predict future motion.
- * Only the input thread writes reports. Only the render thread samples and reads the result.
+ * One producer (Windows reader or SDL dispatch). Only the render thread samples and reads the result.
  */
 public final class RawMouseResampler {
 	private static final long MAX_HOLD_NS = 1_000_000;
@@ -14,18 +14,19 @@ public final class RawMouseResampler {
 	private final long[] durations = new long[SLOTS];
 	private final double[] xCounts = new double[SLOTS];
 	private final double[] yCounts = new double[SLOTS];
-	private long pendingX, pendingY;
+	private double pendingX, pendingY;
 	private int head, size;
 	private long lastNs, lastDeadlineNs, sampleNs;
 	private long periodNs, reportNs;
 	private double lastX, lastY;
 	private double carryX, carryY;
 	private double dx, dy;
+	private double correctionX, correctionY;
 	private boolean started;
 
 	/** GetRawInputBuffer can deliver several reports at once with one arrival timestamp. */
 	public synchronized void add(long x, long y, int reports, long nowNs) {
-		add(x, y, reports, nowNs, null);
+		add(x, y, reports, nowNs, null, 0);
 	}
 
 	/** The parser reuses the batch immediately after this call. */
@@ -42,10 +43,41 @@ public final class RawMouseResampler {
 			return;
 		}
 		int reports = batch.motionCount();
-		add(batch.dx, batch.dy, Math.max(1, reports), nowNs, reports > 1 ? batch : null);
+		add(batch.dx, batch.dy, Math.max(1, reports), nowNs, reports > 1 ? batch : null, 0);
 	}
 
-	private void add(long x, long y, int reports, long nowNs, Win32RawMouseParser.BatchResult batch) {
+	/** SDL already accumulated the fractional delta. Adjust only turns with reliable report spacing. */
+	public synchronized void addRelative(double x, double y, long eventNs, long spacingNs) {
+		// Leave room for arrival jitter around 1 kHz. The hold itself is still capped at 1 ms.
+		if (spacingNs < 100_000L || spacingNs > 1_100_000L) {
+			interruptTurn();
+			return;
+		}
+		// The rolling estimate can lag a rate switch or a burst. Pass the actual
+		// reports through until the intervals are plausible at the estimated rate.
+		if (started) {
+			long gap = eventNs - lastNs;
+			// A late high-rate wake and its compensating short gap can still
+			// belong to the same turn. Require an established, phase-aligned tail.
+			boolean pairedJitter = size > 0 && spacingNs <= 250_000 && gap > 0 && gap < spacingNs * 2
+				&& Math.abs(eventNs - reportNs - spacingNs) < spacingNs;
+			if ((!pairedJitter && (gap < spacingNs / 2 || gap > spacingNs * 3 / 2))
+					|| Math.abs(spacingNs - periodNs) > periodNs / 4) {
+				interruptTurn();
+			}
+		}
+		add(x, y, 1, eventNs, null, spacingNs);
+	}
+
+	/** Release the remainder at the next sample. A new turn in this frame still uses the same deadline. */
+	public synchronized void interruptTurn() {
+		started = false;
+		size = 0;
+		periodNs = 0;
+	}
+
+	private void add(double x, double y, int reports, long nowNs, Win32RawMouseParser.BatchResult batch,
+					 long spacingNs) {
 		if (reports <= 0 || (x == 0 && y == 0)) return;
 		pendingX += x;
 		pendingY += y;
@@ -65,13 +97,16 @@ public final class RawMouseResampler {
 			&& Math.abs(phaseError) < periodNs;
 		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
 			&& (batch == null ? x * lastX + y * lastY > 0 : batch.continuesTurn(lastX, lastY));
-		lastX = batch == null ? (double) x / reports : batch.xFromEnd(0);
-		lastY = batch == null ? (double) y / reports : batch.yFromEnd(0);
+		lastX = batch == null ? x / reports : batch.xFromEnd(0);
+		lastY = batch == null ? y / reports : batch.yFromEnd(0);
 		lastNs = nowNs;
 		started = true;
 		if (!steady) {
 			size = 0;
-			periodNs = 0;
+			// Emit the first delta immediately. SDL can already know the report spacing
+			// on the next event, even just after a click or reversal.
+			periodNs = spacingNs;
+			reportNs = nowNs;
 			return;
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
@@ -82,18 +117,26 @@ public final class RawMouseResampler {
 		// For grouped reads check the final report against the clock. An average
 		// interval can hide a rate change over a long batch.
 		long timingError = reports > 1 ? phaseError : interval - periodNs;
-		if (periodNs == 0 || fasterRate || (!fastJitter && Math.abs(timingError) > periodNs / 2)) {
-			periodNs = interval;
+		boolean rateChanged = spacingNs == 0 && (fasterRate || (!fastJitter && Math.abs(timingError) > periodNs / 2));
+		if (periodNs == 0 || rateChanged) {
+			periodNs = spacingNs > 0 ? spacingNs : interval;
 			reportNs = nowNs;
 		} else {
 			// Track the report rate more slowly than its phase. A late/early pair
 			// should change neither the apparent speed nor the next frame's step.
-			periodNs += (interval - periodNs) / 16;
+			periodNs = spacingNs > 0 ? spacingNs : periodNs + (interval - periodNs) / 16;
 			long expected = reportNs + reports * periodNs;
 			reportNs = nowNs - Math.clamp(nowNs - expected, -periodNs / 2, periodNs / 2) * 7 / 8;
 		}
 		// A frame target can fall inside a batch. Only reconstruct its recent tail.
 		long latest = Math.min(nowNs, reportNs);
+		// End the preceding SDL interval when the new one starts. A shorter
+		// interval releases its remainder through the usual correction, once.
+		if (spacingNs > 0 && size > 0) {
+			long span = latest - times[head];
+			if (span <= 0) size = 0;
+			else durations[head] = Math.min(durations[head], span);
+		}
 		int count = Math.min(reports, SLOTS);
 		while ((count - 1) * periodNs >= MAX_HOLD_NS) count--;
 		for (int i = count - 1; i >= 0; i--) {
@@ -141,8 +184,12 @@ public final class RawMouseResampler {
 			nextX += xCounts[slot] * fraction;
 			nextY += yCounts[slot] * fraction;
 		}
-		dx = pendingX + carryX - nextX;
-		dy = pendingY + carryY - nextY;
+		// With no held motion the camera has caught up, including after idle lead changes.
+		if (size == 0) sampleNs = nowNs;
+		correctionX = carryX - nextX;
+		correctionY = carryY - nextY;
+		dx = pendingX + correctionX;
+		dy = pendingY + correctionY;
 		carryX = nextX;
 		carryY = nextY;
 		pendingX = pendingY = 0;
@@ -150,4 +197,7 @@ public final class RawMouseResampler {
 
 	public double dx() { return dx; }
 	public double dy() { return dy; }
+	/** Adjustment only, for backends that already accumulated the original deltas. */
+	public double correctionX() { return correctionX; }
+	public double correctionY() { return correctionY; }
 }

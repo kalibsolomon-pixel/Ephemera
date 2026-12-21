@@ -226,16 +226,41 @@ covers 200 ms. Cyan bars show the longest frame without a reported collection, a
 the longest frame with one. Both can appear side by side. Hover over a column for the total number
 of long frames, peak duration and collection count. The live frame graph continues to sample menus.
 
+**Frame Pacing → Pre-Tick Input Poll** is off by default. With Low-Latency Pacing enabled,
+it checks the normal event queue once more if at least 0.5 ms elapsed between the previous
+poll and the start of a single game tick. This can pick up keys pressed during packet and
+task processing. Clicks can also take effect a tick earlier, before the camera turns.
+The extra poll skips menus, unfocused gameplay, capture and frames with multiple ticks due.
+It never waits for a device to send a report. The usual post-tick mouse check still runs
+on its original schedule, even when the extra poll ran just before a short tick.
+
+Enable **Diagnostics HUD Overlay** or **Stutter Recorder** and play with the mouse grabbed
+to collect the following readings in **Diagnostics**. Each p95 covers up to 600 recent
+samples. Counts accumulate until sampling stops or the level changes.
+
+- **Mouse Event Age (p95)** measures the age of the newest motion at camera sampling.
+  On 26.2 it uses the Windows off-thread reader's batch time. With SDL it uses the
+  event timestamp, which can be estimated when a batch arrives together. Idle frames
+  are excluded. The hint shows how often a late read picked up movement.
+- **Pre-Tick Gap (p95)** shows the interval before any extra poll. The hint reports
+  how many extra polls ran, their p95 cost and how many keyboard events they dispatched.
+  Repeats count. The game may ignore some events, so this count cannot tell how many
+  actions took effect earlier. Ephemera stores no key identities or text in these readings.
+
+These measurements exclude device and display delays. Copy Diagnostics includes both readings.
+
 **Frame Pacing → Vulkan Present Mode** reports the mode used to create the current Vulkan swapchain.
 It updates after a successful mode change. Windows and driver settings can affect how frames actually
 reach the display. With FIFO Latest Ready on Minecraft 26.2, **Low-Latency Pacing** reads buffered
 Windows mouse motion after the wait for a swapchain image and before the camera update. This applies
 only to focused gameplay with the mouse grabbed. It adds no delay for interpolation.
 
-On Windows with Minecraft 26.3, **Low-Latency Pacing** can pick up new SDL mouse movement
+On Windows with Minecraft 26.3 and later, **Low-Latency Pacing** can pick up new SDL mouse movement
 after the same Vulkan wait. It checks the queue at the same point on every gameplay frame.
-The check stops at the first other event, so a turn after a click
-stays behind that click. Menus and unfocused windows keep Minecraft's normal input timing.
+Each check reads up to 168 events, enough for a full frame at 60 Hz with an 8 kHz mouse.
+Movement can pass automatic key repeats and controller axis updates, which stay queued for
+normal dispatch. Clicks, scrolling, key transitions, Escape and focus changes stop the read,
+so a turn after a click stays behind that click. Menus and unfocused windows keep Minecraft's normal input timing.
 
 On either version, when VSync and the cap match at 120 Hz or higher, two consecutive
 expensive game ticks can prompt **Low-Latency Pacing** to start the next tick earlier.
@@ -243,8 +268,9 @@ If simulation then finishes early, the game can sleep for the spare time before 
 mouse movement. This keeps the usual input timing without extending the spin limit.
 This adjustment requires the sub-millisecond timer and precise waits. Capture skips it.
 
-On Windows with Minecraft 26.2, **Frame Pacing → Mouse Input → Smooth Mouse Motion** is off by default.
-It requires Raw Input in Minecraft and Windows Off-Thread Raw Mouse in Ephemera. At 240 FPS a 1 kHz mouse
+On Windows, **Frame Pacing → Mouse Input → Smooth Mouse Motion** is off by default.
+Minecraft 26.2 requires Raw Input in Minecraft and Windows Off-Thread Raw Mouse in Ephemera.
+Minecraft 26.3 and later use SDL's own input reader. At 240 FPS a 1 kHz mouse
 usually sends four reports per frame and sometimes five. During a steady turn, smoothing divides that
 movement more evenly across frames. On wide screens the help panel illustrates the difference using a
 simulated 1 kHz mouse and a frame rate matching the display refresh rate.
@@ -256,7 +282,13 @@ a late frame while the GPU keeps its original submission schedule. The sampler c
 time back by up to 0.75 ms after a late tick. Without a target it uses the actual sample time.
 Remaining movement is applied on the first frame after the 1 ms window. Starts, sparse reports and
 direction reversals pass through immediately.
-Releasing the cursor clears the session. Minecraft 26.3 uses SDL and leaves this control disabled.
+On SDL, Ephemera estimates the spacing of recent motion events. This can differ from the
+mouse's advertised polling rate. Slow or irregular reports leave aim unfiltered.
+A click, scroll or key transition ends the current turn and keeps the timing estimate.
+Holding a key down lets smoothing continue through automatic key repeats.
+Sudden bursts or changes in report spacing pass through directly while the estimate settles.
+Changing mice or releasing the cursor clears the estimate. Smoothing preserves fractional
+movement and leaves the FPS cap and display timing unchanged.
 
 - **Fullscreen Mode** (Windowed / Borderless / Exclusive) maps onto vanilla Fullscreen + Exclusive Fullscreen. Borderless is
   native on 26.3; on 26.2 `WindowBorderlessMixin` supplies it (undecorated window at the monitor's desktop mode, one pixel

@@ -8,6 +8,82 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class RawMouseResamplerTest {
 	@Test
+	void uncertainCadenceReleasesTheRemainderWithoutHoldingMoreInput() {
+		var mouse = new RawMouseResampler();
+		mouse.addRelative(1, 0, 125_000, 125_000);
+		mouse.addRelative(1, 0, 250_000, 125_000);
+		mouse.sample(312_500);
+		assertEquals(-0.5, mouse.correctionX());
+		mouse.addRelative(1, 0, 320_000, 0);
+		mouse.sample(350_000);
+		assertEquals(0.5, mouse.correctionX());
+		mouse.sample(370_000);
+		assertEquals(0, mouse.correctionX());
+	}
+
+	@Test
+	void fractionalMotionAddsOnlyTheRemainderToVanillaAndFlushesAtButtons() {
+		var mouse = new RawMouseResampler();
+		mouse.addRelative(0.25, -0.125, 1_000_000, 1_000_000);
+		mouse.addRelative(0.25, -0.125, 2_000_000, 1_000_000);
+		mouse.sample(2_500_000);
+		assertEquals(0.375, 0.5 + mouse.correctionX());
+		assertEquals(-0.1875, -0.25 + mouse.correctionY());
+		mouse.interruptTurn();
+		mouse.addRelative(0.5, -0.25, 2_600_000, 1_000_000);
+		mouse.sample(2_600_000);
+		assertEquals(0.625, 0.5 + mouse.correctionX());
+		assertEquals(-0.3125, -0.25 + mouse.correctionY());
+		mouse.sample(3_000_000);
+		assertEquals(0.0, mouse.correctionX());
+	}
+
+	@Test
+	void changingRenderLeadWhileIdleDoesNotDelayTheFirstMovingFrame() {
+		for (boolean sdl : new boolean[]{true, false}) {
+			var mouse = new RawMouseResampler();
+			mouse.sample(42_000_000, 44_000_000);
+			mouse.sample(46_916_667, 48_166_667);
+			for (int i = 1; i <= 33; i++) {
+				long time = 46_916_667L + i * 125_000L;
+				if (sdl) mouse.addRelative(1, 0, time, 125_000);
+				else mouse.add(1, 0, 1, time);
+			}
+			mouse.sample(51_083_333, 52_333_333);
+			assertEquals(32 + 41_666.0 / 125_000, mouse.dx(), 1e-8);
+			mouse.sample(52_083_333);
+			assertEquals(1 - 41_666.0 / 125_000, mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
+	void highRateWakeJitterAndEarlyKeyTransitionsKeepTheTickDeadline() {
+		for (boolean keyTransition : new boolean[]{false, true}) {
+			var mouse = new RawMouseResampler();
+			long packet = 125_000;
+			int sent = 0;
+			double travel = 0;
+			for (int frame = 1; frame <= 240; frame++) {
+				long deadline = Math.round(frame * 1e9 / 240);
+				boolean tick = frame % 12 == 0;
+				long now = deadline + (tick ? 350_000 : 0);
+				if (tick && keyTransition) mouse.interruptTurn();
+				while (packet <= now) {
+					mouse.addRelative(1, 0, packet, 125_000);
+					sent++;
+					packet = (sent + 1) * 125_000L + (sent % 17 == 0 ? 80_000 : 0);
+				}
+				mouse.sample(now, deadline);
+				travel += mouse.dx();
+				assertTrue(travel <= sent + 1e-8);
+				if (frame > 1) assertEquals(8000.0 / 240, mouse.dx(), 0.9, "frame " + frame);
+			}
+			mouse.sample(packet + 1_000_000);
+			assertEquals(sent, travel + mouse.dx(), 1e-8);
+		}
+	}
+
+	@Test
 	void shorterRenderLeadAfterCapChangeDoesNotRepeatAnExpiredCorrection() {
 		for (long period : new long[]{1_000_000, 500_000, 250_000, 125_000}) {
 			for (long phase = 0; phase < period; phase += 10_000) {

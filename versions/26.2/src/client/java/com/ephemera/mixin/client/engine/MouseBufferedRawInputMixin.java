@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.platform.Win32BufferedRawMouse;
+import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import org.spongepowered.asm.mixin.Final;
@@ -101,16 +102,15 @@ abstract class MouseBufferedRawInputMixin {
 		if (!Win32BufferedRawMouse.isActive()) {
 			return;
 		}
-		var sampled = Win32BufferedRawMouse.sampleMotion();
-		long packed = sampled == null ? Win32BufferedRawMouse.takePendingXY() : 0L;
-		if (sampled != null || packed != 0L) {
+		var sampled = Win32BufferedRawMouse.sampleMotion(VisualsDiagnostics.inputProbe());
+		if (sampled.dx() != 0 || sampled.dy() != 0) {
 			// Apply relative device counts directly without touching xpos/ypos or ignoreFirstMove:
 			// GLFW's virtual cursor stays frozen at the grab origin while Win32BufferedRawMouse
 			// owns WM_INPUT, so drifting xpos/ypos causes phantom snaps (or dropped turns) whenever
 			// GLFW fires onMove, and clearing ignoreFirstMove early lets GLFW's queued post-warp
 			// callback jump the camera.
-			this.accumulatedDX += sampled != null ? sampled.dx() : Win32BufferedRawMouse.unpackDx(packed);
-			this.accumulatedDY += sampled != null ? sampled.dy() : Win32BufferedRawMouse.unpackDy(packed);
+			this.accumulatedDX += sampled.dx();
+			this.accumulatedDY += sampled.dy();
 			// Vanilla handleAccumulatedMovement immediately reports nonzero motion to the limiter.
 		}
 	}

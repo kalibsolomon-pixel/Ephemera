@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.VisualsDiagnostics;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
@@ -19,6 +20,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = Minecraft.class, priority = 10500)
 abstract class MinecraftFramePacingMixin {
 	@Unique private MouseHandler ephemera$pendingMouse;
+	@Unique private boolean ephemera$singleTick;
 
 	@Inject(
 		method = "run",
@@ -30,7 +32,23 @@ abstract class MinecraftFramePacingMixin {
 
 	@Inject(method = "runTick", at = @At("HEAD"))
 	private void ephemera$onFrameHead(boolean advanceGameTime, CallbackInfo ci) {
+		ephemera$singleTick = false;
 		EphemeraPacerRuntime.onFrameHead((Minecraft) (Object) this);
+	}
+
+	@ModifyExpressionValue(method = "runTick", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/DeltaTracker$Timer;advanceGameTime(J)I"))
+	private int ephemera$countTicks(int ticks) {
+		ephemera$singleTick = ticks == 1;
+		return ticks;
+	}
+
+	@Inject(method = "runTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;tick()V"))
+	private void ephemera$beforeSingleTick(boolean advanceGameTime, CallbackInfo ci) {
+		if (ephemera$singleTick) {
+			ephemera$singleTick = false;
+			EphemeraPacerRuntime.beforeSingleTick((Minecraft) (Object) this);
+		}
 	}
 
 	@Inject(method = "tick", at = @At("HEAD"))

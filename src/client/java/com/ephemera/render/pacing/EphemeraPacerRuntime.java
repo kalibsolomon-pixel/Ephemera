@@ -273,6 +273,25 @@ public final class EphemeraPacerRuntime {
 		frameHadGameTick = true;
 	}
 
+	/** After packets and tasks, before picking and keybinds. Keep the normal event ordering. */
+	public static void beforeSingleTick(Minecraft mc) {
+		EphemeraConfig cfg = EphemeraCommon.config();
+		var probe = VisualsDiagnostics.inputProbe();
+		boolean enabled = cfg.framePacerEnabled && cfg.framePacerLowLatency && cfg.framePacerPreTickInput;
+		if ((!enabled && probe == null) || !canSampleInGame(mc) || frameWorkStartNs == 0) return;
+		long now = System.nanoTime();
+		long gap = now - frameWorkStartNs;
+		boolean refresh = enabled && EphemeraFramePacer.inputPollDue(gap) && !CaptureOptimizationService.isCaptureActive();
+		if (probe != null) probe.beforeTick(gap, refresh);
+		if (!refresh) return;
+		try {
+			RenderPlatform.pollInputEvents(mc);
+		} finally {
+			// Leave the post-wait work clock untouched for the regular post-tick mouse check.
+			if (probe != null) probe.endPoll(System.nanoTime() - now);
+		}
+	}
+
 	/** Estimated nanoseconds until the next 20 Hz game tick (captured immediately before Reflex wait). */
 	public static long timeToNextTickNs() {
 		return timeToNextTickNs;
@@ -312,6 +331,7 @@ public final class EphemeraPacerRuntime {
 		EphemeraConfig cfg = EphemeraCommon.config();
 		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
+		if (defer && Win32BufferedRawMouse.isActive()) Win32BufferedRawMouse.markDeferred();
 		if (defer && frameHadGameTick && pacedInput
 				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);

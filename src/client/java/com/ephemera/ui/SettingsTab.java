@@ -140,6 +140,8 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.pacing"));
 		toggles(r, c, "framePacerEnabled");
 		r.add(toggle(c, "framePacerLowLatency").dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
+		r.add(toggle(c, "framePacerPreTickInput").dependsOn("framePacerLowLatency",
+			() -> c.framePacerEnabled && c.framePacerLowLatency));
 		toggles(r, c, "framePacerSubMsTimer");
 		r.add(toggle(c, "framePacerAdaptiveUploadBudget").dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
 		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> text("ephemera.unit.microseconds", v.intValue()))
@@ -215,16 +217,18 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.mouse"));
 		SettingRow.Toggle raw = toggle(c, "windowsBufferedRawMouseInput");
 		SettingRow.Toggle resample = toggle(c, "windowsMouseResampling");
-		resample.dependsOn("windowsBufferedRawMouseInput", () -> c.windowsBufferedRawMouseInput);
+		if (RenderPlatform.supportsRawMouseInput()) {
+			resample.dependsOn("windowsBufferedRawMouseInput", () -> c.windowsBufferedRawMouseInput);
+		}
 		String reason = null;
 		if (!Win32DisplayRuntime.IS_WINDOWS) reason = "windows";
-		else if (!RenderPlatform.supportsRawMouseInput()) reason = "sdl";
 		else if (!Win32BufferedRawMouse.isSupported()) reason = "unavailable";
+		else if (!RenderPlatform.supportsRawMouseInput()) reason = "sdl";
 		else if (!RenderPlatform.isRawMouseInputEnabled(net.minecraft.client.Minecraft.getInstance())) reason = "disabled";
 		if (reason != null) {
 			Component explanation = Component.translatable("ephemera.tooltip.windowsBufferedRawMouseInput." + reason);
 			raw.disable(explanation);
-			resample.disable(explanation);
+			if (!reason.equals("sdl")) resample.disable(explanation);
 		}
 		r.add(raw);
 		r.add(resample);
@@ -388,6 +392,19 @@ enum SettingsTab {
 			String value = VisualsDiagnostics.inputJitter();
 			return value == null ? text("ephemera.stat.inputJitter.idle") : value;
 		}, () -> colors.text).hintWhen(() -> Component.translatable("ephemera.stat.inputJitter.hint")));
+		r.add(new SettingRow.Stat("ephemera.stat.mouseAge",
+			() -> inputTime(VisualsDiagnostics.inputTiming().mouseAgeMs()), () -> colors.text)
+			.hintWhen(() -> {
+				var timing = VisualsDiagnostics.inputTiming();
+				return Component.translatable("ephemera.stat.mouseAge.hint", timing.lateFrames(), timing.motionFrames());
+			}));
+		r.add(new SettingRow.Stat("ephemera.stat.tickGap",
+			() -> inputTime(VisualsDiagnostics.inputTiming().tickGapMs()), () -> colors.text)
+			.hintWhen(() -> {
+				var timing = VisualsDiagnostics.inputTiming();
+				return Component.translatable("ephemera.stat.tickGap.hint", timing.polls(), timing.keyEvents(),
+					inputTime(timing.pollCostMs()));
+			}));
 		r.add(new SettingRow.Stat("ephemera.stat.motionGap", () -> {
 			var peak = VisualsDiagnostics.motionPeak();
 			return peak == null ? text("ephemera.stat.inputJitter.idle") : milliseconds(peak.gapMs());
@@ -587,6 +604,7 @@ enum SettingsTab {
 			+ MixinHealth.failed().size() + " failed";
 		String failed = MixinHealth.hasAnyFailure() ? String.join(", ", MixinHealth.failed().keySet()) : "None";
 		String jitter = VisualsDiagnostics.inputJitter();
+		var timing = VisualsDiagnostics.inputTiming();
 		var peak = VisualsDiagnostics.motionPeak();
 		var capture = VisualsDiagnostics.capture();
 		var snapshot = VisualsDiagnostics.snapshot();
@@ -603,9 +621,18 @@ enum SettingsTab {
 			snapshot.samples() * snapshot.meanMs() / 1000, snapshot.samples())
 			+ (capture == null ? "" : "\n" + captureReport(capture, VisualsDiagnostics.pinned()))
 			+ (jitter == null ? "" : "\nInput timing jitter (p99): " + jitter)
+			+ (timing.motionFrames() == 0 ? "" : "\nMouse event age (p95)  " + milliseconds(timing.mouseAgeMs())
+				+ "  Late motion frames  " + timing.lateFrames() + "/" + timing.motionFrames())
+			+ (!Double.isFinite(timing.tickGapMs()) ? "" : "\nPre-tick gap (p95)  " + milliseconds(timing.tickGapMs())
+				+ "  Extra polls  " + timing.polls() + "  Key events  " + timing.keyEvents()
+				+ "  Poll time (p95)  " + inputTime(timing.pollCostMs()))
 			+ (peak == null ? "" : "\nPeak motion gap  " + milliseconds(peak.gapMs())
 				+ " (frame " + milliseconds(peak.frameMs()) + ", motion " + milliseconds(peak.motionMs()) + ")")
 			+ (VisualsDiagnostics.gameplayHitches() == null ? "" : "\nLong frames (10 s)  " + VisualsDiagnostics.hitchText());
+	}
+
+	private static String inputTime(double ms) {
+		return Double.isFinite(ms) ? milliseconds(ms) : text("ephemera.stat.inputJitter.idle");
 	}
 
 	private static String milliseconds(double ms) {

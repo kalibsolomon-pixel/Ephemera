@@ -1,6 +1,8 @@
 package com.ephemera.platform;
 
+import com.ephemera.core.diagnostics.InputTiming;
 import com.ephemera.core.platform.RawMouseResampler;
+import com.ephemera.core.platform.Win32RawMouseParser;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +19,71 @@ final class Win32BufferedRawMouseStateTest {
 	@AfterEach
 	void resetState() {
 		Win32BufferedRawMouse.resetStateForTest();
+	}
+
+	@Test
+	void batchTimingFollowsTheMotionDrainAndSkipsIdleFrames() {
+		for (var sampler : new RawMouseResampler[]{null, new RawMouseResampler()}) {
+			var timing = new InputTiming();
+			var batch = new Win32RawMouseParser.BatchResult();
+			Win32BufferedRawMouse.sampleMotion(timing, sampler, 0);
+			Win32BufferedRawMouse.deliverMotion(batch, sampler);
+			assertEquals(0, Win32BufferedRawMouse.sampleMotion(timing, sampler, 0).dx());
+			assertEquals(0, timing.snapshot().motionFrames());
+
+			Win32BufferedRawMouse.markDeferred();
+			batch.dx = 41;
+			Win32BufferedRawMouse.deliverMotion(batch, sampler);
+			assertEquals(41, Win32BufferedRawMouse.sampleMotion(timing, sampler, 0).dx());
+			assertEquals(1, timing.snapshot().lateFrames());
+			assertEquals(1, timing.snapshot().motionFrames());
+			assertEquals(0, Win32BufferedRawMouse.sampleMotion(timing, sampler, 0).dx());
+			assertEquals(1, timing.snapshot().motionFrames());
+			Win32BufferedRawMouse.sampleMotion(null, sampler, 0);
+		}
+	}
+
+	@Test
+	void timingToggleDoesNotDropOrRestampPendingDirectInput() {
+		var timing = new InputTiming();
+		var batch = new Win32RawMouseParser.BatchResult();
+		batch.dx = 3;
+		Win32BufferedRawMouse.sampleMotion(timing);
+		Win32BufferedRawMouse.deliverMotion(batch, null);
+		Win32BufferedRawMouse.markDeferred();
+		Win32BufferedRawMouse.deliverMotion(batch, null);
+		assertEquals(6, Win32BufferedRawMouse.sampleMotion(timing).dx());
+		assertEquals(1, timing.snapshot().lateFrames());
+		Win32BufferedRawMouse.deliverMotion(batch, null);
+		assertEquals(3, Win32BufferedRawMouse.sampleMotion(null).dx());
+		Win32BufferedRawMouse.deliverMotion(batch, null);
+		assertEquals(3, Win32BufferedRawMouse.sampleMotion(timing).dx());
+		assertEquals(1, timing.snapshot().motionFrames());
+	}
+
+	@Test
+	void concurrentBatchesAreCountedOnExactlyTheFramesThatConsumeThem() throws Exception {
+		var timing = new InputTiming();
+		var batch = new Win32RawMouseParser.BatchResult();
+		batch.dx = 1;
+		Win32BufferedRawMouse.sampleMotion(timing);
+		try (var pool = Executors.newSingleThreadExecutor()) {
+			var producer = pool.submit(() -> {
+				for (int i = 0; i < 10_000; i++) Win32BufferedRawMouse.deliverMotion(batch, null);
+			});
+			int delivered = 0;
+			long frames = 0;
+			do {
+				double dx = Win32BufferedRawMouse.sampleMotion(timing).dx();
+				if (dx > 0) frames++;
+				delivered += (int) dx;
+				assertEquals(frames, timing.snapshot().motionFrames());
+			} while (!producer.isDone());
+			producer.get(5, TimeUnit.SECONDS);
+			double tail = Win32BufferedRawMouse.sampleMotion(timing).dx();
+			assertEquals(10_000, delivered + tail);
+			assertEquals(frames + (tail > 0 ? 1 : 0), timing.snapshot().motionFrames());
+		}
 	}
 
 	@Test

@@ -96,6 +96,7 @@ public final class EphemeraConfig {
 	// --- Frame Pacing & Consistency (cooperates automatically with Aurora Client) ---
 	public boolean framePacerEnabled = true;
 	public boolean framePacerLowLatency = true;
+	public boolean framePacerPreTickInput = false;
 	public boolean framePacerSubMsTimer = true;
 	public boolean framePacerAdaptiveUploadBudget = true;
 	public int framePacerSpinTailMicros = 500;
@@ -109,7 +110,7 @@ public final class EphemeraConfig {
 	public boolean windowsLowLatencyRuntime = true;
 	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
 	public boolean windowsBufferedRawMouseInput = true;
-	/** Opt-in fractional report timing for the Windows raw input reader. Direct aim stays the default. */
+	/** Opt-in fractional motion timing for Windows raw input and SDL. */
 	public boolean windowsMouseResampling = false;
 	public CaptureOptimizationMode captureOptimizationMode = CaptureOptimizationMode.AUTO;
 	public CaptureFpsCapMode captureFpsCapMode = CaptureFpsCapMode.OFF;
