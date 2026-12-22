@@ -6,20 +6,22 @@
 
 <p align="center">
   <strong>Clean-room, MIT-licensed full-stack Minecraft performance engine for Fabric</strong><br />
-  Native <strong>Vulkan (<code>VK_EXT_mesh_shader</code>)</strong> &amp; <strong>OpenGL 3.3 Core</strong> &middot; Minecraft <strong>26.2, 26.3, 26.4 &amp; 26.4.1</strong> &middot; Java 25 &middot; Client + Dedicated Server (<code>environment: "*"</code>)
+  Minecraft <strong>1.21.11</strong> (OpenGL, Java 21+) &middot; <strong>26.1.2</strong> (OpenGL, Java 25+) &middot; <strong>26.2, 26.3, 26.4 &amp; 26.4.1</strong> (Vulkan and OpenGL, Java 25+) &middot; Client + Dedicated Server
 </p>
 
 <p align="center">
   <a href="https://github.com/kalibsolomon-pixel/Ephemera/releases/latest"><img src="https://img.shields.io/github/v/release/kalibsolomon-pixel/Ephemera?style=flat-square&color=2dd4bf&label=Release" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Minecraft-26.2%20%7C%2026.3%20%7C%2026.4%20%7C%2026.4.1-3b82f6?style=flat-square" alt="Minecraft 26.2, 26.3, 26.4 and 26.4.1" />
+  <img src="https://img.shields.io/badge/Minecraft-1.21.11%20%7C%2026.1.2%20%7C%2026.2%20%7C%2026.3%20%7C%2026.4%20%7C%2026.4.1-3b82f6?style=flat-square" alt="Minecraft 1.21.11, 26.1.2, 26.2, 26.3, 26.4 and 26.4.1" />
   <img src="https://img.shields.io/badge/Loader-Fabric%200.20+-a78bfa?style=flat-square" alt="Fabric 0.20+" />
-  <img src="https://img.shields.io/badge/Java-25+-f59e0b?style=flat-square" alt="Java 25+" />
+  <img src="https://img.shields.io/badge/Java-21%20%7C%2025-f59e0b?style=flat-square" alt="Java 21 or 25" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34d399?style=flat-square" alt="MIT License" /></a>
 </p>
 
 ---
 
 **Ephemera** is a standalone, single-JAR Fabric performance engine that accelerates Minecraft from chunk generation and memory storage all the way through culling, vertex emission, GUI batching, frame pacing, and modern GPU terrain submission on **both Native Vulkan and OpenGL**. It also ships as the default managed performance engine in [Aurora Launcher](https://github.com/kalibsolomon-pixel/Aurora-Launcher) alongside [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Client).
+
+On **Minecraft 1.21.11 and 26.1.2**, Ephemera keeps the vanilla OpenGL renderer and speeds up chunk visibility, biome colors, translucent sorting, GUI drawing, lighting, world generation, memory use and networking. Open **Options &rarr; Video Settings** for Ephemera's custom screen. Search across pages, undo changes, or choose **Vanilla screen** to use Minecraft's controls. **Done** or **Esc** saves your changes. Ephemera optimizations take effect after restarting Minecraft. The custom terrain renderer, Vulkan, frame pacing and world visuals described below require Minecraft 26.2 or later.
 
 ## Why Ephemera?
 
@@ -184,7 +186,7 @@ Ephemera builds per-version runtime JARs from one shared codebase (`ephemera-<ve
 | [`:core`](core/src/main/java/com/ephemera/core) | Pure Java 25 algorithms with **zero** Minecraft/Fabric/LWJGL/Mixin imports (enforced by `:core:verifyLayering` and backed by 46 JUnit test suites) |
 | [`src/main`](src/main/java/com/ephemera) | Common (`*`) chunk storage, block-state/shape interning, lighting, worldgen, and networking mixins |
 | [`src/client`](src/client/java/com/ephemera) | Shared client culling, GUI/text/item caches, frame pacing, Win32 display runtime, visuals, settings UI, and `ObjectShare` bridges |
-| [`versions/`](versions) | Minecraft overlays for Blaze3D (26.2), RenderPearl (26.3) and packed terrain with explicit render passes (26.4 and 26.4.1). See [docs/multi-version.md](docs/multi-version.md). |
+| [`versions/`](versions) | Minecraft overlays for the shared OpenGL client and server (1.21.11 and 26.1.2), Blaze3D (26.2), RenderPearl (26.3) and packed terrain with explicit render passes (26.4 and 26.4.1). See [docs/multi-version.md](docs/multi-version.md). |
 
 Detailed technical module specifications live in [`docs/modules/`](docs/modules):
 [terrain-eng.md](docs/modules/terrain-eng.md) &middot; [backend-fastwrite.md](docs/modules/backend-fastwrite.md) &middot; [culling-entities.md](docs/modules/culling-entities.md) &middot; [gui-text-items.md](docs/modules/gui-text-items.md) &middot; [engine-mem-light.md](docs/modules/engine-mem-light.md) &middot; [visuals-ui.md](docs/modules/visuals-ui.md)
@@ -206,7 +208,7 @@ Ephemera uses a fail-soft mixin plugin (`EphemeraCommonMixinPlugin` / `EphemeraC
 
 ### Aurora Client Zero-Coupling Integration
 
-When paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Client):
+On 26.2 and later, when paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Client):
 - Ephemera publishes `ephemera:fast_write`, `ephemera:frame_pacer`, and `ephemera:settings` via Fabric's `ObjectShare`, accelerating Aurora's SDF text/hitbox rendering, coordinating single-owner frame pacing without double-sleeping, and exposing Ephemera toggles inside Aurora's Settings UI with zero compile-time coupling.
 - Builds advertise `ephemera:engine_ownership` and `ephemera:world_visual_ownership` in `fabric.mod.json` so updated Aurora clients yield overlapping hooks while Ephemera preserves linear SDF glyph filtering in `GuiTextBatcher`.
 
@@ -215,23 +217,29 @@ When paired with [Aurora Client](https://github.com/kalibsolomon-pixel/Aurora-Cl
 ## Installation, Building &amp; Benchmarking
 
 ### Installation
-1. Install **Fabric Loader 0.20.0+** for **Minecraft 26.2, 26.3, 26.4 or 26.4.1** (Java 25+).
+1. Install **Fabric Loader 0.20.0+** for **Minecraft 1.21.11** (Java 21+) or **26.1.2, 26.2, 26.3, 26.4 or 26.4.1** (Java 25+).
 2. Download the matching `ephemera-<version>-mc<minecraft>.jar` from [GitHub Releases](https://github.com/kalibsolomon-pixel/Ephemera/releases/latest) and place it in your `mods/` folder.
-3. *(Optional)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; General &rarr; Graphics API**.
+3. *(26.2 and later)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; General &rarr; Graphics API**.
 
 ### Building from Source
+
+Use JDK 25 to build all versions. The 1.21.11 jar targets Java 21.
 
 ```bash
 # Build & test default target (Minecraft 26.2)
 ./gradlew check build
 
 # Build & test the other targets individually
+./gradlew -Pephemera.minecraft=1.21.11 check build
+./gradlew -Pephemera.minecraft=26.1.2 check build
 ./gradlew -Pephemera.minecraft=26.3 check build
 ./gradlew -Pephemera.minecraft=26.4 check build
 ./gradlew -Pephemera.minecraft=26.4.1 check build
 ```
 
 Output JARs:
+- `build/minecraft-1.21.11/libs/ephemera-<version>-mc1.21.11.jar`
+- `build/minecraft-26.1.2/libs/ephemera-<version>-mc26.1.2.jar`
 - `build/libs/ephemera-<version>-mc26.2.jar`
 - `build/minecraft-26.3/libs/ephemera-<version>-mc26.3.jar`
 - `build/minecraft-26.4/libs/ephemera-<version>-mc26.4.jar`

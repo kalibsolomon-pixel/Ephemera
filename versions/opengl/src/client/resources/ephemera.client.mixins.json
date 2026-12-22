@@ -1,0 +1,50 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "mixinextras": {
+    "minVersion": "0.5.0"
+  },
+  "package": "com.ephemera.mixin.client",
+  "compatibilityLevel": "JAVA_${java_release}",
+  "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
+  "client": [
+    "culling.ModelPartTransformScratchMixin",
+    "culling.ModelResetPoseFastMixin",
+    "culling.RendererTypeCacheMixin",
+    "engine.BubbleColumnSoundMixin",
+    "engine.ClientChunkCacheFastMixin",
+    "engine.ClientChunkCacheStorageMixin",
+    "engine.FovIdleMixin",
+    "engine.LevelLoadDelayMixin",
+    "engine.LivingEntityRendererLayersFastMixin",
+    "engine.LoadingFadeMixin",
+    "engine.LocalPlayerClearanceMixin",
+    "engine.NumericAddressMixin",
+    "engine.ResolvedServerAddressFastMixin",
+    "engine.ServerNameResolverFastMixin",
+    "engine.SoundListenerMixin",
+    "engine.TextureTransformFastMixin",
+    "engine.TitleFadeMixin",
+    "engine.ToastIdleMixin",
+    "engine.TutorialIdleMixin",
+    "fastwrite.PoseStackPoseFastMixin",
+    "gui.CreativeTabCapacityMixin",
+    "gui.ItemCooldownsEmptyGuardMixin",
+    "gui.ItemStackDurabilityFastMixin",
+    "gui.PatchedDataComponentMapMixin",
+    "gui.ScreenRectangleFastMixin",
+    "gui.SpriteContentsMetadataFastMixin",
+    "gui.TextureAtlasSpriteCacheMixin",
+    "terrain.BlockTintCacheFastMixin",
+    "terrain.ClientLevelTintBindMixin",
+    "terrain.VertexSortingFastMixin",
+    "ui.FontProviderAccessor",
+    "ui.GuiVideoSettingsMixin",
+    "ui.OptionInstanceAccessor",
+    "ui.OptionsSubScreenAccessor",
+    "ui.TooltipAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

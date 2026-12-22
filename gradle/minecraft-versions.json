@@ -1,5 +1,6 @@
 {
-  "26.1.2": {"fabricApi": "0.155.3+26.1.2", "status": "porting"},
+  "1.21.11": {"status": "supported", "openGlOnly": true, "remap": true, "java": 21},
+  "26.1.2": {"fabricApi": "0.155.3+26.1.2", "status": "supported", "openGlOnly": true},
   "26.2": {"fabricApi": "0.161.0+26.2", "status": "supported", "worldVisuals": true},
   "26.3": {"fabricApi": "0.166.0+26.3", "status": "supported", "worldVisuals": true},
   "26.4": {"fabricApi": "0.169.4+26.4", "status": "supported", "worldVisuals": true, "overlay": "26.3", "port": "26.4"},

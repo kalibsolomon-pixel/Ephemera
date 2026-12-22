@@ -4,11 +4,8 @@ buildscript {
 }
 
 plugins {
-	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'net.fabricmc.fabric-loom' version "${loom_version}" apply false
 }
-
-evaluationDependsOn(':api')
-evaluationDependsOn(':core')
 
 // One jar per Minecraft version: -Pephemera.minecraft=<ver> picks an entry from
 // gradle/minecraft-versions.json. src/ is shared; versions/<ver>/src/<set>/{java,resources}
@@ -23,6 +20,17 @@ if (selectedVersion == null) {
 }
 ext.minecraft_version = selectedMinecraft
 ext.fabric_api_version = selectedVersion.fabricApi
+ext.javaRelease = selectedVersion.java ?: 25
+def remapped = selectedVersion.remap == true
+def openGlOnly = selectedVersion.openGlOnly == true
+apply plugin: remapped ? 'net.fabricmc.fabric-loom-remap' : 'net.fabricmc.fabric-loom'
+if (remapped) {
+	subprojects {
+		layout.buildDirectory = file("build/minecraft-${selectedMinecraft}")
+	}
+}
+evaluationDependsOn(':api')
+evaluationDependsOn(':core')
 if (selectedMinecraft != defaultMinecraft) {
 	layout.buildDirectory = file("build/minecraft-${selectedMinecraft}")
 }
@@ -59,6 +67,7 @@ loom {
 
 	runConfigs.configureEach {
 		runDir project.findProperty('ephemera.runDir') ?: 'run'
+		if (openGlOnly) return
 		property 'fabric.skipDependencyCheck', 'true'
 		vmArg '-Dfabric.skipDependencyCheck=true'
 		property 'fabric.modVersion.minecraft', project.minecraft_version
@@ -71,6 +80,21 @@ loom {
 			sourceSet sourceSets.client
 		}
 	}
+}
+
+// Fail the build when a shared source no longer matches a version's patch.
+ext.applyJavaPatches = { File destination, File patches ->
+	fileTree(patches).matching { include '**/*.patch' }.each { delta ->
+		def relative = patches.toPath().relativize(delta.toPath()).toString()
+		def source = new File(destination, relative.replaceFirst(/\.patch$/, '.java'))
+		def patch = com.github.difflib.UnifiedDiffUtils.parseUnifiedDiff(delta.readLines('UTF-8'))
+		def lines = patch.applyTo(source.readLines('UTF-8'))
+		source.setText(lines.join('\n') + '\n', 'UTF-8')
+	}
+}
+
+if (openGlOnly) {
+	apply from: 'versions/opengl/sources.gradle'
 }
 
 // A version may derive the version-specific sources it does not hand-write from another
@@ -157,6 +181,7 @@ if (port) {
 		def overrides = new File(port, "src/${name}/java")
 		def adapt = tasks.register("adapt${name.capitalize()}Sources", Sync) {
 			if (name != 'test' && deriveConfigFile.isFile()) dependsOn "derive${name.capitalize()}Sources"
+			def applyPatches = project.ext.applyJavaPatches
 			def patchDirs = [port, file("versions/${selectedMinecraft}")].unique().collect {
 				new File(it, "patches/${name}/java")
 			}
@@ -165,13 +190,7 @@ if (port) {
 			// Apply small, reviewed API changes without forking the full renderer.
 			doLast {
 				patchDirs.each { patches ->
-					fileTree(patches).matching { include '**/*.patch' }.each { delta ->
-						def relative = patches.toPath().relativize(delta.toPath()).toString()
-						def source = new File(destinationDir, relative.replaceFirst(/\.patch$/, '.java'))
-						def patch = com.github.difflib.UnifiedDiffUtils.parseUnifiedDiff(delta.readLines('UTF-8'))
-						def lines = patch.applyTo(source.readLines('UTF-8'))
-						source.setText(lines.join('\n') + '\n', 'UTF-8')
-					}
+					applyPatches(destinationDir, patches)
 				}
 			}
 			duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -192,8 +211,13 @@ if (port) {
 
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	if (remapped) {
+		mappings loom.officialMojangMappings()
+		modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	} else {
+		implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+		implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	}
 
 	implementation project(':api')
 	implementation project(':core')
@@ -221,6 +245,7 @@ tasks.withType(ProcessResources).configureEach {
 	def worldVisuals = selectedVersion.worldVisuals == true
 	inputs.property 'version', version
 	inputs.property 'minecraft_version', mcVersion
+	inputs.property 'java_release', javaRelease
 	inputs.property 'world_visual_ownership', worldVisuals
 	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
@@ -231,12 +256,14 @@ tasks.withType(ProcessResources).configureEach {
 	}
 
 	filesMatching('fabric.mod.json') {
-		expand 'version': version, 'minecraft_version': mcVersion, 'minecraft_dependency': (port ? mcVersion : '~' + mcVersion), 'world_visual_ownership': worldVisuals
+		expand 'version': version, 'minecraft_version': mcVersion, 'minecraft_dependency': (port || openGlOnly ? mcVersion : '~' + mcVersion),
+			'world_visual_ownership': worldVisuals, 'java_release': javaRelease,
+			'graphics_backends': (openGlOnly ? 'OpenGL' : 'native Vulkan and OpenGL')
 	}
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 25
+	it.options.release = javaRelease
 	it.options.encoding = 'UTF-8'
 	// Shipped classes keep file/line info for stack traces but drop local-variable tables (~7% of
 	// class bytes); nothing reads Ephemera's own locals at runtime.
@@ -246,8 +273,8 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 java {
-	sourceCompatibility = JavaVersion.VERSION_25
-	targetCompatibility = JavaVersion.VERSION_25
+	sourceCompatibility = JavaVersion.toVersion(javaRelease)
+	targetCompatibility = JavaVersion.toVersion(javaRelease)
 }
 
 tasks.withType(Jar).configureEach {
@@ -255,9 +282,15 @@ tasks.withType(Jar).configureEach {
 }
 
 jar {
-	archiveClassifier = "mc${project.minecraft_version}"
+	if (!remapped) archiveClassifier = "mc${project.minecraft_version}"
 	from(project(':api').sourceSets.main.output)
 	from(project(':core').sourceSets.main.output)
+}
+
+if (remapped) {
+	tasks.named('remapJar') {
+		archiveClassifier = "mc${project.minecraft_version}"
+	}
 }
 
 // Every mixin class compiled for this version must be listed in exactly one mixin config
