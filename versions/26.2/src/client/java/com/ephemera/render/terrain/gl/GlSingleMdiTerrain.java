@@ -69,6 +69,12 @@ public final class GlSingleMdiTerrain {
 	private final Set<ShaderDefines> patchedFragmentDefines = new HashSet<>();
 	private final Int2ObjectOpenHashMap<String> batchPrograms = new Int2ObjectOpenHashMap<>();
 	private int programGeneration;
+	private long planVersion;
+
+	/** Entry indices belong to one build and one linked set of terrain programs. */
+	public long planVersion() {
+		return planVersion;
+	}
 	private int verifiedGeneration = -1;
 	private int precompiledGeneration = -1;
 	private boolean programsVerified;
@@ -205,6 +211,7 @@ public final class GlSingleMdiTerrain {
 	public void onProgramBound(int programId, String debugLabel) {
 		batchPrograms.put(programId, debugLabel);
 		programGeneration++;
+		planVersion++;
 		if (!ready) {
 			try {
 				bindFallbackUbo();
@@ -217,6 +224,7 @@ public final class GlSingleMdiTerrain {
 	public void onProgramClosed(int programId) {
 		if (batchPrograms.remove(programId) != null) {
 			programGeneration++;
+			planVersion++;
 		}
 	}
 
@@ -305,6 +313,7 @@ public final class GlSingleMdiTerrain {
 		if (!advanceToWritableSlot()) {
 			return false;
 		}
+		planVersion++;
 		entryCount = 0;
 		return true;
 	}
@@ -503,6 +512,7 @@ public final class GlSingleMdiTerrain {
 
 	/** Unmaps and deletes the ring (dispatcher disposal); the next frame re-initializes it. */
 	public void release() {
+		planVersion++;
 		if (device != null && device == RenderSystem.tryGetDevice()) {
 			for (int i = 0; i < FRAMES; i++) {
 				long fence = slotFences[i];

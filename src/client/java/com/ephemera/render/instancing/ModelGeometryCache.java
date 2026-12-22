@@ -1,0 +1,116 @@
+package com.ephemera.render.instancing;
+
+import java.util.IdentityHashMap;
+import net.minecraft.client.model.geom.ModelPart;
+import org.jspecify.annotations.Nullable;
+import org.lwjgl.system.MemoryUtil;
+
+/**
+ * Baked model geometry keyed on {@code Model.root()} identity, plus the CPU copy of the shared
+ * vertex arena every instanced draw reads. Roots that cannot be baked are remembered so they are
+ * not retried. The arena only grows between reloads, so a {@code baseVertex} handed out earlier in a
+ * frame stays valid; a mutated tree is only unmapped and rebaked under a new key on its next use.
+ * A resource reload or world change clears everything. Render thread only.
+ */
+public final class ModelGeometryCache {
+	/** Distinct models kept at once; later ones keep the CPU path until the next reload. */
+	static final int MAX_MODELS = 512;
+	/** Arena size cap in vertices, so the RG16 part indices and baseVertex stay small. */
+	static final int MAX_ARENA_VERTICES = 1 << 20;
+
+	private static final Object UNBAKEABLE = new Object();
+	private static final IdentityHashMap<ModelPart, Object> GEOMETRY = new IdentityHashMap<>();
+	private static long arena;
+	private static int arenaCapacity;
+	private static int arenaVertices;
+	private static long epoch = 1L;
+	private static long contentVersion = 1L;
+	private static boolean clearPending;
+
+	private ModelGeometryCache() {}
+
+	/** Geometry for {@code root}, baking it into the arena on first use, or {@code null}. */
+	public static @Nullable ModelGeometry geometry(ModelPart root) {
+		Object cached = GEOMETRY.get(root);
+		if (cached instanceof ModelGeometry geometry) {
+			return geometry;
+		}
+		if (cached != null || GEOMETRY.size() >= MAX_MODELS) {
+			return null;
+		}
+		ModelGeometry geometry = ModelGeometry.bake(root);
+		if (geometry == null || arenaVertices + geometry.vertexCount > MAX_ARENA_VERTICES) {
+			GEOMETRY.put(root, UNBAKEABLE);
+			return null;
+		}
+		append(geometry);
+		GEOMETRY.put(root, geometry);
+		return geometry;
+	}
+
+	private static void append(ModelGeometry geometry) {
+		int bytes = geometry.vertexCount * ModelGeometry.VERTEX_BYTES;
+		int used = arenaVertices * ModelGeometry.VERTEX_BYTES;
+		if (used + bytes > arenaCapacity) {
+			int capacity = Math.max(64 * 1024, Integer.highestOneBit(used + bytes - 1) << 1);
+			arena = arena == 0L ? MemoryUtil.nmemAlloc(capacity) : MemoryUtil.nmemRealloc(arena, capacity);
+			if (arena == 0L) {
+				throw new OutOfMemoryError("Ephemera instanced model arena");
+			}
+			arenaCapacity = capacity;
+		}
+		MemoryUtil.memByteBuffer(arena + used, bytes).put(geometry.vertices.duplicate());
+		geometry.baseVertex = arenaVertices;
+		arenaVertices += geometry.vertexCount;
+		contentVersion++;
+	}
+
+	/**
+	 * Forgets a geometry whose tree changed after baking. Its arena range stays allocated until the
+	 * next {@link #clear}, because draws recorded earlier this frame may still read it.
+	 */
+	public static void invalidate(ModelPart root) {
+		GEOMETRY.remove(root);
+	}
+
+	/**
+	 * Clears everything on the next {@link #applyPendingClear}, for resource reloads and world
+	 * changes. Deferred so a reload between prepare and execute cannot move recorded geometry.
+	 */
+	public static void requestClear() {
+		clearPending = true;
+	}
+
+	/** Called between feature-render cycles, when no recorded batch references the arena. */
+	public static void applyPendingClear() {
+		if (!clearPending) {
+			return;
+		}
+		clearPending = false;
+		GEOMETRY.clear();
+		arenaVertices = 0;
+		epoch++;
+		contentVersion++;
+	}
+
+	/** Changes whenever the arena content changes; the GPU copy is stale until re-uploaded. */
+	public static long contentVersion() {
+		return contentVersion;
+	}
+
+	public static long epoch() {
+		return epoch;
+	}
+
+	public static long arenaAddress() {
+		return arena;
+	}
+
+	public static int arenaBytes() {
+		return arenaVertices * ModelGeometry.VERTEX_BYTES;
+	}
+
+	public static int size() {
+		return GEOMETRY.size();
+	}
+}

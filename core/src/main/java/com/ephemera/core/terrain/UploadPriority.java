@@ -2,7 +2,7 @@ package com.ephemera.core.terrain;
 
 import java.util.Arrays;
 
-/** Reusable top-K selection for a single overflowing buffer. Lower scores win. */
+/** Reusable top-K selection for staged terrain meshes. Lower scores win. */
 public final class UploadPriority {
 	private static final long STARVATION_NS = 100_000_000L;
 	private static final long EDIT_NS = 250_000_000L;
@@ -21,6 +21,13 @@ public final class UploadPriority {
 		times[cursor] = nowNs;
 		cursor = (cursor + 1) % EDITS;
 		count = Math.min(count + 1, EDITS);
+	}
+
+	public void copyEditsFrom(UploadPriority source) {
+		cursor = source.cursor;
+		count = source.count;
+		System.arraycopy(source.edited, 0, edited, 0, edited.length);
+		System.arraycopy(source.times, 0, times, 0, times.length);
 	}
 
 	public void clearEdits() {
@@ -79,6 +86,15 @@ public final class UploadPriority {
 		scores[at] = score;
 		size++;
 		return rejected;
+	}
+
+	public int size() {
+		return size;
+	}
+
+	public Object rankedKey(int rank) {
+		if (rank < 0 || rank >= size) throw new IndexOutOfBoundsException(rank);
+		return keys[rank];
 	}
 
 	public void finish() {

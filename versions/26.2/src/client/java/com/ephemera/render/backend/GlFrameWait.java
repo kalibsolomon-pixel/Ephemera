@@ -1,5 +1,6 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.core.render.SubmitDepth;
 import java.util.function.LongSupplier;
 
 import static org.lwjgl.opengl.GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
@@ -23,17 +24,30 @@ public final class GlFrameWait {
 		this.clock = clock;
 	}
 
+	/** The submit's mandatory wait: two frames back, or three when GlSubmitDepthMixin queues deeper. */
 	public static boolean eligible(long current, long index, long timeoutNs, boolean uncapped) {
-		return uncapped && timeoutNs == Long.MAX_VALUE && index == current - 2;
+		return uncapped && (timeoutNs == Long.MAX_VALUE || timeoutNs == -1L)
+			&& index <= current - SubmitDepth.VANILLA && index >= current - SubmitDepth.MAX;
 	}
 
 	public int await(long fence) {
-		if (backoff > 0) {
-			backoff--;
-			return sync.waitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, Long.MAX_VALUE);
+		return await(fence, Long.MAX_VALUE);
+	}
+
+	/** RenderPearl uses GL_TIMEOUT_IGNORED (-1), Blaze3D Long.MAX_VALUE. */
+	public int await(long fence, long timeoutNs) {
+		if (timeoutNs != Long.MAX_VALUE && timeoutNs != -1L) {
+			return sync.waitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
 		}
 		int status = sync.waitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0L);
-		if (status != GL_TIMEOUT_EXPIRED) return status;
+		if (status != GL_TIMEOUT_EXPIRED) {
+			backoff = 0;
+			return status;
+		}
+		if (backoff > 0) {
+			backoff--;
+			return sync.waitSync(fence, 0, timeoutNs);
+		}
 
 		// A short wait can finish before the driver would wake the render thread.
 		// The first poll already flushed this context. Never advance on timeout.
@@ -46,6 +60,6 @@ public final class GlFrameWait {
 
 		// Avoid paying the probe budget every frame in GPU-bound scenes.
 		backoff = BACKOFF_FRAMES;
-		return sync.waitSync(fence, 0, Long.MAX_VALUE);
+		return sync.waitSync(fence, 0, timeoutNs);
 	}
 }

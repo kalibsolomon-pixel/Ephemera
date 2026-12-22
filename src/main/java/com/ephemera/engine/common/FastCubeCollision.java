@@ -12,6 +12,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockBehaviour;
 import net.minecraft.world.level.block.state.BlockState;
+import com.ephemera.core.terrain.SectionHints;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -227,6 +228,7 @@ public final class FastCubeCollision {
 					if (sec == null || sec.hasOnlyAir()) {
 						continue;
 					}
+					SectionHints hints = SectionHintAccess.get(sec);
 					int secWorldY = (sy + minSecY) << 4;
 					int ly0 = (sy == sy0) ? (scanY0 & 15) : 0;
 					int ly1 = (sy == sy1) ? (scanY1 & 15) : 15;
@@ -241,6 +243,17 @@ public final class FastCubeCollision {
 								int edgeCount = yzOut + ((wx < x0 || wx > x1) ? 1 : 0);
 								if (edgeCount == 3) {
 									continue;
+								}
+								if (hints != null) {
+									int kind = hints.collision(lx, ly, lz);
+									if (kind == SectionHints.EMPTY) continue;
+									if (kind == SectionHints.FULL) {
+										if (edgeCount != 0) continue;
+										if (box.maxX - EPS > wx && box.minX + EPS < wx + 1
+										&& box.maxY - EPS > wy && box.minY + EPS < wy + 1
+										&& box.maxZ - EPS > wz && box.minZ + EPS < wz + 1) return 0;
+										continue;
+									}
 								}
 								BlockState state = sec.getBlockState(lx, ly, lz);
 								if (state.isAir()) {
@@ -423,6 +436,7 @@ public final class FastCubeCollision {
 					if (sec == null || sec.hasOnlyAir()) {
 						continue;
 					}
+					SectionHints hints = SectionHintAccess.get(sec);
 					int secWorldY = (sy + minSecY) << 4;
 					int ly0 = (sy == sy0) ? (scanY0 & 15) : 0;
 					int ly1 = (sy == sy1) ? (scanY1 & 15) : 15;
@@ -439,6 +453,16 @@ public final class FastCubeCollision {
 								int edgeCount = yzOut + ((wx < x0 || wx > x1) ? 1 : 0);
 								if (edgeCount == 3) {
 									continue;
+								}
+								if (hints != null) {
+									int kind = hints.collision(lx, ly, lz);
+									if (kind == SectionHints.EMPTY) continue;
+									if (kind == SectionHints.FULL) {
+										if (edgeCount != 0) continue;
+										if (maxX > wx && minX < wx + 1 && maxY > wy && minY < wy + 1
+										&& maxZ > wz && minZ < wz + 1) solidMask |= 1L << (zOff + (wx - x0));
+										continue;
+									}
 								}
 								BlockState state = sec.getBlockState(lx, ly, lz);
 								if (state.isAir()) {

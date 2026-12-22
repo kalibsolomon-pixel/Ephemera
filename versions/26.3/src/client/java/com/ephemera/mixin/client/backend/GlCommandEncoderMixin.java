@@ -1,19 +1,29 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.core.render.GlVendor;
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlFrameWait;
 import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.backend.GlSharedFence;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
+import com.ephemera.render.backend.GlPassReuse;
+import com.mojang.renderpearl.backend.opengl.GlCommandEncoder;
+import com.mojang.renderpearl.backend.opengl.GlDevice;
+import com.mojang.renderpearl.backend.opengl.GlRenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
+import java.util.Arrays;
+import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL33C;
+import org.lwjgl.system.Platform;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
@@ -40,19 +50,26 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Shadow @Final private long[] fences;
 	@Shadow private long currentSubmitIndex;
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
-	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L};
-	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L};
+	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to three.
+	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L, -1L};
+	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L, 0L};
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private GlSharedFence ephemera$cachedFence;
+	@Unique private GlFrameWait ephemera$frameWait;
 	@Unique private static long ephemera$mipGeneration;
 	@Unique private static boolean ephemera$previouslyEnabled;
 	@Unique private boolean ephemera$setupDispatch;
-	@Unique private boolean ephemera$passOpen;
+	@Unique private int ephemera$openPasses;
+	@Unique private GlRenderPass ephemera$activePass;
+	@Unique private GlRenderPass ephemera$parkedPass;
 	@Unique private boolean ephemera$hadOpenPass;
 	@Unique private ScissorState ephemera$lentDefaultScissor;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
+		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
+			ephemera$frameWait = new GlFrameWait(GL33C::glClientWaitSync, System::nanoTime);
+		}
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
@@ -72,8 +89,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
-		ephemera$zeroPollChecked[0] = -1L;
-		ephemera$zeroPollChecked[1] = -1L;
+		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
@@ -117,8 +133,8 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
-		ephemera$hadOpenPass = ephemera$passOpen;
-		ephemera$passOpen = true;
+		ephemera$hadOpenPass = ephemera$openPasses++ != 0;
+		if (ephemera$hadOpenPass) ephemera$activePass = null;
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
 	}
@@ -149,9 +165,34 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 		return new ScissorState();
 	}
 
-	@Inject(method = "submitRenderPass", at = @At("HEAD"))
+	// Only recycle private backends. Discard the loan on overlapping frontend encoders.
+	@Redirect(method = "createRenderPass",
+		at = @At(value = "NEW", target = "com/mojang/renderpearl/backend/opengl/GlRenderPass"))
+	private GlRenderPass ephemera$borrowPass(GlCommandEncoder encoder, GlDevice device,
+			int colors, ScissorState scissor) {
+		if (ephemera$hadOpenPass || !GlPassReuse.ENABLED || !DispatchSettings.glDispatch()
+				|| !RenderSystem.isOnRenderThread()) {
+			return new GlRenderPass(encoder, device, colors, scissor);
+		}
+		GlRenderPass pass = ephemera$parkedPass;
+		ephemera$parkedPass = null;
+		if ((Object) pass instanceof GlPassReuse reusable) {
+			reusable.ephemera$begin(colors, scissor);
+		} else {
+			pass = new GlRenderPass(encoder, device, colors, scissor);
+		}
+		ephemera$activePass = pass;
+		return pass;
+	}
+
+	@Inject(method = "submitRenderPass", at = @At("TAIL"))
 	private void ephemera$onSubmitRenderPass(CallbackInfo ci) {
-		ephemera$passOpen = false;
+		GlRenderPass pass = ephemera$activePass;
+		ephemera$activePass = null;
+		if (--ephemera$openPasses == 0 && (Object) pass instanceof GlPassReuse reusable) {
+			reusable.ephemera$clear();
+			ephemera$parkedPass = pass;
+		}
 	}
 
 	/**
@@ -185,7 +226,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 				return false;
 			}
 		}
-		int status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+		int status = timeoutNs == -1L && ephemera$frameWait != null
+				&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe())
+			? ephemera$frameWait.await(fence, timeoutNs)
+			: GL33C.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
 		if (status == GL_TIMEOUT_EXPIRED) {
 			if (coalesceZero) {
 				ephemera$zeroPollChecked[slot] = currentSubmitIndex;
@@ -276,5 +320,16 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 			}
 			original.call(target, handle);
 		}
+	}
+
+	@Redirect(method = "setupDraw", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/renderpearl/backend/opengl/GlProgram;getUniform(I)Lcom/mojang/renderpearl/backend/opengl/Uniform;"))
+	private com.mojang.renderpearl.backend.opengl.Uniform ephemera$lookupBinding(
+			com.mojang.renderpearl.backend.opengl.GlProgram program, int binding) {
+		if (ephemera$isSetupDispatchActive() && program instanceof com.ephemera.render.backend.GlProgramSlots slots) {
+			var entries = slots.ephemera$bindingSlots();
+			if (entries != null && binding >= 0 && binding < entries.length) return entries[binding];
+		}
+		return program.getUniform(binding);
 	}
 }

@@ -10,49 +10,44 @@ public final class LatestReadyOverlap {
 	private long previousNs;
 	private int refreshHz;
 	private int fast;
-	private boolean toleratedStall;
+	private int slow;
+
+	/** An overlap decision from the last present can outlive window focus or visibility. */
+	public static boolean canWaitBeforeInput(boolean active, boolean minimized) {
+		return active && !minimized;
+	}
 
 	public void reset() {
 		previousNs = 0;
 		refreshHz = fast = 0;
-		toleratedStall = false;
+		slow = 0;
 	}
 
 	/** A zero rate opts out immediately, including cap changes without a new surface. */
 	public boolean onPresent(long nowNs, int eligibleRefreshHz) {
-		return onPresent(nowNs, eligibleRefreshHz, false);
+		return onPresent(nowNs, eligibleRefreshHz, 0L);
 	}
 
-	public boolean onPresent(long nowNs, int eligibleRefreshHz, boolean lateRender) {
+	public boolean onPresent(long nowNs, int eligibleRefreshHz, long acquireWaitNs) {
 		long elapsed = nowNs - previousNs;
 		if (eligibleRefreshHz <= 0 || refreshHz != eligibleRefreshHz || elapsed <= 0) {
 			fast = 0;
-			toleratedStall = false;
+			slow = 0;
 			refreshHz = eligibleRefreshHz;
 			previousNs = nowNs;
 			return false;
 		}
 		previousNs = nowNs;
 		long period = 1_000_000_000L / refreshHz;
-		// Require twice refresh to enter. A return to near-refresh timing
-		// puts acquisition back before input on subsequent frames.
-		if (fast == FAST_INTERVALS) {
-			if (elapsed < period * 3 / 4) {
-				toleratedStall = false;
-				return true;
-			}
-			// One known render stall says nothing about swapchain backpressure.
-			// Require a fast return immediately afterwards to stay asynchronous.
-			if (lateRender && !toleratedStall && elapsed > period * 3 / 2) {
-				toleratedStall = true;
-				return true;
-			}
-			toleratedStall = false;
-			fast = 0;
-		} else if (elapsed < period / 2) {
-			fast++;
+		// Enter only after sustained twice-refresh throughput. A single slow render
+		// (e.g. GC) does not justify draining the queue without a real image wait.
+		if (acquireWaitNs >= period / 2) {
+			fast = slow = 0;
+		} else if (fast == FAST_INTERVALS) {
+			slow = elapsed >= period * 3 / 4 ? slow + 1 : 0;
+			if (slow >= 3) fast = slow = 0;
 		} else {
-			fast = 0;
+			fast = elapsed < period / 2 ? fast + 1 : 0;
 		}
 		return fast == FAST_INTERVALS;
 	}

@@ -8,6 +8,7 @@ import net.minecraft.client.renderer.state.gui.pip.PictureInPictureRenderState;
 
 /** Exposes package-private {@code GuiRenderState$Node} links, intersection tests, and layer lists. */
 public interface GuiRenderStateNodeAccess {
+	void ephemera$resetNode();
 	void ephemera$bindLayerIndex(GuiLayerIndex index);
 	Object ephemera$up();
 	Object ephemera$parent();

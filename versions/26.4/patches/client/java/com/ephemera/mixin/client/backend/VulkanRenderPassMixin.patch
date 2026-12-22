@@ -37,12 +37,10 @@
  		if (ephemera$cacheEnabled) {
  			ephemera$boundPipeline = vkPipeline;
  		}
-@@ -156,28 +152,6 @@
- 		}
- 		uniforms.set(slot, value);
+@@ -158,26 +154,19 @@
  		anyDescriptorDirty = true;
--	}
--
+ 	}
+ 
 -	/**
 -	 * @author Ephemera
 -	 * @reason Eliminates per-draw {@code CallbackInfo} allocations (called before every draw/indirect)
@@ -63,10 +61,23 @@
 -		}
 -		ephemera$descriptorPlan.push(commandBuffer, current.pipelineLayout(), device, encoder, uniforms, ephemera$cacheEnabled);
 -		anyDescriptorDirty = false;
++	// Both UNIFORM_BUFFER and TEXEL_BUFFER are GpuBufferSlice values here. Track the
++	// descriptor actually pushed, including sparse bindings and uncached pipelines.
++	@com.llamalad7.mixinextras.injector.ModifyExpressionValue(method = "pushDescriptors", at = @At(value = "INVOKE",
++		target = "Lit/unimi/dsi/fastutil/objects/ReferenceList;get(I)Ljava/lang/Object;"), require = 1)
++	private Object ephemera$recordDescriptorRead(Object value) {
++		if (value instanceof GpuBufferSlice slice && (Object) encoder instanceof VulkanEncoderBridge bridge) {
++			if (slice.buffer() instanceof VulkanGpuBuffer vk) {
++				bridge.ephemera$recordGraphicsBufferRead(vk.vkBuffer(), slice.offset(), slice.length());
++			} else {
++				bridge.ephemera$markUntrackedGraphicsRead();
++			}
++		}
++		return value;
  	}
  
  	/**
-@@ -272,7 +246,7 @@
+@@ -272,7 +261,7 @@
  		}
  	}
  
@@ -75,7 +86,7 @@
  		target = "Lorg/lwjgl/vulkan/VkViewport;calloc(ILorg/lwjgl/system/MemoryStack;)Lorg/lwjgl/vulkan/VkViewport$Buffer;"))
  	private VkViewport.Buffer ephemera$reuseViewportBuffer(int capacity, MemoryStack stack) {
  		if (capacity == 1 && RenderSystem.isOnRenderThread()) {
-@@ -361,7 +335,7 @@
+@@ -361,7 +350,7 @@
  
  	@Override
  	public boolean ephemera$hasDepth() {
@@ -84,7 +95,7 @@
  	}
  
  	@Override
-@@ -457,8 +431,6 @@
+@@ -457,8 +446,6 @@
  		renderArea = null;
  		label = null;
  		ephemera$boundPipeline = null;
@@ -93,7 +104,7 @@
  		ephemera$knownVertexSlots = 0;
  		ephemera$indexType = null;
  		ephemera$scissorKnown = false;
-@@ -487,14 +459,11 @@
+@@ -487,14 +474,11 @@
  		this.renderArea = area;
  		this.outputWidth = outWidth;
  		this.outputHeight = outHeight;

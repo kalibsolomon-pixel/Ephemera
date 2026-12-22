@@ -167,4 +167,40 @@ final class Wave3BackendVulkanBarrierRangeTest {
 		graphicsReads.clear();
 		assertFalse(graphicsReads.conflicts(HEAP, 0L, 256L, true));
 	}
+
+	@Test
+	void hintsMatchAnUnmergedReferenceAcrossClearsAndCollisions() {
+		record Access(long handle, long start, long end, boolean write) {}
+		var random = new java.util.Random(0x4B45);
+		var tracker = new TransferRangeTracker(128);
+		var history = new java.util.ArrayList<Access>();
+		for (int window = 0; window < 500; window++) {
+			tracker.clear();
+			history.clear();
+			for (int i = 0; i < 100; i++) {
+				long handle = 1 + random.nextInt(i % 3 == 0 ? 48 : 4);
+				long start = random.nextInt(32) * 4L;
+				long length = random.nextInt(11) * 4L;
+				boolean write = random.nextInt(4) == 0;
+				long end = start + Math.max(1, length);
+				boolean conflict = false;
+				for (Access prior : history) {
+					if (prior.handle == handle && (write || prior.write) && start < prior.end && prior.start < end) {
+						conflict = true;
+						break;
+					}
+				}
+				assertEquals(conflict, tracker.conflicts(handle, start, length, write));
+				if (write) tracker.recordWrite(handle, start, length);
+				else tracker.recordRead(handle, start, length);
+				history.add(new Access(handle, start, end, write));
+			}
+			int before = tracker.size();
+			tracker.markUntracked();
+			tracker.recordRead(900, 0, 1);
+			tracker.recordWrite(901, 0, 1);
+			assertEquals(before, tracker.size());
+			assertTrue(tracker.conflicts(902, 0, 1, true));
+		}
+	}
 }

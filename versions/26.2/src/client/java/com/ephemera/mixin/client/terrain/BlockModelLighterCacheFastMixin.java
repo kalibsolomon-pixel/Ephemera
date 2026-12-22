@@ -22,7 +22,7 @@ import org.spongepowered.asm.mixin.Unique;
  */
 @Mixin(targets = "net.minecraft.client.renderer.block.BlockModelLighter$Cache")
 abstract class BlockModelLighterCacheFastMixin {
-	@Unique private static final int EPHEMERA$SIZE = 1024;
+	@Unique private static final int EPHEMERA$SIZE = 4096;
 
 	@Shadow private boolean enabled;
 
@@ -37,7 +37,7 @@ abstract class BlockModelLighterCacheFastMixin {
 
 	@Unique
 	private static int ephemera$slot(BlockPos pos) {
-		return (pos.getX() & 15) | ((pos.getZ() & 15) << 4) | ((pos.getY() & 3) << 8);
+		return (pos.getX() & 15) | ((pos.getY() & 15) << 4) | ((pos.getZ() & 15) << 8);
 	}
 
 	/**

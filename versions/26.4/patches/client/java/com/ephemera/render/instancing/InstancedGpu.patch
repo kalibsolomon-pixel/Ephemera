@@ -1,0 +1,217 @@
+--- client/java/com/ephemera/render/instancing/InstancedGpu.java
++++ client/java/com/ephemera/render/instancing/InstancedGpu.java
+@@ -6,7 +6,6 @@
+ import com.ephemera.render.culling.QuadParticleStateDirectAccess;
+ import com.ephemera.render.instancing.InstanceBuffers.Slot;
+ import com.mojang.blaze3d.systems.RenderSystem;
+-import com.mojang.renderpearl.util.ScissorState;
+ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+ import com.mojang.renderpearl.api.GpuFormat;
+ import com.mojang.renderpearl.api.buffers.GpuBuffer;
+@@ -22,6 +21,8 @@
+ import com.mojang.renderpearl.api.pipeline.ShaderType;
+ import com.mojang.renderpearl.api.pipeline.UniformType;
+ import com.mojang.blaze3d.vertex.VertexFormat;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.VarHandle;
+ import java.nio.ByteBuffer;
+ import java.util.ArrayList;
+ import java.util.EnumMap;
+@@ -32,12 +33,11 @@
+ import net.minecraft.client.particle.SingleQuadParticle;
+ import net.minecraft.client.renderer.StagedVertexBuffer;
+ import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
+-import net.minecraft.client.renderer.oit.OitPipelineSet;
+ import net.minecraft.client.renderer.oit.OitStage;
+ import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+ import net.minecraft.client.renderer.rendertype.RenderType;
+ import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
+-import net.minecraft.client.renderer.texture.AbstractTexture;
++import net.minecraft.client.renderer.texture.TextureHandle;
+ import net.minecraft.resources.Identifier;
+ import org.jspecify.annotations.Nullable;
+ import org.lwjgl.opengl.GL11;
+@@ -45,7 +45,9 @@
+ import org.lwjgl.system.MemoryUtil;
+ 
+ /**
+- * GPU side of instanced models and snapshot particles for Minecraft 26.3 (RenderPearl).
++ * GPU side of instanced models and snapshot particles for Minecraft 26.4 (RenderPearl with Blaze3D
++ * pipelines). Pipelines compile per render-pass subpass, so instanced variants compile at their
++ * first draw; a compile failure there disables the path.
+  *
+  * <p>Instanced pipelines copy the vanilla pipeline (fragment shader, defines, blend, depth, cull,
+  * bind groups) and swap only the vertex shader and vertex format. Per-instance data lives in
+@@ -86,6 +88,17 @@
+ 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
+ 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
+ 	private static final Object FAILED = new Object();
++	/** {@code RenderType.nonOitPipeline}: 26.4 exposes the pipeline only through a prepared type. */
++	private static final VarHandle NON_OIT_PIPELINE;
++
++	static {
++		try {
++			NON_OIT_PIPELINE = MethodHandles.privateLookupIn(RenderType.class, MethodHandles.lookup())
++				.findVarHandle(RenderType.class, "nonOitPipeline", RenderPipeline.class);
++		} catch (ReflectiveOperationException e) {
++			throw new ExceptionInInitializerError(e);
++		}
++	}
+ 
+ 	private static @Nullable GpuBuffer arena;
+ 	private static long arenaVersion;
+@@ -174,7 +187,7 @@
+ 	}
+ 
+ 	private static @Nullable RenderPipeline modelPipeline(RenderType renderType) {
+-		return renderType.pipeline();
++		return (RenderPipeline) NON_OIT_PIPELINE.get(renderType);
+ 	}
+ 
+ 	private static boolean isOrderSensitive(RenderType renderType, @Nullable RenderPipeline pipeline) {
+@@ -210,15 +223,19 @@
+ 
+ 	/** True when this layer's instanced particle pipeline compiled, for every OIT stage it may draw in. */
+ 	public static boolean particleLayerReady(SingleQuadParticle.Layer layer) {
+-		if (instancedParticlePipeline(layer.pipeline()) == null) {
+-			return false;
+-		}
+-		OitPipelineSet oit = layer.oitPipelineSet();
+-		if (oit != null) {
+-			for (OitStage stage : OIT_STAGES) {
+-				if (instancedParticlePipeline(oit.getPipeline(stage)) == null) {
+-					return false;
+-				}
++		RenderPipeline base = layer.pipelineProvider().apply(null);
++		if (base == null || instancedParticlePipeline(base) == null) {
++			return false;
++		}
++		for (OitStage stage : OIT_STAGES) {
++			RenderPipeline staged;
++			try {
++				staged = layer.pipelineProvider().apply(stage);
++			} catch (RuntimeException e) {
++				continue;
++			}
++			if (staged != null && instancedParticlePipeline(staged) == null) {
++				return false;
+ 			}
+ 		}
+ 		return true;
+@@ -226,11 +243,7 @@
+ 
+ 	/** The pipeline vanilla would draw {@code layer} with in {@code stage}, or {@code null} if it would throw. */
+ 	private static @Nullable RenderPipeline particleBasePipeline(SingleQuadParticle.Layer layer, @Nullable OitStage stage) {
+-		if (stage == null) {
+-			return layer.pipeline();
+-		}
+-		OitPipelineSet oit = layer.oitPipelineSet();
+-		return oit != null ? oit.getPipeline(stage) : null;
++		return layer.pipelineProvider().apply(stage);
+ 	}
+ 
+ 	/**
+@@ -277,15 +290,10 @@
+ 				stages.put(ShaderType.VERTEX, vertex);
+ 				Identifier location = Identifier.fromNamespaceAndPath("ephemera",
+ 					tag + "/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
+-				RenderPipeline candidate = new RenderPipeline(location, stages, base.getShaderDefines(), layouts,
++				// Compiled per subpass at its first draw, where a failure disables the instanced path.
++				derived = new RenderPipeline(location, stages, base.getShaderDefines(), layouts,
+ 					base.getColorTargetStates().toArray(new ColorTargetState[0]), base.getDepthStencilState(),
+-					base.getPolygonMode(), base.isCull(), formats, base.getPrimitiveTopology(), 0, base.getSortKey()) {};
+-				// Compiles synchronously; a shader or layout error throws and keeps the CPU path.
+-				if (RenderSystem.getCompiledPipeline(candidate) != null) {
+-					derived = candidate;
+-				} else {
+-					InstancingPolicy.pipelineUnavailable(tag, base.getLocation().toString(), null);
+-				}
++					base.getPolygonMode(), base.isCull(), formats, base.getPrimitiveTopology(), 0) {};
+ 			}
+ 		} catch (Throwable t) {
+ 			InstancingPolicy.pipelineUnavailable(tag, base.getLocation().toString(), t);
+@@ -400,13 +408,7 @@
+ 	/** Mirrors {@code PreparedRenderType.draw} with the instanced pipeline and geometry. */
+ 	private static void drawModelBatch(ModelInstancing.Batch batch, Slot slot, RenderPass pass, @Nullable OitStage stage) {
+ 		PreparedRenderType prepared = batch.prepared();
+-		RenderPipeline base;
+-		if (stage != null) {
+-			OitPipelineSet oit = prepared.oitPipelineSet();
+-			base = oit != null ? oit.getPipeline(stage) : null;
+-		} else {
+-			base = prepared.pipeline();
+-		}
++		RenderPipeline base = prepared.pipelineProvider().apply(stage);
+ 		RenderPipeline pipeline = base != null ? instancedModelPipeline(base) : null;
+ 		if (pipeline == null || batch.instances() == 0) {
+ 			return;
+@@ -416,13 +418,7 @@
+ 		RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+ 		GpuBuffer indexBuffer = indices.getBuffer(indexCount);
+ 		pass.pushDebugGroup(MODEL_DEBUG_GROUP);
+-		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
+-		ScissorState scissor = prepared.scissorState();
+-		if (scissor.enabled()) {
+-			pass.enableScissor(scissor.x(), scissor.y(), scissor.width(), scissor.height());
+-		} else {
+-			pass.disableScissor();
+-		}
++		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
+ 		RenderSystem.bindDefaultUniforms(pass);
+ 		pass.setUniform("DynamicTransforms", prepared.dynamicTransforms());
+ 		pass.setVertexBuffer(0, arenaSlice);
+@@ -542,7 +538,7 @@
+ 	 * layer's staged draw), then its GPU run. Returns {@code false} to let vanilla draw.
+ 	 */
+ 	public static boolean drawParticleLayers(StagedVertexBuffer staged, Map<SingleQuadParticle.Layer, StagedVertexBuffer.Draw> layers,
+-			Map<SingleQuadParticle.Layer, AbstractTexture> textures, RenderPass pass, @Nullable OitStage stage,
++			Map<SingleQuadParticle.Layer, TextureHandle> textures, RenderPass pass, @Nullable OitStage stage,
+ 			List<QuadParticleFeatureRenderer.Submit> submits) {
+ 		if (ParticleGpuFrame.runCount() == 0 || !anyRuns(submits)) {
+ 			return false;
+@@ -559,7 +555,7 @@
+ 			for (int i = 0; i < PARTICLE_LAYERS.size; i++) {
+ 				SingleQuadParticle.Layer layer = PARTICLE_LAYERS.keys[i];
+ 				StagedVertexBuffer.ExecuteInfo info = staged.getExecuteInfo(PARTICLE_LAYERS.draws[i]);
+-				AbstractTexture texture = textures.get(layer);
++				TextureHandle texture = textures.get(layer);
+ 				RenderPipeline layerPipeline = particleBasePipeline(layer, stage);
+ 				if (layerPipeline == null) {
+ 					throw new IllegalStateException("No OIT pipeline for particle layer " + layer);
+@@ -573,10 +569,10 @@
+ 					}
+ 					int cpu = info == null ? 0 : Math.min(cpuQuads(state, layer), info.indexCount() / 6 - quadCursor);
+ 					if (cpu > 0) {
+-						pass.setPipeline(RenderSystem.getCompiledPipeline(layerPipeline));
++						pass.setPipeline(RenderSystem.getCompiledPipeline(layerPipeline, pass.activeSubpass()));
+ 						pass.setVertexBuffer(0, info.vertexBuffer().slice());
+ 						pass.setIndexBuffer(info.indexBuffer(), info.indexType());
+-						pass.setUniform("Sampler0", texture.getTextureView(), texture.getSampler());
++						pass.setUniform("Sampler0", texture.textureView(), texture.sampler());
+ 						pass.drawIndexed(cpu * 6, 1, info.firstIndex() + quadCursor * 6, info.baseVertex(), 0);
+ 						quadCursor += cpu;
+ 						drew = true;
+@@ -588,8 +584,8 @@
+ 							continue;
+ 						}
+ 						RenderSystem.AutoStorageIndexBuffer quads = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+-						pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
+-						pass.setUniform("Sampler0", texture.getTextureView(), texture.getSampler());
++						pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
++						pass.setUniform("Sampler0", texture.textureView(), texture.sampler());
+ 						// CPU layers in this same pass bind slot 0. The attribute-less pipeline has
+ 						// no stride for that slot and the GL VAO code trusts every non-null slice.
+ 						if (!"Vulkan".equals(backend)) pass.setVertexBuffer(0, null);
+@@ -604,10 +600,10 @@
+ 				}
+ 				if (info != null && quadCursor * 6 < info.indexCount()) {
+ 					// Quads this reconstruction did not attribute to a submit: draw them as vanilla would.
+-					pass.setPipeline(RenderSystem.getCompiledPipeline(layerPipeline));
++					pass.setPipeline(RenderSystem.getCompiledPipeline(layerPipeline, pass.activeSubpass()));
+ 					pass.setVertexBuffer(0, info.vertexBuffer().slice());
+ 					pass.setIndexBuffer(info.indexBuffer(), info.indexType());
+-					pass.setUniform("Sampler0", texture.getTextureView(), texture.getSampler());
++					pass.setUniform("Sampler0", texture.textureView(), texture.sampler());
+ 					pass.drawIndexed(info.indexCount() - quadCursor * 6, 1, info.firstIndex() + quadCursor * 6, info.baseVertex(), 0);
+ 					drew = true;
+ 				}

@@ -67,7 +67,7 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 	@Unique private int ephemera$dirtyCount;
 	@Unique private volatile boolean ephemera$dirtyBitsTainted;
 	@Unique private final DirtySectionCandidates<SectionRenderDispatcher.RenderSection> ephemera$candidates =
-		new DirtySectionCandidates<>();
+		new DirtySectionCandidates<>(section -> section.index);
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initDirtyBits(CallbackInfo ci) {
@@ -116,10 +116,10 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 				this.ephemera$dirtyCount++;
 			}
 		} else if ((prev & mask) != 0L) {
-			// Clearing a slot does not advance TerrainTopology.dirtySections().
-			this.ephemera$candidates.invalidate();
 			bits[word] = prev & ~mask;
 			this.ephemera$dirtyCount--;
+			// Clears only shrink the ordered subset. Filter once on the next matching frame.
+			this.ephemera$candidates.cleared(bits);
 		}
 	}
 
@@ -215,7 +215,11 @@ abstract class SectionUpdateTrackerFastMixin implements SectionUpdateTrackerFram
 			}
 			int slot = (gz * gridY + dy) * gridXZ + gx;
 			if (dirtyBits != null) {
-				if ((dirtyBits[slot >>> 6] & (1L << slot)) != 0L) out.add(section);
+				if ((dirtyBits[slot >>> 6] & (1L << slot)) != 0L) {
+					// A candidate can only be pruned by index if that index is its actual slot.
+					if (section.index != slot) cacheable = false;
+					out.add(section);
+				}
 			} else if (vals[slot] instanceof SectionUpdateTracker.SectionDirtyState state && state.isDirty()) {
 				out.add(section);
 			}

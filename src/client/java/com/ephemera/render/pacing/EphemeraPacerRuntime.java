@@ -8,6 +8,7 @@ import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.core.pacing.FrameRateLimitPolicy;
+import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.pacing.UncappedMotion;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
@@ -88,8 +89,10 @@ public final class EphemeraPacerRuntime {
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
 	private static boolean uncappedTickSampling;
+	/** This frame runs uncapped, without VSync or capture, in a visible window. */
+	private static boolean frameUncappedThroughput;
 	private static final UncappedMotion UNCAPPED_MOTION = new UncappedMotion();
-	private static boolean lateRender;
+	private static long preInputAcquireWaitNs;
 	private static SubMsDeltaTrackerBridge renderTimer;
 	private static long renderOffsetNs;
 	private static float renderOffsetTicks;
@@ -235,6 +238,13 @@ public final class EphemeraPacerRuntime {
 		return RenderPlatform.isVulkanAsyncPresentActive();
 	}
 
+	/** Submission latency is independent of mouse capture. Inventory screens can keep rendering. */
+	public static boolean allowGlDeepQueue() {
+		if (!frameUncappedThroughput) return false;
+		Minecraft mc = Minecraft.getInstance();
+		return mc.level != null && mc.isWindowActive() && !mc.isPaused();
+	}
+
 	/** Free-running foreground gameplay only. Capped, VSync and capture frames keep driver waits. */
 	public static boolean allowGlFrameProbe() {
 		return uncappedTickSampling && canSampleInGame(Minecraft.getInstance());
@@ -242,7 +252,8 @@ public final class EphemeraPacerRuntime {
 
 	/** Only foreground, uncapped gameplay may move Latest Ready acquisition off-thread. */
 	public static int latestReadyOverlapRefreshHz() {
-		if (!uncappedTickSampling || !vsyncQuantizeActive || RenderPlatform.isVulkanNativeLowLatencyActive()
+		if (!uncappedTickSampling || !RenderPlatform.isVulkanFifoLatestReadyActive()
+				|| RenderPlatform.isVulkanNativeLowLatencyActive()
 				|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA
 				|| !canSampleInGame(Minecraft.getInstance())) return 0;
 		return lastRefreshHz;
@@ -305,6 +316,12 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
+		preInputAcquireWaitNs = 0L;
+		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
+				&& LatestReadyOverlap.canWaitBeforeInput(mc.isWindowActive(), RenderPlatform.isWindowMinimized(mc))) {
+			long start = System.nanoTime();
+			if (RenderPlatform.awaitVulkanAcquireReady()) preInputAcquireWaitNs = System.nanoTime() - start;
+		}
 		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
 		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
@@ -325,7 +342,9 @@ public final class EphemeraPacerRuntime {
 	/** Only defer if the platform can collect movement across the surface wait. */
 	public static boolean prepareLateMouse(Minecraft mc) {
 		boolean pacedInput = prePresentTarget > 0 && PACER.hasBufferedInputDeadline();
-		if (!pacedInput && !RenderPlatform.isVulkanFifoLatestReadyActive()) {
+		boolean synchronousLatestReady = RenderPlatform.isVulkanFifoLatestReadyActive()
+			&& !RenderPlatform.isVulkanAsyncPresentActive();
+		if (!pacedInput && !synchronousLatestReady) {
 			return false;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
@@ -415,7 +434,7 @@ public final class EphemeraPacerRuntime {
 		stage1Slept = false;
 		frameHadGameTick = false;
 		uncappedTickSampling = false;
-		lateRender = false;
+		frameUncappedThroughput = false;
 		clearTickSample();
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
@@ -490,6 +509,8 @@ public final class EphemeraPacerRuntime {
 			int effectiveBudgetFps = effectiveVsync
 				? (activeLimit > 0 ? Math.min(activeLimit, refresh) : refresh)
 				: fallbackTarget;
+			frameUncappedThroughput = !effectiveVsync && fallbackTarget <= 0 && windowActive && !windowMinimized
+				&& !CaptureOptimizationService.isCaptureActive();
 			BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.VANILLA, effectiveBudgetFps);
 			beginCpuWorkAfterLowLatencySync(now);
 			return;
@@ -519,7 +540,7 @@ public final class EphemeraPacerRuntime {
 			// VBlank delta quantization applies only on genuine hardware VSync frames (including
 			// FIFO_LATEST_READY) when the window is visible and no software sub-refresh sleep runs.
 			if (VsyncEffectivenessMonitor.shouldQuantizeVsync(
-				true, activeFifoLatestReady, bypassed, softwareSubRefresh, target, windowActive, windowMinimized)) {
+				true, activeFifoLatestReady, RenderPlatform.isVulkanAsyncPresentActive(), bypassed, softwareSubRefresh, target, windowActive, windowMinimized)) {
 				vsyncQuantizeActive = true;
 			} else {
 				VSYNC_QUANTIZER.resetError();
@@ -529,8 +550,8 @@ public final class EphemeraPacerRuntime {
 			return;
 		}
 		if (VsyncEffectivenessMonitor.shouldQuantizeVsync(
-			false, activeFifoLatestReady, bypassed, false, target, windowActive, windowMinimized)) {
-			// Uncapped FIFO_LATEST_READY with VSync Off (e.g. AMD Windows Vulkan Mailbox Uncapped):
+			false, activeFifoLatestReady, RenderPlatform.isVulkanAsyncPresentActive(), bypassed, false, target, windowActive, windowMinimized)) {
+			// Uncapped FIFO_LATEST_READY with VSync Off (e.g. synchronous tear-free fallback):
 			// let the VRR-safe quantizer smooth VBlank wakeup jitter when fixed-refresh locked.
 			vsyncQuantizeActive = true;
 		} else if (activeFifoLatestReady && target <= 0 && (!windowActive || windowMinimized)) {
@@ -545,6 +566,7 @@ public final class EphemeraPacerRuntime {
 		}
 
 		BUDGET.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, target);
+		frameUncappedThroughput = target <= 0 && !vsync && !captureActive && windowActive && !windowMinimized;
 		uncappedTickSampling = target <= 0 && !vsync && !captureActive
 			&& windowActive && !windowMinimized && cfg.framePacerLowLatency && cfg.framePacerSubMsTimer;
 		boolean twoStage = target > 0 && isPrePresentHookApplied();
@@ -628,8 +650,14 @@ public final class EphemeraPacerRuntime {
 		return UNCAPPED_MOTION.sample(gameNs, nowNs, residual, offset, lastRefreshHz);
 	}
 
-	public static boolean lateRenderWithoutAcquireWait() {
-		return lateRender && surfaceAcquireWaitNs == 0;
+	public static long surfaceAcquireWaitNs() {
+		// The pre-poll wait precedes runTick. Do not subtract it from measured CPU work.
+		return Math.max(preInputAcquireWaitNs, surfaceAcquireWaitNs);
+	}
+
+	public static void onLatestReadyOverlapChanged() {
+		VSYNC_QUANTIZER.resetError();
+		UNCAPPED_MOTION.reset();
 	}
 
 	/** Positive offsets cover early work. Negative offsets spread catch-up after a late render. */
@@ -721,6 +749,15 @@ public final class EphemeraPacerRuntime {
 	}
 
 	/** Whether a 20 Hz {@code Minecraft.tick()} ran during the current frame. */
+	/**
+	 * True when the current frame runs uncapped, without VSync or capture, in a visible window.
+	 * Encoders and the Vulkan presenter queue one more frame only on such frames, so VSync,
+	 * FPS-capped and capture sessions keep vanilla latency.
+	 */
+	public static boolean isUncappedThroughputFrame() {
+		return frameUncappedThroughput;
+	}
+
 	public static boolean frameHadGameTick() {
 		return frameHadGameTick;
 	}
@@ -758,7 +795,7 @@ public final class EphemeraPacerRuntime {
 	 */
 	public static void onPrePresent() {
 		long now = System.nanoTime();
-		lateRender = UNCAPPED_MOTION.beforePresent(now);
+		UNCAPPED_MOTION.beforePresent(now);
 		finishCpuWork(now);
 		int target = prePresentTarget;
 		prePresentTarget = 0;

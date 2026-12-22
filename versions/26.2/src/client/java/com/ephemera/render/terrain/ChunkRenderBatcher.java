@@ -1,8 +1,8 @@
 package com.ephemera.render.terrain;
 
-import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.FastFrustumMath;
+import com.ephemera.core.terrain.TerrainPlanBounds;
 import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.core.terrain.RegionSlots;
 import com.ephemera.core.terrain.SectionVertexBaker;
@@ -102,11 +102,11 @@ public final class ChunkRenderBatcher {
 	/** Groups are keyed by heap buffer identity; drop stale keys once heaps have churned. */
 	private static final int MAX_GROUPS_BEFORE_RESET = 64;
 	/** Anchored L-infinity camera radius within which a regional plan stays conservatively valid. */
-	private static final double REUSE_MOVE_RADIUS = 0.25;
+	private static final double REUSE_MOVE_RADIUS = TerrainPlanBounds.MOVE_PADDING;
 	/** Anchored L-infinity camera radius within which per-section directional bucket spans stay valid. */
 	private static final double DIR_CULL_REUSE_RADIUS = 0.25;
 	/** Block models may extend one block outside their cell; padded by reuse radius for conservative fog culling. */
-	private static final double FOG_PADDING = 1.0 + REUSE_MOVE_RADIUS;
+	private static final double FOG_PADDING = TerrainPlanBounds.FOG_PADDING;
 	/**
 	 * Slack on measured bucket planes: covers eye offsets applied after the camera position
 	 * (view bobbing translates the projection by up to ~0.1 block), float rounding, and the
@@ -120,7 +120,7 @@ public final class ChunkRenderBatcher {
 	 * How often a reused plan re-stamps its visible animated sprites; well inside
 	 * {@code VisibleSpriteTracker}'s 200 ms grace window, so nothing visible ever freezes.
 	 */
-	private static final long SPRITE_RESTAMP_MS = 50L;
+	// Restamp once per atlas tick, including when several atlas ticks occur in one frame.
 	private static final boolean FADE_ACCESSOR =
 		TerrainRenderSectionFadeAccessor.class.isAssignableFrom(SectionRenderDispatcher.RenderSection.class);
 	private static final boolean SWAP_HOOK =
@@ -158,15 +158,8 @@ public final class ChunkRenderBatcher {
 	private int planEpoch;
 	private long planTopology;
 	private long planIndexReplace;
-	private long planDigest1;
-	private long planDigest2;
-	private int planDigestSize = -1;
-	private Object[] planSections = new Object[0];
-	private int planSectionCount;
+	private final RegionalPlanVisibility planVisibility = new RegionalPlanVisibility();
 	private boolean planHasCamera;
-	private double planCamX;
-	private double planCamY;
-	private double planCamZ;
 	private boolean planFogCull;
 	private float planEnvEnd;
 	private float planRdEnd;
@@ -176,7 +169,9 @@ public final class ChunkRenderBatcher {
 	private boolean planTrackSprites;
 	private boolean planDirect;
 	private boolean planMeshActive;
-	private boolean planCamIndependent;
+	private final TerrainPlanBounds planBounds = new TerrainPlanBounds();
+	private boolean planSmoothFade;
+	private long planMdiVersion;
 	private boolean planGlSingleMdi;
 	private boolean planGlSingleMdiTranslucent;
 	private long lastSpriteStamp = Long.MIN_VALUE / 4;
@@ -217,6 +212,8 @@ public final class ChunkRenderBatcher {
 	private int[] meshSolidTaskScratch = new int[0];
 	private int[] meshCutoutTaskScratch = new int[0];
 	private int meshSectionCount;
+	private final MeshCandidateSet meshGuard = new MeshCandidateSet();
+	private boolean reusedMeshTasks;
 	private long meshTaskVersion;
 	private int meshActiveLayerMask;
 	private final MeshVisibilityBatch visibilityBatch = new MeshVisibilityBatch();
@@ -286,20 +283,17 @@ public final class ChunkRenderBatcher {
 		regionalUniformStorage = null;
 		GlSingleMdiTerrain.get().release();
 		VulkanMeshTerrainEngine.get().resetSections();
+		DirectMeshletPolicy.sectionsReset();
 		com.ephemera.core.terrain.MeshletBaker.clearPool();
 		com.ephemera.render.fastwrite.FrameSubmitMatrixPool.release();
 		resetGroups();
 		planValid = false;
-		planCamIndependent = false;
 		uploadArenaEpoch = Integer.MIN_VALUE;
 		planDispatcher = null;
-		java.util.Arrays.fill(planSections, null);
-		if (planSections.length > 4096) {
-			planSections = new Object[0];
-		}
-		planSectionCount = 0;
+		planVisibility.clear();
 		clearFading();
 		clearMeshFading();
+		meshGuard.clear();
 		clearGlMdiFading();
 		clearPendingMeshUploads(true);
 		if (glMdiFadingSections.length > 4096) {
@@ -388,6 +382,7 @@ public final class ChunkRenderBatcher {
 		atlasWidth = blockAtlas.getWidth(0);
 		atlasHeight = blockAtlas.getHeight(0);
 		frameModelView.set(modelViewMatrix);
+		if (!planVisibility.updateTarget(blockAtlas)) planValid = false;
 		setupCamera(levelRenderState.cameraRenderState);
 		frameSmoothFade = VisualsRuntime.smoothChunkFade();
 
@@ -421,7 +416,7 @@ public final class ChunkRenderBatcher {
 				}
 				if (promotions.due(now)) planValid = false;
 				boolean glSingleMdi = !meshActive && !wireframe && !direct && GlSingleMdiTerrain.get().beginFrame();
-				if (canReusePlan(dispatcher, epoch, visibleSections, trackSprites, direct, cullMask, meshActive, glSingleMdi)) {
+				if (canReusePlan(dispatcher, epoch, visibleSections, trackSprites, direct, cullMask, meshActive, glSingleMdi) && refreshIndices(dispatcher)) {
 					ChunkSectionsToRender reused = reuseRegional(blockAtlas, trackSprites, now, meshActive, cull, glSingleMdi);
 					if (reused != null) {
 						lastRegional = true;
@@ -525,93 +520,66 @@ public final class ChunkRenderBatcher {
 	// Regional multi-draw
 	// ---------------------------------------------------------------------------------------
 
-	/**
-	 * True when last frame's regional plan is exactly what a rebuild would produce: same
-	 * dispatcher, no topology or visible-list change (counters plus an identity check of the
-	 * list), same camera position, fog, culling, atlas size, sprite tracking and draw mode, and
-	 * no section was still fading in when it was built.
-	 */
-	private static volatile boolean planDigestConfirmed;
-
-	private static boolean ephemera$planDigestActive() {
-		if (planDigestConfirmed) {
-			return !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
+	private boolean refreshIndices(SectionRenderDispatcher dispatcher) {
+		if (planIndexReplace == TerrainTopology.indexReplace()) return true;
+		dispatcher.lock();
+		try {
+			long epoch = TerrainTopology.indexReplace();
+			if (planTopology != TerrainTopology.topology() || !plan.refreshTranslucent()) return false;
+			planIndexReplace = epoch;
+			return true;
+		} finally {
+			dispatcher.unlock();
 		}
-		boolean ready = MixinHealth.isApplied("SectionOcclusionGraphDigestMixin")
-			&& MixinHealth.isApplied("TerrainLevelRendererChunkBatchMixin")
-			&& !MixinHealth.hasFailed("SectionOcclusionGraphDigestMixin");
-		if (ready) {
-			planDigestConfirmed = true;
-		}
-		return ready;
 	}
 
-	private boolean canReusePlan(SectionRenderDispatcher dispatcher, int epoch,								 ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections,
+	private boolean canReusePlan(SectionRenderDispatcher dispatcher, int epoch,
+								 ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections,
 								 boolean trackSprites, boolean direct, int cullMask, boolean meshActive,
 								 boolean glSingleMdi) {
 		if (!planValid || !TerrainFeatures.planReuse()
 			|| dispatcher != planDispatcher || epoch != planEpoch
 			|| planTopology != TerrainTopology.topology()
-			|| planIndexReplace != TerrainTopology.indexReplace()
+			|| (meshActive && meshGuard.graphChanged())
 			|| hasCamera != planHasCamera
-			|| (!planCamIndependent && !(Math.abs(camX - planCamX) <= REUSE_MOVE_RADIUS
-				&& Math.abs(camY - planCamY) <= REUSE_MOVE_RADIUS
-				&& Math.abs(camZ - planCamZ) <= REUSE_MOVE_RADIUS))
+			|| !planBounds.allows(camX, camY, camZ)
 			|| fogCull != planFogCull || Float.compare(envEnd, planEnvEnd) != 0 || Float.compare(rdEnd, planRdEnd) != 0
 			|| cullMask != planCullMask || atlasWidth != planAtlasWidth || atlasHeight != planAtlasHeight
 			|| trackSprites != planTrackSprites || direct != planDirect || meshActive != planMeshActive
+			|| planSmoothFade != frameSmoothFade
 			|| glSingleMdi != planGlSingleMdi
+			|| (glSingleMdi && planMdiVersion != GlSingleMdiTerrain.get().planVersion())
 			|| (glSingleMdi && GlSingleMdiTerrain.get().supportsTranslucent() != planGlSingleMdiTranslucent)
 			|| !plan.reusable() || regionalUniformStorage != directRegionalUniformStorage()) {
 			return false;
 		}
-		int size = visibleSections.size();
-		if (size != planSectionCount) {
-			return false;
-		}
-		// O(1) fast path: the wave-3 rolling digest is order-sensitive over the same packed
-		// section nodes the plan captured, so a matching snapshot proves this frame's refilled
-		// list is the plan's list (nodes are position-unique, so identical nodes+order implies
-		// identical section references). The element walk stays as the digest-inactive fallback.
-		if (planDigestSize >= 0) {
-			return planDigestSize == size
-				&& TerrainTopology.visibleSectionsDigestSize == size
-				&& planDigest1 == TerrainTopology.visibleSectionsDigest1
-				&& planDigest2 == TerrainTopology.visibleSectionsDigest2;
-		}
-		Object[] elements = visibleSections.elements();
-		Object[] last = planSections;
-		for (int i = 0; i < size; i++) {
-			if (elements[i] != last[i]) {
-				return false;
-			}
-		}
-		return true;
+		return planVisibility.matches(visibleSections);
 	}
 
 	/** Re-arms last frame's plan: fresh section uniforms (this frame's model-view + fading alpha) and sprite stamps, nothing else. */
 	private @Nullable ChunkSectionsToRender reuseRegional(GpuTextureView blockAtlas, boolean trackSprites,
 														  long now, boolean meshActive, boolean dirCull, boolean glSingleMdi) {
-		boolean anySettled = false;
 		if (glSingleMdi && glMdiFadingCount > 0) {
 			float[] vis = glMdiVisScratch;
+			boolean changed = false;
+			boolean active = false;
 			for (int i = 0; i < glMdiFadingCount; i++) {
 				float v = visibility(glMdiFadingSections[i], now);
-				if (v == 1.0f) {
-					anySettled = true;
-				}
+				active |= v != 1.0f;
+				changed |= vis[i] != v;
 				vis[i] = v;
 			}
-			if (!GlSingleMdiTerrain.get().prepareReuseForFading(glMdiFadingEntries, vis, glMdiFadingCount)) {
+			if (changed && !GlSingleMdiTerrain.get().prepareReuseForFading(glMdiFadingEntries, vis, glMdiFadingCount)) {
 				planValid = false;
 				return null;
 			}
+			// The current ring slot already contains the final values. Keep drawing it.
+			if (!active) clearGlMdiFading();
 		}
+		boolean activeUniformFade = false;
 		for (int i = 0; i < fadingCount; i++) {
 			float vis = visibility(fadingSections[i], now);
-			if (vis == 1.0f) {
-				anySettled = true;
-			}
+			activeUniformFade |= vis != 1.0f;
 			int ubo = fadingUbos[i];
 			if (regionalUniformStorage != null) {
 				plan.updateSectionVisibility(ubo, vis);
@@ -625,27 +593,14 @@ public final class ChunkRenderBatcher {
 				}
 			}
 		}
-		if (anySettled) {
-			// Rebuild on the next frame so newly settled sections merge into their shared region UBO / entry.
+		if (fadingCount > 0 && !activeUniformFade) {
+			// Unlike MDI entries, individual uniforms cost an upload every frame.
+			// Merge them into regional uniforms once after the last fade finishes.
 			planValid = false;
 		}
 		if (meshActive && (meshSolidTaskCount + meshCutoutTaskCount) > 0) {
 			visibilityBatch.clear();
-			int i = 0;
-			while (i < meshFadingCount) {
-				float vis = visibility(meshFadingSections[i], now);
-				VulkanMeshSectionHandle h = meshFadingHandles[i];
-				visibilityBatch.add(h, vis);
-				if (vis == 1.0f) {
-					int last = --meshFadingCount;
-					meshFadingSections[i] = meshFadingSections[last];
-					meshFadingHandles[i] = meshFadingHandles[last];
-					meshFadingSections[last] = null;
-					meshFadingHandles[last] = null;
-				} else {
-					i++;
-				}
-			}
+			advanceMeshFades(now);
 			if (!VulkanMeshTerrainEngine.get().prepareFrame(
 				meshSolidTasks, meshSolidTaskCount,
 				meshCutoutTasks, meshCutoutTaskCount,
@@ -662,14 +617,14 @@ public final class ChunkRenderBatcher {
 		if (!plan.reuse(blockAtlas, slices)) {
 			return null;
 		}
-		if (trackSprites && now - lastSpriteStamp >= SPRITE_RESTAMP_MS) {
+		if (trackSprites && lastSpriteStamp != VisibleSpriteTracker.atlasTick()) {
 			SectionMeshRenderCache[] caches = spriteSectionsBuf;
 			for (int i = 0, n = spriteSectionCount; i < n; i++) {
 				SectionMeshRenderCache c = caches[i];
 				VisibleSpriteTracker.markSection(c, now);
-				c.ephemera$setLastSpriteStampMs(now);
+				c.ephemera$setLastSpriteTick(VisibleSpriteTracker.atlasTick());
 			}
-			lastSpriteStamp = now;
+			lastSpriteStamp = VisibleSpriteTracker.atlasTick();
 		}
 		reusedFrames++;
 		ChunkSectionsToRender result = new ChunkSectionsToRender(blockAtlas, drawGroups, plan.maxIndicesRequired(), slices);
@@ -734,7 +689,7 @@ public final class ChunkRenderBatcher {
 		}
 	}
 
-	private void trackGlMdiFading(SectionRenderDispatcher.RenderSection section, int entry) {
+	private void trackGlMdiFading(SectionRenderDispatcher.RenderSection section, int entry, float visibility) {
 		int n = glMdiFadingCount;
 		if (n == glMdiFadingSections.length) {
 			int next = n * 2;
@@ -744,6 +699,7 @@ public final class ChunkRenderBatcher {
 		}
 		glMdiFadingSections[n] = section;
 		glMdiFadingEntries[n] = entry;
+		glMdiVisScratch[n] = visibility;
 		glMdiFadingCount = n + 1;
 	}
 
@@ -765,11 +721,23 @@ public final class ChunkRenderBatcher {
 	private int prepCutoutCount;
 	private int prepMeshSections;
 	private int prepActiveMeshMask;
-	private int prepFogCulled;
 	private int prepUnbakedCount;
 	private boolean prepUsedCpuDirCull;
 	private long prepLastRegionKey;
 	private int prepLastRegionUbo;
+
+	/**
+	 * Layers ready to draw. Meshlet-only layers have no vanilla allocation: they are ready only
+	 * while their meshlets are resident in the current arena.
+	 */
+	private static int readyLayers(SectionMeshRenderCache cache, int epoch, @Nullable VulkanMeshSectionHandle mesh) {
+		int mask = cache.ephemera$readyMask(epoch);
+		int meshOnly = cache.ephemera$meshOnlyMask();
+		if (meshOnly == 0) {
+			return mask;
+		}
+		return mesh != null ? mask | (meshOnly & mesh.layerMask) : mask & ~meshOnly;
+	}
 
 	private void maybeEnqueuePendingMeshUpload(SectionMeshRenderCache cache, float visibility,
 												double cx, double cy, double cz) {
@@ -787,9 +755,9 @@ public final class ChunkRenderBatcher {
 	}
 
 	private void stampAndRecordSprites(SectionMeshRenderCache cache, long now) {
-		if (now - cache.ephemera$lastSpriteStampMs() >= SPRITE_RESTAMP_MS) {
+		if (cache.ephemera$lastSpriteTick() != VisibleSpriteTracker.atlasTick()) {
 			VisibleSpriteTracker.markSection(cache, now);
-			cache.ephemera$setLastSpriteStampMs(now);
+			cache.ephemera$setLastSpriteTick(VisibleSpriteTracker.atlasTick());
 		}
 		int n = spriteSectionCount;
 		SectionMeshRenderCache[] buf = spriteSectionsBuf;
@@ -856,6 +824,7 @@ public final class ChunkRenderBatcher {
 			if ((custom & bit) != 0) {
 				plan.addIndexed(l, ubo, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
 					state.firstIndices[l], state.indexCounts[l], baseVertex, 0);
+				if (l == TRANSLUCENT) plan.translucentSources.add(state, ubo, baseVertex, 0);
 				continue;
 			}
 			QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
@@ -883,8 +852,27 @@ public final class ChunkRenderBatcher {
 				}
 			} else {
 				plan.addSequential(l, ubo, vertexBuffer, baseVertex, state.indexCounts[l], 0);
+				if (l == TRANSLUCENT) plan.translucentSources.add(state, ubo, baseVertex, 0);
 			}
 		} while (mask != 0);
+	}
+
+	private void advanceMeshFades(long now) {
+		int i = 0;
+		while (i < meshFadingCount) {
+			float vis = visibility(meshFadingSections[i], now);
+			VulkanMeshSectionHandle h = meshFadingHandles[i];
+			visibilityBatch.add(h, vis);
+			if (vis == 1.0f) {
+				int last = --meshFadingCount;
+				meshFadingSections[i] = meshFadingSections[last];
+				meshFadingHandles[i] = meshFadingHandles[last];
+				meshFadingSections[last] = null;
+				meshFadingHandles[last] = null;
+			} else {
+				i++;
+			}
+		}
 	}
 
 	/**
@@ -898,19 +886,7 @@ public final class ChunkRenderBatcher {
 		double cx = camX;
 		double cy = camY;
 		double cz = camZ;
-		double cxMin = cx + FOG_PADDING;
-		double cyMin = cy + FOG_PADDING;
-		double czMin = cz + FOG_PADDING;
-		double cxMax = cx - (16.0 + FOG_PADDING);
-		double cyMax = cy - (16.0 + FOG_PADDING);
-		double czMax = cz - (16.0 + FOG_PADDING);
-		double env = envEnd;
-		double rdVal = rdEnd;
-		boolean checkEnvFog = fogCull && env < Float.MAX_VALUE;
-		boolean checkRdFog = fogCull && rdVal < Float.MAX_VALUE;
-		boolean doFog = checkEnvFog || checkRdFog;
-		double envSq = checkEnvFog ? (env <= 0.0 ? 0.0 : env * env) : Double.POSITIVE_INFINITY;
-		double rdSq = checkRdFog ? (rdVal <= 0.0 ? 0.0 : rdVal * rdVal) : Double.POSITIVE_INFINITY;
+		boolean doFog = planBounds.fogEnabled();
 		boolean smoothFade = frameSmoothFade;
 		MeshVisibilityBatch visBatch = visibilityBatch;
 
@@ -918,12 +894,73 @@ public final class ChunkRenderBatcher {
 		int cutoutCount = 0;
 		int meshSections = 0;
 		int activeMeshMask = 0;
-		int fogCulled = 0;
 		prepUnbakedCount = 0;
 		prepUsedCpuDirCull = false;
 		prepLastRegionKey = Long.MIN_VALUE;
 		prepLastRegionUbo = -1;
 
+		if (reusedMeshTasks) {
+			advanceMeshFades(now);
+			solidCount = meshSolidTaskCount;
+			cutoutCount = meshCutoutTaskCount;
+			meshSections = meshSectionCount;
+			activeMeshMask = meshActiveLayerMask;
+		} else {
+			meshFadingCount = 0;
+			for (int i = 0, n = meshGuard.sections.size(); i < n; i++) {
+				SectionRenderDispatcher.RenderSection section = meshGuard.sections.get(i);
+				SectionMeshRenderCache cache = ((SectionMeshSwapHook) section).ephemera$compiledCache();
+				if (cache == null) continue;
+				VulkanMeshSectionHandle h = cache.ephemera$meshHandle();
+				if (h == null || h.released || h.arenaEpoch != meshEpoch) continue;
+				int handledLayers = h.layerMask & readyLayers(cache, epoch, h);
+				if (handledLayers == 0) continue;
+				float visibility = visibility(section, now);
+				meshSections++;
+				int prefix = h.slotPrefix;
+				if ((handledLayers & 1) != 0) {
+					int chunks = h.solidTaskChunks;
+					if (chunks == 1) {
+						if (solidCount == solidTasks.length) {
+							solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
+						}
+						solidTasks[solidCount++] = prefix;
+					} else if (chunks > 1) {
+						if (solidCount + chunks > solidTasks.length) {
+							solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
+						}
+						for (int c = 0; c < chunks; c++) {
+							solidTasks[solidCount++] = prefix | c;
+						}
+					}
+				}
+				if ((handledLayers & 2) != 0) {
+					int chunks = h.cutoutTaskChunks;
+					if (chunks == 1) {
+						if (cutoutCount == cutoutTasks.length) {
+							cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
+						}
+						cutoutTasks[cutoutCount++] = prefix;
+					} else if (chunks > 1) {
+						if (cutoutCount + chunks > cutoutTasks.length) {
+							cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
+						}
+						for (int c = 0; c < chunks; c++) {
+							cutoutTasks[cutoutCount++] = prefix | c;
+						}
+					}
+				}
+				activeMeshMask |= handledLayers;
+				if (h.lastVisibility != visibility || h.visibilityIndex >= 0) {
+					visBatch.add(h, visibility);
+				}
+				if (visibility < 1.0f) {
+					trackMeshFading(section, h);
+				}
+			}
+		}
+
+		// Fallback, translucency, pending uploads and sprite stamping always use exact visibility.
 		for (int i = 0; i < size; i++) {
 			SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
 			SectionMeshSwapHook hook = (SectionMeshSwapHook) section;
@@ -931,12 +968,12 @@ public final class ChunkRenderBatcher {
 			if (cache == null) {
 				continue;
 			}
-			int mask = cache.ephemera$readyMask(epoch);
+			VulkanMeshSectionHandle h = cache.ephemera$meshHandle();
+			boolean meshReady = h != null && !h.released && h.arenaEpoch == meshEpoch;
+			int mask = readyLayers(cache, epoch, meshReady ? h : null);
 			if (mask == 0) {
 				continue;
 			}
-			VulkanMeshSectionHandle h = cache.ephemera$meshHandle();
-			boolean meshReady = h != null && !h.released && h.arenaEpoch == meshEpoch;
 			if (doFog) {
 				int ox, oy, oz;
 				if (meshReady) {
@@ -953,75 +990,19 @@ public final class ChunkRenderBatcher {
 					oy = origin.getY();
 					oz = origin.getZ();
 				}
-				double fMinX = ox - cxMin, fMaxX = ox - cxMax;
-				double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
-				double fMinZ = oz - czMin, fMaxZ = oz - czMax;
-				double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
-				double horizSq = dx * dx + dz * dz;
-				if (checkRdFog && horizSq >= rdSq) {
-					fogCulled++;
-					continue;
-				}
-				double fMinY = oy - cyMin, fMaxY = oy - cyMax;
-				double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
-				if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
-					fogCulled++;
-					continue;
-				}
+				if (planBounds.cull(ox, oy, oz)) continue;
 			}
 
 			float visibility = now >= hook.ephemera$fadeEndMs() ? 1.0f : hook.ephemera$visibility(now, smoothFade);
 
 			if (meshReady) {
-				int handledLayers = h.layerMask & mask;
-				if (handledLayers != 0) {
-					meshSections++;
-					int prefix = h.slotPrefix;
-					if ((handledLayers & 1) != 0) {
-						int chunks = h.solidTaskChunks;
-						if (chunks == 1) {
-							if (solidCount == solidTasks.length) {
-								solidTasks = java.util.Arrays.copyOf(solidTasks, solidTasks.length * 2);
-							}
-							solidTasks[solidCount++] = prefix;
-						} else if (chunks > 1) {
-							if (solidCount + chunks > solidTasks.length) {
-								solidTasks = java.util.Arrays.copyOf(solidTasks, Math.max(solidTasks.length * 2, solidCount + chunks));
-							}
-							for (int c = 0; c < chunks; c++) {
-								solidTasks[solidCount++] = prefix | c;
-							}
-						}
-					}
-					if ((handledLayers & 2) != 0) {
-						int chunks = h.cutoutTaskChunks;
-						if (chunks == 1) {
-							if (cutoutCount == cutoutTasks.length) {
-								cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, cutoutTasks.length * 2);
-							}
-							cutoutTasks[cutoutCount++] = prefix;
-						} else if (chunks > 1) {
-							if (cutoutCount + chunks > cutoutTasks.length) {
-								cutoutTasks = java.util.Arrays.copyOf(cutoutTasks, Math.max(cutoutTasks.length * 2, cutoutCount + chunks));
-							}
-							for (int c = 0; c < chunks; c++) {
-								cutoutTasks[cutoutCount++] = prefix | c;
-							}
-						}
-					}
-					activeMeshMask |= handledLayers;
-					if (h.lastVisibility != visibility || h.visibilityIndex >= 0) {
-						visBatch.add(h, visibility);
-					}
-					if (visibility < 1.0f) {
-						trackMeshFading(section, h);
-					}
-					mask &= ~handledLayers;
-				}
+				mask &= ~h.layerMask;
 			} else {
 				maybeEnqueuePendingMeshUpload(cache, visibility, cx, cy, cz);
 			}
 
+			// Meshlet-only layers have no indexed data to fall back to.
+			mask &= ~cache.ephemera$meshOnlyMask();
 			if (mask != 0) {
 				emitRegionalFallbackLayers(section, cache, epoch, mask, visibility, cx, cy, cz, cullMask);
 			}
@@ -1037,7 +1018,6 @@ public final class ChunkRenderBatcher {
 		prepCutoutCount = cutoutCount;
 		prepMeshSections = meshSections;
 		prepActiveMeshMask = activeMeshMask;
-		prepFogCulled = fogCulled;
 	}
 
 	private ChunkSectionsToRender prepareRegional(SectionRenderDispatcher dispatcher, int epoch,
@@ -1055,7 +1035,7 @@ public final class ChunkRenderBatcher {
 		int prevFadingCount = fadingCount;
 		fadingCount = 0;
 		int prevMeshFadingCount = meshFadingCount;
-		meshFadingCount = 0;
+		reusedMeshTasks = false;
 		visibilityBatch.clear();
 		VulkanMeshTerrainEngine meshEngine = meshActive ? VulkanMeshTerrainEngine.get() : null;
 		boolean meshTaskMode = meshEngine != null && meshEngine.usesTaskShader();
@@ -1094,20 +1074,8 @@ public final class ChunkRenderBatcher {
 		double cx = camX;
 		double cy = camY;
 		double cz = camZ;
-		double cxMin = cx + FOG_PADDING;
-		double cyMin = cy + FOG_PADDING;
-		double czMin = cz + FOG_PADDING;
-		double cxMax = cx - (16.0 + FOG_PADDING);
-		double cyMax = cy - (16.0 + FOG_PADDING);
-		double czMax = cz - (16.0 + FOG_PADDING);
-		double env = envEnd;
-		double rdVal = rdEnd;
-		boolean checkEnvFog = fogCull && env < Float.MAX_VALUE;
-		boolean checkRdFog = fogCull && rdVal < Float.MAX_VALUE;
-		boolean doFog = checkEnvFog || checkRdFog;
-		double envSq = checkEnvFog ? (env <= 0.0 ? 0.0 : env * env) : Double.POSITIVE_INFINITY;
-		double rdSq = checkRdFog ? (rdVal <= 0.0 ? 0.0 : rdVal * rdVal) : Double.POSITIVE_INFINITY;
-		int fogCulled = 0;
+		planBounds.begin(cx, cy, cz, fogCull, envEnd, rdEnd);
+		boolean doFog = planBounds.fogEnabled();
 		int unbakedCount = 0;
 		Object[] elements = visibleSections.elements();
 		int size = visibleSections.size();
@@ -1139,6 +1107,8 @@ public final class ChunkRenderBatcher {
 		dispatcher.lock();
 		try {
 			if (meshEngine != null && meshTaskMode && singleMdi == null && useSwapHook) {
+				reusedMeshTasks = meshGuard.reuse(elements, size, topology, epoch, meshEpoch,
+					frameModelView, hasCamera ? camProjection : null, camX, camY, camZ);
 				prepareRegionalVulkanTaskMeshLoop(elements, size, epoch, meshEpoch, now,
 					trackSprites, spriteGeneration, cullMask, solidTasks, cutoutTasks);
 				solidTasks = prepSolidTasks;
@@ -1147,10 +1117,11 @@ public final class ChunkRenderBatcher {
 				cutoutCount = prepCutoutCount;
 				meshSections = prepMeshSections;
 				activeMeshMask = prepActiveMeshMask;
-				fogCulled = prepFogCulled;
 				unbakedCount = prepUnbakedCount;
 				usedCpuDirCull = prepUsedCpuDirCull;
 			} else {
+				meshGuard.clear();
+				meshFadingCount = 0;
 				for (int i = 0; i < size; i++) {
 					SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
 					SectionMeshRenderCache cache = useSwapHook
@@ -1159,13 +1130,13 @@ public final class ChunkRenderBatcher {
 					if (cache == null) {
 						continue;
 					}
-					int mask = cache.ephemera$readyMask(epoch);
+					VulkanMeshSectionHandle existingMesh = meshEngine != null ? cache.ephemera$meshHandle() : null;
+					boolean meshReady = existingMesh != null && !existingMesh.released && existingMesh.arenaEpoch == meshEpoch;
+					int mask = readyLayers(cache, epoch, meshReady ? existingMesh : null);
 					if (mask == 0) {
 						continue;
 					}
 					BlockPos origin = null;
-					VulkanMeshSectionHandle existingMesh = meshEngine != null ? cache.ephemera$meshHandle() : null;
-					boolean meshReady = existingMesh != null && !existingMesh.released && existingMesh.arenaEpoch == meshEpoch;
 					SectionLayout layout = meshReady ? null : cache.ephemera$layout();
 					if (doFog) {
 						int ox, oy, oz;
@@ -1183,21 +1154,7 @@ public final class ChunkRenderBatcher {
 							oy = origin.getY();
 							oz = origin.getZ();
 						}
-						double fMinX = ox - cxMin, fMaxX = ox - cxMax;
-						double dx = fMinX > 0.0 ? fMinX : (fMaxX < 0.0 ? -fMaxX : 0.0);
-						double fMinZ = oz - czMin, fMaxZ = oz - czMax;
-						double dz = fMinZ > 0.0 ? fMinZ : (fMaxZ < 0.0 ? -fMaxZ : 0.0);
-						double horizSq = dx * dx + dz * dz;
-						if (checkRdFog && horizSq >= rdSq) {
-							fogCulled++;
-							continue;
-						}
-						double fMinY = oy - cyMin, fMaxY = oy - cyMax;
-						double dy = fMinY > 0.0 ? fMinY : (fMaxY < 0.0 ? -fMaxY : 0.0);
-						if ((checkRdFog && dy >= rdVal) || (checkEnvFog && horizSq + dy * dy >= envSq)) {
-							fogCulled++;
-							continue;
-						}
+						if (planBounds.cull(ox, oy, oz)) continue;
 					}
 
 					float visibility;
@@ -1284,6 +1241,8 @@ public final class ChunkRenderBatcher {
 						}
 					}
 
+					// Meshlet-only layers have no indexed data to fall back to.
+					mask &= ~cache.ephemera$meshOnlyMask();
 					if (mask != 0) {
 						SectionDrawState state = cache.ephemera$drawState(epoch);
 						if (state == null) {
@@ -1322,7 +1281,7 @@ public final class ChunkRenderBatcher {
 										? singleMdi.addEntry(layout.originX, layout.originY, layout.originZ, visibility)
 										: singleMdi.addEntry(origin.getX(), origin.getY(), origin.getZ(), visibility);
 									if (entry >= 0 && visibility != 1.0f) {
-										trackGlMdiFading(section, entry);
+										trackGlMdiFading(section, entry, visibility);
 									}
 								}
 								if (entry >= 0) {
@@ -1393,6 +1352,7 @@ public final class ChunkRenderBatcher {
 							if ((custom & bit) != 0) {
 								plan.addIndexed(l, layerUbo, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
 									state.firstIndices[l], state.indexCounts[l], baseVertex, layerInstance);
+								if (l == TRANSLUCENT) plan.translucentSources.add(state, layerUbo, baseVertex, layerInstance);
 								continue;
 							}
 							QuadBuckets buckets = (directionalLayers & bit) != 0 ? state.cullBuckets[l] : null;
@@ -1420,6 +1380,7 @@ public final class ChunkRenderBatcher {
 								}
 							} else {
 								plan.addSequential(l, layerUbo, vertexBuffer, baseVertex, state.indexCounts[l], layerInstance);
+								if (l == TRANSLUCENT) plan.translucentSources.add(state, layerUbo, baseVertex, layerInstance);
 							}
 						} while (mask != 0);
 					}
@@ -1450,11 +1411,14 @@ public final class ChunkRenderBatcher {
 		if (glMdiFadingCount < prevGlMdiFadingCount) {
 			java.util.Arrays.fill(glMdiFadingSections, glMdiFadingCount, prevGlMdiFadingCount, null);
 		}
-		updateMeshTaskLists(solidTasks, solidCount, cutoutTasks, cutoutCount);
+		if (!reusedMeshTasks) {
+			updateMeshTaskLists(solidTasks, solidCount, cutoutTasks, cutoutCount);
+			meshGuard.publish();
+		}
 		meshSectionCount = meshSections;
 		meshActiveLayerMask = activeMeshMask;
 		if (trackSprites) {
-			lastSpriteStamp = now;
+			lastSpriteStamp = VisibleSpriteTracker.atlasTick();
 		}
 		if (meshEngine != null && (meshSolidTaskCount + meshCutoutTaskCount) > 0) {
 			if (!meshEngine.prepareFrame(
@@ -1480,7 +1444,7 @@ public final class ChunkRenderBatcher {
 		if (DIAG && now - lastDiagMs >= 2000L) {
 			lastDiagMs = now;
 			TerrainFeatures.LOGGER.info("TerrainDiag: visible={} fogCulled={} meshSec={} meshTasks={}/{} ubos={} mdiEntries={} batches={} cmds={} fading={} mdiFading={} unbaked={} reused={} rebuilt={}",
-				size, fogCulled, meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, uboCount, lastBatchEntries, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, glMdiFadingCount, unbakedCount, reusedFrames, rebuiltFrames);
+				size, planBounds.culled(), meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, uboCount, lastBatchEntries, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, glMdiFadingCount, unbakedCount, reusedFrames, rebuiltFrames);
 		}
 		GpuBufferSlice[] slices = uploadRegionalSectionInfos();
 		plan.finish(blockAtlas, slices, direct, singleMdi != null);
@@ -1490,33 +1454,12 @@ public final class ChunkRenderBatcher {
 		plan.bind(result);
 
 		// Remember what this plan was built from.
-		boolean digestActive = ephemera$planDigestActive();
-		if (!digestActive) {
-			if (planSections.length < size) {
-				planSections = new Object[Math.max(size, planSections.length + (planSections.length >> 1))];
-			}
-			System.arraycopy(elements, 0, planSections, 0, size);
-			int clearEnd = Math.min(planSectionCount, planSections.length);
-			if (clearEnd > size) {
-				java.util.Arrays.fill(planSections, size, clearEnd, null);
-			}
-		} else if (planSectionCount > 0 && planSections.length > 0) {
-			java.util.Arrays.fill(planSections, 0, Math.min(planSectionCount, planSections.length), null);
-		}
-		planSectionCount = size;
+		planVisibility.capture(elements, size);
 		planDispatcher = dispatcher;
 		planEpoch = epoch;
 		planTopology = topology;
 		planIndexReplace = indexReplace;
-		// Snapshot the refill content digest: the rolling digest is order-sensitive over the same
-		// packed section nodes, so a matching snapshot proves this frame's list is the plan's list.
-		planDigest1 = TerrainTopology.visibleSectionsDigest1;
-		planDigest2 = TerrainTopology.visibleSectionsDigest2;
-		planDigestSize = digestActive ? size : -1;
 		planHasCamera = hasCamera;
-		planCamX = camX;
-		planCamY = camY;
-		planCamZ = camZ;
 		planFogCull = fogCull;
 		planEnvEnd = envEnd;
 		planRdEnd = rdEnd;
@@ -1526,7 +1469,9 @@ public final class ChunkRenderBatcher {
 		planTrackSprites = trackSprites;
 		planDirect = direct;
 		planMeshActive = meshActive;
-		planCamIndependent = !usedCpuDirCull && (!fogCull || fogCulled == 0);
+		planBounds.finish(usedCpuDirCull);
+		planSmoothFade = frameSmoothFade;
+		planMdiVersion = glSingleMdi ? singleMdi.planVersion() : -1L;
 		planGlSingleMdi = glSingleMdi;
 		planGlSingleMdiTranslucent = translucentEntries;
 		// Deferred mesh sections already have valid indexed draws in this plan; pending uploads
@@ -1671,6 +1616,7 @@ public final class ChunkRenderBatcher {
 				}
 			}
 		}
+		if (uploaded > 0) meshGuard.invalidate();
 		promotions.record(uploaded, promotedNear, now);
 	}
 

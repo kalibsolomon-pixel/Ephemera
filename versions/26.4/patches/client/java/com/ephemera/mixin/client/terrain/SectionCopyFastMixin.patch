@@ -8,7 +8,7 @@
  import org.jspecify.annotations.Nullable;
  import org.spongepowered.asm.mixin.Final;
  import org.spongepowered.asm.mixin.Mixin;
-@@ -38,7 +37,6 @@
+@@ -44,7 +43,6 @@
  public abstract class SectionCopyFastMixin implements SectionCopyFastAccess {
  	@Shadow @Final private Map<BlockPos, BlockEntity> blockEntities;
  	@Shadow @Final private @Nullable PalettedContainer<BlockState> section;
@@ -16,7 +16,7 @@
  
  	@Unique private @Nullable BlockState ephemera$singleState;
  	@Unique private @Nullable SimpleBitStorage ephemera$simpleStorage;
-@@ -51,9 +49,6 @@
+@@ -57,9 +55,6 @@
  	@Inject(method = "<init>", at = @At("TAIL"))
  	private void ephemera$unwrapImmutableSnapshot(LevelChunk chunk, int sectionIndex, CallbackInfo ci) {
  		this.ephemera$hasBlockEntities = !this.blockEntities.isEmpty();
@@ -26,7 +26,7 @@
  		PalettedContainer<BlockState> container = this.section;
  		if (container == null) {
  			this.ephemera$singleState = Blocks.AIR.defaultBlockState();
-@@ -89,9 +84,6 @@
+@@ -95,9 +90,6 @@
  		BlockState single = this.ephemera$singleState;
  		if (single != null) {
  			return single;
@@ -36,9 +36,9 @@
  		}
  		int idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15);
  		SimpleBitStorage sbs = this.ephemera$simpleStorage;
-@@ -132,16 +124,4 @@
- 	public @Nullable BlockEntity getBlockEntity(BlockPos pos) {
- 		return this.ephemera$hasBlockEntities ? this.blockEntities.get(pos) : null;
+@@ -162,16 +154,4 @@
+ 	public void ephemera$buildHints() {
+ 		if (section != null) SectionHintBuilder.build(this, ephemera$slot, ephemera$revision, ephemera$generation);
  	}
 -
 -	@Unique

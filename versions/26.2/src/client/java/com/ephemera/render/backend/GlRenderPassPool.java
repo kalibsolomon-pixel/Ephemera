@@ -171,6 +171,10 @@ public final class GlRenderPassPool {
 		}
 	}
 
+	public static void replayOtherNames(SmallNameSet dirty, java.util.ArrayList<String> other) {
+		for (int i = 0, n = other.size(); i < n; i++) dirty.add(other.get(i));
+	}
+
 	public static SmallNameSet acquireDirtySet() {
 		if (dirtyCount > 0) {
 			SmallNameSet set = DIRTY_POOL[--dirtyCount];

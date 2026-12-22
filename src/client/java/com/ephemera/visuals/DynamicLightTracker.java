@@ -85,16 +85,27 @@ public final class DynamicLightTracker {
 	private static long localLastSampleNs;
 	/** Local player fire emission alone (12 if burning, else 0) so burning still lights even when held light is unified. */
 	private static int localFireEmission;
+	/** Bumped whenever the set, motion or bounds of active lights may have changed; see {@link #epoch()}. */
+	private static long epoch = 1L;
+	private static boolean rebuiltThisFrame;
+	private static float lastHeldRadiusBound = -1.0f;
 
 	private DynamicLightTracker() {}
 
 	/** Refreshes dynamic light emitters at most once per configured interval; called once per frame. */
 	public static void tickFrame(ClientLevel level, long nowNs) {
 		frameTicked = true;
+		boolean wasActive = frameActiveWithEmitters;
+		boolean hadGrid = frameHasGridEmitters;
+		boolean hadLocal = frameHasLocalOrHeld;
+		rebuiltThisFrame = false;
 		if (level == null || !VisualsRuntime.dynamicLights()) {
 			frameActiveWithEmitters = false;
 			frameHasGridEmitters = false;
 			frameHasLocalOrHeld = false;
+			if (wasActive) {
+				epoch++;
+			}
 			return;
 		}
 		refreshAt(level, nowNs);
@@ -104,6 +115,70 @@ public final class DynamicLightTracker {
 		frameHasGridEmitters = hasGrid;
 		frameHasLocalOrHeld = hasLocalOrHeld;
 		frameActiveWithEmitters = hasGrid || hasLocalOrHeld;
+		float heldBound = heldRadiusBound();
+		if (rebuiltThisFrame || hasGrid != hadGrid || hasLocalOrHeld != hadLocal
+				|| (hasLocalOrHeld && EphemeraPacerRuntime.frameHadGameTick())
+				|| heldBound != lastHeldRadiusBound) {
+			epoch++;
+			lastHeldRadiusBound = heldBound;
+		}
+	}
+
+	/**
+	 * Changes whenever {@link #mightAffectSegment} could start answering {@code true} for a segment
+	 * it answered {@code false} for: lights appearing or disappearing, a rescan or per-tick position
+	 * refresh, or the local player moving to a new tick. Between changes, emitters only move along
+	 * the per-tick motion and fade within the levels those bounds already cover.
+	 */
+	public static long epoch() {
+		return epoch;
+	}
+
+	/**
+	 * Conservative test whether a dynamic light could raise the light of a point on the segment
+	 * {@code (xo, yo, zo) -> (x, y, z)} at any partial tick until {@link #epoch()} next changes.
+	 * {@code false} means {@link #applyAt} returns its input unchanged everywhere on the segment.
+	 * Allocation-free; render thread only.
+	 */
+	public static boolean mightAffectSegment(double xo, double yo, double zo, double x, double y, double z) {
+		if (!frameTicked) {
+			return VisualsRuntime.dynamicLights();
+		}
+		if (!frameActiveWithEmitters) {
+			return false;
+		}
+		if (frameHasGridEmitters && GRID.mayReachSegment(xo, yo, zo, x, y, z)) {
+			return true;
+		}
+		return frameHasLocalOrHeld && localMayReachSegment(xo, yo, zo, x, y, z);
+	}
+
+	/**
+	 * Bounds the local player's own light and the held world light over the current tick: both
+	 * stay within the player's per-tick motion box (plus eye height and the hand offset), and
+	 * neither reaches farther than the strongest level either can fade up to.
+	 */
+	private static boolean localMayReachSegment(double xo, double yo, double zo, double x, double y, double z) {
+		LocalPlayer player = Minecraft.getInstance().player;
+		if (player == null) {
+			return true;
+		}
+		double reach = Math.max(DynamicLightGrid.MAX_LEVEL, lastHeldRadiusBound) + 1.0;
+		double height = Math.max(player.getBbHeight(), player.getEyeHeight()) + 0.5;
+		double px0 = player.xOld, px1 = player.getX();
+		double py0 = player.yOld, py1 = player.getY();
+		double pz0 = player.zOld, pz1 = player.getZ();
+		return Math.max(px0, px1) + reach > Math.min(xo, x) && Math.min(px0, px1) - reach < Math.max(xo, x)
+			&& Math.max(py0, py1) + height + reach > Math.min(yo, y) && Math.min(py0, py1) - reach < Math.max(yo, y)
+			&& Math.max(pz0, pz1) + reach > Math.min(zo, z) && Math.min(pz0, pz1) - reach < Math.max(zo, z);
+	}
+
+	private static float heldRadiusBound() {
+		if (!VisualsRuntime.heldWorldLight()) {
+			return 0.0f;
+		}
+		return Math.max(HeldWorldLightTracker.radius(),
+			HeldWorldLightMath.effectiveRadius(DynamicLightGrid.MAX_LEVEL, VisualsRuntime.cfg().visualHeldWorldLightRadius));
 	}
 
 	/**
@@ -267,6 +342,9 @@ public final class DynamicLightTracker {
 		localSmoothedEmission = 0.0f;
 		localLastSampleNs = 0L;
 		localFireEmission = 0;
+		rebuiltThisFrame = false;
+		lastHeldRadiusBound = -1.0f;
+		epoch++;
 		FADES.clear();
 		GRID.clear();
 	}
@@ -321,11 +399,15 @@ public final class DynamicLightTracker {
 			// Partial ticks wrap on a game tick. Keep retained positions current
 			// even when the user chose a longer discovery interval.
 			if (!ticked || refreshPositions(level)) {
+				if (ticked) {
+					rebuiltThisFrame = true;
+				}
 				FADES.sample(GRID, elapsed * 1.0e-9f);
 				return;
 			}
 		}
 
+		rebuiltThisFrame = true;
 		FADES.beginScan(hasRebuilt && !newLevel ? Math.max(0L, elapsed) * 1.0e-9f : 1.0f);
 		lastLevel = level;
 		lastRebuildNs = now;

@@ -1,6 +1,9 @@
 package com.ephemera.render.culling;
 
 import com.ephemera.core.culling.SectionOpacityCache;
+import com.ephemera.engine.client.ClientChunkCacheFastAccess;
+import com.ephemera.engine.client.ClientChunkStorageFastLookup;
+import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -19,7 +22,15 @@ final class SectionBlockCache {
 		new SectionOpacityCache.Loader<ClientLevel, LevelChunkSection>() {
 			@Override
 			public LevelChunkSection load(ClientLevel level, int sx, int sy, int sz, int x, int y, int z) {
-				LevelChunk chunk = level.getChunkSource().getChunk(sx, sz, ChunkStatus.FULL, false);
+				ClientChunkCache source = level.getChunkSource();
+				LevelChunk chunk;
+				if ((Object) source instanceof ClientChunkCacheFastAccess fast) {
+					ClientChunkStorageFastLookup lookup = fast.ephemera$storageLookup();
+					chunk = lookup != null ? lookup.ephemera$getChunkIfValid(sx, sz)
+						: source.getChunk(sx, sz, ChunkStatus.FULL, false);
+				} else {
+					chunk = source.getChunk(sx, sz, ChunkStatus.FULL, false);
+				}
 				return chunk == null ? null : chunk.getSection(level.getSectionIndex(y));
 			}
 

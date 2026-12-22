@@ -95,6 +95,7 @@ public final class TransferRangeTracker {
 	}
 
 	private void record(long handle, long offset, long length, boolean write) {
+		if (untracked) return;
 		if (handle == 0L || count >= handles.length) {
 			untracked = true;
 			return;
@@ -102,12 +103,14 @@ public final class TransferRangeTracker {
 		long start = offset;
 		long end = end(offset, length);
 		// Rebinding a uniform or vertex buffer often repeats a read already covered by
-		// this barrier window. Never widen a range or accept a write through a hint.
+		// this barrier window. Merge only touching reads after validating the live slot.
 		int hint = 0;
 		if (!write) {
 			hint = (int) ((handle * 0x9E3779B97F4A7C15L) >>> 60);
 			int i = readHints[hint];
-			if (i < count && handles[i] == handle && !writes[i] && starts[i] <= start && end <= ends[i]) {
+			if (i < count && handles[i] == handle && !writes[i] && start <= ends[i] && starts[i] <= end) {
+				starts[i] = Math.min(start, starts[i]);
+				ends[i] = Math.max(end, ends[i]);
 				return;
 			}
 		}

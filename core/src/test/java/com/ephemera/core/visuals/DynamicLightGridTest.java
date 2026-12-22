@@ -188,4 +188,50 @@ class DynamicLightGridTest {
 		assertEquals(6.4f, large.lightAt(10.5, 0.0, 0.0, 0.5f), 1e-5f);
 		assertEquals(5.5f, large.lightAt(200.0, 0.0, 0.0, 0.5f), 1e-5f);
 	}
+
+	@Test
+	void segmentReachSeparatesAffectedFromUnaffectedParticles() {
+		DynamicLightGrid grid = new DynamicLightGrid(16);
+		assertFalse(grid.mayReachSegment(0, 0, 0, 1, 1, 1), "empty grid lights nothing");
+		grid.insert(0, 64, 0, 2, 0, 0, 10, 1);
+		// Next to the light's path, and far from it.
+		assertTrue(grid.mayReachSegment(5, 64, 3, 5.2, 64.1, 3.1));
+		assertTrue(grid.mayReachSegment(11.5, 64, 0, 11.9, 64, 0), "the motion end grows the reach");
+		assertFalse(grid.mayReachSegment(40, 64, 40, 40.5, 64.2, 40.1));
+		assertFalse(grid.mayReachSegment(0, 80, 0, 0, 74.5, 0));
+		// A segment that crosses the reach counts even if both ends lie outside it.
+		assertTrue(grid.mayReachSegment(-20, 64, 0, 20, 64, 0));
+	}
+
+	@Test
+	void segmentReachCoversFadesUpToTheirPeak() {
+		DynamicLightGrid grid = new DynamicLightGrid(4);
+		int slot = grid.insert(0, 0, 0, 0, 0, 0, 12, 1);
+		grid.updateLevel(slot, 2);
+		assertTrue(grid.mayReachSegment(9, 0, 0, 9, 0, 0), "a fade-in may still reach its target");
+		grid.updateLevel(slot, 12);
+		assertTrue(grid.lightAt(9, 0, 0) > 0);
+	}
+
+	@Test
+	void segmentReachNeverMissesAPointLightAtCanLight() {
+		java.util.Random random = new java.util.Random(42);
+		DynamicLightGrid grid = new DynamicLightGrid(64);
+		for (int i = 0; i < 40; i++) {
+			grid.insert(random.nextDouble() * 64, random.nextDouble() * 16, random.nextDouble() * 64,
+				random.nextDouble() * 2 - 1, random.nextDouble() - 0.5, random.nextDouble() * 2 - 1,
+				1 + random.nextInt(15), i);
+		}
+		for (int s = 0; s < 4000; s++) {
+			double ax = random.nextDouble() * 96 - 16, ay = random.nextDouble() * 48 - 16, az = random.nextDouble() * 96 - 16;
+			double bx = ax + random.nextDouble() - 0.5, by = ay + random.nextDouble() - 0.5, bz = az + random.nextDouble() - 0.5;
+			if (grid.mayReachSegment(ax, ay, az, bx, by, bz)) continue;
+			for (int k = 0; k <= 8; k++) {
+				float t = k / 8f;
+				double x = ax + (bx - ax) * t, y = ay + (by - ay) * t, z = az + (bz - az) * t;
+				assertEquals(0f, grid.lightAt(x, y, z, t), "segment " + s + " step " + k);
+				assertEquals(0f, grid.lightAt(x, y, z, 1f - t), "segment " + s + " step " + k);
+			}
+		}
+	}
 }

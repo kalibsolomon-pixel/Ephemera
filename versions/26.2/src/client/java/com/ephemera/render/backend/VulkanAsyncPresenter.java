@@ -2,6 +2,7 @@ package com.ephemera.render.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.render.SwapchainAcquireQueue;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
@@ -9,6 +10,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.IntConsumer;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRSwapchain;
@@ -21,65 +23,107 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Dedicated single-thread asynchronous Vulkan queue submitter, swapchain presenter and
- * pre-acquirer.
+ * Asynchronous Vulkan queue submitter, swapchain presenter and pre-acquirer.
  *
  * <p>On Windows DWM / WDDM, {@code vkQueueSubmit2KHR} (~70-130 us) and {@code vkQueuePresentKHR}
  * (~250 us) block the calling CPU thread inside kernel transitions while the render thread has
- * next-frame CPU work ready. Both are handed, in exact program order, to one FIFO worker thread
- * ({@code Ephemera-VkPresent}) through a lock-free single-producer / single-consumer job ring:
+ * next-frame CPU work ready. They are handed, in program order, to worker threads through
+ * lock-free single-producer / single-consumer job rings:
  * <ul>
- *   <li>{@code JOB_SUBMIT}: {@code VulkanQueue.Submission.close()} ({@code vkQueueSubmit2KHR}).</li>
- *   <li>{@code JOB_PRESENT_AND_ACQUIRE}: {@code vkQueuePresentKHR} + next-frame
- *       {@code vkAcquireNextImageKHR}.</li>
+ *   <li>Lane 0 ({@code Ephemera-VkPresent}) runs {@code JOB_SUBMIT}
+ *       ({@code VulkanQueue.Submission.close()}) and, unless lane 1 is active, the presents and
+ *       acquires too.</li>
+ *   <li>Lane 1 ({@code Ephemera-VkPresent2}) owns a second present-capable queue. It presents
+ *       frame N only after lane 0 issued submit N, whose signal the present waits on, so one
+ *       frame's submit overlaps the previous frame's present and acquire.</li>
  * </ul>
  *
- * <p>Vulkan external synchronization is preserved because only the worker touches
- * {@code VkQueue} / {@code VkSwapchainKHR} while jobs are queued; the render thread drains the
- * ring ({@link #awaitIdle()}) before any direct queue/swapchain use. {@code head} advances only
- * after a job has fully finished, so {@code head == tail} is exactly "worker idle".
+ * <p>Acquired images queue up in a {@link SwapchainAcquireQueue}. Uncapped throughput frames keep
+ * two outstanding, so a blit pops an image acquired a frame earlier instead of waiting for the
+ * latest present to return.
+ *
+ * <p>Vulkan external synchronization is preserved because only one worker touches each
+ * {@code VkQueue} and only the present lane touches {@code VkSwapchainKHR} while jobs are queued;
+ * the render thread drains both lanes ({@link #awaitIdle()}) before any direct queue or swapchain
+ * use. A lane's head advances only after its job has fully finished, so {@code head == tail} is
+ * exactly "lane idle".
  */
 public final class VulkanAsyncPresenter {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/VulkanPresent");
 	private static final boolean DISABLED = Boolean.getBoolean("ephemera.vulkan.syncPresent");
 	private static final boolean SYNC_SUBMIT = Boolean.getBoolean("ephemera.vulkan.syncSubmit");
 
-	private static final int RING_CAP = 8;
+	// Experimental. Keep the original wakeup timing unless explicitly requested.
+	private static final boolean DEFER_WAKEUP = Boolean.getBoolean("ephemera.vulkan.deferWakeup");
+	/**
+	 * Opt-in. Parking after a short spin once waits run long, and hinting the workers onto another
+	 * core, measured about 13% slower uncapped on an i7-14700F (Windows wakes the parked render
+	 * thread late, and the hint can land on a busy or efficiency core).
+	 */
+	private static final boolean SMART_WAIT = Boolean.getBoolean("ephemera.vulkan.smartWait");
+	private static final boolean WORKER_AFFINITY = Boolean.getBoolean("ephemera.vulkan.workerAffinity");
+
+	private static final int RING_CAP = 16;
 	private static final int RING_MASK = RING_CAP - 1;
 
 	private static final int JOB_SUBMIT = 1;
-	private static final int JOB_PRESENT_AND_ACQUIRE = 2;
+	/** Present, then on success acquire for a later frame when an acquire semaphore is attached. */
+	private static final int JOB_PRESENT = 2;
+	/** Standalone acquire that tops up the queue of pre-acquired images. */
+	private static final int JOB_ACQUIRE = 3;
 
 	private static final int COND_IDLE = 0;
 	private static final int COND_SUBMITTED = 1;
 	private static final int COND_PRESENT_DONE = 2;
 	private static final int COND_RING_SPACE = 3;
+	private static final int COND_ACQUIRE_READY = 4;
 
 	/** Base spin floor before parking so sub-80 us waits never pay OS wakeup jitter. */
 	private static final long SPIN_NS = 80_000L;
-	/** Adaptive spin ceiling for COND_PRESENT_DONE on >4-core uncapped desktops (avoids WDDM park/unpark jitter). */
+	/** Adaptive spin ceiling for present waits on >4-core uncapped desktops (avoids WDDM park/unpark jitter). */
 	private static final long PRESENT_SPIN_MAX_NS = 250_000L;
 	/** Shorter spin window while recording/streaming so CPU time yields cleanly to encoders without OS park jitter. */
 	private static final long CAPTURE_SPIN_NS = 50_000L;
 	/** Safety-net park bound; every job completion unparks the waiter explicitly. */
 	private static final long PARK_NS = 1_000_000L;
+	/**
+	 * With {@link #SMART_WAIT}: present waits this long, several frames in a row, mean the GPU or
+	 * the presentation engine is the limit, so the render thread spins briefly and parks; the
+	 * worker that finishes the job unparks it.
+	 */
+	static final long LONG_WAIT_NS = 150_000L;
+	static final int LONG_WAIT_STREAK = 8;
+	private static final long LONG_WAIT_SPIN_NS = 20_000L;
 	private static final boolean LOW_CORE_CPU = Runtime.getRuntime().availableProcessors() <= 4;
-	/** Render-thread-only EMA of observed COND_PRESENT_DONE wait duration (nanoseconds). */
+	/** Render-thread-only EMA of observed present/acquire wait duration (nanoseconds). */
 	private static long emaPresentWaitNs = SPIN_NS;
+	private static int longWaitStreak;
+	// Render thread only. An early wait and the subsequent harvest observe the same image.
+	private static boolean waitedSinceHarvest;
 
-	/** Consumer index: advanced only after the job at {@code head & RING_MASK} has completed. */
+	/** Lane 0 consumer index: advanced only after the job at {@code head & RING_MASK} has completed. */
 	private static volatile long head = 0L;
-	/** Producer index: advanced after the slot at {@code tail & RING_MASK} is fully written. */
+	/** Lane 0 producer index: advanced after the slot at {@code tail & RING_MASK} is fully written. */
 	private static volatile long tail = 0L;
 	private static volatile Thread worker;
 	private static volatile Thread renderWaiter;
 	private static volatile boolean workerParked;
-	/** Monotonic deadline until which the worker stays warm (spinning) for an imminent Stage 2 present. */
+	/** Lane 1 indices and worker, used only while {@link #dualQueue} is set. */
+	private static volatile long presentHead = 0L;
+	private static volatile long presentTail = 0L;
+	private static volatile Thread presentWorker;
+	private static volatile boolean presentWorkerParked;
+	private static volatile boolean presentWorkerAwaitsSubmit;
+	/** Second present-capable queue owned by lane 1, or null for single-lane operation. */
+	private static volatile VkQueue dualQueue;
+	/** Monotonic deadline until which the workers stay warm (spinning) for an imminent Stage 2 present. */
 	private static volatile long spinHoldUntilNs;
 	/** Hard upper bound on a pre-wake spin hold so a stalled render thread can never pin a core. */
 	static final long MAX_SPIN_HOLD_NS = 5_000_000L;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
+	/** Render thread: newest submit queued or issued directly, which the next present waits on. */
+	private static long lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 	/**
 	 * Worker arrival timestamps are only consumed by the emulated Reflex/Ultra low-latency
 	 * anchoring ({@link #submitArrivalNs}); with low latency off (or native driver Reflex
@@ -99,20 +143,42 @@ public final class VulkanAsyncPresenter {
 	private static volatile Throwable asyncError;
 	private static volatile boolean uncappedPresent;
 	private static volatile boolean surfaceReady;
-	private static volatile boolean presentAcquirePending;
-	private static volatile boolean presentAcquireDone;
 
-	// Ring slots (published by the volatile tail write, released by the volatile head write)
-	private static final int[] slotType = new int[RING_CAP];
-	private static final VulkanQueue.Submission[] slotSubmission = new VulkanQueue.Submission[RING_CAP];
-	private static final long[] slotSubmitIndex = new long[RING_CAP];
-	private static final VkDevice[] slotDevice = new VkDevice[RING_CAP];
-	private static final VkQueue[] slotQueue = new VkQueue[RING_CAP];
-	private static final long[] slotSwapchain = new long[RING_CAP];
-	private static final long[] slotPresentSem = new long[RING_CAP];
-	private static final int[] slotImageIndex = new int[RING_CAP];
-	private static final long[] slotAcquireSem = new long[RING_CAP];
-	private static final long[] slotPresentId = new long[RING_CAP];
+	/** Render thread: presents queued so far. Workers count finished ones in {@link #presentDoneSeq}. */
+	private static long presentEnqueuedSeq;
+	private static volatile long presentDoneSeq;
+	/** Worst present result since the render thread last looked; SUBOPTIMAL is cleared on read. */
+	private static volatile int latestPresentResult = VK12.VK_SUCCESS;
+	private static final VarHandle PRESENT_RESULT;
+	private static final SwapchainAcquireQueue ACQUIRES = new SwapchainAcquireQueue();
+
+	static {
+		try {
+			PRESENT_RESULT = MethodHandles.lookup().findStaticVarHandle(VulkanAsyncPresenter.class, "latestPresentResult", int.class);
+		} catch (ReflectiveOperationException e) {
+			throw new ExceptionInInitializerError(e);
+		}
+	}
+
+	/** Job slots of one lane (published by the volatile tail write, released by the volatile head write). */
+	static final class Jobs {
+		final int[] type = new int[RING_CAP];
+		final VulkanQueue.Submission[] submission = new VulkanQueue.Submission[RING_CAP];
+		final long[] submitIndex = new long[RING_CAP];
+		final VkDevice[] device = new VkDevice[RING_CAP];
+		final VkQueue[] queue = new VkQueue[RING_CAP];
+		final long[] swapchain = new long[RING_CAP];
+		final long[] presentSem = new long[RING_CAP];
+		final int[] imageIndex = new int[RING_CAP];
+		final long[] acquireSem = new long[RING_CAP];
+		final long[] presentId = new long[RING_CAP];
+		final long[] requiredSubmit = new long[RING_CAP];
+		/** Worker-owned VkPresentInfoKHR block, see {@link #PRESENT_BLOCK_SIZE}. */
+		long presentBlock;
+	}
+
+	private static final Jobs JOBS = new Jobs();
+	private static final Jobs PRESENT_JOBS = new Jobs();
 
 	// Worker-owned persistent native block: VkPresentInfoKHR + pWaitSemaphores + pSwapchains + pImageIndices
 	// + acquire out index + VkPresentIdKHR and its id (chained only for NVIDIA Reflex frames)
@@ -123,17 +189,73 @@ public final class VulkanAsyncPresenter {
 	private static final int PRESENT_ID_STRUCT_OFFSET = (ACQUIRE_INDEX_OFFSET + 4 + 7) & ~7;
 	private static final int PRESENT_ID_VALUE_OFFSET = (PRESENT_ID_STRUCT_OFFSET + VkPresentIdKHR.SIZEOF + 7) & ~7;
 	private static final int PRESENT_BLOCK_SIZE = PRESENT_ID_VALUE_OFFSET + 8;
-	private static long presentBlock;
 
-	// Job outputs (published before presentAcquireDone = true / head advance)
-	private static int outPresentResult;
+	/** Queue and swapchain calls the workers make. Replaced only by tests. */
+	interface Backend {
+		void submit(VulkanQueue.Submission submission);
+
+		int present(Jobs lane, VkQueue queue, long swapchain, long semaphore, int imageIndex, long presentId);
+
+		/** Returns {@code (result << 32) | (imageIndex & 0xFFFFFFFF)}. */
+		long acquire(Jobs lane, VkDevice device, long swapchain, long semaphore);
+	}
+
+	private static final Backend NATIVE = new Backend() {
+		@Override
+		public void submit(VulkanQueue.Submission submission) {
+			submission.close();
+		}
+
+		@Override
+		public int present(Jobs lane, VkQueue queue, long swapchain, long semaphore, int imageIndex, long presentId) {
+			long block = presentBlock(lane);
+			MemoryUtil.memPutLong(block + PRESENT_SEM_OFFSET, semaphore);
+			MemoryUtil.memPutLong(block + PRESENT_SWAPCHAIN_OFFSET, swapchain);
+			MemoryUtil.memPutInt(block + PRESENT_INDEX_OFFSET, imageIndex);
+			MemoryUtil.memPutLong(block + PRESENT_ID_VALUE_OFFSET, presentId);
+			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
+			VulkanNativeLowLatency.markPresent(presentId, true);
+			int result = KHRSwapchain.nvkQueuePresentKHR(queue, block);
+			VulkanNativeLowLatency.markPresent(presentId, false);
+			return result;
+		}
+
+		@Override
+		public long acquire(Jobs lane, VkDevice device, long swapchain, long semaphore) {
+			long pIndex = presentBlock(lane) + ACQUIRE_INDEX_OFFSET;
+			MemoryUtil.memPutInt(pIndex, -1);
+			int result = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, semaphore, 0L, pIndex);
+			return pack(result, MemoryUtil.memGetInt(pIndex));
+		}
+	};
+
+	private static volatile Backend backend = NATIVE;
+	/** Tests only: makes both worker loops return. */
+	private static volatile boolean stopWorkers;
+	private static volatile Runnable workerSetup = VulkanAsyncPresenter::setUpNativeWorker;
+	/** Runs on the render thread before a worker starts. */
+	private static volatile Runnable beforeWorkerStart = Win32DisplayRuntime::noteRenderThreadProcessor;
+
+	// Job outputs harvested by the render thread
+	private static int outPresentResult = VK12.VK_SUCCESS;
 	private static boolean outAcquired;
-	private static int outAcquireResult;
-	private static int outAcquiredImageIndex;
-	private static long outPresentNs;
-	private static long outAcquireNs;
+	private static int outAcquireResult = VK12.VK_SUCCESS;
+	private static int outAcquiredImageIndex = -1;
+	private static int outAcquiredSemIndex = -1;
+	private static volatile long outPresentNs;
+	private static volatile long outAcquireNs;
+
+	private static volatile boolean deepPipeline;
 
 	private VulkanAsyncPresenter() {}
+
+	public static void setDeepPipeline(boolean deep) {
+		deepPipeline = deep;
+	}
+
+	public static boolean isDeepPipeline() {
+		return deepPipeline && isActive();
+	}
 
 	/** Capability check: modern sync is active and async present has not been disabled via property. */
 	public static boolean isEnabled() {
@@ -156,31 +278,61 @@ public final class VulkanAsyncPresenter {
 
 	/** Render thread: updates the live swapchain present mode and readiness state. */
 	public static void setSurfaceActive(boolean uncapped, boolean ready) {
+		// A new or reconfigured surface has no two-image lead until dispatch establishes it.
+		deepPipeline = false;
 		uncappedPresent = uncapped;
 		surfaceReady = ready;
 	}
 
-	private static Thread ensureWorker() {
-		Thread t = worker;
+	/**
+	 * Render thread: routes presents and acquires to a second queue on lane 1, or back to lane 0
+	 * with {@code null}. Drains both lanes first, so no job ever runs on the old queue afterwards.
+	 */
+	public static void setDualQueue(VkQueue queue) {
+		if (queue == dualQueue) {
+			return;
+		}
+		awaitIdle();
+		dualQueue = queue;
+	}
+
+	public static boolean isDualQueueActive() {
+		return dualQueue != null;
+	}
+
+	private static void setUpNativeWorker() {
+		Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		if (WORKER_AFFINITY) {
+			Win32DisplayRuntime.preferCoreAwayFromRenderThread();
+		}
+	}
+
+	private static Thread ensureWorker(boolean presentLane) {
+		Thread t = presentLane ? presentWorker : worker;
 		if (t != null && t.isAlive()) {
 			return t;
 		}
 		synchronized (VulkanAsyncPresenter.class) {
-			t = worker;
+			t = presentLane ? presentWorker : worker;
 			if (t != null && t.isAlive()) {
 				return t;
 			}
-			t = new Thread(VulkanAsyncPresenter::runLoop, "Ephemera-VkPresent");
+			beforeWorkerStart.run();
+			t = new Thread(() -> runLoop(presentLane), presentLane ? "Ephemera-VkPresent2" : "Ephemera-VkPresent");
 			t.setDaemon(true);
 			t.setPriority(Thread.MAX_PRIORITY);
 			t.start();
-			worker = t;
+			if (presentLane) {
+				presentWorker = t;
+			} else {
+				worker = t;
+			}
 			return t;
 		}
 	}
 
 	/**
-	 * Queues {@code submission.close()} ({@code vkQueueSubmit2KHR}) behind all earlier jobs.
+	 * Queues {@code submission.close()} ({@code vkQueueSubmit2KHR}) behind all earlier submits.
 	 * Render thread only. The submission must not be touched again by the caller.
 	 */
 	public static void enqueueSubmit(VulkanQueue.Submission submission, long submitIndex) {
@@ -190,56 +342,105 @@ public final class VulkanAsyncPresenter {
 			awaitCondition(COND_RING_SPACE, 0L);
 		}
 		int i = (int) (t & RING_MASK);
-		slotType[i] = JOB_SUBMIT;
-		slotSubmission[i] = submission;
-		slotSubmitIndex[i] = submitIndex;
+		JOBS.type[i] = JOB_SUBMIT;
+		JOBS.submission[i] = submission;
+		JOBS.submitIndex[i] = submitIndex;
+		lastEnqueuedSubmitIndex = submitIndex;
 		tail = t + 1;
-		Thread w = ensureWorker();
-		if (workerParked) {
-			LockSupport.unpark(w);
-		}
+		wake(false);
 	}
 
 	/**
-	 * Queues {@code vkQueuePresentKHR} followed on success by {@code vkAcquireNextImageKHR} for
-	 * the next frame behind all earlier jobs. Render thread only; the caller must not touch
-	 * {@code presentQueue} or {@code swapchain} until {@link #harvest()} / {@link #awaitIdle()}.
+	 * Queues {@code vkQueuePresentKHR} and, when {@code acquireSemaphore} is set, a following
+	 * {@code vkAcquireNextImageKHR} whose result joins the pre-acquired image queue. Render thread
+	 * only; the caller must not touch the present queue or {@code swapchain} until
+	 * {@link #awaitIdle()} or a drain.
 	 */
 	public static void dispatch(VkDevice device, VkQueue presentQueue, long swapchain,
 								long presentSemaphore, int presentImageIndex,
-								long nextAcquireSemaphore, long presentId) {
+								long acquireSemaphore, int acquireSemaphoreIndex, long presentId) {
 		checkAsyncError();
-		if (presentAcquirePending) {
-			throw new IllegalStateException("Previous swapchain acquire has not been consumed");
+		if (acquireSemaphore != 0L && !ACQUIRES.offer(acquireSemaphoreIndex)) {
+			throw new IllegalStateException("Too many swapchain images acquired ahead");
 		}
-		presentAcquirePending = true;
-		presentAcquireDone = false;
-		long t = tail;
-		if (t - head >= RING_CAP) {
-			awaitCondition(COND_RING_SPACE, 0L);
+		VkQueue lane1 = dualQueue;
+		boolean presentLane = lane1 != null;
+		Jobs jobs = reserveSlot(presentLane);
+		int i = (int) ((presentLane ? presentTail : tail) & RING_MASK);
+		jobs.type[i] = JOB_PRESENT;
+		jobs.device[i] = device;
+		jobs.queue[i] = presentLane ? lane1 : presentQueue;
+		jobs.swapchain[i] = swapchain;
+		jobs.presentSem[i] = presentSemaphore;
+		jobs.imageIndex[i] = presentImageIndex;
+		jobs.acquireSem[i] = acquireSemaphore;
+		jobs.presentId[i] = presentId;
+		jobs.requiredSubmit[i] = lastEnqueuedSubmitIndex;
+		presentEnqueuedSeq++;
+		publishSlot(presentLane);
+	}
+
+	/** Queues one more acquire on the present lane, keeping two images ahead. Render thread only. */
+	public static void enqueueAcquire(VkDevice device, long swapchain, long acquireSemaphore, int acquireSemaphoreIndex) {
+		checkAsyncError();
+		if (!ACQUIRES.offer(acquireSemaphoreIndex)) {
+			throw new IllegalStateException("Too many swapchain images acquired ahead");
 		}
-		int i = (int) (t & RING_MASK);
-		slotType[i] = JOB_PRESENT_AND_ACQUIRE;
-		slotDevice[i] = device;
-		slotQueue[i] = presentQueue;
-		slotSwapchain[i] = swapchain;
-		slotPresentSem[i] = presentSemaphore;
-		slotImageIndex[i] = presentImageIndex;
-		slotAcquireSem[i] = nextAcquireSemaphore;
-		slotPresentId[i] = presentId;
-		refreshArrivalRecording();
-		tail = t + 1;
-		Thread w = ensureWorker();
-		if (workerParked) {
+		boolean presentLane = dualQueue != null;
+		Jobs jobs = reserveSlot(presentLane);
+		int i = (int) ((presentLane ? presentTail : tail) & RING_MASK);
+		jobs.type[i] = JOB_ACQUIRE;
+		jobs.device[i] = device;
+		jobs.queue[i] = null;
+		jobs.swapchain[i] = swapchain;
+		jobs.acquireSem[i] = acquireSemaphore;
+		publishSlot(presentLane);
+	}
+
+	private static Jobs reserveSlot(boolean presentLane) {
+		long t = presentLane ? presentTail : tail;
+		long h = presentLane ? presentHead : head;
+		if (t - h >= RING_CAP) {
+			awaitCondition(COND_RING_SPACE, presentLane ? 1L : 0L);
+		}
+		return presentLane ? PRESENT_JOBS : JOBS;
+	}
+
+	private static void publishSlot(boolean presentLane) {
+		if (presentLane) {
+			presentTail = presentTail + 1;
+		} else {
+			tail = tail + 1;
+		}
+		wake(presentLane);
+	}
+
+	private static void wake(boolean presentLane) {
+		Thread w = ensureWorker(presentLane);
+		if (presentLane ? presentWorkerParked : workerParked) {
 			LockSupport.unpark(w);
 		}
 	}
 
-	/** Records a direct render-thread {@code vkQueueSubmit2KHR} completion timestamp for Reflex anchoring. */
+	/** Pre-acquired images queued or ready, not yet popped by a blit. */
+	public static int outstandingAcquires() {
+		return ACQUIRES.outstanding();
+	}
+
+	public static boolean hasPendingAcquire() {
+		return ACQUIRES.pending();
+	}
+
+	/** Records a direct render-thread {@code vkQueueSubmit2KHR} completion for Reflex anchoring and present ordering. */
 	public static void recordDirectSubmitArrival(long submitIndex, long nowNs) {
 		int s = (int) (submitIndex & 3L);
 		directArriveId[s] = submitIndex;
 		directArriveNs[s] = nowNs;
+		lastEnqueuedSubmitIndex = submitIndex;
+		// Direct submits run with both lanes idle, so no worker writes this concurrently.
+		if (submitIndex > lastSubmittedIndex) {
+			lastSubmittedIndex = submitIndex;
+		}
 	}
 
 	/** Returns the monotonic timestamp when {@code submitIndex}'s {@code vkQueueSubmit2KHR} finished, or 0 if not yet arrived. */
@@ -267,6 +468,7 @@ public final class VulkanAsyncPresenter {
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
 		lastSubmittedIndex = Long.MIN_VALUE;
+		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
 		Arrays.fill(workerArriveId, -1L);
 	}
@@ -284,48 +486,87 @@ public final class VulkanAsyncPresenter {
 		checkAsyncError();
 	}
 
-	/** Waits until every queued job has finished touching {@code VkQueue} / {@code VkSwapchainKHR}. */
+	/** Waits until every queued job on both lanes has finished touching its queue and the swapchain. */
 	public static void awaitIdle() {
-		if (head != tail) {
+		if (head != tail || presentHead != presentTail) {
 			awaitCondition(COND_IDLE, 0L);
 		}
 		checkAsyncError();
 	}
 
 	/**
-	 * Waits for any pending async present + pre-acquire job to complete without consuming its
-	 * outputs, so a later {@link #harvest()} inside {@code blitFromTexture} returns immediately
-	 * with zero post-input stall (used by Ultra 1-frame-in-flight low-latency mode).
+	 * Waits for every queued present to complete without consuming any acquired image, so a later
+	 * {@link #harvest()} inside {@code blitFromTexture} returns immediately with zero post-input
+	 * stall (used by Ultra 1-frame-in-flight low-latency mode).
 	 */
 	public static boolean awaitPresentDone() {
-		if (!presentAcquirePending || presentAcquireDone || head == tail) {
+		long target = presentEnqueuedSeq;
+		if (presentDoneSeq >= target || idle()) {
 			return false;
 		}
-		awaitCondition(COND_PRESENT_DONE, 0L);
+		awaitCondition(COND_PRESENT_DONE, target);
 		checkAsyncError();
 		return true;
 	}
 
 	/**
-	 * Waits only for the pending present + pre-acquire job (not for later queued submits);
-	 * outputs remain readable by the render thread afterwards.
+	 * Pops the oldest pre-acquired swapchain image: no wait when one is already ready (two-deep
+	 * uncapped mode), otherwise waits only until the oldest queued acquire finishes. Also picks up
+	 * the worst present result since the last harvest.
 	 */
 	public static void harvest() {
-		if (!presentAcquireDone && head != tail) {
-			awaitCondition(COND_PRESENT_DONE, 0L);
-		} else if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
-			// Present already completed in background: decay adaptive spin budget back toward SPIN_NS.
-			emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
+		awaitAcquireReady();
+		if (!waitedSinceHarvest) {
+			longWaitStreak = 0;
+			if (!LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+				// Acquire already completed in background: decay adaptive spin budget back toward SPIN_NS.
+				emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
+			}
 		}
-		presentAcquirePending = false;
-		presentAcquireDone = false;
+		waitedSinceHarvest = false;
+		outPresentResult = takePresentResult();
+		if (ACQUIRES.poll()) {
+			outAcquired = ACQUIRES.lastAcquired();
+			outAcquireResult = ACQUIRES.lastResult();
+			outAcquiredImageIndex = ACQUIRES.lastImage();
+			outAcquiredSemIndex = ACQUIRES.lastSemaphore();
+		} else {
+			outAcquired = false;
+			outAcquireResult = VK12.VK_SUCCESS;
+			outAcquiredImageIndex = -1;
+			outAcquiredSemIndex = -1;
+		}
 		checkAsyncError();
+	}
+
+	/** Reads the worst present result; a SUBOPTIMAL report is consumed, errors stay until a drain. */
+	private static int takePresentResult() {
+		int result = latestPresentResult;
+		if (result == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+			PRESENT_RESULT.compareAndSet(KHRSwapchain.VK_SUBOPTIMAL_KHR, VK12.VK_SUCCESS);
+		}
+		return result;
+	}
+
+	/**
+	 * Render thread: drains both lanes and hands every acquired-but-unconsumed semaphore index to
+	 * {@code signaled}, which must wait on it before the swapchain changes or the semaphore is
+	 * reused. Returns how many there were.
+	 */
+	public static int drainAcquires(IntConsumer signaled) {
+		awaitIdle();
+		waitedSinceHarvest = false;
+		int count = ACQUIRES.drain(VK12.VK_SUCCESS, KHRSwapchain.VK_SUBOPTIMAL_KHR, signaled);
+		latestPresentResult = VK12.VK_SUCCESS;
+		presentEnqueuedSeq = presentDoneSeq;
+		return count;
 	}
 
 	public static int presentResult() { return outPresentResult; }
 	public static boolean acquired() { return outAcquired; }
 	public static int acquireResult() { return outAcquireResult; }
 	public static int acquiredImageIndex() { return outAcquiredImageIndex; }
+	public static int acquiredSemIndex() { return outAcquiredSemIndex; }
 	public static long presentNs() { return outPresentNs; }
 	public static long acquireNs() { return outAcquireNs; }
 
@@ -349,7 +590,7 @@ public final class VulkanAsyncPresenter {
 	 * emulated Reflex/Ultra pre-frame anchoring, so enable recording exactly when that path can
 	 * consume them (driver-native Reflex paces frames itself and never reads them).
 	 */
-	private static void refreshArrivalRecording() {
+	public static void refreshArrivalRecording() {
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		boolean need = mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX
 			|| mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
@@ -359,44 +600,74 @@ public final class VulkanAsyncPresenter {
 		recordSubmitArrivals = need;
 	}
 
+	/** Wait for the oldest image without transferring its semaphore or consuming its result. */
+	public static boolean awaitAcquireReady() {
+		if (!ACQUIRES.ready() && ACQUIRES.pending() && !idle()) {
+			awaitCondition(COND_ACQUIRE_READY, 0L);
+			waitedSinceHarvest = true;
+			return true;
+		}
+		return false;
+	}
+
+	private static boolean idle() {
+		return head == tail && presentHead == presentTail;
+	}
+
 	private static boolean conditionMet(int cond, long arg) {
 		return switch (cond) {
 			case COND_SUBMITTED -> lastSubmittedIndex >= arg || head == tail;
-			case COND_PRESENT_DONE -> presentAcquireDone || head == tail;
-			case COND_RING_SPACE -> tail - head < RING_CAP;
-			default -> head == tail;
+			case COND_PRESENT_DONE -> presentDoneSeq >= arg || idle();
+			case COND_ACQUIRE_READY -> ACQUIRES.ready() || idle();
+			case COND_RING_SPACE -> arg == 0L ? tail - head < RING_CAP : presentTail - presentHead < RING_CAP;
+			default -> idle();
 		};
+	}
+
+	private static boolean workersAlive(int cond, long arg) {
+		boolean lane0Busy = head != tail;
+		boolean lane1Busy = presentHead != presentTail;
+		if (cond == COND_RING_SPACE) {
+			lane0Busy = arg == 0L;
+			lane1Busy = arg != 0L;
+		}
+		Thread w = worker;
+		Thread p = presentWorker;
+		return (!lane0Busy || (w != null && w.isAlive())) && (!lane1Busy || (p != null && p.isAlive()));
 	}
 
 	/**
 	 * Spin-then-park wait. {@code renderWaiter} is published before the condition is rechecked,
-	 * and the worker reads it after its volatile state writes, so a wakeup can never be lost.
+	 * and the workers read it after their volatile state writes, so a wakeup can never be lost.
 	 */
 	private static void awaitCondition(int cond, long arg) {
+		boolean presentWait = cond == COND_PRESENT_DONE || cond == COND_ACQUIRE_READY;
 		if (conditionMet(cond, arg)) {
-			if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
+			if (presentWait && !LOW_CORE_CPU && emaPresentWaitNs > SPIN_NS) {
 				emaPresentWaitNs = Math.max(SPIN_NS, (emaPresentWaitNs * 7L) >>> 3);
 			}
 			return;
 		}
-		renderWaiter = Thread.currentThread();
+		boolean park = false;
+		if (!DEFER_WAKEUP) {
+			renderWaiter = Thread.currentThread();
+		}
 		try {
 			long start = System.nanoTime();
 			long spinBudget;
 			if (CaptureOptimizationService.isCaptureActive()) {
 				spinBudget = CAPTURE_SPIN_NS;
-			} else if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU && uncappedPresent) {
-				long target = (emaPresentWaitNs * 5L) >>> 2;
-				spinBudget = Math.max(SPIN_NS, Math.min(PRESENT_SPIN_MAX_NS, target));
+			} else if (presentWait && !LOW_CORE_CPU && uncappedPresent) {
+				spinBudget = SMART_WAIT && longWaitStreak >= LONG_WAIT_STREAK
+					? LONG_WAIT_SPIN_NS
+					: Math.max(SPIN_NS, Math.min(PRESENT_SPIN_MAX_NS, (emaPresentWaitNs * 5L) >>> 2));
 			} else {
 				spinBudget = SPIN_NS;
 			}
 			int spins = 0;
-			boolean park = false;
 			while (!conditionMet(cond, arg)) {
 				if (park) {
-					Thread w = worker;
-					if (w == null || !w.isAlive()) {
+					if (!workersAlive(cond, arg)) {
 						// Crash instead of freezing the render thread forever on a dead worker.
 						throw new IllegalStateException("Ephemera Vulkan submit worker is not running", asyncError);
 					}
@@ -404,25 +675,38 @@ public final class VulkanAsyncPresenter {
 				} else {
 					Thread.onSpinWait();
 					if ((++spins & 31) == 0 && System.nanoTime() - start >= spinBudget) {
+						if (DEFER_WAKEUP) {
+							// Skip wakeups during short spins. The loop rechecks the condition
+							// after publication, before the first park can consume a permit.
+							renderWaiter = Thread.currentThread();
+						}
 						park = true;
 					}
 				}
 			}
-			if (cond == COND_PRESENT_DONE && !LOW_CORE_CPU) {
+			if (presentWait && !LOW_CORE_CPU) {
 				long waited = System.nanoTime() - start;
 				if (waited > 0L && waited < 2_000_000L) {
 					long nextEma = (emaPresentWaitNs * 7L + waited) >>> 3;
 					emaPresentWaitNs = Math.max(SPIN_NS, Math.min(PRESENT_SPIN_MAX_NS, nextEma));
 				}
+				longWaitStreak = nextLongWaitStreak(longWaitStreak, waited);
 			}
 		} finally {
-			renderWaiter = null;
+			if (!DEFER_WAKEUP || park) {
+				renderWaiter = null;
+			}
 		}
 	}
 
+	/** Consecutive present waits longer than {@link #LONG_WAIT_NS}; one short wait resets it. */
+	static int nextLongWaitStreak(int streak, long waitedNs) {
+		return waitedNs >= LONG_WAIT_NS ? Math.min(LONG_WAIT_STREAK, streak + 1) : 0;
+	}
+
 	/**
-	 * Pre-wakes an already-running async present worker immediately before the Stage 2 spin tail
-	 * so {@code dispatch()} does not pay an OS thread-unpark delay right after precision pacing.
+	 * Pre-wakes already-running async workers immediately before the Stage 2 spin tail so
+	 * {@code dispatch()} does not pay an OS thread-unpark delay right after precision pacing.
 	 */
 	public static void holdSpinUntil(long deadlineNs) {
 		if (LOW_CORE_CPU || !surfaceReady || !uncappedPresent) {
@@ -435,6 +719,10 @@ public final class VulkanAsyncPresenter {
 		spinHoldUntilNs = deadlineNs;
 		if (workerParked) {
 			LockSupport.unpark(w);
+		}
+		Thread p = presentWorker;
+		if (p != null && dualQueue != null && presentWorkerParked) {
+			LockSupport.unpark(p);
 		}
 	}
 
@@ -454,10 +742,15 @@ public final class VulkanAsyncPresenter {
 	private static final long WORKER_SPIN_NS = LOW_CORE_CPU ? 40_000L : 80_000L;
 	private static final long CAPTURE_WORKER_SPIN_NS = 40_000L;
 
-	private static void runLoop() {
-		Win32DisplayRuntime.boostCurrentThreadHighQoS();
+	private static void runLoop(boolean presentLane) {
+		try {
+			workerSetup.run();
+		} catch (Throwable t) {
+			LOGGER.debug("Vulkan present worker setup failed: {}", t.toString());
+		}
+		Jobs jobs = presentLane ? PRESENT_JOBS : JOBS;
 		boolean capturePrio = false;
-		while (true) {
+		while (!stopWorkers) {
 			boolean wantCapturePrio = CaptureOptimizationService.isCaptureActive();
 			if (wantCapturePrio != capturePrio) {
 				capturePrio = wantCapturePrio;
@@ -466,31 +759,36 @@ public final class VulkanAsyncPresenter {
 				} catch (SecurityException ignored) {
 				}
 			}
-			long h = head;
-			if (h == tail) {
+			long h = presentLane ? presentHead : head;
+			if (h == (presentLane ? presentTail : tail)) {
 				long spinStart = System.nanoTime();
 				long workerSpin = capturePrio ? CAPTURE_WORKER_SPIN_NS : WORKER_SPIN_NS;
 				int spins = 0;
-				while (h == tail) {
+				while (h == (presentLane ? presentTail : tail) && !stopWorkers) {
 					Thread.onSpinWait();
 					if ((++spins & 31) == 0 && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
-						workerParked = true;
-						if (head == tail && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
+						setParked(presentLane, true);
+						if (h == (presentLane ? presentTail : tail)
+							&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
 							LockSupport.park(VulkanAsyncPresenter.class);
 						}
-						workerParked = false;
+						setParked(presentLane, false);
 						break;
 					}
 				}
 				continue;
 			}
 			int i = (int) (h & RING_MASK);
-			if (slotType[i] == JOB_SUBMIT) {
-				runSubmit(i);
-			} else {
-				runPresentAndAcquire(i);
+			switch (jobs.type[i]) {
+				case JOB_SUBMIT -> runSubmit(i);
+				case JOB_PRESENT -> runPresent(jobs, i, presentLane);
+				default -> runAcquire(jobs, i);
 			}
-			head = h + 1;
+			if (presentLane) {
+				presentHead = h + 1;
+			} else {
+				head = h + 1;
+			}
 			Thread waiter = renderWaiter;
 			if (waiter != null) {
 				LockSupport.unpark(waiter);
@@ -498,13 +796,21 @@ public final class VulkanAsyncPresenter {
 		}
 	}
 
+	private static void setParked(boolean presentLane, boolean parked) {
+		if (presentLane) {
+			presentWorkerParked = parked;
+		} else {
+			workerParked = parked;
+		}
+	}
+
 	private static void runSubmit(int i) {
-		VulkanQueue.Submission submission = slotSubmission[i];
-		long submitIndex = slotSubmitIndex[i];
-		slotSubmission[i] = null;
+		VulkanQueue.Submission submission = JOBS.submission[i];
+		long submitIndex = JOBS.submitIndex[i];
+		JOBS.submission[i] = null;
 		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
 		try {
-			submission.close();
+			backend.submit(submission);
 		} catch (Throwable t) {
 			LOGGER.error("Async vkQueueSubmit2KHR failed for submit index {}", submitIndex, t);
 			if (asyncError == null) {
@@ -526,32 +832,129 @@ public final class VulkanAsyncPresenter {
 			ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
 		}
 		lastSubmittedIndex = submitIndex;
+		if (presentWorkerAwaitsSubmit) {
+			Thread p = presentWorker;
+			if (p != null) {
+				LockSupport.unpark(p);
+			}
+		}
 	}
 
-	private static void runPresentAndAcquire(int i) {
-		VkDevice device = slotDevice[i];
-		VkQueue queue = slotQueue[i];
-		slotDevice[i] = null;
-		slotQueue[i] = null;
+	/**
+	 * Lane 1 only: the present waits on a binary semaphore that submit {@code required} signals,
+	 * and that signal must already be queued (VUID-vkQueuePresentKHR-pWaitSemaphores-03268).
+	 * Returns false if lane 0 failed or died, in which case the present is skipped.
+	 */
+	private static boolean awaitSubmitIssued(long required) {
+		if (lastSubmittedIndex >= required) {
+			return true;
+		}
+		long start = System.nanoTime();
+		int spins = 0;
 		try {
-			executePresentAndAcquire(device, queue, slotSwapchain[i], slotPresentSem[i], slotImageIndex[i],
-				slotAcquireSem[i], slotPresentId[i]);
+			while (lastSubmittedIndex < required) {
+				if (asyncError != null) {
+					return false;
+				}
+				if ((++spins & 31) == 0 && System.nanoTime() - start >= WORKER_SPIN_NS) {
+					presentWorkerAwaitsSubmit = true;
+					if (lastSubmittedIndex >= required) {
+						break;
+					}
+					Thread w = worker;
+					if (w == null || !w.isAlive()) {
+						return lastSubmittedIndex >= required;
+					}
+					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
+				} else {
+					Thread.onSpinWait();
+				}
+			}
+			return true;
+		} finally {
+			presentWorkerAwaitsSubmit = false;
+		}
+	}
+
+	private static void recordPresentStatus(int result) {
+		while (result != VK12.VK_SUCCESS) {
+			int prev = latestPresentResult;
+			// Keep the first hard error; a suboptimal report never hides one.
+			if (prev != VK12.VK_SUCCESS && prev != KHRSwapchain.VK_SUBOPTIMAL_KHR) {
+				return;
+			}
+			if (PRESENT_RESULT.compareAndSet(prev, result)) {
+				return;
+			}
+		}
+	}
+
+	private static boolean usable(int result) {
+		return result == VK12.VK_SUCCESS || result == KHRSwapchain.VK_SUBOPTIMAL_KHR;
+	}
+
+	private static void runPresent(Jobs jobs, int i, boolean presentLane) {
+		VkDevice device = jobs.device[i];
+		VkQueue queue = jobs.queue[i];
+		jobs.device[i] = null;
+		jobs.queue[i] = null;
+		long acquireSem = jobs.acquireSem[i];
+		long presNs = 0L;
+		long acqNs = 0L;
+		try {
+			int presRes;
+			if (presentLane && !awaitSubmitIssued(jobs.requiredSubmit[i])) {
+				presRes = VK12.VK_ERROR_DEVICE_LOST;
+			} else {
+				long t0 = System.nanoTime();
+				presRes = backend.present(jobs, queue, jobs.swapchain[i], jobs.presentSem[i], jobs.imageIndex[i], jobs.presentId[i]);
+				presNs = System.nanoTime() - t0;
+			}
+			outPresentNs = presNs;
+			recordPresentStatus(presRes);
+			if (acquireSem != 0L) {
+				if (usable(presRes)) {
+					long t1 = System.nanoTime();
+					long packed = backend.acquire(jobs, device, jobs.swapchain[i], acquireSem);
+					acqNs = System.nanoTime() - t1;
+					ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+				} else {
+					ACQUIRES.publish(false, presRes, -1);
+				}
+				outAcquireNs = acqNs;
+			}
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter", t);
-			outPresentResult = VK12.VK_ERROR_DEVICE_LOST;
-			outAcquired = false;
-			outAcquireResult = VK12.VK_ERROR_DEVICE_LOST;
-			outAcquiredImageIndex = -1;
+			recordPresentStatus(VK12.VK_ERROR_DEVICE_LOST);
+			if (acquireSem != 0L) {
+				ACQUIRES.publish(false, VK12.VK_ERROR_DEVICE_LOST, -1);
+			}
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerPresentAcquire(outPresentNs, outAcquireNs);
+			VulkanDiagTracker.recordWorkerPresentAcquire(presNs, acqNs);
 		}
-		presentAcquireDone = true;
+		presentDoneSeq = presentDoneSeq + 1L;
 	}
 
-	private static void executePresentAndAcquire(VkDevice device, VkQueue queue, long swapchain, long presentSem,
-												 int imageIndex, long acquireSem, long presentId) {
-		long block = presentBlock;
+	private static void runAcquire(Jobs jobs, int i) {
+		VkDevice device = jobs.device[i];
+		jobs.device[i] = null;
+		try {
+			int prevPres = latestPresentResult;
+			if (usable(prevPres)) {
+				long packed = backend.acquire(jobs, device, jobs.swapchain[i], jobs.acquireSem[i]);
+				ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+			} else {
+				ACQUIRES.publish(false, prevPres, -1);
+			}
+		} catch (Throwable t) {
+			LOGGER.error("Unexpected failure in VulkanAsyncPresenter pre-acquire", t);
+			ACQUIRES.publish(false, VK12.VK_ERROR_DEVICE_LOST, -1);
+		}
+	}
+
+	private static long presentBlock(Jobs lane) {
+		long block = lane.presentBlock;
 		if (block == 0L) {
 			block = MemoryUtil.nmemCalloc(1, PRESENT_BLOCK_SIZE);
 			if (block == 0L) {
@@ -567,36 +970,54 @@ public final class VulkanAsyncPresenter {
 			MemoryUtil.memPutInt(ids + VkPresentIdKHR.STYPE, KHRPresentId.VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
 			MemoryUtil.memPutInt(ids + VkPresentIdKHR.SWAPCHAINCOUNT, 1);
 			MemoryUtil.memPutAddress(ids + VkPresentIdKHR.PPRESENTIDS, block + PRESENT_ID_VALUE_OFFSET);
-			presentBlock = block;
+			lane.presentBlock = block;
 		}
-		MemoryUtil.memPutLong(block + PRESENT_SEM_OFFSET, presentSem);
-		MemoryUtil.memPutLong(block + PRESENT_SWAPCHAIN_OFFSET, swapchain);
-		MemoryUtil.memPutInt(block + PRESENT_INDEX_OFFSET, imageIndex);
-		MemoryUtil.memPutLong(block + PRESENT_ID_VALUE_OFFSET, presentId);
-		MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
+		return block;
+	}
 
-		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
-		VulkanNativeLowLatency.markPresent(presentId, true);
-		int presRes = KHRSwapchain.nvkQueuePresentKHR(queue, block);
-		VulkanNativeLowLatency.markPresent(presentId, false);
-		long t1 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
-		outPresentResult = presRes;
-		outPresentNs = t1 - t0;
+	static long pack(int result, int imageIndex) {
+		return ((long) result << 32) | (imageIndex & 0xFFFFFFFFL);
+	}
 
-		if (presRes == VK12.VK_SUCCESS || presRes == KHRSwapchain.VK_SUBOPTIMAL_KHR) {
-			long pIndex = block + ACQUIRE_INDEX_OFFSET;
-			MemoryUtil.memPutInt(pIndex, -1);
-			int acqRes = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, acquireSem, 0L, pIndex);
-			long t2 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
-			outAcquired = true;
-			outAcquireResult = acqRes;
-			outAcquiredImageIndex = MemoryUtil.memGetInt(pIndex);
-			outAcquireNs = t2 - t1;
-		} else {
-			outAcquired = false;
-			outAcquireResult = VK12.VK_SUCCESS;
-			outAcquiredImageIndex = -1;
-			outAcquireNs = 0L;
+	/** Tests: replaces queue calls and worker thread setup. Pass nulls to restore the native ones. */
+	static void useTestHooks(Backend testBackend, Runnable testWorkerSetup) {
+		backend = testBackend != null ? testBackend : NATIVE;
+		workerSetup = testWorkerSetup != null ? testWorkerSetup : VulkanAsyncPresenter::setUpNativeWorker;
+		beforeWorkerStart = testBackend != null ? () -> {} : Win32DisplayRuntime::noteRenderThreadProcessor;
+	}
+
+	/** Tests: ends both worker threads; the next job starts new ones. Lanes must be idle. */
+	static void stopWorkersForTest() throws InterruptedException {
+		stopWorkers = true;
+		try {
+			for (Thread t : new Thread[]{worker, presentWorker}) {
+				if (t != null) {
+					LockSupport.unpark(t);
+					t.join(2000L);
+				}
+			}
+		} finally {
+			worker = null;
+			presentWorker = null;
+			workerParked = false;
+			presentWorkerParked = false;
+			stopWorkers = false;
 		}
+	}
+
+	/** Tests: forgets all render-side state. Both lanes must be idle. */
+	static void resetForTest() {
+		if (!idle()) {
+			throw new IllegalStateException("Lanes are busy");
+		}
+		setSurfaceActive(false, false);
+		waitedSinceHarvest = false;
+		ACQUIRES.reset();
+		latestPresentResult = VK12.VK_SUCCESS;
+		presentEnqueuedSeq = presentDoneSeq;
+		dualQueue = null;
+		asyncError = null;
+		longWaitStreak = 0;
+		resetSubmittedIndex();
 	}
 }

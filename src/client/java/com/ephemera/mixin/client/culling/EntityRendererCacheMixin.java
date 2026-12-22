@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.culling;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.render.culling.EntityExtractPassCache;
 import com.ephemera.render.culling.FastShadowCache;
+import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.render.culling.RendererTypeCache;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import java.util.Map;
@@ -150,15 +151,22 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
             }
             return (EntityRenderer<? super T, ?>) fallback;
         }
+        RendererTypeCache local = fast && entity instanceof RendererTypeCache c ? c : null;
+        if (local != null) {
+            Object renderer = local.ephemera$renderer(this, ephemera$generation);
+            if (renderer != null) return (EntityRenderer<? super T, ?>) renderer;
+        }
         EntityType<?> type = entity.getType();
         if (fast && type instanceof RendererTypeCache cache) {
             Object renderer = cache.ephemera$renderer(this, ephemera$generation);
             if (renderer != null) {
+                if (local != null) local.ephemera$renderer(this, ephemera$generation, renderer);
                 return (EntityRenderer<? super T, ?>) renderer;
             }
         }
         EntityRenderer<? super T, ?> resolved = (EntityRenderer<? super T, ?>) this.renderers.get(type);
         if (fast && resolved != null) {
+            if (local != null) local.ephemera$renderer(this, ephemera$generation, resolved);
             if (ephemera$inExtractPass) {
                 ephemera$lastEntity = entity;
                 ephemera$lastRenderer = resolved;
@@ -210,6 +218,7 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
 
     @Inject(method = "onResourceManagerReload", at = @At("HEAD"))
     private void ephemera$reloadHead(CallbackInfo ci) {
+        com.ephemera.engine.common.SectionHintAccess.Generation.current++;
         ephemera$endExtractPass();
         ephemera$avatarCachePopulated = false;
         ephemera$widePlayerRenderer = null;
@@ -228,6 +237,7 @@ public abstract class EntityRendererCacheMixin implements EntityExtractPassCache
         ephemera$wideMannequinRenderer = null;
         ephemera$slimMannequinRenderer = null;
         ephemera$generation++;
+        RenderStatePool.clear();
         FastShadowCache.invalidate();
         WorldPreparedTextCache.invalidate();
     }

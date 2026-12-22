@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "engine.LocalChunkConsumerMixin",
     "backend.RenderTypeScissorFastMixin",
     "terrain.CountedUniformStorageMixin",
     "backend.PipelineTimingMixin",
@@ -17,6 +18,13 @@
     "backend.StagingBufferUsageAccessor",
     "backend.FrameBufferCacheMixin",
     "backend.GlCommandEncoderMixin",
+    "backend.GlProgramSlotsMixin",
+    "backend.GlPersistentMappingDepthMixin",
+    "backend.GlFallbackTransientMemoryMixin",
+    "backend.GlIntelGen7BufferStorageMixin",
+    "backend.GlSubmitDepthMixin",
+    "backend.StagedWriteLeaseMixin",
+    "backend.GlCoherentStorageMixin",
     "backend.GlDirectBufferFlushMixin",
     "backend.GlRenderPassCloseMixin",
     "backend.GlRenderPassMixin",
@@ -45,6 +53,7 @@
     "backend.VulkanGpuSurfaceMixin",
     "backend.VulkanInstanceMixin",
     "backend.VulkanQueueMixin",
+    "backend.VulkanSubmitDepthMixin",
     "backend.VulkanRenderPassMixin",
     "backend.VulkanRenderPipelineCacheMixin",
     "backend.VulkanTextureBindingAccess",
@@ -130,6 +139,7 @@
     "terrain.TerrainTextureAtlasMixin",
     "terrain.TerrainUberGpuBufferHeapAccessor",
     "terrain.TerrainUberGpuBufferMixin",
+    "terrain.SectionTaskStateMixin",
     "terrain.VisGraphFastMixin",
     "ui.WindowBorderlessMixin",
     "visuals.AbstractTextureAccessor",
@@ -138,7 +148,9 @@
     "visuals.LightmapExtractorZeroAllocRgbMixin",
     "visuals.RenderSectionFadeMixin",
     "visuals.ShaderSourceMixin",
-    "visuals.TextureAtlasAnisotropyMixin"
+    "visuals.TextureAtlasAnisotropyMixin",
+    "engine.RenderTypeFeatureRendererInstancingMixin",
+    "fastwrite.QuadParticleFeatureRendererGpuMixin"
   ],
   "injectors": {
     "defaultRequire": 1

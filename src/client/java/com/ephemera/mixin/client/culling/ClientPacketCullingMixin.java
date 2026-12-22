@@ -124,4 +124,11 @@ public abstract class ClientPacketCullingMixin {
 	private void ephemera$forgetChunk(ClientboundForgetLevelChunkPacket packet, CallbackInfo ci) {
 		EntityOcclusionManager.chunkChanged(packet.pos().x(), packet.pos().z());
 	}
+
+	@Inject(method = {"handleSetEntityPassengersPacket", "handleEntityLinkPacket",
+		"handleSetPlayerTeamPacket", "handleSetDisplayObjective", "handleSetScore", "handleResetScore",
+		"handleAddObjective"}, at = @At("RETURN"))
+	private void ephemera$invalidateExclusions(CallbackInfo ci) {
+		EntityOcclusionManager.invalidateExclusions();
+	}
 }

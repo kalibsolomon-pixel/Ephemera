@@ -1,5 +1,6 @@
 package com.ephemera.render.culling;
 
+import com.ephemera.core.render.ParticleSnapshotLayout;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import org.junit.jupiter.api.Test;
@@ -7,6 +8,27 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 final class Wave5CpuParticleLightTest {
+    @Test
+    void standardFlameAndPortalLightCanChangeButFixedBrightnessCannot() {
+        // Transform codes in the quad flags, including vanilla (0) and block-15 (3).
+        for (byte code : new byte[]{0, 2, 3, 4, 5}) {
+            assertEquals(code == 0 || code == 4 || code == 5, ParticleCullingManager.dynamicLightDependent(code));
+        }
+    }
+
+    @Test
+    void snapshotSizeMatchesVanillaThroughTheWholeFlameLifetime() {
+        int flame = ParticleSnapshotLayout.TERM_FLAME_LIGHT | ParticleSnapshotLayout.TERM_FLAME_SIZE;
+        for (int age = 0; age < 17; age++) {
+            for (float tick : new float[]{0f, 0.125f, 0.53f, 1f}) {
+                float f = (age + tick) / 17;
+                float size = 0.31f;
+                assertEquals(size * (1f - f * f * 0.5f), ParticleCullingManager.gpuQuadSize(size, flame, age, 17, tick));
+                assertEquals(size, ParticleCullingManager.gpuQuadSize(size, 0, age, 17, tick));
+            }
+        }
+    }
+
     @Test
     void subBlockMovementReusesLightUntilTheParticleCrossesACellBoundary() {
         long epoch = 29L;

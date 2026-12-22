@@ -101,6 +101,7 @@ abstract class ClientLevelAnimateTickFastMixin {
 
 	@Inject(method = "unload", at = @At("HEAD"))
 	private void ephemera$onChunkUnload(LevelChunk chunk, CallbackInfo ci) {
+		for (var section : chunk.getSections()) com.ephemera.engine.common.SectionHintAccess.invalidate(section);
 		if (this.ephemera$biomeCacheValid) {
 			ChunkPos pos = chunk.getPos();
 			int dx = pos.x() - this.ephemera$prevBaseCx;
@@ -383,6 +384,10 @@ abstract class ClientLevelAnimateTickFastMixin {
 			return seed;
 		}
 
+		if (!secAmb && markerBlock == null) {
+			var hints = com.ephemera.engine.common.SectionHintAccess.get(section);
+			if (hints != null && !hints.needsTick(bx, by, bz)) return seed;
+		}
 		BlockState state = section.getBlockState(bx & 15, by & 15, bz & 15);
 		if (state.isAir()) {
 			if (secAmb) {
@@ -493,6 +498,10 @@ abstract class ClientLevelAnimateTickFastMixin {
 			return;
 		}
 
+		if (!secAmb && markerBlock == null) {
+			var hints = com.ephemera.engine.common.SectionHintAccess.get(section);
+			if (hints != null && !hints.needsTick(bx, by, bz)) return;
+		}
 		BlockState state = section.getBlockState(bx & 15, by & 15, bz & 15);
 		if (state.isAir()) {
 			if (secAmb) {

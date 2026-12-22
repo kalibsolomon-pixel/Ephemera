@@ -37,7 +37,7 @@ import org.spongepowered.asm.mixin.Unique;
  * the 26.3 bytecode exactly.
  */
 @Mixin(GlBuffer.Direct.class)
-abstract class GlDirectBufferFlushMixin extends GlBuffer {
+abstract class GlDirectBufferFlushMixin extends GlBuffer implements com.ephemera.render.backend.GlWriteLease {
 	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = MappedViewSlotIndex.MAX_SLOTS;
 
 	@Shadow @Final private DirectStateAccess dsa;
@@ -59,6 +59,46 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 
 	// Render-thread-only view cache indexed by offset / length; see class javadoc.
 	@Unique private static Thread ephemera$renderThread;
+	@Unique private GpuBufferSlice.MappedView[] ephemera$leases;
+	@Unique private int ephemera$activeLease = -1;
+
+	@Override
+	public GpuBufferSlice.MappedView ephemera$tryWrite(long offset, long length) {
+		if (!this.canPersistentMap || this.mappingRefCount != 1 || this.mappedBuffer == null
+				|| (this.usage() & GpuBuffer.USAGE_MAP_WRITE) == 0 || this.isClosed()
+				|| offset < 0 || length <= 0 || offset > Integer.MAX_VALUE || length > Integer.MAX_VALUE
+				|| offset + length > this.size() || !EphemeraCommon.config().backendGlDispatchCache) return null;
+		int slot = ephemera$acquireViewSlot(offset, length);
+		if (slot < 0) return null;
+		try {
+			if (ephemera$leases == null) {
+				ephemera$leases = new GpuBufferSlice.MappedView[ephemera$cachedViews.length];
+			} else if (slot >= ephemera$leases.length) {
+				ephemera$leases = Arrays.copyOf(ephemera$leases, ephemera$cachedViews.length);
+			}
+			var lease = ephemera$leases[slot];
+			if (lease == null || lease.data() != ephemera$cachedViews[slot]) {
+				lease = new GpuBufferSlice.MappedView(ephemera$cachedSlices[slot], ephemera$cachedViews[slot],
+					this::ephemera$releaseWrite);
+				ephemera$leases[slot] = lease;
+			}
+			ephemera$activeLease = slot;
+			this.mappingRefCount++;
+			return lease;
+		} catch (Throwable failure) {
+			ephemera$busyViews[slot] = false;
+			throw failure;
+		}
+	}
+
+	@Unique
+	private void ephemera$releaseWrite() {
+		int slot = ephemera$activeLease;
+		if (slot < 0) return;
+		ephemera$activeLease = -1;
+		ephemera$finishView(slot);
+	}
+
 	@Unique private GpuBufferSlice[] ephemera$cachedSlices;
 	@Unique private ByteBuffer[] ephemera$cachedViews;
 	@Unique private boolean[] ephemera$busyViews;

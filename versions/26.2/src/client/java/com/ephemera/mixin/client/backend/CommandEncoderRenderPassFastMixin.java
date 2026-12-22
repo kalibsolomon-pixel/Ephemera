@@ -2,10 +2,13 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.RenderPassDescriptorReuseAccess;
 import com.mojang.blaze3d.systems.CommandEncoder;
+import com.mojang.blaze3d.systems.GpuDeviceBackend;
 import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.blaze3d.systems.RenderPassBackend;
 import com.mojang.blaze3d.systems.RenderPassDescriptor;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.GpuTextureView;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.function.Supplier;
@@ -46,6 +49,32 @@ abstract class CommandEncoderRenderPassFastMixin {
 	private RenderPassDescriptor.Attachment<OptionalDouble> ephemera$cachedDepthAttachment;
 	@Unique
 	private RenderPassDescriptor ephemera$reusableDescriptor;
+
+	/** First finish callback vanilla built for this encoder; every later one is equivalent. */
+	@Unique
+	private Runnable ephemera$onFinish;
+
+	/**
+	 * Vanilla builds a {@code this::...} finish callback for every pass. It only captures this
+	 * encoder, so the first one serves every later pass and the per-call lambda never escapes.
+	 */
+	@Redirect(
+		method = "createRenderPass(Lcom/mojang/blaze3d/systems/RenderPassDescriptor;)Lcom/mojang/blaze3d/systems/RenderPass;",
+		at = @At(value = "NEW", target = "com/mojang/blaze3d/systems/RenderPass")
+	)
+	private RenderPass ephemera$newPassWithSharedCallback(
+		RenderPassBackend backend,
+		GpuDeviceBackend device,
+		List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>> colorAttachments,
+		Runnable onFinish,
+		RenderPass.RenderArea renderArea
+	) {
+		Runnable finish = this.ephemera$onFinish;
+		if (finish == null) {
+			this.ephemera$onFinish = finish = onFinish;
+		}
+		return new RenderPass(backend, device, colorAttachments, finish, renderArea);
+	}
 
 	@Redirect(
 		method = "createRenderPass(Ljava/util/function/Supplier;Lcom/mojang/blaze3d/textures/GpuTextureView;Ljava/util/Optional;Lcom/mojang/blaze3d/textures/GpuTextureView;Ljava/util/OptionalDouble;)Lcom/mojang/blaze3d/systems/RenderPass;",

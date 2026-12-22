@@ -1,12 +1,14 @@
 package com.ephemera.mixin.common;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.engine.chunk.LocalChunkTransferAccess;
 import com.ephemera.engine.chunk.PalettedContainerDataCowAccess;
+import com.ephemera.engine.chunk.SectionPaletteWriter;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.stream.LongStream;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.util.BitStorage;
 import net.minecraft.util.SimpleBitStorage;
@@ -37,7 +39,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  * arrays unless a section is subsequently mutated.
  */
 @Mixin(PalettedContainer.class)
-abstract class PalettedContainerFastMixin<T> {
+abstract class PalettedContainerFastMixin<T> implements LocalChunkTransferAccess.Palette {
 	@Unique
 	private static final ThreadLocal<int[]> EPHEMERA$REENCODE_4096 = new ThreadLocal<>();
 	@Unique
@@ -134,7 +136,31 @@ abstract class PalettedContainerFastMixin<T> {
 		synchronized (this) {
 			@SuppressWarnings("unchecked")
 			PalettedContainer<T> self = (PalettedContainer<T>) (Object) this;
+			// SingleValuePalette.copy() returns itself. A later same-width read mutates the value.
+			if (data.palette() instanceof SingleValuePalette<?>) return self.recreate();
 			return PalettedContainerCopyInvoker.ephemera$newCopy(self);
+		}
+	}
+
+	@Override
+	@SuppressWarnings("unchecked")
+	public void ephemera$importStates(PalettedContainer<?> source) {
+		PalettedContainerFastMixin<T> snapshot = (PalettedContainerFastMixin<T>) (Object) source;
+		PalettedContainer.Data<T> incoming;
+		synchronized (snapshot) {
+			// The packet copy already marked non-singleton data shared. Avoid creating a
+			// second throwaway container just to unwrap that same immutable data.
+			PalettedContainer.Data<T> current = snapshot.data;
+			incoming = (Object) current instanceof PalettedContainerDataCowAccess cow && cow.ephemera$isShared()
+				? current : ((PalettedContainerFastMixin<T>) (Object) source.copy()).data;
+		}
+		acquire();
+		try {
+			synchronized (this) {
+				data = incoming;
+			}
+		} finally {
+			release();
 		}
 	}
 
@@ -144,20 +170,19 @@ abstract class PalettedContainerFastMixin<T> {
 	 * and {@link ZeroBitStorage} are excluded because {@code SingleValuePalette.copy()} returns
 	 * {@code this} while {@code read()} mutates its value in place.
 	 */
-	@WrapOperation(
+	@Redirect(
 		method = "<init>(Lnet/minecraft/world/level/chunk/PalettedContainer;)V",
 		at = @At(
 			value = "INVOKE",
 			target = "Lnet/minecraft/world/level/chunk/PalettedContainer$Data;copy()Lnet/minecraft/world/level/chunk/PalettedContainer$Data;"
 		)
 	)
-	private PalettedContainer.Data<T> ephemera$shareDataOnCopy(PalettedContainer.Data<T> srcData,
-															   Operation<PalettedContainer.Data<T>> original) {
+	private PalettedContainer.Data<T> ephemera$shareDataOnCopy(PalettedContainer.Data<T> srcData) {
 		if (!EphemeraCommon.config().engineFastPalettedStorage
 			|| srcData.palette() instanceof SingleValuePalette<?>
 			|| srcData.storage() instanceof ZeroBitStorage
 			|| !((Object) srcData instanceof PalettedContainerDataCowAccess cow)) {
-			return original.call(srcData);
+			return srcData.copy();
 		}
 		cow.ephemera$markShared();
 		return srcData;
@@ -278,13 +303,27 @@ abstract class PalettedContainerFastMixin<T> {
 			// Re-read once after idFor in case onResize swapped this.data.
 			d = this.data;
 			BitStorage stor = d.storage();
-			int prevId = (stor instanceof SimpleBitStorage sbs) ? sbs.getAndSet(index, id) : stor.getAndSet(index, id);
+			int prevId = ephemera$replaceId(stor, index, id);
 			Palette<T> pal = d.palette();
 			if (pal instanceof LinearPalette<T> lp) {
 				return lp.valueFor(prevId);
 			}
 			return pal.valueFor(prevId);
 		}
+	}
+
+	@Unique
+	private static int ephemera$replaceId(BitStorage stor, int index, int id) {
+		if (stor.getClass() == ZeroBitStorage.class && id == 0 && index >= 0 && index < stor.getSize()) {
+			return 0;
+		}
+		return stor instanceof SimpleBitStorage sbs ? sbs.getAndSet(index, id) : stor.getAndSet(index, id);
+	}
+
+	// pack() builds a fresh SimpleBitStorage after palette remapping. Never lend data.storage().
+	@Redirect(method = "pack", at = @At(value = "INVOKE", target = "Ljava/util/Arrays;stream([J)Ljava/util/stream/LongStream;"))
+	private LongStream ephemera$ownedPacking(long[] packed) {
+		return SectionPaletteWriter.packed(this, packed);
 	}
 
 	/**

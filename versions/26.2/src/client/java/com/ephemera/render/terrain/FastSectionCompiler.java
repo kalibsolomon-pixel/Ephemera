@@ -190,13 +190,19 @@ public final class FastSectionCompiler {
 			boolean cullLeaves = TerrainFeatures.compilerHealthy()
 				&& cfg.blockStateCulling
 				&& cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.CHECK_SURROUNDING;
-			if (!skip && !sprites && !cullLeaves) {
+			boolean depthLeafCache = TerrainFeatures.compilerHealthy()
+				&& cfg.blockStateCulling
+				&& cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.DEPTH;
+			if (!skip && !sprites && !cullLeaves && !depthLeafCache) {
 				BlockStateCullingManager.endCompilerLeafCulling();
 				return null;
 			}
 			Pass pass = PASSES.get();
 			pass.reset(sectionPos, region, blockModels, skip, sprites, cullLeaves);
-			if (cullLeaves) {
+			if ((Object) region instanceof SectionRegionAccess access) {
+				access.ephemera$copyAt(pass.originX, pass.originY, pass.originZ).ephemera$buildHints();
+			}
+			if (cullLeaves || depthLeafCache) {
 				BlockStateCullingManager.beginCompilerLeafCulling(region);
 			} else {
 				BlockStateCullingManager.endCompilerLeafCulling();
@@ -240,7 +246,7 @@ public final class FastSectionCompiler {
 		}
 	}
 
-	public static final class Pass {
+	public static final class Pass implements BitmaskFaceCuller.MaskSource {
 		private final BitmaskFaceCuller culler = new BitmaskFaceCuller();
 		private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
 		private final RandomSource random = RandomSource.createThreadLocalInstance(0L);
@@ -253,7 +259,8 @@ public final class FastSectionCompiler {
 		private boolean skipBuried;
 		private boolean trackSprites;
 		private boolean cullLeaves;
-		private boolean maskBuilt;
+		private BlockState lastMaskState;
+		private int lastMask;
 		private boolean untracked;
 		private VisibleSpriteTracker.Generation generation;
 		private int[] spriteIds = new int[16];
@@ -316,7 +323,9 @@ public final class FastSectionCompiler {
 			this.skipBuried = skip;
 			this.trackSprites = sprites;
 			this.cullLeaves = cullLeaves;
-			this.maskBuilt = false;
+			culler.clear();
+			lastMaskState = null;
+			Arrays.fill(maskStates, null);
 			this.untracked = false;
 			clearMemo();
 			this.generation = VisibleSpriteTracker.generation();
@@ -407,56 +416,41 @@ public final class FastSectionCompiler {
 		}
 
 		private boolean isBuried(BlockPos pos) {
-			if (!maskBuilt) {
-				buildMask();
-			}
-			return culler.isBuried(pos.getX() - originX, pos.getY() - originY, pos.getZ() - originZ);
+			return culler.isBuried(pos.getX() - originX, pos.getY() - originY, pos.getZ() - originZ, this);
 		}
 
-		private void buildMask() {
-			maskBuilt = true;
-			culler.clear();
-			VoxelShape block = Shapes.block();
-			BlockPos.MutableBlockPos p = scratchPos;
-			BlockState[] states = maskStates;
-			byte[] bits = maskBits;
-			Arrays.fill(states, null);
-			BlockState lastState = null;
-			int lastMask = 0;
-			for (int y = -1; y <= 16; y++) {
-				for (int z = -1; z <= 16; z++) {
-					for (int x = -1; x <= 16; x++) {
-						BlockState s = region.getBlockState(p.set(originX + x, originY + y, originZ + z));
-						if (s.isAir()) {
-							continue;
-						}
-						int mask;
-						if (s == lastState) {
-							mask = lastMask;
-						} else {
-							int slot = (System.identityHashCode(s) * 0x9E3779B9) >>> 26;
-							if (states[slot] == s) {
-								mask = bits[slot] & 0x3F;
-							} else {
-								mask = 0;
-								for (Direction d : DIRECTIONS) {
-									if (s.getFaceOcclusionShape(d) == block) {
-										mask |= 1 << d.ordinal();
-									}
-								}
-								states[slot] = s;
-								bits[slot] = (byte) mask;
-							}
-							lastState = s;
-							lastMask = mask;
-						}
-						if (mask != 0) {
-							culler.set(x, y, z, mask);
-						}
+		@Override
+		public int uniformRowMask(int y, int z) {
+			if (!((Object) region instanceof SectionRegionAccess access)) return -1;
+			BlockState state = access.ephemera$copyAt(originX, originY + y, originZ + z).ephemera$uniformState();
+			return state == null ? -1 : mask(state);
+		}
+
+		@Override
+		public int faceMask(int x, int y, int z) {
+			BlockState state = region.getBlockState(scratchPos.set(originX + x, originY + y, originZ + z));
+			return mask(state);
+		}
+
+		private int mask(BlockState state) {
+			if (state == lastMaskState) return lastMask;
+			int slot = (System.identityHashCode(state) * 0x9E3779B9) >>> 26;
+			int mask = 0;
+			if (maskStates[slot] == state) {
+				mask = maskBits[slot];
+			} else {
+				if (!state.isAir()) {
+					VoxelShape block = Shapes.block();
+					for (Direction d : DIRECTIONS) {
+						if (state.getFaceOcclusionShape(d) == block) mask |= 1 << d.ordinal();
 					}
 				}
+				maskStates[slot] = state;
+				maskBits[slot] = (byte) mask;
 			}
-			Arrays.fill(states, null);
+			lastMaskState = state;
+			lastMask = mask;
+			return mask;
 		}
 
 		private boolean hasOnlyCulledQuads(BlockStateModel model, BlockState state, BlockPos pos) {
@@ -519,6 +513,8 @@ public final class FastSectionCompiler {
 		/** Publishes the recorded sprites onto the compile results. */
 		public void finish(SectionCompiler.@Nullable Results results) {
 			BlockStateCullingManager.endCompilerLeafCulling();
+			lastMaskState = null;
+			Arrays.fill(maskStates, null);
 			region = null;
 			blockModels = null;
 			// Release memo state even when reset() is skipped (abnormal compile exits).

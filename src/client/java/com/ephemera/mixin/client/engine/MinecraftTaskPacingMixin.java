@@ -101,15 +101,21 @@ abstract class MinecraftTaskPacingMixin {
 		)
 	)
 	private void ephemera$paceQueuedPackets(PacketProcessor processor, Operation<Void> original) {
-		if (!VisualsDiagnostics.recording()) {
-			ephemera$drainPackets(processor, original);
-			return;
-		}
-		long start = System.nanoTime();
+		FrameBudgetPacer budget = EphemeraPacerRuntime.budget();
+		budget.beginOptionalWork(ephemera$ticksDueThisFrame, EphemeraCommon.config().framePacerAdaptiveUploadBudget
+			&& ephemera$canBudgetClientQueue());
+		boolean record = VisualsDiagnostics.recording();
+		boolean measure = record || (budget.sharingOptionalWork() && processor instanceof PacketProcessorBudgetAccess a
+			&& a.ephemera$hasQueuedPackets());
+		long start = measure ? System.nanoTime() : 0L;
 		try {
 			ephemera$drainPackets(processor, original);
 		} finally {
-			VisualsDiagnostics.packetsProcessed(System.nanoTime() - start);
+			if (measure) {
+				long elapsed = System.nanoTime() - start;
+				budget.chargeOptional(elapsed);
+				if (record) VisualsDiagnostics.packetsProcessed(elapsed);
+			}
 		}
 	}
 
@@ -168,15 +174,21 @@ abstract class MinecraftTaskPacingMixin {
 		if (this.ephemera$packetsDeferredThisFrame) {
 			return;
 		}
-		if (ticksDue > 0 || !ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
+		if (ticksDue > 1 || (ticksDue == 1 && !frameBudget.sharingOptionalWork()) || !ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
 			packetBudget.clearBacklog();
 			original.call(instance);
 			return;
 		}
 		BlockableEventLoopInvoker loop = (BlockableEventLoopInvoker) (Object) instance;
-		if (packetBudget.drainTasks(frameBudget, this.ephemera$taskDeadlineNs,
-				loop.ephemera$pendingRunnables(), this.ephemera$pollNextTask, this.ephemera$keepBudgeting)) {
-			original.call(instance);
+		boolean measure = frameBudget.sharingOptionalWork() && !loop.ephemera$pendingRunnables().isEmpty();
+		long start = measure ? System.nanoTime() : 0;
+		try {
+			if (packetBudget.drainTasks(frameBudget, this.ephemera$taskDeadlineNs,
+					loop.ephemera$pendingRunnables(), this.ephemera$pollNextTask, this.ephemera$keepBudgeting)) {
+				original.call(instance);
+			}
+		} finally {
+			if (measure) frameBudget.chargeOptional(System.nanoTime() - start);
 		}
 	}
 }

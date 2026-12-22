@@ -10,6 +10,7 @@ import java.util.function.BooleanSupplier;
 import net.minecraft.network.PacketProcessor;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -64,25 +65,36 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 		}
 	}
 
+	@Unique private static final int EPHEMERA$PKT_LIGHT = 0;
+	@Unique private static final int EPHEMERA$PKT_HEAVY = 1;
+	@Unique private static final int EPHEMERA$PKT_EXEMPT = 2;
+
 	@Unique
-	private static boolean ephemera$isHeavyPacket(Object entry, boolean tick) {
+	private static int ephemera$classifyPacket(Object entry, boolean tick) {
 		MethodHandle getter = EPHEMERA$PACKET;
 		if (getter == null || entry == null) {
-			return true;
+			return EPHEMERA$PKT_HEAVY;
 		}
 		Object packet;
 		try {
 			packet = getter.invokeExact(entry);
 		} catch (Throwable t) {
-			return true;
+			return EPHEMERA$PKT_HEAVY;
+		}
+		// Never defer an immediately-ready chunk batch terminator past the frame boundary:
+		// acknowledging it promptly prevents artificial inflation of server chunk-batch timing
+		// while preserving strict FIFO ordering.
+		if (packet instanceof ClientboundChunkBatchFinishedPacket) {
+			return EPHEMERA$PKT_EXEMPT;
 		}
 		// Spawn waves are expensive, but retain vanilla entity ordering on simulation ticks.
-		return (!tick && packet instanceof ClientboundAddEntityPacket)
+		boolean heavy = (!tick && packet instanceof ClientboundAddEntityPacket)
 			|| packet instanceof ClientboundLevelChunkWithLightPacket
 			|| packet instanceof ClientboundLightUpdatePacket
 			|| packet instanceof ClientboundForgetLevelChunkPacket
 			|| packet instanceof ClientboundChunksBiomesPacket
 			|| packet instanceof ClientboundSectionBlocksUpdatePacket;
+		return heavy ? EPHEMERA$PKT_HEAVY : EPHEMERA$PKT_LIGHT;
 	}
 
 	@Override
@@ -130,8 +142,9 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 				if (next == null) {
 					return false;
 				}
-				boolean heavy = ephemera$isHeavyPacket(next, tick);
-				if (FramePacketBudget.shouldYieldAtDeadline(heavy, gameplayTailPackets, nowNs, deadlineNs, tick)) {
+				int kind = ephemera$classifyPacket(next, tick);
+				if (kind != EPHEMERA$PKT_EXEMPT
+					&& FramePacketBudget.shouldYieldAtDeadline(kind == EPHEMERA$PKT_HEAVY, gameplayTailPackets, nowNs, deadlineNs, tick)) {
 					return !this.closed && !this.packetsToBeHandled.isEmpty();
 				}
 				gameplayTailPackets++;

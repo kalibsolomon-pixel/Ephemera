@@ -42,7 +42,6 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	@Shadow @Final private Map<Object, TlsfAllocator.Allocation> allocationMap;
 	@Shadow @Final private int alignSize;
 
-	@Unique private TerrainUploadQueue ephemera$queue;
 	@Unique private int ephemera$slot = -1;
 	@Unique private int ephemera$epoch;
 	@Unique private Object2ObjectOpenHashMap<Object, Object> ephemera$deferred;
@@ -64,29 +63,21 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	}
 
 	@Override
-	public void ephemera$pickOverflowKeys(int maxAdmit, ObjectOpenHashSet<Object> outDeferred) {
-		if (ephemera$queue == null) ephemera$queue = new TerrainUploadQueue();
-		ephemera$queue.pick(maxAdmit, stagedAllocations.keySet(), skippedStagedAllocations, outDeferred);
+	public void ephemera$collectStaged(TerrainUploadQueue queue, int layerBit) {
+		queue.collect(layerBit, stagedAllocations.keySet(), skippedStagedAllocations);
 	}
 
 	@Override
-	public void ephemera$deferKeys(ObjectOpenHashSet<Object> deferredKeys) {
-		if (deferredKeys.isEmpty() || this.stagedAllocations.isEmpty()) {
-			return;
-		}
-		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
-		for (Object key : deferredKeys) {
-			if (this.skippedStagedAllocations.contains(key)) {
-				continue;
-			}
-			Object entry = this.stagedAllocations.remove(key);
-			if (entry != null) {
-				if (def == null) {
-					def = new Object2ObjectOpenHashMap<>(Math.max(16, deferredKeys.size()));
-					this.ephemera$deferred = def;
-				}
-				def.put(key, entry);
-			}
+	public void ephemera$deferUnselected(TerrainUploadQueue queue) {
+		if (stagedAllocations.isEmpty()) return;
+		var it = stagedAllocations.object2ObjectEntrySet().fastIterator();
+		while (it.hasNext()) {
+			var entry = it.next();
+			Object key = entry.getKey();
+			if (queue.admitted(key) || skippedStagedAllocations.contains(key)) continue;
+			if (ephemera$deferred == null) ephemera$deferred = new Object2ObjectOpenHashMap<>(stagedAllocations.size());
+			ephemera$deferred.put(key, entry.getValue());
+			it.remove();
 		}
 	}
 
@@ -109,7 +100,6 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	 */
 	@Inject(method = "removeAllocation", at = @At("HEAD"))
 	private void ephemera$dropDeferredOnRemove(Object key, CallbackInfo ci) {
-		if (ephemera$queue != null) ephemera$queue.remove(key);
 		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
 		if (def != null && !def.isEmpty()) {
 			Object entry = def.remove(key);
@@ -121,7 +111,6 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$closeDeferredEntries(CallbackInfo ci) {
-		ephemera$queue = null;
 		Object2ObjectOpenHashMap<Object, Object> def = this.ephemera$deferred;
 		if (def != null && !def.isEmpty()) {
 			for (Object entry : def.values()) {
@@ -168,9 +157,6 @@ public abstract class TerrainUberGpuBufferMixin implements UberGpuBufferSlot, Ub
 	)
 	@SuppressWarnings({"unchecked", "rawtypes"})
 	private void ephemera$uploadInPlace(GpuDevice device, StagingBuffer.Uploader uploader, CallbackInfoReturnable<Boolean> cir) {
-		if (ephemera$queue != null) {
-			ephemera$queue.retain(ephemera$deferred == null ? java.util.Set.of() : ephemera$deferred.keySet());
-		}
 		if (this.stagedAllocations.isEmpty() || !EphemeraCommon.config().terrainEngineEnabled) {
 			return;
 		}

@@ -7,5 +7,7 @@ import net.minecraft.world.level.block.state.BlockState;
  * during chunk meshing.
  */
 public interface SectionCopyFastAccess {
+	BlockState ephemera$uniformState();
+	void ephemera$buildHints();
 	BlockState ephemera$getBlockState(int x, int y, int z);
 }

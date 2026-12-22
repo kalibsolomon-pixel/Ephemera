@@ -1,0 +1,25 @@
+--- client/java/com/ephemera/mixin/client/terrain/SectionTaskStateMixin.java
++++ client/java/com/ephemera/mixin/client/terrain/SectionTaskStateMixin.java
+@@ -1,19 +1,17 @@
+ package com.ephemera.mixin.client.terrain;
+ 
+ import com.ephemera.render.terrain.SectionTaskState;
+-import java.util.concurrent.atomic.AtomicBoolean;
+ import net.minecraft.client.renderer.chunk.SectionRenderDispatcher.RenderSection.SectionTask;
+-import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.Shadow;
+ 
+ @Mixin(SectionTask.class)
+ abstract class SectionTaskStateMixin implements SectionTaskState {
+-	@Shadow @Final protected AtomicBoolean isCancelled;
+-	@Shadow @Final protected AtomicBoolean isCompleted;
++	@Shadow protected volatile boolean isCancelled;
++	@Shadow protected volatile boolean isCompleted;
+ 
+ 	@Override
+ 	public boolean ephemera$inactive() {
+-		return isCancelled.get() || isCompleted.get();
++		return isCancelled || isCompleted;
+ 	}
+ }

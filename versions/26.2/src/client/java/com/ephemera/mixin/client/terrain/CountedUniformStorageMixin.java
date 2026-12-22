@@ -11,6 +11,9 @@ import net.minecraft.client.renderer.DynamicUniformStorage;
 import net.minecraft.client.renderer.DynamicUniforms;
 import net.minecraft.client.renderer.MappableRingBuffer;
 import net.minecraft.util.Mth;
+import org.joml.Matrix4fc;
+import org.joml.Vector3fc;
+import org.joml.Vector4fc;
 import org.objectweb.asm.Opcodes;
 import org.slf4j.Logger;
 import org.spongepowered.asm.mixin.Final;
@@ -39,7 +42,8 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 	@Shadow private DynamicUniformStorage.DynamicUniform lastUniform;
 	@Shadow private void resizeBuffers(int size) { throw new AssertionError(); }
 
-	@Unique private static final int EPHEMERA$RING_SLOTS = 3;
+	// MappableRingBufferDepthMixin can give the uniform ring a fourth buffer.
+	@Unique private static final int EPHEMERA$RING_SLOTS = 4;
 	@Unique private static final int EPHEMERA$MAX_CACHED_BLOCKS = 1024;
 	@Unique private final GpuBuffer[] ephemera$sliceBuffers = new GpuBuffer[EPHEMERA$RING_SLOTS];
 	@Unique private final GpuBufferSlice[][] ephemera$sliceTables = new GpuBufferSlice[EPHEMERA$RING_SLOTS][];
@@ -115,7 +119,24 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 	 */
 	@Overwrite
 	public GpuBufferSlice writeUniform(DynamicUniformStorage.DynamicUniform uniform) {
-		if (this.lastUniform != null && this.lastUniform.equals(uniform)) {
+		if (uniform instanceof DynamicUniforms.Transform t) {
+			return ephemera$writeTransform(t.modelView(), t.colorModulator(), t.modelOffset(), t.textureMatrix());
+		}
+		return ephemera$writeBlock(this.lastUniform != null && this.lastUniform.equals(uniform),
+			uniform, null, null, null, null);
+	}
+
+	@Override
+	public GpuBufferSlice ephemera$writeTransform(Matrix4fc view, Vector4fc color, Vector3fc offset, Matrix4fc texture) {
+		if (ephemera$transformKey == null) ephemera$transformKey = new UniformTransformSnapshot();
+		return ephemera$writeBlock(ephemera$transformKey.matches(lastUniform, view, color, offset, texture),
+			null, view, color, offset, texture);
+	}
+
+	@Unique
+	private GpuBufferSlice ephemera$writeBlock(boolean hit, DynamicUniformStorage.DynamicUniform uniform,
+			Matrix4fc modelView, Vector4fc color, Vector3fc translation, Matrix4fc texture) {
+		if (hit) {
 			return ephemera$cachedBlockSlice(
 				this.ringBuffer.currentBuffer(),
 				(long) (this.nextBlock - 1) * this.blockSize,
@@ -136,17 +157,20 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 			: null;
 		if (persistent != null) {
 			try {
-				uniform.write(persistent);
+				if (uniform != null) uniform.write(persistent);
+				else UniformTransformSnapshot.write(persistent, modelView, color, translation, texture);
 			} finally {
 				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
 			}
 		} else {
-			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
-				uniform.write(view.data());
+			try (GpuBufferSlice.MappedView view = com.ephemera.render.backend.GlWriteLease.map(slice, false, true)) {
+				if (uniform != null) uniform.write(view.data());
+				else UniformTransformSnapshot.write(view.data(), modelView, color, translation, texture);
 			}
 		}
 		this.nextBlock++;
-		ephemera$cacheUploadedValue(uniform);
+		this.lastUniform = uniform != null ? uniform
+			: ephemera$transformKey.capture(modelView, color, translation, texture);
 		return slice;
 	}
 
@@ -191,7 +215,7 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 				((VulkanPersistentWriteAccess) buffer).ephemera$releasePersistentWrite();
 			}
 		} else {
-			try (GpuBufferSlice.MappedView view = buffer.slice(start, totalLen).map(false, true)) {
+			try (GpuBufferSlice.MappedView view = com.ephemera.render.backend.GlWriteLease.map(buffer.slice(start, totalLen), false, true)) {
 				ByteBuffer data = view.data();
 				for (int i = 0; i < count; i++) {
 					int offset = i * blockSize;
@@ -203,5 +227,11 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 		nextBlock += count;
 		ephemera$cacheUploadedValue(uniforms[count - 1]);
 		return slices;
+	}
+
+	@Redirect(method = "writeUniforms",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/buffers/GpuBufferSlice;map(ZZ)Lcom/mojang/blaze3d/buffers/GpuBufferSlice$MappedView;"))
+	private GpuBufferSlice.MappedView ephemera$mapBulkWrite(GpuBufferSlice slice, boolean read, boolean write) {
+		return com.ephemera.render.backend.GlWriteLease.map(slice, read, write);
 	}
 }

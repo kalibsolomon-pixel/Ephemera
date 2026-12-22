@@ -13,6 +13,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SmallNameSetTest {
 	@Test
+	void maskUnionAndIteratorRemovalPreserveUnknownBindings() {
+		SmallNameSet dirty = new SmallNameSet(8);
+		long registered = SmallNameSet.bit(new String("Sampler0")) | SmallNameSet.bit("Projection")
+			| SmallNameSet.bit("EphemeraParticleRecords");
+		assertEquals(3, Long.bitCount(registered));
+		assertEquals(0, SmallNameSet.bit("Custom"));
+		dirty.add("Custom");
+		dirty.addMask(registered);
+		dirty.addMask(registered);
+		assertEquals(Set.of("Sampler0", "Projection", "EphemeraParticleRecords", "Custom"), dirty);
+		dirty.removeIf(name -> !name.equals("Projection"));
+		assertEquals(Set.of("Projection"), dirty);
+		dirty.clear();
+		dirty.addMask(registered & ~SmallNameSet.bit("Sampler0"));
+		assertEquals(Set.of("Projection", "EphemeraParticleRecords"), dirty);
+	}
+
+	@Test
 	void inlineFastPathHandlesDuplicatesNonInternedNullRemoveAndClear() {
 		SmallNameSet set = new SmallNameSet(24);
 		assertTrue(set.isEmpty());
@@ -75,5 +93,26 @@ final class SmallNameSetTest {
 		assertTrue(set.add("Sampler0"));
 		assertEquals(1, set.size());
 		assertTrue(set.contains("Sampler0"));
+	}
+
+	@Test
+	void allVanillaAndInstancedBindingsHaveDistinctBits() {
+		var names = Set.of(
+			"BitsConfig", "BlitConfig", "BlurConfig", "BlurSampler", "ChunkSection",
+			"CloudFaces", "CloudInfo", "CloudsDepthSampler", "CloudsSampler", "ColorConfig",
+			"CurrentSprite", "DissolveMaskSampler", "DynamicTransforms", "Fog", "Globals",
+			"InSampler", "InvertConfig", "ItemEntityDepthSampler", "ItemEntitySampler", "Lighting",
+			"LightmapInfo", "MainDepthSampler", "MainSampler", "NextSprite", "ParticlesDepthSampler",
+			"ParticlesSampler", "Projection", "RotScaleConfig", "Sampler0", "Sampler1",
+			"Sampler2", "SamplerInfo", "SpiderConfig", "Sprite", "SpriteAnimationInfo",
+			"TranslucentDepthSampler", "TranslucentSampler", "WeatherDepthSampler", "WeatherSampler", "EphemeraInstanceInfo",
+			"EphemeraInstances", "EphemeraParticleInfo", "EphemeraParticleRecords", "EphemeraParticleIndices");
+		long mask = 0;
+		for (String name : names) mask |= SmallNameSet.bit(new String(name));
+		assertEquals(44, Long.bitCount(mask));
+		var dirty = new SmallNameSet(8);
+		dirty.addMask(mask);
+		assertEquals(names, dirty);
+		assertFalse(dirty.mayIntersect(~mask));
 	}
 }

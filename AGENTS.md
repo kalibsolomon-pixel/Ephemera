@@ -5,6 +5,7 @@
 Whenever presenting performance benchmarks, multi-config comparisons, or before/after FPS gains in this repository, use the standardized interactive HTML benchmark report format as the default presentation.
 
 ### 1. Standard Benchmark Protocol
+- Disable Aurora Client's extra HUD items for benchmarks. Keep the vanilla HUD and scripted inventory workload. Leave Aurora hitboxes off when OneClient runs without them. Apply these settings only to benchmark copies and report the overlay state.
 - Run uninstrumented (`--no-jfr`) on a quiet CPU/GPU using the 10-workload suite:
   - **RD 20 (`--suite all --render-distance 20 --duration 30 --no-jfr`)**: `terrain_vista_rd20`, `dense_world_crowd`, `chunk_rebuild_burst`, `gui_pvp_hud`, `mouse_whip_flick`, `block_fluid_storm`, `chunk_flight_load`, `worldgen_frontier`.
   - **RD 32 (`--suite default --render-distance 32 --duration 30 --no-jfr`)**: `terrain_vista_rd32` and `chunk_rebuild_burst_rd32` (mapped from `chunk_rebuild_burst` at RD 32).

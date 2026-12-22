@@ -8,7 +8,7 @@
  import org.lwjgl.vulkan.EXTPresentModeFifoLatestReady;
  import org.lwjgl.vulkan.KHRPresentId;
  import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
-@@ -220,7 +221,8 @@
+@@ -235,7 +236,8 @@
  		try (MemoryStack stack = MemoryStack.stackPush()) {
  			// Query Vulkan 1.1 subgroup properties and optional VK_EXT_mesh_shader properties
  			boolean hasMeshExt = cfg.terrainEngineEnabled && cfg.terrainVulkanMeshShaders
@@ -18,7 +18,7 @@
  
  			VkPhysicalDeviceSubgroupProperties subgroupProps = VkPhysicalDeviceSubgroupProperties.calloc(stack)
  				.sType$Default();
-@@ -336,6 +338,7 @@
+@@ -351,6 +353,7 @@
  				// Our 32-quad terrain meshlets need 128 vertices, 64 triangles, and 32 invocations
  				if (maxMeshVerts >= 128 && maxMeshPrims >= 64 && maxInvoc >= 32 && maxMeshWgX > 0) {
  					extensions.add(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
@@ -26,7 +26,7 @@
  					features.add(MESH_SHADER_FEATURE);
  					meshEnabled = true;
  					// Each task group can emit up to 128 mesh workgroups.
-@@ -351,6 +354,7 @@
+@@ -366,6 +369,7 @@
  		} catch (Throwable t) {
  			LOGGER.warn("Failed to probe modern Vulkan GPU extensions; continuing with standard Vulkan 1.2: {}", t.toString());
  			extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
@@ -34,7 +34,7 @@
  			extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
  			extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
  			extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
-@@ -393,6 +397,7 @@
+@@ -408,6 +412,7 @@
  	/** Called if vkCreateDevice fails and we retry without optional modern extensions. */
  	public static void rollbackOptionalExtensions(Collection<String> extensions, Set<VulkanFeature> features) {
  		extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);

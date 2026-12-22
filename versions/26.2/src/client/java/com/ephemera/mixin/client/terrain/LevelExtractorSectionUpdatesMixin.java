@@ -23,6 +23,10 @@ import net.minecraft.client.Camera;
 import net.minecraft.client.SectionUpdateTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
+import com.ephemera.render.terrain.FlatGraphAccess;
+import com.ephemera.render.terrain.TerrainUploadQueue;
+import com.ephemera.render.terrain.RegionSnapshotCache;
 import net.minecraft.client.renderer.chunk.RenderRegionCache;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
@@ -66,6 +70,22 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private static final RenderRegionCache EPHEMERA$EMPTY_CACHE = new RenderRegionCache();
 
 	@Shadow @Final private LevelRenderer levelRenderer;
+	@Shadow private ClientLevel level;
+	@Unique private long ephemera$lastLoaded, ephemera$lastFrontier, ephemera$loaded, ephemera$frontier;
+	@Unique private long ephemera$expectedLoaded, ephemera$expectedFrontier;
+	@Unique private RenderRegionCache ephemera$pooled;
+
+	@Unique
+	private long ephemera$frontierEpoch() {
+		return (Object) levelRenderer.sectionOcclusionGraph() instanceof FlatGraphAccess access
+			? access.ephemera$expectedChunksEpoch() : -1;
+	}
+
+	@Unique
+	private boolean ephemera$epochsMatch() {
+		return ephemera$frontier >= 0 && ephemera$loaded == TerrainTopology.loadedChunksEpoch()
+			&& ephemera$frontier == ephemera$frontierEpoch();
+	}
 	@Shadow @Final private LevelRenderState levelRenderState;
 	@Shadow private @Nullable SectionUpdateTracker sectionUpdateTracker;
 
@@ -155,6 +175,10 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			original.call(expected, action);
 			return;
 		}
+		long loaded = TerrainTopology.loadedChunksEpoch(), frontier = ephemera$frontierEpoch();
+		boolean stable = frontier >= 0 && frontier == ephemera$expectedFrontier && loaded == ephemera$expectedLoaded;
+		ephemera$expectedLoaded = loaded;
+		ephemera$expectedFrontier = frontier;
 		int size = expected.size();
 		if (size == 0) {
 			this.ephemera$lastExpected = expected;
@@ -165,7 +189,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		ChunkLoadingRenderState loading = this.levelRenderState.chunkLoadingRenderState;
 		LongOpenHashSet added = loading.addedLoadedChunks;
 		boolean sameStorage = added == this.ephemera$lastAddedA || added == this.ephemera$lastAddedB;
-		if (this.ephemera$lastExpectedClean
+		if (stable && this.ephemera$lastExpectedClean
 			&& expected == this.ephemera$lastExpected
 			&& size == this.ephemera$lastExpectedSize
 			&& sameStorage) {
@@ -228,6 +252,9 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		Operation<RenderRegionCache> original,
 		@Local(argsOnly = true) Camera camera
 	) {
+		if (camera != null) TerrainUploadQueue.updateCamera(camera);
+		ephemera$loaded = TerrainTopology.loadedChunksEpoch();
+		ephemera$frontier = ephemera$frontierEpoch();
 		long dEpoch = TerrainTopology.dirtySections();
 		long vEpoch = TerrainTopology.visibleSections();
 		ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleList = this.levelRenderer.visibleSections();
@@ -251,6 +278,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			: vEpoch == this.ephemera$lastCleanVisEpoch && vSize == this.ephemera$lastCleanVisSize;
 		if (EphemeraCommon.config().terrainFastFrustumAndGrid && this.sectionUpdateTracker != null) {
 			if (this.sectionUpdateTracker == this.ephemera$lastCleanTracker
+				&& ephemera$frontier >= 0 && ephemera$frontier == ephemera$lastFrontier
+				&& ephemera$loaded == ephemera$lastLoaded
 				&& dEpoch == this.ephemera$lastCleanDirtyEpoch
 				&& cleanList) {
 				this.ephemera$skipScan = true;
@@ -269,7 +298,9 @@ abstract class LevelExtractorSectionUpdatesMixin {
 					this.ephemera$skipScan = true;
 					this.ephemera$streamingBudgetActive = false;
 					this.ephemera$frameBudget = null;
-					if (TerrainTopology.dirtySections() == dEpoch) {
+					if (ephemera$epochsMatch() && TerrainTopology.dirtySections() == dEpoch) {
+						ephemera$lastLoaded = ephemera$loaded;
+						ephemera$lastFrontier = ephemera$frontier;
 						this.ephemera$lastCleanTracker = this.sectionUpdateTracker;
 						this.ephemera$lastCleanDirtyEpoch = dEpoch;
 						this.ephemera$lastCleanVisEpoch = vEpoch;
@@ -328,7 +359,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			this.ephemera$streamingBudgetActive = true;
 			this.ephemera$reserveVulkanUploadSlice = VulkanMeshTerrainEngine.get().isAvailable();
 			int cappedFps = pacer.effectiveTargetFps();
-			this.ephemera$nearPriorityFloor = cappedFps > 0 ? EPHEMERA$NEAR_FLOOR_CAPPED : EPHEMERA$NEAR_FLOOR_UNCAPPED;
+			this.ephemera$nearPriorityFloor = pacer.sharingOptionalWork() && EphemeraPacerRuntime.frameHadGameTick()
+				? 1 : cappedFps > 0 ? EPHEMERA$NEAR_FLOOR_CAPPED : EPHEMERA$NEAR_FLOOR_UNCAPPED;
 		} else {
 			this.ephemera$frameBudget = null;
 			this.ephemera$streamingBudgetActive = false;
@@ -374,7 +406,13 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			// First dirty section this frame: allocate the real cache now (clean frames never do).
 			cache = this.ephemera$realRegionCache;
 			if (cache == null) {
-				cache = this.ephemera$realRegionCache = new RenderRegionCache();
+				cache = ephemera$pooled;
+				if (cache == null) cache = new RenderRegionCache();
+				if ((Object) cache instanceof RegionSnapshotCache snapshots) {
+					ephemera$pooled = cache;
+					snapshots.ephemera$clearCopies();
+				}
+				this.ephemera$realRegionCache = cache;
 			}
 		}
 		if (!this.ephemera$streamingBudgetActive) {
@@ -399,6 +437,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		if (!dirty) {
 			return false;
 		}
+		if (section.getSectionMesh() == CompiledSectionMesh.UNCOMPILED && sectionUpdateTracker != null
+			&& !sectionUpdateTracker.hasAllNeighbors(level, section.getSectionNode())) return false;
 		this.ephemera$sawDirty = true;
 		if (!this.ephemera$streamingBudgetActive || state.isDirtyFromPlayer()) {
 			return true;
@@ -444,10 +484,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/extract/LevelExtractor;extractVisibleEntities(Lnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;Lnet/minecraft/client/DeltaTracker;Lnet/minecraft/client/renderer/state/level/LevelRenderState;)V")
 	)
 	private void ephemera$recordCleanScan(CallbackInfo ci) {
-		// All createRegion calls of this frame happened before extractVisibleEntities, so the
-		// per-call cache dies here — strictly earlier than vanilla's local going out of scope at
-		// extract return, and unconditionally (even on skip frames or after disconnect when the
-		// sectionUpdates block never ran), so nothing pins the section-copy map.
+		if ((Object) ephemera$realRegionCache instanceof RegionSnapshotCache snapshots) snapshots.ephemera$clearCopies();
 		this.ephemera$realRegionCache = null;
 		this.ephemera$dirtyScratch.clear();
 		this.ephemera$useDirtyScratch = false;
@@ -457,7 +494,9 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		if (this.ephemera$skipScan) {
 			return;
 		}
-		if (!this.ephemera$sawDirty && TerrainTopology.dirtySections() == this.ephemera$dirtyEpochBefore) {
+		if (!this.ephemera$sawDirty && ephemera$epochsMatch() && TerrainTopology.dirtySections() == this.ephemera$dirtyEpochBefore) {
+			ephemera$lastLoaded = ephemera$loaded;
+			ephemera$lastFrontier = ephemera$frontier;
 			this.ephemera$lastCleanTracker = this.sectionUpdateTracker;
 			this.ephemera$lastCleanDirtyEpoch = this.ephemera$dirtyEpochBefore;
 			this.ephemera$lastCleanVisEpoch = this.ephemera$visEpochBefore;

@@ -252,6 +252,28 @@ final class Wave8MixinIntrospectionAllowlistTest {
 		}.define();
 	}
 
+	@Test
+	void poseHooksAreExemptOnlyForCpuGeometry() throws Exception {
+		String name = "net.minecraft.client.model.HumanoidModel";
+		String mixin = "com.aurora.client.mixin.ThirdPersonPoseMixin";
+		Class<?> pose = mergedClass(name, mixin, "handler$abc000$aurora$pose", mixin, "aurora$applyAction",
+			mixin, "aurora$row", mixin, "aurora$arm");
+		assertFalse(ClientMixinIntrospection.hasForeignModelGeometryHooks(pose));
+		Class<?> prefixed = mergedClass(name, mixin, "handler$zza000$aurora$aurora$pose");
+		assertFalse(ClientMixinIntrospection.hasForeignModelGeometryHooks(prefixed));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(prefixed));
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(prefixed));
+		assertTrue(ClientMixinIntrospection.hasForeignModelGeometryHooks(
+			mergedClass(name, mixin, "handler$zza000$aurora$aurora$poseExtra")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(pose));
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(pose));
+		assertTrue(ClientMixinIntrospection.hasForeignModelGeometryHooks(mergedClass(name, mixin, "aurora$pose",
+			mixin, "aurora$armExtra")));
+		assertTrue(ClientMixinIntrospection.hasForeignModelGeometryHooks(mergedClass(name, "other.Mixin", "aurora$row")));
+		assertTrue(ClientMixinIntrospection.hasForeignModelGeometryHooks(mergedClass(GUI_TARGET, mixin, "aurora$row")));
+		assertTrue(ClientMixinIntrospection.hasForeignModelGeometryHooks(null));
+	}
+
 	/**
 	 * Defines {@code className} in a throwaway loader with one no-op static method per
 	 * (mixin, method) pair, each annotated {@code @MixinMerged(mixin = ..., priority = 1000)}.

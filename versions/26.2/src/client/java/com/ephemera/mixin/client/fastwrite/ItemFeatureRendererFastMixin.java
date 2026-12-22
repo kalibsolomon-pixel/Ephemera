@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.fastwrite;
 
 import com.ephemera.render.fastwrite.FastQuadWriter;
+import com.ephemera.render.fastwrite.CachedItemQuadList;
 import com.ephemera.render.terrain.VisibleSpriteTracker;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.QuadInstance;
@@ -51,7 +52,11 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		this.quadInstance.setOverlayCoords(overlayCoords);
 		PoseStack.Pose pose = submit.pose();
 		int[] tintLayers = submit.tintLayers();
-		boolean trackSprites = VisibleSpriteTracker.trackingFrame();
+		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
+		if (trackSprites && quads instanceof CachedItemQuadList cached) {
+			cached.stampAllSprites();
+			trackSprites = false;
+		}
 
 		int i = 0;
 		while (i < size) {
@@ -65,7 +70,7 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 				for (int j = i; j < runEnd; j++) {
 					BakedQuad quad = quads.get(j);
 					if (trackSprites) {
-						VisibleSpriteTracker.markExternal(quad);
+						VisibleSpriteTracker.markExternalSpriteRenderThread(quad.materialInfo().sprite());
 					}
 					this.quadInstance.setColor(getLayerColorSafe(tintLayers, quad.materialInfo()));
 					consumer.putBakedQuad(pose, quad, this.quadInstance);

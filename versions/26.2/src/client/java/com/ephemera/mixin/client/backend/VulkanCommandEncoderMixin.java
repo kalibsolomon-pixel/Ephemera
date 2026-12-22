@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.backend;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.pacing.VulkanReflexController;
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.core.render.TransferRangeTracker;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -175,6 +176,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private final boolean[] ephemera$submitWasTick = new boolean[4];
 	@Unique private final boolean[] ephemera$submitReflexWaited = new boolean[4];
 	@Unique private boolean ephemera$currentFrameReflexWaited;
+	/** Submits in flight for the current submit() call, chosen at its start. */
+	@Unique private int ephemera$waitDepth = SubmitDepth.VANILLA;
+	/** Staging VkBuffer and offset of the last writeToBuffer copy. Render thread. */
+	@Unique private final long[] ephemera$stagedAt = new long[2];
 	@Unique private long ephemera$lastObservedArrivalId = Long.MIN_VALUE;
 	@Unique private final long[] ephemera$awaitBlockSubmitId = new long[]{-1L, -1L, -1L, -1L};
 	@Unique private final long[] ephemera$awaitBlockReturnNs = new long[4];
@@ -215,6 +220,15 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Override
 	public void ephemera$markTransferWrite() {
 		ephemera$markUntrackedTransfer();
+	}
+
+	@Override
+	public void ephemera$recordBufferTransferWrite(long buffer, long offset, long length) {
+		if (!VulkanModernCapabilities.modernSyncActive()) {
+			ephemera$markUntrackedTransfer();
+			return;
+		}
+		ephemera$syncBeforeTransfer(-1L, 0L, buffer, offset, length, false);
 	}
 
 	@Override
@@ -718,6 +732,13 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$submitEnqueueNs[slot] = nowNs;
 		ephemera$submitWasTick[slot] = EphemeraPacerRuntime.frameHadGameTick();
 		ephemera$submitReflexWaited[slot] = ephemera$currentFrameReflexWaited;
+		ephemera$waitDepth = SubmitDepth.select(
+			EphemeraCommon.config().backendVulkanThroughputQueue,
+			VulkanModernCapabilities.modernSyncActive()
+				&& VulkanAsyncPresenter.isDeepPipeline()
+				&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.ULTRA
+				&& EphemeraPacerRuntime.isUncappedThroughputFrame(),
+			ephemera$currentFrameReflexWaited);
 		ephemera$currentFrameReflexWaited = false;
 		if (VulkanDiagTracker.ENABLED) {
 			ephemera$submitStartNs = nowNs;
@@ -876,8 +897,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private void ephemera$diagSubmitEnd(CallbackInfo ci) {
 		VulkanNativeLowLatency.onRenderSubmitted();
 		if (ephemera$tsPool != 0L) {
-			// Vanilla waits for this timeline value before recycling the command pool.
-			long retiredSubmit = currentSubmitIndex - 2L;
+			// submit() just waited for this timeline value before recycling the command pool.
+			long retiredSubmit = currentSubmitIndex - ephemera$waitDepth;
 			if (retiredSubmit > 0L) {
 				int readySlot = (int) (retiredSubmit & 3L);
 				if (ephemera$tsEndWritten[readySlot] && ephemera$tsSlotSubmit[readySlot] == retiredSubmit
@@ -970,6 +991,31 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Override
 	public boolean ephemera$awaitSubmitCompletion(long submitIndex, long timeoutNs) {
 		return awaitSubmitCompletion(submitIndex, timeoutNs);
+	}
+
+	@Override
+	public long ephemera$currentSubmitIndex() {
+		return currentSubmitIndex;
+	}
+
+	@Override
+	public long ephemera$completedSubmitIndex() {
+		return completedSubmitIndex;
+	}
+
+	@Override
+	public long ephemera$pollCompletedSubmitIndex() {
+		// A submit still queued on the async worker cannot have completed.
+		long completed = ephemera$querySubmitCounter();
+		if (completed > completedSubmitIndex) {
+			completedSubmitIndex = completed;
+		}
+		return completedSubmitIndex;
+	}
+
+	@Override
+	public long ephemera$submitWaitDepth() {
+		return ephemera$waitDepth;
 	}
 
 	/**
@@ -1176,20 +1222,25 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (dst != null && data != null && length > 0L) {
 			long scratch = ephemera$scratch();
 			if (scratch != 0L) {
-				GpuBufferSlice staged = ((Object) transientMemory instanceof VulkanTransientMemoryFastAccess fast)
-					? fast.ephemera$uploadStagingSingle(data, 1L, 16)
-					: transientMemory.uploadStaging(data, 1L, 16);
+				long[] stagedAt = ephemera$stagedAt;
+				long srcHandle;
+				long srcOffset;
+				if ((Object) transientMemory instanceof VulkanTransientMemoryFastAccess fast
+					&& fast.ephemera$stageForCopy(data, 1L, stagedAt)) {
+					srcHandle = stagedAt[0];
+					srcOffset = stagedAt[1];
+				} else {
+					GpuBufferSlice staged = ((Object) transientMemory instanceof VulkanTransientMemoryFastAccess fast)
+						? fast.ephemera$uploadStagingSingle(data, 1L, 16)
+						: transientMemory.uploadStaging(data, 1L, 16);
+					srcHandle = ((VulkanGpuBuffer) staged.buffer()).vkBuffer();
+					srcOffset = staged.offset();
+				}
 				long copy = scratch + EPHEMERA$COPY_OFFSET;
-				MemoryUtil.memPutLong(copy + VkBufferCopy.SRCOFFSET, staged.offset());
+				MemoryUtil.memPutLong(copy + VkBufferCopy.SRCOFFSET, srcOffset);
 				MemoryUtil.memPutLong(copy + VkBufferCopy.DSTOFFSET, dstOffset);
 				MemoryUtil.memPutLong(copy + VkBufferCopy.SIZE, length);
-				VK12.nvkCmdCopyBuffer(
-					commandBuffer(),
-					((VulkanGpuBuffer) staged.buffer()).vkBuffer(),
-					dstHandle,
-					1,
-					copy
-				);
+				VK12.nvkCmdCopyBuffer(commandBuffer(), srcHandle, dstHandle, 1, copy);
 				ci.cancel();
 			}
 		}

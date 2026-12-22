@@ -63,9 +63,21 @@ public final class VisibleSpriteTracker {
 	// Render-thread state.
 	private static volatile Thread renderThread;
 	private static long lastBatchMillis = NEVER;
+	private static int tickSerial = 1;
+
+	/** Independent of wall-clock granularity. A reload also invalidates all mesh stamps. */
+	public static long atlasTick() {
+		return ((long) current.id << 32) | (tickSerial & 0xffff_ffffL);
+	}
 	private static long lastUntrackedVisibleMillis = NEVER;
 	private static long tickNowMillis = NEVER;
 	private static boolean trackingFrame;
+	private static final int EXT_CACHE_SIZE = 64;
+	private static final int EXT_CACHE_SHIFT = 26;
+	private static int extCacheGenId = -1;
+	private static final TextureAtlasSprite[] extCacheSprites = new TextureAtlasSprite[EXT_CACHE_SIZE];
+	private static final int[] extCacheIds = new int[EXT_CACHE_SIZE];
+	private static final long[] extCacheStampedTick = new long[EXT_CACHE_SIZE];
 
 	private VisibleSpriteTracker() {}
 
@@ -101,19 +113,33 @@ public final class VisibleSpriteTracker {
 			}
 		}
 		current = g;
+		if (Thread.currentThread() == renderThread) {
+			extCacheGenId = -1;
+			Arrays.fill(extCacheSprites, null);
+		}
 	}
 
 	/** Caches wall-clock millis once per atlas tick so per-sprite/per-mip checks avoid JNI glfwGetTime. */
 	public static void beginAtlasTick() {
+		tickSerial++;
 		tickNowMillis = Util.getMillis();
 	}
 
 	/** Called when the block atlas drops its texture data; every id becomes unknown. */
 	public static void onBlockAtlasCleared() {
 		current = new Generation(nextGenerationId++, 0);
+		if (Thread.currentThread() == renderThread) {
+			extCacheGenId = -1;
+			Arrays.fill(extCacheSprites, null);
+		}
 	}
 
-	static int idOf(TextureAtlasSprite sprite) {
+	public static void stampExternalId(int id, int generation) {
+		Generation g = current;
+		if (generation == g.id && id >= 0 && id < g.count) g.lastExternal[id] = lastBatchMillis;
+	}
+
+	public static int idOf(TextureAtlasSprite sprite) {
 		return sprite.contents() instanceof AnimatedSpriteHandle handle ? handle.ephemera$animId() : -1;
 	}
 
@@ -128,6 +154,11 @@ public final class VisibleSpriteTracker {
 
 	public static boolean trackingFrame() {
 		return trackingFrame;
+	}
+
+	/** Hoistable render-thread gate so hot quad loops avoid per-quad Thread.currentThread() checks. */
+	public static boolean trackingOnRenderThread() {
+		return trackingFrame && Thread.currentThread() == renderThread;
 	}
 
 	/** Stamps the sprites of a section that is drawn this frame. */
@@ -151,12 +182,40 @@ public final class VisibleSpriteTracker {
 		if (Thread.currentThread() != renderThread) {
 			return;
 		}
-		int id = idOf(quad.materialInfo().sprite());
-		if (id >= 0) {
-			Generation g = current;
-			if (id < g.count) {
-				g.lastExternal[id] = lastBatchMillis;
+		markExternalSpriteRenderThread(quad.materialInfo().sprite());
+	}
+
+	/** Fast render-thread-only external sprite stamp using a 64-entry identity cache. */
+	public static void markExternalSpriteRenderThread(TextureAtlasSprite sprite) {
+		if (sprite == null) {
+			return;
+		}
+		Generation g = current;
+		int gid = g.id;
+		if (extCacheGenId != gid) {
+			extCacheGenId = gid;
+			Arrays.fill(extCacheSprites, null);
+		}
+		int slot = (System.identityHashCode(sprite) * 0x9E3779B9) >>> EXT_CACHE_SHIFT;
+		int id;
+		if (extCacheSprites[slot] == sprite) {
+			id = extCacheIds[slot];
+			if (id < 0 || extCacheStampedTick[slot] == tickSerial) {
+				return;
 			}
+		} else {
+			id = idOf(sprite);
+			extCacheSprites[slot] = sprite;
+			extCacheIds[slot] = id;
+			if (id < 0) {
+				extCacheStampedTick[slot] = NEVER;
+				return;
+			}
+		}
+		if (id < g.count) {
+			long stamp = lastBatchMillis;
+			g.lastExternal[id] = stamp;
+			extCacheStampedTick[slot] = tickSerial;
 		}
 	}
 

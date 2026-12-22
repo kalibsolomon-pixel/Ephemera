@@ -66,13 +66,13 @@ Each feature also has a fail-soft latch (`TerrainFeatures.disable*`, including `
 ## What each optimization does
 
 1. **`ChunkRenderBatcher`** (replaces `prepareChunkRenders`). Its per-section fallback mode produces vanilla's `ChunkSectionsToRender`: the same `combinedHash` grouping, the same single ordered translucent list, and the same UBO contents. The one difference is that baked meshes get their baked origin. Compared with vanilla it removes the per-frame `EnumMap`, 3× `Int2ObjectOpenHashMap` and `ArrayList` rebuilds, the 2× `HashMap.get` + `RenderSectionBufferSlice` per layer per section (`UberGpuBuffer.getAllocation` / `getRenderSectionSlice`, the measured 12.4% `HashMap.getNode` hotspot), the `new Matrix4f` per section, and `Util.getMillis()` per section. It also reuses `RenderPass.Draw` records, their uniform lambdas and `ChunkSectionInfo` records while a section's allocations and UBO slot don't change. Reads and writes of the mirrored allocations happen under the dispatcher's existing copy lock. The regional mode is described under "Wave 2" below.
-2. **Fog occlusion** skips a section when its padded (±1 block) box is past `environmentalEnd` spherically or past `renderDistanceEnd` cylindrically. This mirrors `fog.glsl`'s `max()` of the two terms. It only applies when fog is enabled and `FogColor.a == 1`.
+2. **Fog occlusion** skips a section when its box is past `environmentalEnd` spherically or past `renderDistanceEnd` cylindrically. The box includes one block for model overhang and 0.25 blocks for camera movement. This mirrors `fog.glsl`'s `max()` of the two terms. It only applies when fog is enabled and `FogColor.a == 1`.
 3. **Buried-block skipping** in `SectionCompiler.compile`: a lazily built 18³ `BitmaskFaceCuller` stores, per block, which faces are exactly `Shapes.block()` (the test `Block.shouldRenderFace` uses). A block is skipped when all of these hold:
    - it is `isSolidRender`;
    - all six neighbours present a full face toward it;
    - its vanilla model has no unculled quads for its seed.
 
-   A skipped block emits zero quads in vanilla too. VisGraph and block entities are unaffected. Non-vanilla (modded or FRAPI-wrapper) model classes are never skipped. Air-only sections never build the mask.
+   A skipped block emits zero quads in vanilla too. VisGraph and block entities are unaffected. Non-vanilla (modded or FRAPI-wrapper) model classes are never skipped. Air-only sections never build the mask. The first buried-block test in an X row loads that row and its four Y/Z neighbours. Later tests share those rows, including rows filled with air. A full scan reads the 4,096 interior cells and six 16-by-16 borders. The compiler resets row validity and block-state references between section snapshots.
 
    Fluid geometry has a separate check. Water and lava can skip tessellation when the same fluid covers the top and each remaining face touches either the same fluid or a full opposing occlusion face. A solid ceiling alone leaves room for a visible surface below it. Fabric fluid renderer overrides bypass this check, including overrides registered after the first section build.
 
@@ -240,28 +240,27 @@ Neither `ephemera.client.mixins.json` nor `EphemeraClientMixinPlugin` needs any 
 - `spans` and `coveringSpan` are now bitmask-based: a 128-entry bucket→slot mask table, an empty-slot mask, and runs found with `numberOfTrailingZeros`.
 - Meshes compiled before this change don't exist across sessions, since layouts are not persisted, so there is no migration.
 
-### Frame-plan reuse (`ChunkRenderBatcher.canReusePlan` / `reuseRegional`, `TerrainTopology`)
+### Section loading and upload order
 
-When a regional plan was built, the batcher remembers what it was built from. The next frame reuses the plan, without touching any section, only if **all** of these hold:
+The section tracker caches dirty candidates in visible order. Clearing dirty bits during extraction leaves the current iteration alone. On the next matching frame, the tracker removes completed entries in one pass over the cached subset. New dirty slots, a different storage window, a visibility change or a dirty epoch change require a new scan. Waiting sections still go through Minecraft's neighbour and lighting checks.
 
-- **Same dispatcher state**: the same dispatcher and epoch.
-- **No topology change**: `TerrainTopology.topology()` is unchanged. It is bumped on every mirrored allocation put/remove, every mesh `close()` that had draws, every `RenderSection.setSectionMesh`, and `release()`.
-- **No visible-list change**: `TerrainTopology.visibleSections()` is unchanged, the list has the same size, and an element-by-element identity check of the list passes. The identity check costs about 2,500 reference compares and doesn't dereference sections.
-- **Exact same camera and fog**: the same `hasCamera`, the exact same `camX/camY/camZ` doubles, and the same `fogCull`, `envEnd` and `rdEnd`.
-- **Same rendering settings**: the same cull-layer mask (directional-culling toggle, wireframe, `isCull`), the same atlas width and height, the same sprite-tracking flag, and the same direct/indirect mode.
-- **No fading sections**: none of the sections in the plan was fading when it was built. While any section fades, every frame rebuilds.
-- **Plan reuse enabled**: `TerrainFeatures.planReuse()` is true. That requires the `SectionMeshSwapHook` marker and is turned off by `-Dephemera.terrain.planReuse=false`.
+When staged work exceeds the allowance, `TerrainUploadQueue` ranks each mesh once across the dispatcher. A vertex and index pair costs one layer. Index-only translucent resorts count too. The highest-ranked mesh can exceed the layer count allowance when it alone needs several layers. The dispatcher still checks the deadline between layers and stops after allocating a heap. During overflow, a partially uploaded mesh takes priority on the next selection so the remaining layers can publish together. The existing emergency flush bypasses selection. Cancellation still closes deferred entries in the owning GPU buffer.
 
-The two counters are read **before** the build loop. So a change that races a build only causes one extra rebuild and never a stale reuse.
+### Frame-plan reuse
 
-A reuse frame does the following:
-- writes this frame's `ChunkSection` uniforms (`writeChunkSections(exactInfos)`, with the new model-view, since dynamic-uniform slices are per frame);
-- re-arms the same plan.
-  - On GL it reuses the filled client-memory arrays.
-  - On Vulkan it reuses the already-uploaded indirect `GpuBuffer`, with no upload. Reusing one ring slot across frames is safe: nothing is committed in between, and the next commit still goes to a slot last used three or more commits ago.
-- re-stamps animated sprites every 50 ms. During the build it records the meshes whose sprites need stamping (animated ids, untracked models, or a generation mismatch). The tracker's grace window is 200 ms, so lava, water and prismarine never freeze.
+`ChunkRenderBatcher` checks dispatcher identity, mesh and index epochs, visible order, camera availability, fog settings, atlas size and rendering mode before reuse. The ordered visibility digest avoids a full list comparison when both hooks are active. The fallback compares section references. Setting `-Dephemera.terrain.planReuse=false` forces a rebuild.
 
-`ChunkRenderBatcher.reusedFrames()` counts reuse frames. `terrain_vista_rd20` rotates continuously, so it mostly rebuilds (on the faster rebuild path). Stationary scenes such as `dense_world_crowd` and `gui_pvp_hud` should mostly reuse.
+`TerrainPlanBounds` tracks the closest box rejected by each fog test. It uses horizontal distance and vertical separation for render-distance fog, and spherical distance for environmental fog. The padded boxes cover the first 0.25 blocks of movement on each axis. The remaining displacement must fit every recorded clearance, measured from the camera at build time. CPU directional culling always keeps the stricter 0.25-block limit. When no camera-dependent rejection occurred, movement alone cannot expose an omitted section.
+
+Reusing a plan keeps its draw commands and updates transforms, fading values and animated sprite stamps. On 26.2, OpenGL multi-draw keeps the current ring slot when alpha is unchanged. Individual fallback uniforms merge once the last fade finishes. On 26.3 and later, a completed fade leaves its final alpha in the instance buffer and retires only the CPU tracking entry. Packed layer offsets stay valid until the next rebuild.
+
+### Further renderer work
+
+- **Vulkan terrain residency.** With task shaders active (`terrainDirectMeshlets`, on by default), a compiled SOLID or CUTOUT layer that baked into meshlets skips vanilla's vertex and index upload. `RenderSectionDirectMeshletMixin` queues it in `DirectMeshletUploads`, which uploads the meshlets during the terrain upload pass and then reports the layer uploaded through vanilla's own callbacks, so the section swaps in once all its layers are ready. Its tickets rank with the section's staged TRANSLUCENT data in `TerrainUploadQueue`. These layers never fall back to indexed draws. When the mesh path stops being usable (engine failure, wireframe, external shaders, multi-draw disabled, arena replaced), `DirectMeshletPolicy` starts a new epoch and rebuilds every section once. Measure bytes uploaded and time from snapshot to first draw before tuning further.
+- **Visibility during turns.** Prototype a flat, section-indexed visibility graph alongside Minecraft's octree. Compare visible membership, nearby block entities and translucent ordering in caves, on fast turns and across section-grid seams before changing the active graph.
+- **Chunk delivery.** Trace packet processing time separately from pauses between paced batches. Compare the server's requested send rate with actual queue depth, time to visible terrain and frame tails before changing the feedback calculation. Ignoring all pauses could overrun a slow client.
+
+Use `-Dephemera.diag.terrain=true` to inspect plan reuse, rebuilds and fading counts. A successful launch or a higher reuse count alone does not establish an FPS or loading-time gain.
 
 ### Wave 3 verification
 

@@ -111,6 +111,21 @@ public final class FastShadowCache {
     private static final int COL_FOOTPRINT_MAX = 64;
     private static final ColGround[] COL_FOOTPRINT = new ColGround[COL_FOOTPRINT_MAX];
 
+    // Direct-mapped, render-thread only. The values contain immutable ground data, never
+    // entities, level references, positions relative to the caster, or computed opacity.
+    private static final Footprint[] FOOTPRINTS = new Footprint[512];
+
+    private static final class Footprint {
+        int x0, x1, y0, y1, z0, z1, sky, pieces;
+        long epoch;
+        ColGround[] columns;
+
+        boolean matches(int ax, int bx, int ay, int by, int az, int bz, int dark, long generation) {
+            return epoch == generation && sky == dark && x0 == ax && x1 == bx && y0 == ay && y1 == by
+                && z0 == az && z1 == bz;
+        }
+    }
+
     static final class ColGround {
         final int y0;
         final int yRange;
@@ -183,6 +198,7 @@ public final class FastShadowCache {
         Arrays.fill(GEOM_EPOCH, 0L);
         Arrays.fill(BRIGHT_EPOCH, 0L);
         Arrays.fill(COL_VAL, null);
+        Arrays.fill(FOOTPRINTS, null);
         Arrays.fill(COL_EPOCH, 0L);
         shadowTerrainEpoch++;
         shadowLightEpoch++;
@@ -366,28 +382,47 @@ public final class FastShadowCache {
     /**
      * Emits every footprint column from the column cache when all of them have a promoted payload
      * for this (y0, y1, skyDarken, epoch); returns {@code false} without emitting otherwise.
-     * Footprints of up to {@link #COL_FOOTPRINT_MAX} columns look each column up once and replay
-     * the hits from {@link #COL_FOOTPRINT}; larger ones look up again while emitting. Lookups only
-     * touch victim bits, so either way the cache ends in the same state as two full passes.
+     * Small footprints retain their ordered columns even if individual column slots are evicted.
+     * Only a complete hit can populate a footprint. Geometry and opacity are recomputed every time.
      */
     static boolean tryEmitCachedColumns(EntityRenderState state, float pow,
                                         int x0, int x1, int y0, int y1, int z0, int z1,
                                         int skyDarken, long epoch) {
-        ColGround[] scratch = COL_FOOTPRINT;
-        boolean useScratch = (x1 - x0 + 1) * (z1 - z0 + 1) <= COL_FOOTPRINT_MAX;
-        int filled = 0;
+        int count = (x1 - x0 + 1) * (z1 - z0 + 1);
+        boolean small = count > 0 && count <= COL_FOOTPRINT_MAX;
+        int index = (mixColKey(x0, z0, y0, y1, skyDarken) ^ x1 * 31 ^ z1) & (FOOTPRINTS.length - 1);
+        Footprint entry = small ? FOOTPRINTS[index] : null;
+        ColGround[] columns = null;
         int totalPieces = 0;
-        for (int z = z0; z <= z1; z++) {
-            for (int x = x0; x <= x1; x++) {
-                ColGround col = lookupColumn(x, z, y0, y1, skyDarken, epoch);
-                if (col == null) {
-                    Arrays.fill(scratch, 0, filled, null);
-                    return false;
+        if (entry != null && entry.matches(x0, x1, y0, y1, z0, z1, skyDarken, epoch)) {
+            columns = entry.columns;
+            totalPieces = entry.pieces;
+        } else {
+            int filled = 0;
+            for (int z = z0; z <= z1; z++) {
+                for (int x = x0; x <= x1; x++) {
+                    ColGround col = lookupColumn(x, z, y0, y1, skyDarken, epoch);
+                    if (col == null) {
+                        Arrays.fill(COL_FOOTPRINT, 0, filled, null);
+                        return false;
+                    }
+                    if (small) COL_FOOTPRINT[filled++] = col;
+                    totalPieces += col.pieces;
                 }
-                if (useScratch) {
-                    scratch[filled++] = col;
-                }
-                totalPieces += col.pieces;
+            }
+            if (small) {
+                if (entry == null) FOOTPRINTS[index] = entry = new Footprint();
+                if (entry.columns == null || entry.columns.length < count) entry.columns = new ColGround[count];
+                columns = entry.columns;
+                System.arraycopy(COL_FOOTPRINT, 0, columns, 0, count);
+                Arrays.fill(COL_FOOTPRINT, 0, count, null);
+                Arrays.fill(columns, count, columns.length, null);
+                entry.x0 = x0; entry.x1 = x1;
+                entry.y0 = y0; entry.y1 = y1;
+                entry.z0 = z0; entry.z1 = z1;
+                entry.sky = skyDarken;
+                entry.epoch = epoch;
+                entry.pieces = totalPieces;
             }
         }
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
@@ -397,11 +432,10 @@ public final class FastShadowCache {
         int idx = 0;
         for (int z = z0; z <= z1; z++) {
             for (int x = x0; x <= x1; x++) {
-                ColGround col = useScratch ? scratch[idx++] : lookupColumn(x, z, y0, y1, skyDarken, epoch);
+                ColGround col = columns != null ? columns[idx++] : lookupColumn(x, z, y0, y1, skyDarken, epoch);
                 emitColumn(out, state, pow, x, z, col);
             }
         }
-        Arrays.fill(scratch, 0, filled, null);
         return true;
     }
 

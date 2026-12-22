@@ -20,6 +20,7 @@ abstract class PalettedContainerDataCowMixin implements PalettedContainerDataCow
 
 	@Override
 	public void ephemera$markShared() {
-		this.ephemera$shared = true;
+		// A section may already be shared by a packet, a render region and a save snapshot.
+		if (!this.ephemera$shared) this.ephemera$shared = true;
 	}
 }

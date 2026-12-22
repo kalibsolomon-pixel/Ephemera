@@ -16,28 +16,44 @@ final class VulkanMeshArenaTest {
 	private static final long MIB = 1L << 20;
 
 	@Test
-	void stagingUsageIncludesTheRetiredBufferEvenWhenOnlyTheLastPacketOverflowed() {
-		var staging = new VulkanMeshArena.StagingCursor();
-		assertEquals(0, staging.replacementBytes(8 * MIB, 8 * MIB));
-		assertEquals(0, staging.reserve(8 * MIB));
-		staging.replaced();
-		assertEquals(0, staging.reserve(16));
-		assertEquals(8 * MIB + 16, staging.finishFrame());
-		assertEquals(0, staging.finishFrame());
+	void releasedSectionsWaitForTheSubmitThatLastReadThem() {
+		var frees = new VulkanMeshArena.DeferredFrees();
+		var freed = new java.util.ArrayList<Integer>();
+		VulkanMeshArena.DeferredFrees.Sink sink = (slot, quad, meshlet) -> freed.add(slot);
+		for (int i = 0; i < 200; i++) {
+			frees.add(i, i, i, 10 + i / 50);
+		}
+		assertEquals(0, frees.reclaim(9, sink));
+		assertEquals(50, frees.reclaim(10, sink));
+		assertEquals(0, frees.reclaim(10, sink));
+		frees.add(500, 0, 0, 20);
+		assertEquals(150, frees.reclaim(13, sink));
+		assertEquals(1, frees.size());
+		assertEquals(1, frees.reclaim(Long.MAX_VALUE, sink));
+		assertEquals(201, freed.size());
+		for (int i = 0; i < 200; i++) {
+			assertEquals(i, freed.get(i), "frees keep release order across ring growth");
+		}
 	}
 
 	@Test
-	void stagingGrowthCoversTheBurstWithoutDoublingBytesAlreadySubmitted() {
-		var staging = new VulkanMeshArena.StagingCursor();
-		staging.reserve(8 * MIB);
-		assertEquals(16 * MIB, staging.replacementBytes(8 * MIB, MIB));
-		staging.replaced();
-		staging.reserve(16 * MIB);
-		assertEquals(36 * MIB, staging.replacementBytes(16 * MIB, 12 * MIB));
-		staging.replaced();
-		assertEquals(0, staging.reserve(12 * MIB));
-		assertEquals(36 * MIB, staging.finishFrame());
-		assertEquals(0, staging.replacementBytes(36 * MIB, 36 * MIB));
+	void gatheredCopiesTrackTheirDestinationSpan() {
+		var batch = new VulkanMeshArena.CopyBatch();
+		assertEquals(0, batch.dstSpan());
+		batch.add(0, 4096, 64);
+		batch.add(64, 128, 32);
+		batch.add(96, 9000, 0);
+		for (int i = 0; i < 300; i++) {
+			batch.add(1000 + i, 20_000 + i * 16L, 16);
+		}
+		assertEquals(302, batch.count());
+		assertEquals(128, batch.minDst());
+		assertEquals(20_000 + 299 * 16L + 16 - 128, batch.dstSpan());
+		assertEquals(4096, batch.dstOffset(0));
+		assertEquals(1299, batch.srcOffset(301));
+		batch.clear();
+		assertEquals(0, batch.count());
+		assertEquals(0, batch.dstSpan());
 	}
 
 	private static VulkanMeshSectionHandle section(int slot) {

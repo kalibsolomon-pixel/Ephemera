@@ -4,22 +4,27 @@ import com.ephemera.core.render.GlVendor;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.backend.GlFrameWait;
+import com.ephemera.render.backend.GlRenderPassBridge;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.GlSharedFence;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
-import com.ephemera.render.backend.GlUniformEntrySet;
+import com.ephemera.render.backend.GlProgramBindings;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.buffers.GpuFence;
+import com.mojang.blaze3d.opengl.GlCommandEncoder;
+import com.mojang.blaze3d.opengl.GlDevice;
+import com.mojang.blaze3d.opengl.GlProgram;
+import com.mojang.blaze3d.opengl.GlRenderPass;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.opengl.Uniform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.systems.ScissorState;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
@@ -48,12 +53,13 @@ import static org.lwjgl.opengl.GL32C.GL_WAIT_FAILED;
 import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 
 @Mixin(targets = "com.mojang.blaze3d.opengl.GlCommandEncoder")
-abstract class GlCommandEncoderMixin implements GlEncoderBridge {
+abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBridge.EncoderPool {
 	@Shadow @Final private long[] fences;
 	@Shadow private long currentSubmitIndex;
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
-	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L};
-	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L};
+	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to three.
+	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L, -1L};
+	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L, 0L};
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private GlSharedFence ephemera$cachedFence;
 	@Unique private GlFrameWait ephemera$frameWait;
@@ -61,14 +67,15 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Unique private static boolean ephemera$previouslyEnabled;
 	@Unique private Object ephemera$drawBuffersPass;
 	@Unique private int ephemera$drawFramebuffer;
-	@Unique private Map<String, Uniform> ephemera$lastUniforms;
-	@Unique private Set<Map.Entry<String, Uniform>> ephemera$textureUniforms;
-	@Unique private GlUniformEntrySet<Map.Entry<String, Uniform>> ephemera$textureUniformArraySet;
+	@Shadow private GlProgram lastProgram;
+	@Unique private GlProgramBindings ephemera$bindings;
 	@Unique private boolean ephemera$setupDispatch;
 	@Unique private Object ephemera$setupPass;
 	@Unique private boolean ephemera$passOpen;
 	@Unique private boolean ephemera$hadOpenPass;
 	@Unique private ScissorState ephemera$lentDefaultScissor;
+	/** One closed pass parked with its pooled storage, reinitialized by the next non-overlapping pass. */
+	@Unique private GlRenderPass ephemera$pooledRenderPass;
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
@@ -82,6 +89,13 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
+		GlRenderPass parked = this.ephemera$pooledRenderPass;
+		if (parked != null) {
+			this.ephemera$pooledRenderPass = null;
+			if ((Object) parked instanceof GlRenderPassPool.Releasable releasable) {
+				releasable.ephemera$releasePassStorage();
+			}
+		}
 		this.ephemera$cachedFence = null;
 		this.ephemera$cachedFenceSubmitIndex = -1L;
 		for (int i = 0; i < this.fences.length; i++) {
@@ -95,8 +109,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
-		ephemera$zeroPollChecked[0] = -1L;
-		ephemera$zeroPollChecked[1] = -1L;
+		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		ephemera$drawBuffersPass = null;
 		ephemera$setupPass = null;
 		// Reset per-frame so any raw GL calls made by third-party mods between frames never linger.
@@ -107,6 +120,45 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Override
 	public boolean ephemera$awaitSubmit(long submitIndex, long timeoutNs) {
 		return awaitSubmit(submitIndex, timeoutNs);
+	}
+
+	@Override
+	public boolean ephemera$parkRenderPass(GlRenderPass pass) {
+		if (this.ephemera$pooledRenderPass != null || this.ephemera$hadOpenPass
+			|| !DispatchSettings.glDispatch() || !RenderSystem.isOnRenderThread()) {
+			return false;
+		}
+		this.ephemera$pooledRenderPass = pass;
+		return true;
+	}
+
+	/**
+	 * Reuses the parked pass instead of allocating a {@code GlRenderPass}. Passes on one encoder
+	 * never overlap ({@code ephemera$hadOpenPass} covers a second frontend sharing this backend),
+	 * so the parked pass has finished closing before it is handed out again.
+	 */
+	@Redirect(method = "createRenderPass",
+		at = @At(value = "NEW", target = "com/mojang/blaze3d/opengl/GlRenderPass"))
+	private GlRenderPass ephemera$reusePooledGlRenderPass(
+		GlCommandEncoder enc,
+		GlDevice dev,
+		boolean hasDepthTexture,
+		int colorAttachmentCount,
+		ScissorState defaultScissorState
+	) {
+		GlRenderPass pooled = this.ephemera$pooledRenderPass;
+		if (pooled != null && !this.ephemera$hadOpenPass
+			&& DispatchSettings.glDispatch() && RenderSystem.isOnRenderThread()) {
+			this.ephemera$pooledRenderPass = null;
+			if ((Object) pooled instanceof GlRenderPassBridge bridge
+				&& bridge.ephemera$tryReinit(enc, dev, hasDepthTexture, colorAttachmentCount, defaultScissorState)) {
+				return pooled;
+			}
+			if ((Object) pooled instanceof GlRenderPassPool.Releasable releasable) {
+				releasable.ephemera$releasePassStorage();
+			}
+		}
+		return new GlRenderPass(enc, dev, hasDepthTexture, colorAttachmentCount, defaultScissorState);
 	}
 
 	/**
@@ -142,8 +194,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Inject(method = "trySetup", at = @At("RETURN"))
 	private void ephemera$clearSetupPass(CallbackInfoReturnable<Boolean> cir) {
 		ephemera$setupPass = null;
-		if (ephemera$textureUniformArraySet != null) {
-			ephemera$textureUniformArraySet.resetReusable();
+		if (ephemera$bindings != null) {
+			ephemera$bindings.all.resetReusable();
+			ephemera$bindings.textures.resetReusable();
+			ephemera$bindings = null;
 		}
 	}
 
@@ -259,35 +313,52 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 		ephemera$previouslyEnabled = enabled;
 	}
 
-	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE", ordinal = 1,
+	@Redirect(method = "trySetup", at = @At(value = "INVOKE", ordinal = 1,
 		target = "Ljava/util/Map;entrySet()Ljava/util/Set;"))
 	private Set<Map.Entry<String, Uniform>> ephemera$skipCleanUniformBuffers(Map<String, Uniform> uniforms,
-			Operation<Set<Map.Entry<String, Uniform>>> original, @Local(index = 5) boolean programChanged) {
-		if (!ephemera$setupDispatch || SharedConstants.IS_RUNNING_IN_IDE || programChanged
-				|| !(ephemera$setupPass instanceof DispatchSettings.GlUniformState state) || state.ephemera$hasDirtyUniforms()) {
-			return original.call(uniforms);
+			@Local(index = 5) boolean programChanged) {
+		ephemera$bindings = null;
+		if (!ephemera$setupDispatch || SharedConstants.IS_RUNNING_IN_IDE) return uniforms.entrySet();
+		if (!(lastProgram instanceof GlProgramBindings.Owner owner)) return uniforms.entrySet();
+		GlProgramBindings plan = owner.ephemera$bindings(uniforms);
+		ephemera$bindings = plan;
+		return programChanged || !(ephemera$setupPass instanceof DispatchSettings.GlUniformState state)
+				|| state.ephemera$hasDirtyUniforms(plan.uniformBufferMask) ? plan.all : plan.textures;
+	}
+
+	@Redirect(method = "trySetup", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/opengl/GlStateManager;_glUniform1i(II)V"), require = 2)
+	private void ephemera$assignSampler(int location, int unit) {
+		GlProgramBindings plan = ephemera$bindings;
+		int generation = GlStateCache.vaoCacheGeneration();
+		if (plan == null || !plan.assigned(location, unit, generation)) {
+			GlStateManager._glUniform1i(location, unit);
+			if (plan != null) plan.assign(location, unit, generation);
 		}
-		if (ephemera$lastUniforms != uniforms) {
-			// Clean UBO entries do no work. Sampler and texel-buffer entries replay texture state every draw.
-			ArrayList<Map.Entry<String, Uniform>> textures = new ArrayList<>();
-			for (Map.Entry<String, Uniform> entry : original.call(uniforms)) {
-				if (!(entry.getValue() instanceof Uniform.Ubo)) {
-					textures.add(entry);
-				}
-			}
-			if (textures.isEmpty()) {
-				ephemera$textureUniformArraySet = null;
-				ephemera$textureUniforms = Set.of();
-			} else {
-				@SuppressWarnings("unchecked")
-				Map.Entry<String, Uniform>[] arr = textures.toArray(new Map.Entry[0]);
-				GlUniformEntrySet<Map.Entry<String, Uniform>> set = new GlUniformEntrySet<>(arr);
-				ephemera$textureUniformArraySet = set;
-				ephemera$textureUniforms = set;
-			}
-			ephemera$lastUniforms = uniforms;
-		}
-		return ephemera$textureUniforms;
+	}
+
+	@Redirect(method = "applyPipelineState", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/opengl/GlConst;toGl(Lcom/mojang/blaze3d/platform/BlendFactor;)I"))
+	private int ephemera$BlendFactor(com.mojang.blaze3d.platform.BlendFactor state) {
+		return GlProgramBindings.FACTOR[state.ordinal()];
+	}
+
+	@Redirect(method = "applyPipelineState", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/opengl/GlConst;toGl(Lcom/mojang/blaze3d/platform/BlendOp;)I"))
+	private int ephemera$BlendOp(com.mojang.blaze3d.platform.BlendOp state) {
+		return GlProgramBindings.BLEND[state.ordinal()];
+	}
+
+	@Redirect(method = "applyPipelineState", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/opengl/GlConst;toGl(Lcom/mojang/blaze3d/platform/PolygonMode;)I"))
+	private int ephemera$PolygonMode(com.mojang.blaze3d.platform.PolygonMode state) {
+		return GlProgramBindings.POLYGON[state.ordinal()];
+	}
+
+	@Redirect(method = "applyPipelineState", at = @At(value = "INVOKE",
+		target = "Lcom/mojang/blaze3d/opengl/GlConst;toGl(Lcom/mojang/blaze3d/platform/CompareOp;)I"))
+	private int ephemera$CompareOp(com.mojang.blaze3d.platform.CompareOp state) {
+		return GlProgramBindings.COMPARE[state.ordinal()];
 	}
 
 	@WrapOperation(method = "trySetup", at = @At(value = "INVOKE",

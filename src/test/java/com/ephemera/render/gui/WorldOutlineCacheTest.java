@@ -36,6 +36,17 @@ class WorldOutlineCacheTest {
 			assertSame(outline, WorldPreparedTextCache.lookupOutline(font, text, 1, 2, -1));
 			assertSame(fill, WorldPreparedTextCache.lookup(font, text, 1, 2, -1, false, false, 0));
 			assertNull(WorldPreparedTextCache.lookupOutline(font, text, 1, 3, -1));
+			// Font identity is deliberately absent from the fingerprint. Force a three-way
+			// collision and promote the first entry before inserting the third.
+			var secondFont = new Font(null);
+			var thirdFont = new Font(null);
+			assertNull(WorldPreparedTextCache.lookupOutline(secondFont, text, 1, 2, -1));
+			WorldPreparedTextCache.storeOutline(secondFont, text, 1, 2, -1, fill);
+			assertSame(outline, WorldPreparedTextCache.lookupOutline(font, text, 1, 2, -1));
+			WorldPreparedTextCache.storeOutline(thirdFont, text, 1, 2, -1, fill);
+			assertNull(WorldPreparedTextCache.lookupOutline(secondFont, text, 1, 2, -1));
+			assertSame(outline, WorldPreparedTextCache.lookupOutline(font, text, 1, 2, -1));
+			assertSame(fill, WorldPreparedTextCache.lookupOutline(thirdFont, text, 1, 2, -1));
 			WorldPreparedTextCache.storeOutline(font, text, 1, 2, 3, new Prepared(false));
 			assertNull(WorldPreparedTextCache.lookupOutline(font, text, 1, 2, 3));
 			WorldPreparedTextCache.invalidate();

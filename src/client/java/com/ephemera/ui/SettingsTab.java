@@ -153,8 +153,8 @@ enum SettingsTab {
 			case ULTRA -> text(RenderPlatform.isVulkanNativeLowLatencyActive()
 				? "ephemera.latency.ultraBoost" : "ephemera.latency.ultra");
 		}));
-		r.add(choice(c, "backendVulkanMailboxUncapped", List.of(true, false),
-			latest -> text(latest ? "ephemera.present.latest" : "ephemera.present.immediate")));
+		r.add(toggle(c, "backendVulkanMailboxUncapped"));
+		r.add(tearFreeFallback(c));
 		if (VulkanModernCapabilities.presentMode() != VulkanModernCapabilities.PresentMode.UNKNOWN) {
 			r.add(new SettingRow.Stat("ephemera.stat.presentMode",
 				() -> text(presentModeKey()), () -> colors.ink)
@@ -209,6 +209,10 @@ enum SettingsTab {
 		r.add(slider(c, "maxSectionUploadsPerFrameMs", 1, 32, 1, v -> text("ephemera.unit.milliseconds", v.intValue())));
 	}
 
+	static SettingRow tearFreeFallback(EphemeraConfig config) {
+		return toggle(config, "backendVulkanTearFreeUncapped").enabledWhen(VulkanModernCapabilities::canSwitchTearFree);
+	}
+
 	private static String presentModeKey() {
 		return "ephemera.present." + VulkanModernCapabilities.presentMode().name().toLowerCase(Locale.ROOT);
 	}
@@ -237,7 +241,8 @@ enum SettingsTab {
 	private static void gui(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
 		r.add(new SettingRow.Header("ephemera.section.gui"));
 		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
-		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort", "guiHudFrameCache");
+		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort",
+			"guiHudLayerReplay", "guiHudFrameCache");
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
 		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
@@ -250,7 +255,8 @@ enum SettingsTab {
 
 	private static void culling(List<SettingRow> r, EphemeraConfig c) {
 		r.add(new SettingRow.Header("ephemera.section.occlusion"));
-		toggles(r, c, "entityOcclusionCulling", "blockEntityOcclusionCulling", "entityRendererDirectCache", "blockEntityRendererDirectCache");
+		toggles(r, c, "entityOcclusionCulling", "blockEntityOcclusionCulling", "entityRendererDirectCache", "blockEntityRendererDirectCache",
+			"entityGpuInstancing");
 		r.add(new SettingRow.Header("ephemera.section.blocks"));
 		toggles(r, c, "blockStateCulling");
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
@@ -260,7 +266,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.faces"));
 		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
 		r.add(new SettingRow.Header("ephemera.section.particles"));
-		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache");
+		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache", "particleGpuInstancing");
 		r.add(choice(c, "maxParticlesPerSheet", PARTICLE_CAPS, v -> String.format(Locale.ROOT, "%,d", v)));
 	}
 

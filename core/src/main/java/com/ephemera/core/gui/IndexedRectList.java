@@ -21,6 +21,25 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 	private final BoundsSink<? super T> sink;
 	private final GuiBoundsIndex index = new GuiBoundsIndex(16);
 	private int indexedModCount;
+	private GuiNodeBounds aggregate;
+	private boolean exposedView;
+
+	public void track(GuiNodeBounds bounds) {
+		aggregate = bounds;
+		if (!isEmpty() || exposedView) bounds.invalidate();
+	}
+
+	public boolean trackedBy(GuiNodeBounds bounds) {
+		return aggregate == bounds && indexedModCount == modCount;
+	}
+
+	@Override
+	public java.util.List<T> subList(int from, int to) {
+		// ArrayList.SubList.set can bypass both our set override and modCount.
+		exposedView = true;
+		if (aggregate != null) aggregate.invalidate();
+		return super.subList(from, to);
+	}
 
 	public IndexedRectList(BoundsSink<? super T> sink) {
 		this.sink = sink;
@@ -29,6 +48,7 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 
 	@Override
 	public boolean add(T member) {
+		if (aggregate != null) aggregate.invalidate();
 		boolean inSync = indexedModCount == modCount;
 		boolean changed = super.add(member);
 		if (inSync) {
@@ -47,6 +67,7 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 		boolean changed = super.add(member);
 		if (inSync) {
 			index.add(left, top, right, bottom);
+			if (aggregate != null) aggregate.include(left, top, right, bottom);
 			indexedModCount = modCount;
 		}
 		return changed;
@@ -70,7 +91,8 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 
 	/** Same predicate as vanilla {@code ScreenRectangle.intersects} against every member that has bounds. */
 	public boolean intersectsAny(int left, int top, int right, int bottom) {
-		if (indexedModCount != modCount) {
+		if (exposedView || indexedModCount != modCount) {
+			if (aggregate != null) aggregate.invalidate();
 			rebuild();
 		}
 		return index.intersectsAny(left, top, right, bottom);
@@ -87,6 +109,8 @@ public final class IndexedRectList<T> extends ArrayList<T> {
 	@Override
 	public void clear() {
 		super.clear();
+		aggregate = null;
+		exposedView = false;
 		index.clear();
 		indexedModCount = modCount;
 	}

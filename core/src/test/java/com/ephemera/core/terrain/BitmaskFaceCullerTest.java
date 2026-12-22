@@ -95,6 +95,49 @@ class BitmaskFaceCullerTest {
 	}
 
 	@Test
+	void sparseQueriesLoadOnlyFiveRowsAndRetainAirUntilClear() {
+		BitmaskFaceCuller c = new BitmaskFaceCuller();
+		int[] reads = {0};
+		BitmaskFaceCuller.MaskSource air = (x, y, z) -> {
+			reads[0]++;
+			return 0;
+		};
+		for (int x = 0; x < 16; x++) assertFalse(c.isBuried(x, 7, 8, air));
+		assertEquals(5 * 18, reads[0]);
+		assertTrue(c.isEmpty());
+		c.clear();
+		assertTrue(c.isBuried(0, 7, 8, (x, y, z) -> 63));
+		c.clear();
+		assertFalse(c.isBuried(0, 7, 8, air));
+	}
+
+	@Test
+	void lazyRowsMatchEagerMasksInAnyOrderWithoutDuplicateReads() {
+		Random random = new Random(817);
+		BitmaskFaceCuller eager = new BitmaskFaceCuller();
+		BitmaskFaceCuller lazy = new BitmaskFaceCuller();
+		for (int round = 0; round < 4; round++) {
+			lazy.clear();
+			boolean[] read = new boolean[BitmaskFaceCuller.VOLUME];
+			BitmaskFaceCuller.MaskSource source = (x, y, z) -> {
+				int i = BitmaskFaceCuller.index(x, y, z);
+				assertFalse(read[i]);
+				read[i] = true;
+				return eager.faceMask(x, y, z);
+			};
+			for (int i = 0; i < read.length; i++) eager.setIndex(i, random.nextBoolean() ? 63 : random.nextInt(64));
+			for (int i = 0; i < 4096; i++) {
+				int cell = (i * 137 + round) & 4095;
+				int x = cell & 15, y = cell >>> 8, z = (cell >>> 4) & 15;
+				assertEquals(eager.occludedFaces(x, y, z) == 63, lazy.isBuried(x, y, z, source));
+			}
+			int count = 0;
+			for (boolean touched : read) if (touched) count++;
+			assertEquals(4096 + 6 * 256, count);
+		}
+	}
+
+	@Test
 	void clearResetsState() {
 		BitmaskFaceCuller c = new BitmaskFaceCuller();
 		c.set(3, 3, 3, 63);

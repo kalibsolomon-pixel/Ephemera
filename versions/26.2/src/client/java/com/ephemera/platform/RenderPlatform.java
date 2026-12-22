@@ -100,6 +100,10 @@ public final class RenderPlatform {
 		return VulkanMeshTerrainEngine.get().usesTaskShader() ? "VK_EXT_mesh_shader (Task+Mesh)" : "VK_EXT_mesh_shader";
 	}
 
+	public static boolean awaitVulkanAcquireReady() {
+		return VulkanAsyncPresenter.awaitAcquireReady();
+	}
+
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
 	}

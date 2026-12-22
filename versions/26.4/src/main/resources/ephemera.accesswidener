@@ -14,3 +14,11 @@ accessible	class	com/mojang/renderpearl/backend/opengl/GlBuffer
 accessible	class	com/mojang/renderpearl/backend/opengl/GlBuffer$Direct
 accessible	field	net/minecraft/client/gui/font/FontTexture	texture	Lnet/minecraft/client/renderer/texture/TextureResources;
 accessible	method	com/mojang/renderpearl/backend/opengl/GlDevice	ensureCurrent	()V
+accessible	class	com/mojang/blaze3d/framegraph/FrameGraphBuilder$Handle
+accessible	class	com/mojang/renderpearl/backend/vulkan/VulkanTransientMemory$VulkanAllocation
+accessible	class	net/minecraft/client/renderer/feature/QuadParticleFeatureRenderer$PreparedGroup
+accessible	class	com/mojang/renderpearl/backend/opengl/GlCommandEncoder
+accessible	class	com/mojang/renderpearl/backend/opengl/GlRenderPass
+accessible	class	com/mojang/renderpearl/backend/opengl/GlDevice
+accessible	class	net/minecraft/client/renderer/state/gui/GuiRenderState$Node
+accessible	method	net/minecraft/client/renderer/state/gui/GuiRenderState$Node	<init>	(Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;)V

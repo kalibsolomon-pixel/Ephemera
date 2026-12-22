@@ -2,12 +2,20 @@ package com.ephemera.render.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.culling.ParticleCellOcclusion;
+import com.ephemera.core.render.ParticleSnapshotLayout;
+import com.ephemera.core.render.ParticleSnapshotState;
+import com.ephemera.core.render.SheetCaps;
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.mixin.client.fastwrite.QuadParticleStorageAccess;
 import com.ephemera.mixin.client.particle.CameraDepthAccessor;
 import com.ephemera.mixin.client.particle.FrustumAccessor;
 import com.ephemera.mixin.client.particle.ParticleAccessor;
 import com.ephemera.mixin.client.particle.SingleQuadParticleAccessor;
+import com.ephemera.render.instancing.InstancedGpu;
+import com.ephemera.render.instancing.InstancingPolicy;
+import com.ephemera.render.instancing.ParticleGpuFrame;
+import com.ephemera.render.instancing.ParticleGpuRunHolder;
+import com.ephemera.render.instancing.ParticleGpuSnapshot;
 import com.ephemera.render.terrain.FrustumFastCube;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -34,6 +42,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.level.BlockAndLightGetter;
 import org.joml.Quaternionf;
 import org.joml.Quaternionfc;
+import org.jspecify.annotations.Nullable;
 
 /** Primitive coordinates throughout the hot path: no streams, boxed doubles, or temporary boxes. */
 public final class ParticleCullingManager {
@@ -64,6 +73,7 @@ public final class ParticleCullingManager {
     private static boolean frameOcclusionReady;
     private static boolean frameLightmapCache;
     private static int frameMaxPerSheet;
+    private static int frameQuadCount;
     private static ClientLevel frameLevel;
     private static Camera frameCamera;
     private static Frustum frameFrustum;
@@ -105,6 +115,7 @@ public final class ParticleCullingManager {
     private static boolean grpInlineExtract;
     private static boolean grpDirectLight;
     private static boolean grpDynamicLights;
+    private static long grpDynamicLightEpoch;
     private static ClientLevel grpCachedLevel;
     // Sign bit marks per-particle cached quad flags as resolved (0 = uninitialized).
     private static final short FLAG_RESOLVED = (short) 0x8000;
@@ -376,9 +387,12 @@ public final class ParticleCullingManager {
     }
     private ParticleCullingManager() { }
     public static void beginFrame() { beginFrame(null); }
-    public static void beginFrame(Camera camera) {
+    public static void beginFrame(Camera camera) { beginFrame(camera, Integer.MAX_VALUE); }
+    public static void beginFrame(Camera camera, int quadCount) {
+        frameQuadCount = quadCount;
         extracting = true;
         renderThread = Thread.currentThread();
+        ParticleGpuFrame.beginFrame();
         groupDepth = 0;
         lastExtractedParticle = null;
         Arrays.fill(SHEET_COUNTS, 0);
@@ -432,6 +446,7 @@ public final class ParticleCullingManager {
     }
     public static void reset() {
         endFrame();
+        ParticleGpuSnapshot.invalidateLight();
         lightEpoch++;
         lastLightMruEpoch = 0L;
         lastLightLevel = null;
@@ -448,10 +463,12 @@ public final class ParticleCullingManager {
     /** Drops the previous-level reference; the next level seen starts a new light epoch as before. */
     public static void releaseLevel() {
         lastLightLevel = null;
+        ParticleGpuSnapshot.invalidateLight();
     }
     public static void invalidateLight() {
         lightEpoch++;
         lastLightMruEpoch = 0L;
+        ParticleGpuSnapshot.invalidateLight();
     }
     /**
      * Rotation reuse is safe for particle classes that do not override {@code
@@ -748,6 +765,23 @@ public final class ParticleCullingManager {
         Camera camera,
         float tick
     ) {
+        return extractQuadGroupFast(particles, state, particleType, frustum, camera, tick, null);
+    }
+
+    /**
+     * As above, with the group's tick snapshot. The first extraction after a tick runs the
+     * per-particle path; the next one builds the snapshot and later ones only cull from it (see
+     * {@link ParticleSnapshotState}).
+     */
+    public static boolean extractQuadGroupFast(
+        Queue<SingleQuadParticle> particles,
+        QuadParticleRenderState state,
+        ParticleRenderType particleType,
+        Frustum frustum,
+        Camera camera,
+        float tick,
+        @Nullable ParticleGpuSnapshot snapshot
+    ) {
         if (Thread.currentThread() != renderThread || !extracting || !frameCulling || camera == null || groupDepth != 0) {
             return false;
         }
@@ -762,7 +796,14 @@ public final class ParticleCullingManager {
             } catch (Throwable t) {
                 throw particleCrash(t, particles.peek(), particleType);
             }
-            extractQuadGroupLoop(particles, state, particleType, frustum, camera, tick);
+            ParticleSnapshotState.Mode mode = snapshotMode(snapshot, particles, state);
+            if (mode == ParticleSnapshotState.Mode.BUILD) {
+                buildSnapshotLoop(particles, state, particleType, frustum, camera, tick, snapshot);
+            } else if (mode == ParticleSnapshotState.Mode.REUSE) {
+                reuseSnapshotLoop(state, particleType, frustum, camera, tick, snapshot);
+            } else {
+                extractQuadGroupLoop(particles, state, particleType, frustum, camera, tick);
+            }
             return true;
         } finally {
             lastExtractedParticle = null;
@@ -813,6 +854,7 @@ public final class ParticleCullingManager {
         grpInlineExtract = inline;
         grpDirectLight = inline && frameLightmapCache && frameLevel != null && isDirectLightAllowed();
         grpDynamicLights = DynamicLightTracker.hasActiveEmitters();
+        grpDynamicLightEpoch = DynamicLightTracker.epoch();
         grpCachedLevel = frameLevel;
         if (inline) {
             Quaternionfc camRot = camera.rotation();
@@ -864,8 +906,8 @@ public final class ParticleCullingManager {
         final int[] sheetCounts = SHEET_COUNTS;
         SingleQuadParticle.Layer lastLayer = lastSheetLayer;
         int lastIdx = lastSheetIdx;
-        SingleQuadParticle.Layer emitLayer = null;
-        QuadParticleStorageAccess emitStorage = null;
+        SingleQuadParticle.Layer emitLayer0 = null, emitLayer1 = null;
+        QuadParticleStorageAccess emitStorage0 = null, emitStorage1 = null;
         int emitAdded = 0;
 
         try {
@@ -948,20 +990,24 @@ public final class ParticleCullingManager {
                     if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {
                         if (directState != null) {
                             QuadParticleStorageAccess storage;
-                            if (layer == emitLayer && emitStorage != null) {
-                                storage = emitStorage;
+                            if (layer == emitLayer0 && emitStorage0 != null) {
+                                storage = emitStorage0;
+                            } else if (layer == emitLayer1 && emitStorage1 != null) {
+                                storage = emitStorage1;
                             } else {
                                 Object raw = directState.ephemera$storageForLayer(layer);
                                 if (raw instanceof QuadParticleStorageAccess s) {
-                                    emitLayer = layer;
-                                    emitStorage = s;
+                                    emitLayer1 = emitLayer0;
+                                    emitStorage1 = emitStorage0;
+                                    emitLayer0 = layer;
+                                    emitStorage0 = s;
                                     storage = s;
                                 } else {
                                     storage = null;
                                 }
                             }
                             if (storage != null) {
-                                emitInlineDirect(particle, cache, storage, camera, tick, flags, quadSize, x, y, z);
+                                emitInlineDirect(particle, cache, storage, camera, tick, flags, quadSize, x, y, z, px, py, pz);
                                 emitAdded++;
                                 continue;
                             }
@@ -970,7 +1016,7 @@ public final class ParticleCullingManager {
                             directState.ephemera$addParticleCount(emitAdded);
                             emitAdded = 0;
                         }
-                        emitInline(particle, cache, state, camera, tick, flags, layer, quadSize, x, y, z);
+                        emitInline(particle, cache, state, camera, tick, flags, layer, quadSize, x, y, z, px, py, pz);
                     } else {
                         if (emitAdded != 0) {
                             directState.ephemera$addParticleCount(emitAdded);
@@ -1056,20 +1102,44 @@ public final class ParticleCullingManager {
         return res == -1 || res == -2;
     }
 
-    /** Per-particle cached occlusion check with group cell MRU and direct pre-checked fallback. */
+    /** Per-particle cached occlusion check with fast visible short-circuit, group cell MRU, and pre-checked fallback. */
     private static boolean isParticleOccluded(
         SingleQuadParticle particle,
         ParticleOcclusionCacheAccess cache,
         double x, double y, double z, double radius, double depthForOcc
     ) {
-        if (!(radius >= 0.0 && radius <= 0.5
-                && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0)) {
-            return false;
-        }
         if (!grpOccSnapshotValid) {
             refreshOccSnapshot();
         }
         if (grpOccSnapshotValid) {
+            int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
+            if (((bx + 30_000_063) | (30_000_063 - bx)
+                    | (bz + 30_000_063) | (30_000_063 - bz)
+                    | (by + 2047) | (2047 - by)) < 0) {
+                return false;
+            }
+            long cellKey = ParticleCellOcclusion.packCellKey(bx, by, bz);
+            // Fast path: a cached VISIBLE (0) proof cannot become occluded under any radius or
+            // near-camera fail-open guard, so bypass all distance math and static MRU stores.
+            int hit = cache != null ? cache.ephemera$cachedOcc(grpOccEpoch, cellKey) : -1;
+            if (hit == 0) {
+                return false;
+            }
+            if (hit < 0) {
+                int lastRes = grpOccLastResult;
+                if (lastRes >= 0 && grpOccLastKey == cellKey) {
+                    if (lastRes == 0) {
+                        if (cache != null) {
+                            cache.ephemera$setOccCache(cellKey, grpOccEpoch << 1);
+                        }
+                        return false;
+                    }
+                    hit = 1;
+                }
+            }
+            if (!(radius >= 0.0 && radius <= 0.5)) {
+                return false;
+            }
             double odx = x - grpOccCamX, odz = z - grpOccCamZ;
             if (odx * odx + odz * odz > EntityOcclusionManager.PARTICLE_OCCLUSION_MAX_HORIZ_SQ) {
                 return false;
@@ -1084,19 +1154,8 @@ public final class ParticleCullingManager {
                     return false;
                 }
             }
-            int bx = fastFloor(x), by = fastFloor(y), bz = fastFloor(z);
-            long cellKey = ParticleCellOcclusion.packCellKey(bx, by, bz);
-            int lastRes = grpOccLastResult;
-            if (lastRes >= 0 && grpOccLastKey == cellKey) {
-                return lastRes != 0;
-            }
-            if (cache != null) {
-                int hit = cache.ephemera$cachedOcc(grpOccEpoch, cellKey);
-                if (hit >= 0) {
-                    grpOccLastKey = cellKey;
-                    grpOccLastResult = hit;
-                    return hit != 0;
-                }
+            if (hit == 1) {
+                return true;
             }
             int res = EntityOcclusionManager.particleOccludedCellPrechecked(cache, bx, by, bz, cellKey);
             if ((res & 2) != 0) {
@@ -1104,6 +1163,10 @@ public final class ParticleCullingManager {
                 grpOccLastResult = res & 1;
             }
             return (res & 1) != 0;
+        }
+        if (!(radius >= 0.0 && radius <= 0.5
+                && Math.abs(x) < 30_000_064.0 && Math.abs(y) < 2048.0 && Math.abs(z) < 30_000_064.0)) {
+            return false;
         }
         return EntityOcclusionManager.particleOccludedFast(particle, x, y, z, radius, depthForOcc);
     }
@@ -1117,7 +1180,8 @@ public final class ParticleCullingManager {
         float tick,
         short flags,
         float quadSize,
-        double x, double y, double z
+        double x, double y, double z,
+        double px, double py, double pz
     ) {
         SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
         float qx, qy, qz, qw;
@@ -1136,8 +1200,7 @@ public final class ParticleCullingManager {
             ParticleAccessor p = (ParticleAccessor) particle;
             if (grpDirectLight && (flags & (FLAG_VANILLA_LIGHT | FLAG_INLINE_LIGHT)) != 0
                     && p.ephemera$level() == grpCachedLevel) {
-                int base = lightDirectRenderThread(
-                    cache, grpCachedLevel, lightEpoch, p.ephemera$x(), p.ephemera$y(), p.ephemera$z());
+                int base = lightDirectRenderThread(cache, grpCachedLevel, lightEpoch, px, py, pz);
                 if (xform == XFORM_NONE && !grpDynamicLights) {
                     light = base;
                 } else {
@@ -1196,7 +1259,8 @@ public final class ParticleCullingManager {
         short flags,
         SingleQuadParticle.Layer layer,
         float quadSize,
-        double x, double y, double z
+        double x, double y, double z,
+        double px, double py, double pz
     ) {
         SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
         float qx, qy, qz, qw;
@@ -1215,8 +1279,7 @@ public final class ParticleCullingManager {
             ParticleAccessor p = (ParticleAccessor) particle;
             if (grpDirectLight && (flags & (FLAG_VANILLA_LIGHT | FLAG_INLINE_LIGHT)) != 0
                     && p.ephemera$level() == grpCachedLevel) {
-                int base = lightDirectRenderThread(
-                    cache, grpCachedLevel, lightEpoch, p.ephemera$x(), p.ephemera$y(), p.ephemera$z());
+                int base = lightDirectRenderThread(cache, grpCachedLevel, lightEpoch, px, py, pz);
                 if (xform == XFORM_NONE && !grpDynamicLights) {
                     light = base;
                 } else {
@@ -1309,6 +1372,446 @@ public final class ParticleCullingManager {
             grpOccSnapshotValid = false;
         }
         lastExtractedParticle = null;
+    }
+
+    // --- Tick-snapshotted GPU particles ------------------------------------------------------------
+
+    private static final int GPU_SIZE_FLAME = ParticleSnapshotLayout.TERM_FLAME_SIZE;
+    private static final int GPU_LIGHT_FLAME = ParticleSnapshotLayout.TERM_FLAME_LIGHT;
+    private static final int GPU_MAX_AGE = ParticleSnapshotLayout.MAX_TERM_AGE;
+    private static final short GPU_REQUIRED_FLAGS = (short) (FLAG_STANDARD | FLAG_INLINE_CLASS_CLEAN
+        | FLAG_VANILLA_FACING | FLAG_CONST_LAYER);
+    /**
+     * Classes whose UV overrides are fixed for the particle's lifetime, so a tick snapshot of
+     * {@code getU0/getU1/getV0/getV1} matches every frame the CPU path would draw.
+     * {@code TerrainParticle} reads a quarter of its final sprite at its final random offset.
+     */
+    private static final Set<String> GPU_STABLE_UV_CLASSES = Set.of("net.minecraft.client.particle.TerrainParticle");
+    /**
+     * Quad size kind per class: 1 for the inherited constant size, 2 for {@code FlameParticle}'s
+     * {@code quadSize * (1 - f * f * 0.5)} curve (the shader evaluates it per frame), 0 otherwise.
+     */
+    private static final ClassValue<Integer> GPU_SIZE_KIND = new ClassValue<>() {
+        @Override protected Integer computeValue(Class<?> type) {
+            try {
+                Class<?> declarer = type.getMethod("getQuadSize", float.class).getDeclaringClass();
+                if (declarer == SingleQuadParticle.class) return 1;
+                if ("net.minecraft.client.particle.FlameParticle".equals(declarer.getName())
+                        && !ClientMixinIntrospection.hasForeignMethodHooks(declarer)) {
+                    return 2;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Not eligible.
+            }
+            return 0;
+        }
+    };
+    private static boolean[] gpuLayerMixed = new boolean[8];
+
+    private static ParticleSnapshotState.Mode snapshotMode(
+        @Nullable ParticleGpuSnapshot snapshot, Queue<SingleQuadParticle> particles, QuadParticleRenderState state
+    ) {
+        if (snapshot == null) {
+            return ParticleSnapshotState.Mode.CPU;
+        }
+        boolean enabled = grpInlineExtract && grpDirectLight && grpCachedLevel != null
+            && state instanceof QuadParticleStateDirectAccess && state instanceof ParticleGpuRunHolder
+            && ParticleGpuFrame.drawHookPresent() && InstancingPolicy.particlesEnabled();
+        if (!enabled && InstancingPolicy.TRACE) {
+            InstancingPolicy.trace("particles: inline=" + grpInlineExtract + " directLight=" + grpDirectLight
+                + " dynamicLights=" + grpDynamicLights + " drawHook=" + ParticleGpuFrame.drawHookPresent());
+        }
+        ParticleSnapshotState.Mode mode = snapshot.state.begin(
+            ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs(), enabled);
+        if (mode == ParticleSnapshotState.Mode.REUSE && snapshot.queueSize != particles.size()) {
+            // The queue only changes during ticks; anything else rebuilds rather than trusting the order.
+            snapshot.state.invalidate();
+            mode = ParticleSnapshotState.Mode.BUILD;
+        }
+        if (mode == ParticleSnapshotState.Mode.REUSE && snapshot.dynamicLightEpoch != grpDynamicLightEpoch) {
+            // Records near a dynamic light stay on the CPU; a changed light set reclassifies them.
+            snapshot.state.invalidate();
+            mode = ParticleSnapshotState.Mode.BUILD;
+        }
+        return mode;
+    }
+
+    /**
+     * GPU snapshot kind of {@code particle}: {@code -1} keeps the CPU path, otherwise the
+     * {@link #GPU_SIZE_FLAME}/{@link #GPU_LIGHT_FLAME} bits the shader evaluates per frame.
+     */
+    private static int gpuKind(SingleQuadParticle particle, ParticleOcclusionCacheAccess cache, short flags) {
+        if ((flags & GPU_REQUIRED_FLAGS) != GPU_REQUIRED_FLAGS) {
+            return -1;
+        }
+        if ((flags & FLAG_VANILLA_UV) == 0 && !GPU_STABLE_UV_CLASSES.contains(particle.getClass().getName())) {
+            return -1;
+        }
+        int sizeKind = GPU_SIZE_KIND.get(particle.getClass());
+        if (sizeKind == 0 || (sizeKind == 1 && (flags & FLAG_VANILLA_QUAD_SIZE) == 0)) {
+            return -1;
+        }
+        byte xform = (byte) ((flags >>> 8) & 0x7F);
+        int kind = sizeKind == 2 ? GPU_SIZE_FLAME : 0;
+        if (xform == XFORM_FLAME) {
+            kind |= GPU_LIGHT_FLAME;
+        } else if (xform == XFORM_NONE && (flags & FLAG_VANILLA_LIGHT) == 0) {
+            return -1;
+        }
+        ParticleAccessor p = (ParticleAccessor) particle;
+        if (xform != XFORM_FULLBRIGHT && p.ephemera$level() != grpCachedLevel) {
+            return -1;
+        }
+        if (kind != 0) {
+            int age = p.ephemera$age(), lifetime = p.ephemera$lifetime();
+            if (age < 0 || age > GPU_MAX_AGE || lifetime <= 0 || lifetime > GPU_MAX_AGE) {
+                return -1;
+            }
+        }
+        double xo = p.ephemera$xo(), yo = p.ephemera$yo(), zo = p.ephemera$zo();
+        double x = p.ephemera$x(), y = p.ephemera$y(), z = p.ephemera$z();
+        if (!Double.isFinite(xo + yo + zo + x + y + z) || !ParticleSnapshotLayout.smallStep(xo, yo, zo, x, y, z)) {
+            return -1;
+        }
+        float quadSize = ((SingleQuadParticleAccessor) particle).ephemera$quadSize();
+        if (!Float.isFinite(quadSize)) {
+            return -1;
+        }
+        if (grpDynamicLights && dynamicLightDependent(xform)
+                && DynamicLightTracker.mightAffectSegment(xo, yo, zo, x, y, z)
+                && LightCoordsUtil.smoothBlock(lightDirectRenderThread(cache, grpCachedLevel, lightEpoch, x, y, z)) < 240) {
+            // The CPU path raises this particle's light per frame; keep it there.
+            return -1;
+        }
+        return kind;
+    }
+
+    /**
+     * True when {@link #applyLightModifiers} may pass this transform's base light through
+     * {@link DynamicLightTracker#applyAt}. Fullbright particles never read the base light and
+     * block-15 particles skip dynamic lights; flame and portal emission is added on top of it.
+     */
+    static boolean dynamicLightDependent(byte xform) {
+        return xform != XFORM_FULLBRIGHT && xform != XFORM_WITH_BLOCK_15;
+    }
+
+    /** The size the CPU path would compute this frame for a snapshot record. */
+    static float gpuQuadSize(float base, int kind, int age, int lifetime, float tick) {
+        return (kind & GPU_SIZE_FLAME) == 0 ? base : ParticleSnapshotLayout.flameSize(base, age, lifetime, tick);
+    }
+
+    private static void buildSnapshotLoop(
+        Queue<SingleQuadParticle> particles,
+        QuadParticleRenderState state,
+        ParticleRenderType particleType,
+        Frustum frustum,
+        Camera camera,
+        float tick,
+        ParticleGpuSnapshot snap
+    ) {
+        snap.beginBuild(grpCamX, grpCamY, grpCamZ, particles.size());
+        boolean anyNonStandard = false;
+        try {
+            // Pass 1: a translucent layer with any CPU-only particle stays entirely on the CPU so its
+            // blend order is exact; opaque layers may split freely.
+            for (SingleQuadParticle particle : particles) {
+                ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
+                short flags = cache != null ? cache.ephemera$quadFlags() : 0;
+                if (flags >= 0) {
+                    flags = resolveParticleFlags(particle, cache);
+                }
+                if ((flags & FLAG_STANDARD) == 0) {
+                    anyNonStandard = true;
+                    continue;
+                }
+                int slot = snap.layerSlot(gpuLayer(particle, cache, flags));
+                if (slot >= gpuLayerMixed.length) {
+                    gpuLayerMixed = Arrays.copyOf(gpuLayerMixed, slot * 2 + 2);
+                }
+                if (gpuKind(particle, cache, flags) < 0) {
+                    gpuLayerMixed[slot] = true;
+                    if (InstancingPolicy.TRACE) {
+                        InstancingPolicy.trace("particles: CPU-only " + particle.getClass().getName() + " flags=" + Integer.toHexString(flags & 0xFFFF));
+                    }
+                }
+            }
+            int layerCount = snap.layerCount;
+            boolean[] layerGpu = snap.beginLayerFlags();
+            for (int i = 0; i < layerCount; i++) {
+                SingleQuadParticle.Layer layer = snap.layers[i];
+                layerGpu[i] = (!layer.translucent() || (!gpuLayerMixed[i] && !anyNonStandard))
+                    && InstancedGpu.particleLayerReady(layer);
+                if (!layerGpu[i] && InstancingPolicy.TRACE) {
+                    InstancingPolicy.trace("particles: CPU layer " + layer + " mixed=" + gpuLayerMixed[i] + " nonStandard=" + anyNonStandard);
+                }
+                gpuLayerMixed[i] = false;
+            }
+            int maxRecords = InstancedGpu.maxParticleRecords();
+            for (SingleQuadParticle particle : particles) {
+                ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
+                short flags = cache != null ? cache.ephemera$quadFlags() : 0;
+                if (flags >= 0) {
+                    flags = resolveParticleFlags(particle, cache);
+                }
+                if ((flags & FLAG_STANDARD) != 0) {
+                    SingleQuadParticle.Layer layer = gpuLayer(particle, cache, flags);
+                    int slot = snap.layerSlot(layer);
+                    int kind;
+                    if (slot < layerCount && layerGpu[slot] && snap.recordCount() < maxRecords
+                            && (kind = gpuKind(particle, cache, flags)) >= 0) {
+                        addGpuRecord(snap, particle, cache, flags, kind, slot);
+                        continue;
+                    }
+                }
+                snap.addCpu(particle);
+            }
+        } catch (Throwable t) {
+            snap.abandonBuild();
+            throw t;
+        }
+        snap.finishBuild();
+        snap.dynamicLightEpoch = grpDynamicLightEpoch;
+        snap.state.built(ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs());
+        reuseSnapshotLoop(state, particleType, frustum, camera, tick, snap);
+    }
+
+    private static void reuseSnapshotLoop(
+        QuadParticleRenderState state,
+        ParticleRenderType particleType,
+        Frustum frustum,
+        Camera camera,
+        float tick,
+        ParticleGpuSnapshot snap
+    ) {
+        // A captured frustum is independent of the current projection. Keep the CPU test there.
+        if (snap.recordCount() > 0 && grpDepthCheck && grpPlanesLoaded
+                && SheetCaps.fits(snap.recordCount(), snap.cpuCount, frameQuadCount, frameMaxPerSheet)) {
+            ParticleGpuRunHolder holder = (ParticleGpuRunHolder) state;
+            int cpu = 0;
+            for (int i = 0; i < snap.gpuLayerCount; i++) {
+                // Register the first GPU occurrence in queue order, interleaved with CPU adds.
+                while (cpu < snap.cpuBeforeLayer[i]) {
+                    emitSnapshotCpu(snap, cpu++, state, particleType, frustum, camera, tick);
+                }
+                int slot = snap.firstGpuLayer[i];
+                holder.ephemera$ensureLayer(snap.layers[slot]);
+                submitRun(holder, ParticleGpuFrame.addLayer(snap, slot), snap, tick);
+            }
+            while (cpu < snap.cpuCount) {
+                emitSnapshotCpu(snap, cpu++, state, particleType, frustum, camera, tick);
+            }
+            // Count submitted quads once, including those clipped later by the GPU.
+            ((QuadParticleStateDirectAccess) state).ephemera$addParticleCount(snap.recordCount());
+            return;
+        }
+        snap.beginFrameLists();
+        int[] order = snap.order;
+        SingleQuadParticle.Layer lastLayer = null;
+        int lastIdx = -1;
+        for (int k = 0, n = snap.orderCount; k < n; k++) {
+            int entry = order[k];
+            if (entry >= 0) {
+                if (!gpuVisible(snap, entry, tick, frustum)) {
+                    continue;
+                }
+                SingleQuadParticle.Layer layer = snap.layers[snap.recordLayer[entry]];
+                if (layer != lastLayer) {
+                    lastLayer = layer;
+                    lastIdx = resolveSheetIndex(layer);
+                }
+                if (SheetCaps.admit(SHEET_COUNTS, lastIdx, frameMaxPerSheet)) {
+                    markGpuVisible(snap, state, entry);
+                }
+                continue;
+            }
+            emitSnapshotCpu(snap, -1 - entry, state, particleType, frustum, camera, tick);
+        }
+        flushGpuRuns(snap, state, tick);
+    }
+
+    private static void emitSnapshotCpu(ParticleGpuSnapshot snap, int index, QuadParticleRenderState state,
+            ParticleRenderType particleType, Frustum frustum, Camera camera, float tick) {
+        SingleQuadParticle particle = snap.cpu[index];
+        ParticleOcclusionCacheAccess cache = particle instanceof ParticleOcclusionCacheAccess c ? c : null;
+        short flags = cache != null ? cache.ephemera$quadFlags() : 0;
+        if (flags >= 0) {
+            flags = resolveParticleFlags(particle, cache);
+        }
+        try {
+            cpuParticle(particle, cache, flags, state, particleType, frustum, camera, tick);
+        } catch (Throwable t) {
+            snap.state.invalidate();
+            throw t;
+        }
+    }
+
+    private static SingleQuadParticle.Layer gpuLayer(SingleQuadParticle particle, ParticleOcclusionCacheAccess cache, short flags) {
+        SingleQuadParticle.Layer layer = cache != null ? (SingleQuadParticle.Layer) cache.ephemera$constLayer() : null;
+        return layer != null ? layer : resolveLayer((SingleQuadParticleAccessor) particle, cache, flags, true);
+    }
+
+    /** Writes the record with the light, color and UVs the CPU path would emit this tick. */
+    private static int addGpuRecord(ParticleGpuSnapshot snap, SingleQuadParticle particle, ParticleOcclusionCacheAccess cache,
+            short flags, int kind, int slot) {
+        ParticleAccessor p = (ParticleAccessor) particle;
+        SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
+        double px = p.ephemera$x(), py = p.ephemera$y(), pz = p.ephemera$z();
+        byte xform = (byte) ((flags >>> 8) & 0x7F);
+        int light;
+        if (xform == XFORM_FULLBRIGHT) {
+            light = FULLBRIGHT_LIGHT;
+        } else {
+            int base = lightDirectRenderThread(cache, grpCachedLevel, lightEpoch, px, py, pz);
+            // Flame emission depends on the partial tick, so the shader adds it to the base light.
+            // The other inlined transforms (block 15, portal fade) only read the tick-stable age.
+            light = xform == XFORM_NONE || xform == XFORM_FLAME ? base : inlineLight(p, xform, 0f, base);
+        }
+        float a = sqp.ephemera$alpha(), r = sqp.ephemera$rCol(), g = sqp.ephemera$gCol(), b = sqp.ephemera$bCol();
+        int color = (a == 1.0f && r == 1.0f && g == 1.0f && b == 1.0f) ? 0xFFFFFFFF : ARGB.colorFromFloat(a, r, g, b);
+        TextureAtlasSprite spr = sqp.ephemera$sprite();
+        float u0, u1, v0, v1;
+        if ((flags & FLAG_VANILLA_UV) != 0 && spr != null && spr.getClass() == TextureAtlasSprite.class) {
+            u0 = spr.getU0(); u1 = spr.getU1(); v0 = spr.getV0(); v1 = spr.getV1();
+        } else {
+            u0 = sqp.ephemera$u0(); u1 = sqp.ephemera$u1(); v0 = sqp.ephemera$v0(); v1 = sqp.ephemera$v1();
+        }
+        return snap.addRecord(particle, slot, p.ephemera$xo(), p.ephemera$yo(), p.ephemera$zo(), px, py, pz,
+            sqp.ephemera$oRoll(), sqp.ephemera$roll(), sqp.ephemera$quadSize(), u0, u1, v0, v1, color, light,
+            kind, p.ephemera$age(), p.ephemera$lifetime());
+    }
+
+    /** The CPU path's depth, frustum and occlusion tests for one snapshot record this frame. */
+    private static boolean gpuVisible(ParticleGpuSnapshot snap, int record, float tick, Frustum frustum) {
+        double xo = snap.xo[record], yo = snap.yo[record], zo = snap.zo[record];
+        double x = xo + (snap.x[record] - xo) * tick;
+        double y = yo + (snap.y[record] - yo) * tick;
+        double z = zo + (snap.z[record] - zo) * tick;
+        float quadSize = gpuQuadSize(snap.size[record], snap.kind[record], snap.age[record], snap.lifetime[record], tick);
+        double radius = Math.abs(quadSize) * 1.415 + 0.125;
+        double depthForOcc = Double.NaN;
+        if (grpDepthCheck) {
+            double depth = (x - grpCamX) * grpFwdX + (y - grpCamY) * grpFwdY + (z - grpCamZ) * grpFwdZ;
+            if (depth < -radius || depth > grpDepthFar + radius * 3.0 + 16.0) {
+                return false;
+            }
+            depthForOcc = depth;
+        }
+        if (grpPlanesLoaded) {
+            if (!intersectsPlanes(GROUP_FRUSTUM_PLANES, (float) (x - grpFCamX), (float) (y - grpFCamY), (float) (z - grpFCamZ), (float) radius)) {
+                return false;
+            }
+        } else if (!intersectsFrustumSlow(frustum, x, y, z, radius)) {
+            return false;
+        }
+        if (grpOccReady) {
+            SingleQuadParticle owner = snap.owner[record];
+            ParticleOcclusionCacheAccess cache = owner instanceof ParticleOcclusionCacheAccess c ? c : null;
+            return !isParticleOccluded(owner, cache, x, y, z, radius, depthForOcc);
+        }
+        return true;
+    }
+
+    private static void markGpuVisible(ParticleGpuSnapshot snap, QuadParticleRenderState state, int record) {
+        int slot = snap.recordLayer[record];
+        if (snap.layerVisibleCount[slot] == 0) {
+            // Register the layer where vanilla's first add would, keeping layers() and its order.
+            ((ParticleGpuRunHolder) state).ephemera$ensureLayer(snap.layers[slot]);
+        }
+        snap.markVisible(record);
+    }
+
+    private static void submitRun(ParticleGpuRunHolder holder, ParticleGpuFrame.Run run, ParticleGpuSnapshot snap, float tick) {
+        run.forwardX = grpFwdX;
+        run.forwardY = grpFwdY;
+        run.forwardZ = grpFwdZ;
+        run.farDepth = grpDepthFar;
+        run.offsetX = (float) (snap.anchorX - grpCamX);
+        run.offsetY = (float) (snap.anchorY - grpCamY);
+        run.offsetZ = (float) (snap.anchorZ - grpCamZ);
+        run.partialTick = tick;
+        run.qx = grpCamQx; run.qy = grpCamQy; run.qz = grpCamQz; run.qw = grpCamQw;
+        holder.ephemera$addGpuRun(run);
+    }
+
+    private static void flushGpuRuns(ParticleGpuSnapshot snap, QuadParticleRenderState state, float tick) {
+        ParticleGpuRunHolder holder = (ParticleGpuRunHolder) state;
+        int total = 0;
+        for (int slot = 0; slot < snap.layerCount; slot++) {
+            int count = snap.layerVisibleCount[slot];
+            if (count == 0) {
+                continue;
+            }
+            ParticleGpuFrame.Run run = ParticleGpuFrame.addRun(snap, snap.layers[slot], snap.layerVisible[slot], count);
+            submitRun(holder, run, snap, tick);
+            total += count;
+        }
+        if (total != 0) {
+            ((QuadParticleStateDirectAccess) state).ephemera$addParticleCount(total);
+        }
+    }
+
+    /**
+     * One particle through the per-particle path, in queue position: the same tests, sheet cap and
+     * emission as {@link #extractQuadGroupLoop}, without its batching.
+     */
+    private static void cpuParticle(
+        SingleQuadParticle particle, ParticleOcclusionCacheAccess cache, short flags, QuadParticleRenderState state,
+        ParticleRenderType particleType, Frustum frustum, Camera camera, float tick
+    ) {
+        if ((flags & FLAG_STANDARD) == 0) {
+            extractNonStandard(particle, state, particleType, frustum, camera, tick);
+            return;
+        }
+        try {
+            ParticleAccessor p = (ParticleAccessor) particle;
+            double xo = p.ephemera$xo(), yo = p.ephemera$yo(), zo = p.ephemera$zo();
+            double px = p.ephemera$x(), py = p.ephemera$y(), pz = p.ephemera$z();
+            double x = xo + (px - xo) * tick;
+            double y = yo + (py - yo) * tick;
+            double z = zo + (pz - zo) * tick;
+            SingleQuadParticleAccessor sqp = (SingleQuadParticleAccessor) particle;
+            boolean inlineExtract = grpInlineExtract;
+            float quadSize = (inlineExtract && (flags & FLAG_VANILLA_QUAD_SIZE) != 0)
+                ? sqp.ephemera$quadSize()
+                : particle.getQuadSize(tick);
+            double radius = Math.abs(quadSize) * 1.415 + 0.125;
+            if (!Double.isFinite(x + y + z + radius)) {
+                extractVirtual(particle, state, camera, tick, Float.NaN);
+                return;
+            }
+            double depthForOcc = Double.NaN;
+            if (grpDepthCheck) {
+                double depth = (x - grpCamX) * grpFwdX + (y - grpCamY) * grpFwdY + (z - grpCamZ) * grpFwdZ;
+                if (depth < -radius || depth > grpDepthFar + radius * 3.0 + 16.0) {
+                    return;
+                }
+                depthForOcc = depth;
+            }
+            if (grpPlanesLoaded) {
+                if (!intersectsPlanes(GROUP_FRUSTUM_PLANES, (float) (x - grpFCamX), (float) (y - grpFCamY), (float) (z - grpFCamZ), (float) radius)) {
+                    return;
+                }
+            } else if (!intersectsFrustumSlow(frustum, x, y, z, radius)) {
+                return;
+            }
+            if (grpOccReady && isParticleOccluded(particle, cache, x, y, z, radius, depthForOcc)) {
+                return;
+            }
+            SingleQuadParticle.Layer layer = cache != null ? (SingleQuadParticle.Layer) cache.ephemera$constLayer() : null;
+            if (layer == null) {
+                layer = resolveLayer(sqp, cache, flags, inlineExtract);
+            }
+            if (frameMaxPerSheet > 0 && !SheetCaps.admit(SHEET_COUNTS, resolveSheetIndex(layer), frameMaxPerSheet)) {
+                return;
+            }
+            if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {
+                emitInline(particle, cache, state, camera, tick, flags, layer, quadSize, x, y, z, px, py, pz);
+            } else {
+                extractVirtual(particle, state, camera, tick, quadSize);
+            }
+        } catch (Throwable t) {
+            throw particleCrash(t, particle, particleType);
+        }
     }
 
     private static ReportedException particleCrash(Throwable t, SingleQuadParticle particle, ParticleRenderType particleType) {

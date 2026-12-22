@@ -259,7 +259,13 @@ public final class EntityOcclusionManager {
         lastVanillaBeRendererClass = null; lastVanillaBeClass = null;
         occludedEntities = occludedBlockEntities = visibleSections = 0;
     }
+    // Advances on every ClientLevel.tickEntities and on intervening team/mount/score packets.
+    private static long exclusionEpoch;
+
+    public static void invalidateExclusions() { exclusionEpoch++; }
+
     public static void trackLeashes(ClientLevel current) {
+        invalidateExclusions();
         LEASH_HOLDERS.clear();
         if (!EphemeraCommon.config().entityOcclusionCulling && !EphemeraCommon.config().blockStateCulling) {
             PACKET_HOLDERS.clear(); return;
@@ -280,13 +286,21 @@ public final class EntityOcclusionManager {
     public static void leashPacket(int holder) {
         if (holder != 0) { LEASH_HOLDERS.add(holder); PACKET_HOLDERS.add(holder); }
     }
+    public static int stableExclusionFlags(Entity entity) {
+        int bits = entity instanceof FishingHook || entity instanceof EnderDragon || entity instanceof WitherBoss
+                || entity instanceof Guardian || entity instanceof Frog ? 1 : 0;
+        if (entity.isPassenger()) bits |= 2;
+        if (entity.isVehicle()) bits |= 4;
+        return bits;
+    }
+
     public static boolean excluded(Entity entity) {
         // Order cheap field/type checks before SynchedEntityData lookups.
         // Note: CustomName without CustomNameVisible only shows on direct crosshair hit, which is
         // impossible when occluded behind an opaque wall; entity.shouldShowName() checks visibility.
-        return entity.isPassenger() || entity.isVehicle()
-                || entity instanceof FishingHook || entity instanceof EnderDragon || entity instanceof WitherBoss
-                || entity instanceof Guardian || entity instanceof Frog
+        boolean fixed = entity instanceof EntityVisibilityCache cache
+                ? cache.ephemera$excluded(exclusionEpoch) : stableExclusionFlags(entity) != 0;
+        return fixed
                 || (!LEASH_HOLDERS.isEmpty() && LEASH_HOLDERS.contains(entity.getId()))
                 || (entity instanceof Leashable leashable && leashable.getLeashData() != null)
                 || entity.shouldShowName() || entity.isCurrentlyGlowing()
@@ -304,6 +318,10 @@ public final class EntityOcclusionManager {
         return obj != null && sb.getPlayerScoreInfo(entity, obj) != null;
     }
     public static boolean cullEntity(Entity entity, EntityRenderer<?, ?> renderer) {
+        return cullEntity(entity, renderer, null);
+    }
+
+    public static boolean cullEntity(Entity entity, EntityRenderer<?, ?> renderer, AABB currentBounds) {
         if (!EphemeraCommon.config().entityOcclusionCulling || !ready() || entity.level() != level) return false;
         boolean isDisplay = entity instanceof Display;
         if (!isDisplay && !(entity instanceof Mob || entity instanceof ArmorStand
@@ -311,6 +329,12 @@ public final class EntityOcclusionManager {
                 || entity instanceof Painting || entity instanceof FallingBlockEntity)) {
             return false;
         }
+        EntitySweepMemo memo = frameActive && entity instanceof EntityVisibilityCache access
+                ? access.ephemera$sweepMemo() : null;
+        long block = memo == null ? 0 : entity.blockPosition().asLong();
+        boolean hit = memo != null && memo.matches(exclusionEpoch, terrainStamp, block, camCellX, camCellY, camCellZ);
+        // Returning visible is safe even if a name, leash, team or renderer changed mid-tick.
+        if (hit && memo.visible()) return false;
         if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (isDisplay) {
@@ -320,7 +344,7 @@ public final class EntityOcclusionManager {
                 return false;
             }
             if (display.affectedByCulling()) {
-                AABB box = RenderPlatform.cullingBox(renderer, entity);
+                AABB box = currentBounds != null ? currentBounds : RenderPlatform.cullingBox(renderer, entity);
                 minX = box.minX; minY = box.minY; minZ = box.minZ;
                 maxX = box.maxX; maxY = box.maxY; maxZ = box.maxZ;
             } else if (display instanceof Display.TextDisplay textDisplay) {
@@ -358,7 +382,7 @@ public final class EntityOcclusionManager {
                 return false;
             }
         } else {
-            AABB box = RenderPlatform.cullingBox(renderer, entity);
+            AABB box = currentBounds != null ? currentBounds : RenderPlatform.cullingBox(renderer, entity);
             minX = box.minX; minY = box.minY; minZ = box.minZ;
             maxX = box.maxX; maxY = box.maxY; maxZ = box.maxZ;
         }
@@ -388,7 +412,7 @@ public final class EntityOcclusionManager {
             }
         }
         boolean hidden = cached(ENTITIES, entity.getId(), BOUNDS.x0, BOUNDS.y0, BOUNDS.z0,
-                BOUNDS.x1, BOUNDS.y1, BOUNDS.z1);
+                BOUNDS.x1, BOUNDS.y1, BOUNDS.z1, memo, block, hit);
         if (hidden) occludedEntities++;
         return hidden;
     }
@@ -459,6 +483,11 @@ public final class EntityOcclusionManager {
     private static int upper(double v) { return (int) Math.ceil(v * 4); }
     private static boolean cached(DirectMappedSweepCache cache, long id,
                                   double x0, double y0, double z0, double x1, double y1, double z1) {
+        return cached(cache, id, x0, y0, z0, x1, y1, z1, null, 0, false);
+    }
+    private static boolean cached(DirectMappedSweepCache cache, long id,
+                                  double x0, double y0, double z0, double x1, double y1, double z1,
+                                  EntitySweepMemo memo, long block, boolean hit) {
         if (!finite(x0, y0, z0, x1, y1, z1)) return false;
         // Same bound as particles: every blocker the sweep can read stays strictly inside the 320-block
         // chunk invalidation radius, so an edit to any of them always bumps terrainStamp. Fail open beyond.
@@ -467,11 +496,28 @@ public final class EntityOcclusionManager {
         if (fx * fx + fz * fz > ENTITY_OCCLUSION_MAX_HORIZ_SQ) return false;
         int cx = camCellX, cy = camCellY, cz = camCellZ;
         int ax = lower(x0), ay = lower(y0), az = lower(z0), bx = upper(x1), by = upper(y1), bz = upper(z1);
+        if (hit && memo.covers(ax, ay, az, bx, by, bz)) return true;
         long time = frameActive ? now : System.nanoTime();
-        int result = cache.lookup(id, terrainStamp, time, cx, cy, cz, ax, ay, az, bx, by, bz);
-        if (result != DirectMappedSweepCache.MISS) return result == DirectMappedSweepCache.OCCLUDED;
+        long stamp = terrainStamp;
+        int result = cache.lookup(id, stamp, time, cx, cy, cz, ax, ay, az, bx, by, bz);
+        if (result != DirectMappedSweepCache.MISS) {
+            boolean hidden = result == DirectMappedSweepCache.OCCLUDED;
+            if (memo != null) memo.put(exclusionEpoch, stamp, block, cx, cy, cz, ax, ay, az, bx, by, bz, hidden);
+            return hidden;
+        }
         if (frameActive) {
-            int limit = cache.lastResultForId(id) == DirectMappedSweepCache.OCCLUDED
+            int lastRes = cache.lastResultForId(id);
+            if (lastRes == DirectMappedSweepCache.VISIBLE) {
+                double distSq = fx * fx + fz * fz;
+                if (distSq > 96.0 * 96.0) {
+                    if (((frame + id) & 3L) != 0L) {
+                        return false;
+                    }
+                } else if (distSq > 48.0 * 48.0 && ((frame + id) & 1L) != 0L) {
+                    return false;
+                }
+            }
+            int limit = lastRes == DirectMappedSweepCache.OCCLUDED
                     ? MAX_OCCLUDED_RECHECK_TESTS
                     : MAX_SWEEP_TESTS_PER_FRAME;
             if (frameSweepTests >= limit) {
@@ -483,7 +529,8 @@ public final class EntityOcclusionManager {
         if (frameActive) {
             frameSweepTests += SWEEP.lastTestsUsed();
         }
-        cache.put(id, terrainStamp, time, cx, cy, cz, ax, ay, az, bx, by, bz, hidden);
+        cache.put(id, stamp, time, cx, cy, cz, ax, ay, az, bx, by, bz, hidden);
+        if (memo != null) memo.put(exclusionEpoch, stamp, block, cx, cy, cz, ax, ay, az, bx, by, bz, hidden);
         return hidden;
     }
     private static boolean finite(double a, double b, double c, double d, double e, double f) {

@@ -17,6 +17,16 @@ public final class FrameGraphPool {
 		void ephemera$recyclePassCollections();
 	}
 
+	public interface ReleasableHandle {
+		ReleasableHandle ephemera$nextAliasedHandle();
+
+		void ephemera$recycleHandleBitSet();
+	}
+
+	public interface ResourceHandleRoot {
+		ReleasableHandle ephemera$initialHandle();
+	}
+
 	static final int MAX_POOLED_BITSETS = 128;
 	static final int MAX_POOLED_LISTS = 128;
 	static final int MAX_LIST_RETAIN_SIZE = 256;

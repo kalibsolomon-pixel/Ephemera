@@ -6,16 +6,26 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class LatestReadyOverlapTest {
 	@Test
-	void oneLateRenderDoesNotForceTwelveSynchronousFrames() {
+	void preInputWaitRequiresAnActiveVisibleWindow() {
+		assertTrue(LatestReadyOverlap.canWaitBeforeInput(true, false));
+		assertFalse(LatestReadyOverlap.canWaitBeforeInput(true, true));
+		assertFalse(LatestReadyOverlap.canWaitBeforeInput(false, false));
+		assertFalse(LatestReadyOverlap.canWaitBeforeInput(false, true));
+	}
+
+	@Test
+	void onlyBackpressureOrThreeConsecutiveSlowIntervalsEndOverlap() {
 		var overlap = new LatestReadyOverlap();
 		long t = 1_000_000_000L;
-		for (int i = 0; i < 13; i++) overlap.onPresent(t += 1_550_000, 240);
-		assertTrue(overlap.onPresent(t += 9_850_000, 240, true));
-		assertTrue(overlap.onPresent(t += 1_550_000, 240));
-		assertFalse(overlap.onPresent(t += 9_850_000, 240, false), "Acquisition stalled");
-		for (int i = 0; i < 13; i++) overlap.onPresent(t += 1_550_000, 240);
-		assertTrue(overlap.onPresent(t += 9_850_000, 240, true));
-		assertFalse(overlap.onPresent(t += 9_850_000, 240, true), "Sustained slow rendering");
+		for (int i = 0; i < 13; i++) overlap.onPresent(t += 1_550_000, 200);
+		assertTrue(overlap.onPresent(t += 9_850_000, 200, 2_499_999));
+		assertTrue(overlap.onPresent(t += 3_750_000, 200));
+		assertTrue(overlap.onPresent(t += 3_749_999, 200));
+		assertTrue(overlap.onPresent(t += 3_750_000, 200));
+		assertTrue(overlap.onPresent(t += 3_750_000, 200));
+		assertFalse(overlap.onPresent(t += 3_750_000, 200));
+		for (int i = 0; i < 12; i++) overlap.onPresent(t += 1_550_000, 200);
+		assertFalse(overlap.onPresent(t += 2_600_000, 200, 2_500_000));
 	}
 
 	@Test
@@ -29,7 +39,7 @@ final class LatestReadyOverlapTest {
 		for (int i = 0; i < 11; i++) assertFalse(overlap.onPresent(t += 1_500_000, 240));
 		assertTrue(overlap.onPresent(t += 1_500_000, 240));
 		assertTrue(overlap.onPresent(t += 2_800_000, 240));
-		assertFalse(overlap.onPresent(t += 4_100_000, 240));
+		assertFalse(overlap.onPresent(t += 4_100_000, 240, 3_000_000));
 		assertFalse(overlap.onPresent(t += 700_000, 240));
 	}
 

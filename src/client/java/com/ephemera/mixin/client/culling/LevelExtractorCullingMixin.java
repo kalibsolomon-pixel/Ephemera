@@ -3,6 +3,7 @@ package com.ephemera.mixin.client.culling;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.render.culling.EntityExtractPassCache;
 import com.ephemera.render.culling.EntityOcclusionManager;
+import com.ephemera.render.culling.RenderStatePool;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -56,6 +57,7 @@ public abstract class LevelExtractorCullingMixin {
     }
     @Inject(method = "extract", at = @At("RETURN"))
     private void ephemera$end(CallbackInfo ci) {
+        RenderStatePool.endAllExtract();
         if (this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
             passCache.ephemera$endExtractPass();
         }
@@ -66,6 +68,7 @@ public abstract class LevelExtractorCullingMixin {
     @Inject(method = "extractVisibleEntities", at = @At("HEAD"))
     private void ephemera$beginEntityExtractPass(Camera camera, Frustum frustum, DeltaTracker tracker,
                                                  LevelRenderState state, CallbackInfo ci) {
+        RenderStatePool.beginEntityExtract();
         if (EphemeraCommon.config().entityRendererDirectCache
             && this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
             passCache.ephemera$beginExtractPass();
@@ -73,12 +76,22 @@ public abstract class LevelExtractorCullingMixin {
     }
     @Inject(method = "extractVisibleEntities", at = @At("RETURN"))
     private void ephemera$endEntityExtractPass(CallbackInfo ci) {
+        RenderStatePool.endEntityExtract();
         if (this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
             passCache.ephemera$endExtractPass();
         }
     }
+    @Inject(method = "extractVisibleBlockEntities", at = @At("HEAD"))
+    private void ephemera$beginBeExtractPass(CallbackInfo ci) {
+        RenderStatePool.beginBlockEntityExtract();
+    }
+    @Inject(method = "extractVisibleBlockEntities", at = @At("RETURN"))
+    private void ephemera$endBeExtractPass(CallbackInfo ci) {
+        RenderStatePool.endBlockEntityExtract();
+    }
     @Inject(method = "setLevel", at = @At("HEAD"))
     private void ephemera$world(ClientLevel level, CallbackInfo ci) {
+        RenderStatePool.endAllExtract();
         if (this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
             passCache.ephemera$endExtractPass();
         }

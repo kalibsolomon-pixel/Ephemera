@@ -76,6 +76,13 @@ public final class ShadowPiecesListPool {
 		}
 	}
 
+	/** Stages a single non-RenderStatePool entity state for shadow-list recycling on next reset. */
+	public static void stageOne(Releasable releasable) {
+		if (releasable != null && stagedCount < MAX_POOLED && isRenderThread()) {
+			STAGED[stagedCount++] = releasable;
+		}
+	}
+
 	/**
 	 * Detaches and recycles all previously staged entity render states once the frame's shadow
 	 * feature rendering has completed.

@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/render/terrain/ChunkRenderBatcher.java
 +++ client/java/com/ephemera/render/terrain/ChunkRenderBatcher.java
-@@ -98,6 +98,8 @@
+@@ -97,6 +97,8 @@
  	private int[] instY = new int[256];
  	private int[] instZ = new int[256];
  	private float[] instVis = new float[256];
@@ -9,7 +9,7 @@
  	private int instCount;
  
  	// Fading sections inside the instance buffer: only their visibility float updates during reuse.
-@@ -242,6 +244,8 @@
+@@ -233,6 +235,8 @@
  			instY = new int[256];
  			instZ = new int[256];
  			instVis = new float[256];
@@ -18,7 +18,7 @@
  		}
  		instCount = 0;
  		meshSolidTaskCount = 0;
-@@ -302,7 +306,7 @@
+@@ -293,7 +297,7 @@
  		long now = Util.getMillis();
  		VisibleSpriteTracker.beginFrame(now);
  
@@ -27,7 +27,7 @@
  		atlasWidth = blockAtlas.getWidth(0);
  		atlasHeight = blockAtlas.getHeight(0);
  		frameModelView.set(modelViewMatrix);
-@@ -313,8 +317,8 @@
+@@ -305,8 +309,8 @@
  		boolean wireframe = levelRenderState.renderWireframeTerrain;
  		int cullMask = 0;
  		for (int l = 0; l < LAYER_COUNT; l++) {
@@ -38,7 +38,7 @@
  			if (layerCull) {
  				cullMask |= 1 << l;
  			}
-@@ -521,7 +525,7 @@
+@@ -475,7 +479,7 @@
  		GpuBufferSlice terrainTransformUbo = RenderSystem.getDynamicUniforms()
  			.writeTerrainTransform(frameModelView, atlasWidth, atlasHeight);
  		GpuBufferSlice updatedInst = instDirty && instCount > 0
@@ -47,7 +47,7 @@
  			: null;
  		if (!plan.reuse(terrainTransformUbo, updatedInst)) {
  			return null;
-@@ -600,25 +604,6 @@
+@@ -566,25 +570,6 @@
  		if (!regionShared && visibility == 1.0f) {
  			prepUnbakedCount++;
  		}
@@ -73,7 +73,7 @@
  		int custom = state.customIndexMask;
  		int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
  		if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
-@@ -634,7 +619,14 @@
+@@ -600,7 +585,14 @@
  			int bit = 1 << l;
  			mask &= mask - 1;
  			GpuBuffer vertexBuffer = state.vertexBuffers[l];
@@ -89,7 +89,7 @@
  			if ((custom & bit) != 0) {
  				plan.addIndexed(l, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
  					state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
-@@ -1061,28 +1053,6 @@
+@@ -1018,28 +1010,6 @@
  							unbakedCount++;
  						}
  
@@ -118,7 +118,7 @@
  						int custom = state.customIndexMask;
  						int directionalLayers = layout != null ? mask & cullMask & ~custom : 0;
  						if (directionalLayers != 0 && !(Math.abs(cx - state.lastCamX) <= DIR_CULL_REUSE_RADIUS
-@@ -1099,7 +1069,14 @@
+@@ -1056,7 +1026,14 @@
  							int bit = 1 << l;
  							mask &= mask - 1;
  							GpuBuffer vertexBuffer = state.vertexBuffers[l];
@@ -134,7 +134,7 @@
  							if ((custom & bit) != 0) {
  								plan.addIndexed(l, vertexBuffer, state.indexBuffers[l], state.indexTypes[l],
  									state.firstIndices[l], state.indexCounts[l], baseVertex, instIdx);
-@@ -1180,7 +1157,7 @@
+@@ -1142,7 +1119,7 @@
  		GpuBufferSlice terrainTransformUbo = RenderSystem.getDynamicUniforms()
  			.writeTerrainTransform(frameModelView, atlasWidth, atlasHeight);
  		GpuBufferSlice instSlice = instCount > 0
@@ -143,16 +143,16 @@
  			: null;
  		plan.finish(terrainTransformUbo, instSlice);
  		int maxIndices = plan.maxIndicesRequired();
-@@ -1190,7 +1167,7 @@
+@@ -1152,7 +1129,7 @@
  
  		if (DIAG && now - lastDiagMs >= 2000L) {
  			lastDiagMs = now;
 -			TerrainFeatures.LOGGER.info("TerrainDiag(26.3): visible={} fogCulled={} meshSec={} meshTasks={}/{} instances={} batches={} cmds={} fading={} unbaked={} sortTrans={} reused={} rebuilt={}",
 +			TerrainFeatures.LOGGER.info("TerrainDiag(26.4): visible={} fogCulled={} meshSec={} meshTasks={}/{} instances={} batches={} cmds={} fading={} unbaked={} sortTrans={} reused={} rebuilt={}",
- 				size, fogCulled, meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, instCount, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, unbakedCount, sortTranslucent, reusedFrames, rebuiltFrames);
+ 				size, planBounds.culled(), meshSectionCount, meshSolidTaskCount, meshCutoutTaskCount, instCount, plan.lastBatchCount(), plan.lastCommandCount(), fadingCount, unbakedCount, sortTranslucent, reusedFrames, rebuiltFrames);
  		}
  
-@@ -1393,6 +1370,8 @@
+@@ -1337,6 +1314,8 @@
  			instY = java.util.Arrays.copyOf(instY, next);
  			instZ = java.util.Arrays.copyOf(instZ, next);
  			instVis = java.util.Arrays.copyOf(instVis, next);

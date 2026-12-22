@@ -133,6 +133,8 @@ public final class VulkanMeshTerrainEngine {
 
 	// Reusable per-frame scratch (zero GC)
 	private final Matrix4f clipMatrix = new Matrix4f();
+	private final Matrix4f frameModelView = new Matrix4f();
+	private final Matrix4f mvpMatrix = new Matrix4f();
 	private final float[] clipFloats = new float[16];
 	private final float[] frustumPlanes = new float[VulkanFrustumMath.PLANE_FLOATS];
 	private final ByteBuffer indirectResetBuf = ByteBuffer.allocateDirect(VulkanMeshArena.INDIRECT_CMD_BYTES).order(ByteOrder.nativeOrder());
@@ -285,6 +287,41 @@ public final class VulkanMeshTerrainEngine {
 		}
 	}
 
+	/**
+	 * Makes uploads possible before {@link #beginFrame()} runs this frame, e.g. from the terrain
+	 * upload pass. Unlike {@code beginFrame} it does not advance the arena's frame ring.
+	 */
+	public boolean beginUploads() {
+		if (isFrameReady()) {
+			return true;
+		}
+		if (!isAvailable() || arena == null) {
+			return false;
+		}
+		GpuDevice gpu = RenderSystem.getDevice();
+		VulkanEncoderBridge bridge = bridgeFor(gpu);
+		if (bridge == null) {
+			return false;
+		}
+		frameDevice = gpu;
+		frameBridge = bridge;
+		return true;
+	}
+
+	/** Records the section copies gathered since the last flush, one per destination pool. */
+	public void flushUploads() {
+		VulkanMeshArena currentArena = arena;
+		VulkanEncoderBridge bridge = frameBridge;
+		if (currentArena == null || bridge == null) {
+			return;
+		}
+		try {
+			currentArena.flushUploads((VulkanCommandEncoder) bridge, bridge);
+		} catch (Throwable t) {
+			disable(t);
+		}
+	}
+
 	public void releaseSection(@Nullable VulkanMeshSectionHandle handle) {
 		VulkanMeshArena currentArena = arena;
 		if (handle != null && currentArena != null) {
@@ -329,7 +366,7 @@ public final class VulkanMeshTerrainEngine {
 		frameCutoutTasks = 0;
 		frameActiveLayerMask = 0;
 		int totalTasks = solidTaskCount + cutoutTaskCount;
-		if (arena == null || !isFrameReady() || totalTasks <= 0 || activeLayerMask == 0
+		if (arena == null || !isFrameReady() || totalTasks <= 0 || activeLayerMask == 0 || projection == null
 			|| (!taskShaderMode && solidTaskCount > computeGroupLimit)
 			|| pipelinePolicy.solidPipeline() == 0L || pipelinePolicy.cutoutPipeline() == 0L) {
 			return false;
@@ -337,6 +374,7 @@ public final class VulkanMeshTerrainEngine {
 		try {
 			VulkanEncoderBridge bridge = frameBridge;
 			VulkanCommandEncoder encoder = (VulkanCommandEncoder) bridge;
+			arena.flushUploads(encoder, bridge);
 
 			if (visibilityBatch.size() > 0) {
 				arena.uploadVisibilityUpdates(encoder, bridge, visibilityBatch);
@@ -344,10 +382,12 @@ public final class VulkanMeshTerrainEngine {
 			arena.syncVisibilityRing(encoder);
 			arena.writeTaskLists(encoder, solidTasks, solidTaskCount, cutoutTasks, cutoutTaskCount, taskListVersion);
 
-			// Extract 6 Vulkan frustum planes from projection * modelView (camera-relative space)
-			boolean gpuFrustumCull = EphemeraCommon.config().terrainVulkanGpuCulling && projection != null;
+			// projection * modelView (camera-relative space): the frustum planes, and the Mvp until a
+			// draw replaces it with the projection the level pass binds.
+			clipMatrix.set(projection).mul(modelView);
+			frameModelView.set(modelView);
+			boolean gpuFrustumCull = EphemeraCommon.config().terrainVulkanGpuCulling;
 			if (gpuFrustumCull) {
-				clipMatrix.set(projection).mul(modelView);
 				clipMatrix.get(clipFloats);
 				VulkanFrustumMath.extractPlanes(clipFloats, true, frustumPlanes);
 			}
@@ -384,10 +424,7 @@ public final class VulkanMeshTerrainEngine {
 			// Write MeshFrame UBO straight into mapped ReBAR ring buffer (80 bytes on lean default path; 112 with held light / compute fallback)
 			VulkanMeshArena.GpuBuf meshFrame = arena.meshFrameBuf();
 			long mf = meshFrame.mappedPtr;
-			modelView.get(clipFloats);
-			for (int i = 0; i < 16; i++) {
-				MemoryUtil.memPutFloat(mf + ((long) i << 2), clipFloats[i]);
-			}
+			writeMatrix(mf, clipMatrix);
 			MemoryUtil.memPutInt(mf + 64L, atlasW);
 			MemoryUtil.memPutInt(mf + 68L, atlasH);
 			MemoryUtil.memPutInt(mf + 72L, 0);
@@ -422,8 +459,8 @@ public final class VulkanMeshTerrainEngine {
 					indirectResetBuf.putInt(w);
 				}
 				indirectResetBuf.flip();
+				bridge.ephemera$recordBufferTransferWrite(indirect.buffer, 0L, VulkanMeshArena.INDIRECT_CMD_BYTES);
 				VK12.vkCmdUpdateBuffer(cmd, indirect.buffer, 0L, indirectResetBuf);
-				bridge.ephemera$markTransferWrite();
 				bridge.ephemera$flushBarriers();
 
 				VK12.vkCmdBindPipeline(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline);
@@ -511,6 +548,13 @@ public final class VulkanMeshTerrainEngine {
 			rp.ephemera$invalidateAfterExternalDraw();
 
 			if (!descriptorsAlreadyPushed) {
+				// The bound projection adds view bobbing and screen effects to the camera's.
+				Matrix4fc levelProjection = ProjectionCapture.lookup(projSlice);
+				if (levelProjection != null) {
+					VulkanMeshArena.GpuBuf meshFrame = arena.meshFrameBuf();
+					writeMatrix(meshFrame.mappedPtr, mvpMatrix.set(levelProjection).mul(frameModelView));
+					arena.flushAllocation(meshFrame, 64L);
+				}
 				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
 					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
 			}
@@ -535,6 +579,13 @@ public final class VulkanMeshTerrainEngine {
 		} catch (Throwable t) {
 			disable(t);
 			return false;
+		}
+	}
+
+	private void writeMatrix(long address, Matrix4fc matrix) {
+		matrix.get(clipFloats);
+		for (int i = 0; i < 16; i++) {
+			MemoryUtil.memPutFloat(address + ((long) i << 2), clipFloats[i]);
 		}
 	}
 

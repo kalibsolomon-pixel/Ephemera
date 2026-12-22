@@ -1,14 +1,13 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import org.joml.Vector3d;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Vanilla's occlusion-graph ray march (the {@code >60}-block visibility walk over each face of
@@ -28,45 +27,43 @@ public abstract class SectionOcclusionGraphRayMarchMixin {
 	private static final ThreadLocal<BlockPos.MutableBlockPos> EPHEMERA$MARCH_POS = ThreadLocal.withInitial(
 		BlockPos.MutableBlockPos::new);
 
-
-	@WrapOperation(
+	@Redirect(
 		method = "runUpdates",
 		at = @At(value = "NEW", target = "(DDD)Lorg/joml/Vector3d;", ordinal = 0)
 	)
-	private static Vector3d ephemera$marchCorner(double x, double y, double z, Operation<Vector3d> original) {
+	private Vector3d ephemera$marchCorner(double x, double y, double z) {
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
-			return original.call(x, y, z);
+			return new Vector3d(x, y, z);
 		}
 		Vector3d corner = EPHEMERA$RAY_SCRATCH.get()[0];
 		corner.set(x, y, z);
 		return corner;
 	}
 
-	@WrapOperation(
+	@Redirect(
 		method = "runUpdates",
 		at = @At(value = "NEW", target = "(DDD)Lorg/joml/Vector3d;", ordinal = 1)
 	)
-	private static Vector3d ephemera$marchRay(double x, double y, double z, Operation<Vector3d> original) {
+	private Vector3d ephemera$marchRay(double x, double y, double z) {
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
-			return original.call(x, y, z);
+			return new Vector3d(x, y, z);
 		}
 		Vector3d ray = EPHEMERA$RAY_SCRATCH.get()[1];
 		ray.set(x, y, z);
 		return ray;
 	}
 
-	@WrapOperation(
+	@Redirect(
 		method = "runUpdates",
 		at = @At(
 			value = "INVOKE",
 			target = "Lnet/minecraft/core/BlockPos;containing(DDD)Lnet/minecraft/core/BlockPos;"
 		)
 	)
-	private static BlockPos ephemera$marchPos(double x, double y, double z, Operation<BlockPos> original) {
+	private BlockPos ephemera$marchPos(double x, double y, double z) {
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
-			return original.call(x, y, z);
+			return BlockPos.containing(x, y, z);
 		}
 		return EPHEMERA$MARCH_POS.get().set(Mth.floor(x), Mth.floor(y), Mth.floor(z));
 	}
-
 }

@@ -17,11 +17,52 @@ def write_run(base: Path, subdir: str, filename: str, scenes: dict) -> None:
     (d / filename).write_text(json.dumps({"scenes": scenes}), encoding="utf-8")
 
 
+class AuroraBenchmarkTest(unittest.TestCase):
+    def test_only_aurora_run_copies_disable_extra_overlays(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            world = root / "world"
+            world.mkdir()
+            mod = root / "aurora-3.14.0.jar"
+            mod.touch()
+            with patch.object(run_bench, "DEFAULT_WORLD_SRC", world), patch.object(run_bench, "find_mod", return_value=mod):
+                run_bench.prepare_run_dir(root / "aurora", [mod.name], "OPENGL")
+                run_bench.prepare_run_dir(root / "standalone", [], "OPENGL")
+            config = json.loads((root / "aurora/config/aurora.json").read_text())
+            for key in ("armorHudEnabled", "crosshairEnabled", "keystrokesEnabled", "hitboxEnabled", "hitboxTargetEnabled"):
+                self.assertFalse(config[key])
+            self.assertFalse(any(layout["enabled"] for layout in config["moduleLayouts"].values()))
+            self.assertNotIn("vanillaHudEnabled", config)
+            self.assertFalse((root / "standalone/config/aurora.json").exists())
+
+
 class MotionValidationTest(unittest.TestCase):
+    @staticmethod
+    def motion_scene():
+        return {"unfocusedFrames": 0, "cameraTruncated": False, "samples": 60, "cameraSteps": 60,
+                "mouseSampleInterval": {"samples": 60},
+                "mouseSampleToCompletion": {"medianMs": 1.2, "tickSamples": 5, "normalSamples": 55},
+                "interpolation": {"tickSamples": 5, "normalSamples": 55}}
+
+    def test_pan_requires_a_complete_pair_for_every_frame_even_without_presentmon(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        scene = dict(self.motion_scene(), scriptedTurns=61, pairedTurns=61)
+        run = {"scenes": {"camera_pan": scene}}
+        self.assertFalse(run_bench.validation_errors(run, False))
+        for field, value in (("scriptedTurns", 60), ("pairedTurns", 60), ("unfocusedFrames", 1),
+                             ("cameraTruncated", True), ("cameraSteps", 59), ("mouseSampleToCompletion", {}),
+                             ("mouseSampleToCompletion", {"tickSamples": 4, "normalSamples": 56}),
+                             ("interpolation", {"normalSamples": 55}), ("mouseSampleInterval", {"samples": 59})):
+            with self.subTest(field=field), patch.dict(scene, {field: value}):
+                self.assertTrue(run_bench.validation_errors(run, False))
+
     def test_strict_mode_requires_focused_complete_presentation(self):
         with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
             import run_bench
-        scene = {"unfocusedFrames": 0}
+        scene = dict(self.motion_scene(), scriptedTurns=61, pairedTurns=61)
         run = {"scenes": {"camera_pan": scene}}
         self.assertFalse(run_bench.validation_errors(run, False))
         self.assertTrue(run_bench.validation_errors(run, True))
@@ -38,8 +79,8 @@ class MotionValidationTest(unittest.TestCase):
     def test_combat_requires_input_movement_and_observed_damage(self):
         with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
             import run_bench
-        scene = {"syntheticReports": 8000, "cameraDistanceDegrees": 460, "travelXBlocks": 3,
-                 "mouseSampleToCompletion": {"medianMs": 1.2}, "targetHurtTicks": 3,
+        scene = {**self.motion_scene(), "syntheticReports": 8000, "cameraDistanceDegrees": 460, "travelXBlocks": 3,
+                 "cameraReverseSteps": 20, "cameraStationarySteps": 2, "targetHurtTicks": 3,
                  "targetPositionPackets": 10, "targetMovingSamples": 25,
                  "unfocusedFrames": 0, "ungrabbedSamples": 0}
         run = {"scenes": {"combat": scene}}

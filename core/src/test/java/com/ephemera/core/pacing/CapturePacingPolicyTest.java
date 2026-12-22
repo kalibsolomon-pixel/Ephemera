@@ -54,4 +54,19 @@ final class CapturePacingPolicyTest {
 		// Unlimited maxImageCount (0 per Vulkan spec) -> 4 images
 		assertEquals(4, CapturePacingPolicy.preferredVulkanSwapchainImages(2, 0, 3, true, true, false));
 	}
+
+	@Test
+	void uncappedSwapchainLeavesRoomForTwoDeepPreAcquire() {
+		// A surface minimum of 3 needs 5 images before the presenter can pre-acquire two.
+		assertEquals(5, CapturePacingPolicy.preferredVulkanSwapchainImages(3, 8, 3, true, true, false));
+		assertEquals(5, CapturePacingPolicy.preferredVulkanSwapchainImages(3, 0, 3, true, false, false));
+		assertEquals(6, CapturePacingPolicy.preferredVulkanSwapchainImages(4, 0, 3, true, false, false));
+		// Still clamped by maxImageCount, and never below the surface minimum.
+		assertEquals(4, CapturePacingPolicy.preferredVulkanSwapchainImages(3, 4, 3, true, true, false));
+		assertEquals(3, CapturePacingPolicy.preferredVulkanSwapchainImages(3, 3, 3, true, true, false));
+		// FIFO keeps the vanilla request.
+		assertEquals(3, CapturePacingPolicy.preferredVulkanSwapchainImages(3, 8, 3, false, true, false));
+		// A minimum of 2 keeps the existing 4-image request.
+		assertEquals(4, CapturePacingPolicy.preferredVulkanSwapchainImages(2, 8, 3, true, true, false));
+	}
 }

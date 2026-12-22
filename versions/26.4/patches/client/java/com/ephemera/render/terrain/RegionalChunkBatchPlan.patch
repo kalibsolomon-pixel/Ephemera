@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/render/terrain/RegionalChunkBatchPlan.java
 +++ client/java/com/ephemera/render/terrain/RegionalChunkBatchPlan.java
-@@ -571,13 +571,13 @@
+@@ -617,13 +617,13 @@
  	 */
  	public boolean renderLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
  								GpuTextureView blockAtlas, GpuTextureView lightmap,
@@ -16,7 +16,7 @@
  				owner = null;
  				built = false;
  				return false;
-@@ -593,7 +593,7 @@
+@@ -639,7 +639,7 @@
  
  	private boolean executeLayers(ChunkSectionLayer[] groupLayers, GpuSampler sampler, RenderPass pass,
  								  GpuTextureView blockAtlas, GpuTextureView lightmap,
@@ -25,7 +25,7 @@
  		RenderSystem.AutoStorageIndexBuffer sequential = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
  		GpuBuffer sequentialBuffer = maxIndicesRequired == 0 ? null : sequential.getBuffer();
  		IndexType sequentialType = maxIndicesRequired == 0 ? null : sequential.type();
-@@ -609,12 +609,16 @@
+@@ -655,12 +655,16 @@
  
  		for (ChunkSectionLayer chunkLayer : groupLayers) {
  			if (meshEngine.hasLayerDraw(chunkLayer)) {
@@ -44,7 +44,7 @@
  					return false;
  				}
  				meshDescriptorsPushed = true;
-@@ -629,12 +633,20 @@
+@@ -676,12 +680,20 @@
  				pass.setUniform("TerrainUniform", transformUbo);
  				pass.setUniform("Sampler0", blockAtlas, sampler);
  				pass.setUniform("Sampler2", lightmap, lightmapSampler);
@@ -68,7 +68,7 @@
  				instanceBound = true;
  			}
  			GpuBuffer boundVertex = null;
-@@ -648,7 +660,7 @@
+@@ -695,7 +707,7 @@
  					continue;
  				}
  				if (b.vertexBuffer != boundVertex) {
