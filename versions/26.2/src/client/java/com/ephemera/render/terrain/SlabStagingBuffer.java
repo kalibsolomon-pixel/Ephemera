@@ -9,6 +9,7 @@ import com.mojang.blaze3d.buffers.GpuFence;
 import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.vertex.StagingBuffer;
+import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import org.jspecify.annotations.Nullable;
@@ -42,7 +43,7 @@ public final class SlabStagingBuffer extends StagingBuffer {
 	private final long[] addresses = new long[MAX_SLABS];
 	private final long[] liveBytes = new long[MAX_SLABS];
 	// Upload frames stand in for submits: copies made in frame f are done once f's fence signals.
-	private final ArrayDeque<long[]> fenceFrames = new ArrayDeque<>();
+	private final LongArrayFIFOQueue fenceFrames = new LongArrayFIFOQueue();
 	private final ArrayDeque<GpuFence> fences = new ArrayDeque<>();
 	private volatile long frame = 1;
 	private volatile long completedFrame;
@@ -56,8 +57,13 @@ public final class SlabStagingBuffer extends StagingBuffer {
 	public SlabStagingBuffer(String name, GpuDevice device) {
 		this.name = name;
 		this.device = device;
-		for (int i = 0; i < MIN_SLABS; i++) {
-			back(i);
+		try {
+			for (int i = 0; i < MIN_SLABS; i++) {
+				back(i);
+			}
+		} catch (Throwable t) {
+			close();
+			throw t;
 		}
 		slabs.setGrowthLimit(backed);
 	}
@@ -78,7 +84,13 @@ public final class SlabStagingBuffer extends StagingBuffer {
 	private void back(int slab) {
 		GpuBuffer buffer = device.createBuffer(() -> name + " slab " + slab,
 			GpuBuffer.USAGE_MAP_WRITE | GpuBuffer.USAGE_COPY_SRC, SLAB_BYTES);
-		GpuBufferSlice.MappedView view = buffer.map(false, true);
+		GpuBufferSlice.MappedView view;
+		try {
+			view = buffer.map(false, true);
+		} catch (Throwable t) {
+			buffer.close();
+			throw t;
+		}
 		buffers[slab] = buffer;
 		views[slab] = view;
 		addresses[slab] = MemoryUtil.memAddress(view.data());
@@ -150,12 +162,12 @@ public final class SlabStagingBuffer extends StagingBuffer {
 		long current = frame;
 		if (copiedThisFrame) {
 			fences.add(encoder.createFence());
-			fenceFrames.add(new long[] {current});
+			fenceFrames.enqueue(current);
 			copiedThisFrame = false;
 		}
 		while (!fences.isEmpty() && fences.peek().awaitCompletion(0L)) {
 			fences.poll().close();
-			completedFrame = fenceFrames.poll()[0];
+			completedFrame = fenceFrames.dequeueLong();
 		}
 		if (fences.isEmpty()) {
 			// Nothing in flight copies out of any slab.

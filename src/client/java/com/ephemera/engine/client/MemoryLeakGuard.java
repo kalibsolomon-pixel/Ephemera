@@ -9,6 +9,7 @@ import com.ephemera.render.culling.DormantBlockEntityFilter;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.culling.ParticleCullingManager;
+import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.render.culling.ShadowPiecesListPool;
 import com.ephemera.render.engine.RenderTypesEntityCache;
 import com.ephemera.render.gui.GuiBlitCache;
@@ -17,7 +18,9 @@ import com.ephemera.render.gui.GuiTooltipCache;
 import com.ephemera.render.gui.HudLayerReplay;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.render.instancing.InstancingPolicy;
+import com.ephemera.render.instancing.ModelGeometryCache;
 import com.ephemera.render.instancing.ModelInstancing;
+import com.ephemera.render.instancing.ParticleGpuFrame;
 import com.ephemera.render.terrain.UberGpuBufferHysteresis;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
@@ -81,6 +84,9 @@ public final class MemoryLeakGuard {
 	/** Drops static references that would otherwise keep the previous {@code ClientLevel} and player reachable. */
 	private static void releaseLevelReferences() {
 		ModelInstancing.clearDispatch();
+		ModelGeometryCache.requestClear();
+		ParticleGpuFrame.clear();
+		RenderStatePool.clear();
 		GuiItemStateCache.clear();
 		GuiBlitCache.clearAll();
 		GuiTooltipCache.clear();

@@ -554,9 +554,18 @@ public final class VulkanAsyncPresenter {
 	 * reused. Returns how many there were.
 	 */
 	public static int drainAcquires(IntConsumer signaled) {
+		return drainAcquires(signaled, null);
+	}
+
+	/**
+	 * Render thread: drains both lanes, handing signaled semaphores to {@code signaled} and
+	 * unsignaled/failed semaphores to {@code unsignaled} (when non-null) so callers can free
+	 * their semaphore pool slots immediately.
+	 */
+	public static int drainAcquires(IntConsumer signaled, IntConsumer unsignaled) {
 		awaitIdle();
 		waitedSinceHarvest = false;
-		int count = ACQUIRES.drain(VK12.VK_SUCCESS, KHRSwapchain.VK_SUBOPTIMAL_KHR, signaled);
+		int count = ACQUIRES.drain(VK12.VK_SUCCESS, KHRSwapchain.VK_SUBOPTIMAL_KHR, signaled, unsignaled);
 		latestPresentResult = VK12.VK_SUCCESS;
 		presentEnqueuedSeq = presentDoneSeq;
 		return count;

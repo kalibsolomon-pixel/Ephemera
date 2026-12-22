@@ -47,7 +47,8 @@ public final class DynamicLightFades {
 		target = Math.clamp(target, 0, DynamicLightGrid.MAX_LEVEL);
 		int old = previous.indices.isEmpty() ? -1 : previous.indices.getOrDefault(id, -1);
 		if (old < 0 && target == 0) return 0;
-		int index = current.indices.size();
+		int existing = current.indices.getOrDefault(id, -1);
+		int index = existing >= 0 ? existing : current.indices.size();
 		if (index >= MAX_TRACKED) return target;
 		// Evaluate the old target up to discovery time. A new target must never
 		// retroactively brighten or darken the whole preceding scan interval.
@@ -58,7 +59,9 @@ public final class DynamicLightFades {
 			from = HeldWorldLightMath.smoothLevel(previous.from[old], previous.to[old], scanSeconds);
 		}
 		if (from == 0 && target == 0) return 0;
-		current.indices.put(id, index);
+		if (existing < 0) {
+			current.indices.put(id, index);
+		}
 		current.from[index] = from;
 		current.to[index] = target;
 		changing |= from != target;

@@ -141,9 +141,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 				anySkipped = true;
 			}
 		}
-		if (totalStaged == 0) {
-			// Only meshlet tickets wait: nothing competes with them for the budget.
-			DirectMeshletUploads.drain(null, DirectMeshletPolicy.epoch());
+		if (totalStaged == 0 && !DirectMeshletUploads.hasPending()) {
 			if (ephemera$uploads != null) ephemera$uploads.clear();
 			if (!anySkipped && !UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
 				ci.cancel();
@@ -218,20 +216,43 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		// Rank each mesh once across every vertex/index pair. Keep rotating the
 		// starting layer in case a heap allocation or the deadline ends a pass early.
 		int n = 0;
-		int staged = 0;
+		int stagedUber = 0;
+		boolean anySkipped = false;
 		for (Object raw : chunkUberBuffers.values()) {
 			EPHEMERA$ROTATED_LAYERS[n++] = raw;
 			TerrainSectionUberBuffersAccessor buffers = (TerrainSectionUberBuffersAccessor) raw;
-			staged += ((UberGpuBufferBudgetControl) buffers.getEphemeraVertexBuffer()).ephemera$stagedCount();
-			staged += ((UberGpuBufferBudgetControl) buffers.getEphemeraIndexBuffer()).ephemera$stagedCount();
+			UberGpuBufferBudgetControl vCtrl = (UberGpuBufferBudgetControl) buffers.getEphemeraVertexBuffer();
+			UberGpuBufferBudgetControl iCtrl = (UberGpuBufferBudgetControl) buffers.getEphemeraIndexBuffer();
+			stagedUber += vCtrl.ephemera$stagedCount() + iCtrl.ephemera$stagedCount();
+			if (!anySkipped && (vCtrl.ephemera$hasSkippedStaged() || iCtrl.ephemera$hasSkippedStaged())) {
+				anySkipped = true;
+			}
 		}
-		staged += DirectMeshletUploads.pending();
+		int staged = stagedUber + DirectMeshletUploads.pending();
 		int startOffset = n > 0 ? (int) (budget.frameSequence() % n) : 0;
 		boolean overflow = staged > remainingBudget;
 		int completed = 0;
 		TerrainUploadQueue queue = ephemera$uploads;
 		if (queue == null) ephemera$uploads = queue = new TerrainUploadQueue();
 		boolean expiredHeaps = UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime());
+		if (stagedUber == 0 && !expiredHeaps && !anySkipped) {
+			try {
+				if (overflow) {
+					DirectMeshletUploads.collect(queue);
+					queue.pick(remainingBudget);
+				} else {
+					queue.clear();
+				}
+				long directStart = DirectMeshletUploads.hasPending() ? System.nanoTime() : 0L;
+				completed = DirectMeshletUploads.drain(overflow ? queue : null, DirectMeshletPolicy.epoch());
+				if (directStart != 0L) budget.recordStreamingWork(directStart, System.nanoTime());
+			} finally {
+				if (overflow) queue.finish(completed);
+				Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
+			}
+			ci.cancel();
+			return;
+		}
 		GpuDevice device = RenderSystem.getDevice();
 		try (StagingBuffer.Uploader uploader = this.stagingBuffer.startUploading(device.createCommandEncoder())) {
 			int selected = -1;
@@ -249,9 +270,9 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			} else {
 				queue.clear();
 			}
-			long directStart = DirectMeshletUploads.pending() != 0 ? System.nanoTime() : 0;
+			long directStart = DirectMeshletUploads.hasPending() ? System.nanoTime() : 0L;
 			completed |= DirectMeshletUploads.drain(overflow ? queue : null, DirectMeshletPolicy.epoch());
-			if (directStart != 0) budget.recordStreamingWork(directStart, System.nanoTime());
+			if (directStart != 0L) budget.recordStreamingWork(directStart, System.nanoTime());
 			for (int layerIdx = 0; layerIdx < n; layerIdx++) {
 				int layer = (layerIdx + startOffset) % n;
 				Object raw = EPHEMERA$ROTATED_LAYERS[layer];

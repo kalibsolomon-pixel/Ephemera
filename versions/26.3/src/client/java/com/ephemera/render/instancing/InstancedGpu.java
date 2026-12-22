@@ -151,6 +151,31 @@ public final class InstancedGpu {
 		PARTICLE_PIPELINES.clear();
 		ModelInstancing.clearDispatch();
 		ModelGeometryCache.requestClear();
+		if (RenderSystem.isOnRenderThread() && RenderSystem.tryGetDevice() != null) {
+			if (arena != null) {
+				InstanceBuffers.retireArena(arena);
+				arena = null;
+				arenaSlice = null;
+				arenaVersion = 0L;
+			}
+			InstanceBuffers.trimFree();
+		}
+	}
+
+	/** World unload (outside any render pass): retire geometry arena and free idle GPU buffers. */
+	public static void onWorldUnload() {
+		ModelInstancing.clearDispatch();
+		ModelGeometryCache.requestClear();
+		if (RenderSystem.isOnRenderThread() && RenderSystem.tryGetDevice() != null) {
+			if (ParticleGpuFrame.gpu != null) finishParticles();
+			if (arena != null) {
+				InstanceBuffers.retireArena(arena);
+				arena = null;
+				arenaSlice = null;
+				arenaVersion = 0L;
+			}
+			InstanceBuffers.onWorldUnload();
+		}
 	}
 
 	// --- pipelines ------------------------------------------------------------------------------
@@ -356,23 +381,28 @@ public final class InstancedGpu {
 			InstancingPolicy.disableModels("no instance buffer within the texel limit");
 			return false;
 		}
-		try (Slot write = slot.write(slot.texels, texels * InstanceRecordLayout.TEXEL_BYTES)) {
-			long dst = write.address;
-			for (int i = 0; i < batches; i++) {
-				ModelInstancing.Batch batch = cycle.batch(i);
-				MemoryUtil.memCopy(batch.dataAddress(), dst + (long) batch.texelBase * InstanceRecordLayout.TEXEL_BYTES, batch.dataBytes());
+		try {
+			try (Slot write = slot.write(slot.texels, texels * InstanceRecordLayout.TEXEL_BYTES)) {
+				long dst = write.address;
+				for (int i = 0; i < batches; i++) {
+					ModelInstancing.Batch batch = cycle.batch(i);
+					MemoryUtil.memCopy(batch.dataAddress(), dst + (long) batch.texelBase * InstanceRecordLayout.TEXEL_BYTES, batch.dataBytes());
+				}
 			}
-		}
-		try (Slot write = slot.write(slot.info, info)) {
-			long dst = write.address;
-			for (int i = 0; i < batches; i++) {
-				ModelInstancing.Batch batch = cycle.batch(i);
-				long at = dst + batch.infoOffset;
-				MemoryUtil.memPutInt(at, batch.texelBase);
-				MemoryUtil.memPutInt(at + 4, batch.geometry().instanceTexels());
-				MemoryUtil.memPutInt(at + 8, 0);
-				MemoryUtil.memPutInt(at + 12, 0);
+			try (Slot write = slot.write(slot.info, info)) {
+				long dst = write.address;
+				for (int i = 0; i < batches; i++) {
+					ModelInstancing.Batch batch = cycle.batch(i);
+					long at = dst + batch.infoOffset;
+					MemoryUtil.memPutInt(at, batch.texelBase);
+					MemoryUtil.memPutInt(at + 4, batch.geometry().instanceTexels());
+					MemoryUtil.memPutInt(at + 8, 0);
+					MemoryUtil.memPutInt(at + 12, 0);
+				}
 			}
+		} catch (Throwable t) {
+			InstanceBuffers.releaseUnused(slot);
+			throw t;
 		}
 		cycle.gpu = slot;
 		return true;
@@ -385,11 +415,29 @@ public final class InstancedGpu {
 				return;
 			}
 			Slot slot = (Slot) cycle.gpu;
-			int instances = 0;
+			int maxIndices = 0;
 			for (int i = 0; i < plan.size(); i++) {
-				ModelInstancing.Batch batch = plan.get(i);
-				drawModelBatch(batch, slot, pass, stage);
-				instances += batch.instances();
+				maxIndices = Math.max(maxIndices, plan.get(i).geometry().quadCount() * 6);
+			}
+			if (maxIndices == 0) {
+				return;
+			}
+			RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+			GpuBuffer indexBuffer = indices.getBuffer(maxIndices);
+			int instances = 0;
+			pass.pushDebugGroup(MODEL_DEBUG_GROUP);
+			try {
+				RenderSystem.bindDefaultUniforms(pass);
+				pass.setVertexBuffer(0, arenaSlice);
+				pass.setIndexBuffer(indexBuffer, indices.type());
+				pass.setUniform("EphemeraInstances", slot.texels);
+				for (int i = 0; i < plan.size(); i++) {
+					ModelInstancing.Batch batch = plan.get(i);
+					drawModelBatch(batch, slot, pass, stage);
+					instances += batch.instances();
+				}
+			} finally {
+				pass.popDebugGroup();
 			}
 			InstancingPolicy.logModelDraw(backend, instances, plan.size());
 		} catch (Throwable t) {
@@ -413,9 +461,6 @@ public final class InstancedGpu {
 		}
 		ModelGeometry geometry = batch.geometry();
 		int indexCount = geometry.quadCount() * 6;
-		RenderSystem.AutoStorageIndexBuffer indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
-		GpuBuffer indexBuffer = indices.getBuffer(indexCount);
-		pass.pushDebugGroup(MODEL_DEBUG_GROUP);
 		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
 		ScissorState scissor = prepared.scissorState();
 		if (scissor.enabled()) {
@@ -423,19 +468,14 @@ public final class InstancedGpu {
 		} else {
 			pass.disableScissor();
 		}
-		RenderSystem.bindDefaultUniforms(pass);
 		pass.setUniform("DynamicTransforms", prepared.dynamicTransforms());
-		pass.setVertexBuffer(0, arenaSlice);
 		List<PreparedRenderType.Texture> textures = prepared.textures();
 		for (int i = 0, n = textures.size(); i < n; i++) {
 			PreparedRenderType.Texture texture = textures.get(i);
 			pass.setUniform(texture.name(), texture.textureView(), texture.sampler());
 		}
-		pass.setIndexBuffer(indexBuffer, indices.type());
 		pass.setUniform("EphemeraInstanceInfo", slot.uniform(batch.infoOffset, MODEL_INFO_BYTES, uniformAlign));
-		pass.setUniform("EphemeraInstances", slot.texels);
 		pass.drawIndexed(indexCount, batch.instances(), 0, geometry.baseVertex(), 0);
-		pass.popDebugGroup();
 	}
 
 	/** {@code finishExecute}: fences the cycle's upload and recycles its batches. */
@@ -473,35 +513,40 @@ public final class InstancedGpu {
 			InstancingPolicy.disableParticles("no particle index buffer within the texel limit");
 			return false;
 		}
-		// Direct layers still bind a valid index view for the shared shader, but never read it.
-		if (visible > 0) {
-			try (Slot write = slot.write(slot.texels, (long) visible * Integer.BYTES)) {
-				int[] indices = ParticleGpuFrame.visible();
-				for (int i = 0; i < visible; i++) MemoryUtil.memPutInt(write.address + i * 4L, indices[i]);
+		try {
+			// Direct layers still bind a valid index view for the shared shader, but never read it.
+			if (visible > 0) {
+				try (Slot write = slot.write(slot.texels, (long) visible * Integer.BYTES)) {
+					int[] indices = ParticleGpuFrame.visible();
+					for (int i = 0; i < visible; i++) MemoryUtil.memPutInt(write.address + i * 4L, indices[i]);
+				}
 			}
-		}
-		try (Slot write = slot.write(slot.info, info)) {
-			long dst = write.address;
-			for (int i = 0; i < runs; i++) {
-				ParticleGpuFrame.Run run = ParticleGpuFrame.run(i);
-				long at = dst + run.infoOffset;
-				MemoryUtil.memPutFloat(at, run.offsetX);
-				MemoryUtil.memPutFloat(at + 4, run.offsetY);
-				MemoryUtil.memPutFloat(at + 8, run.offsetZ);
-				MemoryUtil.memPutFloat(at + 12, run.partialTick);
-				MemoryUtil.memPutFloat(at + 16, run.qx);
-				MemoryUtil.memPutFloat(at + 20, run.qy);
-				MemoryUtil.memPutFloat(at + 24, run.qz);
-				MemoryUtil.memPutFloat(at + 28, run.qw);
-				MemoryUtil.memPutInt(at + 32, run.start);
-				MemoryUtil.memPutInt(at + 36, run.direct ? 1 : 0);
-				MemoryUtil.memPutInt(at + 40, 0);
-				MemoryUtil.memPutInt(at + 44, 0);
-				MemoryUtil.memPutFloat(at + 48, run.forwardX);
-				MemoryUtil.memPutFloat(at + 52, run.forwardY);
-				MemoryUtil.memPutFloat(at + 56, run.forwardZ);
-				MemoryUtil.memPutFloat(at + 60, run.farDepth);
+			try (Slot write = slot.write(slot.info, info)) {
+				long dst = write.address;
+				for (int i = 0; i < runs; i++) {
+					ParticleGpuFrame.Run run = ParticleGpuFrame.run(i);
+					long at = dst + run.infoOffset;
+					MemoryUtil.memPutFloat(at, run.offsetX);
+					MemoryUtil.memPutFloat(at + 4, run.offsetY);
+					MemoryUtil.memPutFloat(at + 8, run.offsetZ);
+					MemoryUtil.memPutFloat(at + 12, run.partialTick);
+					MemoryUtil.memPutFloat(at + 16, run.qx);
+					MemoryUtil.memPutFloat(at + 20, run.qy);
+					MemoryUtil.memPutFloat(at + 24, run.qz);
+					MemoryUtil.memPutFloat(at + 28, run.qw);
+					MemoryUtil.memPutInt(at + 32, run.start);
+					MemoryUtil.memPutInt(at + 36, run.direct ? 1 : 0);
+					MemoryUtil.memPutInt(at + 40, 0);
+					MemoryUtil.memPutInt(at + 44, 0);
+					MemoryUtil.memPutFloat(at + 48, run.forwardX);
+					MemoryUtil.memPutFloat(at + 52, run.forwardY);
+					MemoryUtil.memPutFloat(at + 56, run.forwardZ);
+					MemoryUtil.memPutFloat(at + 60, run.farDepth);
+				}
 			}
+		} catch (Throwable t) {
+			InstanceBuffers.releaseUnused(slot);
+			throw t;
 		}
 		ParticleGpuFrame.gpu = slot;
 		return true;
@@ -525,6 +570,9 @@ public final class InstancedGpu {
 		}
 		try (Slot write = slot.write(slot.texels, bytes)) {
 			snapshot.uploadRecords(write.address);
+		} catch (Throwable t) {
+			InstanceBuffers.releaseUnused(slot);
+			throw t;
 		}
 		snapshot.gpu = slot;
 		snapshot.gpuVersion = snapshot.version();
@@ -555,6 +603,8 @@ public final class InstancedGpu {
 				return false;
 			}
 			Slot frameSlot = (Slot) ParticleGpuFrame.gpu;
+			RenderSystem.AutoStorageIndexBuffer quads = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
+			GpuBuffer quadIndexBuffer = quads.getBuffer(6);
 			layers.forEach(PARTICLE_LAYERS);
 			for (int i = 0; i < PARTICLE_LAYERS.size; i++) {
 				SingleQuadParticle.Layer layer = PARTICLE_LAYERS.keys[i];
@@ -587,13 +637,12 @@ public final class InstancedGpu {
 						if (pipeline == null) {
 							continue;
 						}
-						RenderSystem.AutoStorageIndexBuffer quads = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
 						pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
 						pass.setUniform("Sampler0", texture.getTextureView(), texture.getSampler());
 						// CPU layers in this same pass bind slot 0. The attribute-less pipeline has
 						// no stride for that slot and the GL VAO code trusts every non-null slice.
 						if (!"Vulkan".equals(backend)) pass.setVertexBuffer(0, null);
-						pass.setIndexBuffer(quads.getBuffer(6), quads.type());
+						pass.setIndexBuffer(quadIndexBuffer, quads.type());
 						pass.setUniform("EphemeraParticleInfo", frameSlot.uniform(run.infoOffset, PARTICLE_INFO_BYTES, uniformAlign));
 						pass.setUniform("EphemeraParticleRecords", records.texels);
 						pass.setUniform("EphemeraParticleIndices", frameSlot.texels);

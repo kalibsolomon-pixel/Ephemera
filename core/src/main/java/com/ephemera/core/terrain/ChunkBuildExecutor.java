@@ -1,5 +1,6 @@
 package com.ephemera.core.terrain;
 
+import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -32,13 +33,23 @@ public final class ChunkBuildExecutor extends ThreadPoolExecutor {
 		int limit = getMaximumPoolSize();
 		if (pending < limit) pending++;
 		if (workers < limit) {
-			workers++;
+			spawnWorker(pump);
+		}
+	}
+
+	private void spawnWorker(Runnable pump) {
+		workers++;
+		try {
 			super.execute(() -> drain(pump));
+		} catch (Throwable t) {
+			workers--;
+			throw t;
 		}
 	}
 
 	private void drain(Runnable pump) {
 		boolean retired = false;
+		Throwable primary = null;
 		try {
 			for (;;) {
 				boolean queued = hasWork.getAsBoolean();
@@ -52,11 +63,32 @@ public final class ChunkBuildExecutor extends ThreadPoolExecutor {
 				}
 				pump.run();
 			}
+		} catch (Throwable t) {
+			primary = t;
+			throw t;
 		} finally {
 			if (!retired) {
 				synchronized (this) {
 					workers--;
-					if (pending > 0) execute(pump);
+				}
+				boolean queued = false;
+				if (!isShutdown()) {
+					try {
+						queued = hasWork.getAsBoolean();
+					} catch (Throwable t) {
+						queued = true;
+						if (primary != null) primary.addSuppressed(t);
+					}
+				}
+				synchronized (this) {
+					if (!isShutdown() && (pending > 0 || queued) && workers < getMaximumPoolSize()) {
+						try {
+							spawnWorker(pump);
+						} catch (Throwable t) {
+							if (primary != null) primary.addSuppressed(t);
+							else throw t;
+						}
+					}
 				}
 			}
 		}
@@ -66,5 +98,11 @@ public final class ChunkBuildExecutor extends ThreadPoolExecutor {
 	public synchronized void shutdown() {
 		pending = 0;
 		super.shutdown();
+	}
+
+	@Override
+	public synchronized List<Runnable> shutdownNow() {
+		pending = 0;
+		return super.shutdownNow();
 	}
 }

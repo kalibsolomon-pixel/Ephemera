@@ -164,6 +164,24 @@ abstract class PalettedContainerFastMixin<T> implements LocalChunkTransferAccess
 		}
 	}
 
+	@Override
+	public Object ephemera$singleValue() {
+		PalettedContainer.Data<T> d = this.data;
+		if (d.palette() instanceof SingleValuePalette<T> svp) {
+			return svp.valueFor(0);
+		}
+		if (d.storage() instanceof ZeroBitStorage) {
+			return d.palette().valueFor(0);
+		}
+		return null;
+	}
+
+	@Override
+	@SuppressWarnings("unchecked")
+	public PalettedContainer<?> ephemera$createSingle(Object value) {
+		return new PalettedContainer<>((T) value, this.strategy);
+	}
+
 	/**
 	 * Shares non-singleton {@link PalettedContainer.Data} on {@link PalettedContainer#copy()} by
 	 * setting the monotonic {@code ephemera$shared} flag on {@code srcData}. {@link SingleValuePalette}

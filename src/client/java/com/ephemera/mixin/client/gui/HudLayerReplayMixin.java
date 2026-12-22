@@ -23,8 +23,14 @@ abstract class HudLayerReplayMixin {
 	)
 	private void ephemera$replaySidebar(Hud self, GuiGraphicsExtractor graphics, Objective objective, Operation<Void> original) {
 		if (HudLayerReplay.SIDEBAR.replay(graphics, objective)) return;
-		original.call(self, graphics, objective);
-		HudLayerReplay.SIDEBAR.record(graphics);
+		boolean ok = false;
+		try {
+			original.call(self, graphics, objective);
+			ok = true;
+		} finally {
+			if (ok) HudLayerReplay.SIDEBAR.record(graphics);
+			else HudLayerReplay.SIDEBAR.abort();
+		}
 	}
 
 	@WrapOperation(
@@ -33,8 +39,19 @@ abstract class HudLayerReplayMixin {
 	)
 	private void ephemera$replayChat(ChatComponent chat, GuiGraphicsExtractor graphics, Font font, int ticks,
 			int mouseX, int mouseY, ChatComponent.DisplayMode mode, boolean changeCursor, Operation<Void> original) {
-		if (HudLayerReplay.CHAT.replay(graphics, chat)) return;
-		original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
-		HudLayerReplay.CHAT.record(graphics);
+		if (changeCursor) {
+			HudLayerReplay.CHAT.invalidate();
+			original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
+			return;
+		}
+		if (HudLayerReplay.CHAT.replay(graphics, chat, mode, 0)) return;
+		boolean ok = false;
+		try {
+			original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
+			ok = true;
+		} finally {
+			if (ok) HudLayerReplay.CHAT.record(graphics);
+			else HudLayerReplay.CHAT.abort();
+		}
 	}
 }

@@ -60,11 +60,15 @@ final class SwapchainAcquireQueueTest {
 			queue.publish(results[i] != TIMEOUT, results[i], i);
 		}
 		List<Integer> drained = new ArrayList<>();
-		assertEquals(2, queue.drain(SUCCESS, SUBOPTIMAL, drained::add));
+		List<Integer> unsignaled = new ArrayList<>();
+		assertEquals(2, queue.drain(SUCCESS, SUBOPTIMAL, drained::add, unsignaled::add));
 		assertEquals(List.of(10, 11), drained);
+		assertEquals(List.of(12, 13), unsignaled);
 		drained.clear();
-		assertEquals(0, queue.drain(SUCCESS, SUBOPTIMAL, drained::add));
+		unsignaled.clear();
+		assertEquals(0, queue.drain(SUCCESS, SUBOPTIMAL, drained::add, unsignaled::add));
 		assertTrue(drained.isEmpty());
+		assertTrue(unsignaled.isEmpty());
 	}
 
 	@Test

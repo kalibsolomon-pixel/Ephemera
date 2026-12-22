@@ -89,6 +89,15 @@ public final class ParticleGpuSnapshot {
 			ParticleGpuSnapshot snapshot = LIVE.get(i);
 			snapshot.state.invalidate();
 			snapshot.registered = false;
+			snapshot.records.free();
+			snapshot.recordCount = 0;
+			snapshot.orderCount = 0;
+			snapshot.cpuCount = 0;
+			Arrays.fill(snapshot.owner, null);
+			Arrays.fill(snapshot.cpu, null);
+			Arrays.fill(snapshot.layers, 0, snapshot.layerCount, null);
+			snapshot.layerCount = 0;
+			snapshot.gpuLayerCount = 0;
 			InstancedGpu.releaseSnapshot(snapshot);
 		}
 		LIVE.clear();

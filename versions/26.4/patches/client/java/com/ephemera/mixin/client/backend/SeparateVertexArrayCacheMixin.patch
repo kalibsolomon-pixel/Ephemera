@@ -1,11 +1,25 @@
 --- client/java/com/ephemera/mixin/client/backend/SeparateVertexArrayCacheMixin.java
 +++ client/java/com/ephemera/mixin/client/backend/SeparateVertexArrayCacheMixin.java
-@@ -54,7 +54,7 @@
+@@ -42,19 +42,21 @@
+ 				mask |= 1 << i;
+ 			}
+ 		}
+ 		this.ephemera$activeMask = mask;
++		GlStateCache.recordVertexArrayBind(0);
+ 	}
+ 
+ 	/**
+ 	 * @author Ephemera
+ 	 * @reason Active-slot bitmask iteration + per-VAO binding cache avoids redundant glBindVertexBuffer calls.
+ 	 */
+ 	@Overwrite
+ 	public void bind(GpuBufferSlice[] slices) {
  		int vaoId = ((VertexArrayIdAccess) this).ephemera$vertexArrayId();
  		boolean dispatch = DispatchSettings.glDispatch();
  		if (!dispatch || !GlStateCache.isVertexArrayBound(vaoId)) {
 -			GlStateManager._glBindVertexArray(vaoId);
 +			org.lwjgl.opengl.GL33C.glBindVertexArray(vaoId);
++			GlStateCache.recordVertexArrayBind(vaoId);
  		}
  		int active = this.ephemera$activeMask;
  		if (active == 0) {

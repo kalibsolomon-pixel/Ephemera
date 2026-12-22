@@ -3,10 +3,12 @@ package com.ephemera.engine.chunk;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.DuplicatedByteBuf;
 import io.netty.buffer.Unpooled;
+import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 
@@ -17,6 +19,7 @@ public final class LocalChunkSnapshot {
 	private final Connection connection;
 	private final MinecraftServer server;
 	private final LevelChunkSection[] sections;
+	private final int[] sectionSizes;
 	private final Object biomeRegistry;
 	private final long position;
 	private final int minY, size;
@@ -31,10 +34,13 @@ public final class LocalChunkSnapshot {
 		biomeRegistry = chunk.getLevel().registryAccess().lookupOrThrow(Registries.BIOME);
 		LevelChunkSection[] source = chunk.getSections();
 		sections = new LevelChunkSection[source.length];
+		sectionSizes = new int[source.length];
 		int total = 0;
 		for (int i = 0; i < source.length; i++) {
 			sections[i] = source[i].copy();
-			total += sections[i].getSerializedSize();
+			int s = sections[i].getSerializedSize();
+			sectionSizes[i] = s;
+			total += s;
 		}
 		size = total;
 	}
@@ -66,6 +72,7 @@ public final class LocalChunkSnapshot {
 	public static final class Reader extends FriendlyByteBuf {
 		private final LocalChunkSnapshot snapshot;
 		private int index, offset;
+		private Registry<Biome> targetBiomes;
 		private boolean sameBiomes;
 
 		private Reader(LocalChunkSnapshot snapshot) {
@@ -78,10 +85,14 @@ public final class LocalChunkSnapshot {
 					|| index >= snapshot.sections.length || target.getSections().length != snapshot.sections.length
 					|| target.getSections()[index] != section || target.getPos().pack() != snapshot.position
 					|| target.getMinY() != snapshot.minY) return false;
-			if (index == 0) sameBiomes = snapshot.biomeRegistry == target.getLevel().registryAccess().lookupOrThrow(Registries.BIOME);
-			LevelChunkSection source = snapshot.sections[index++];
-			((LocalChunkTransferAccess.Section) (Object) section).ephemera$importSection(source, target, sameBiomes);
-			offset += source.getSerializedSize();
+			if (index == 0) {
+				targetBiomes = target.getLevel().registryAccess().lookupOrThrow(Registries.BIOME);
+				sameBiomes = snapshot.biomeRegistry == targetBiomes;
+			}
+			int sectionIndex = index++;
+			LevelChunkSection source = snapshot.sections[sectionIndex];
+			((LocalChunkTransferAccess.Section) (Object) section).ephemera$importSection(source, target, targetBiomes, sameBiomes);
+			offset += snapshot.sectionSizes[sectionIndex];
 			readerIndex(offset);
 			return true;
 		}

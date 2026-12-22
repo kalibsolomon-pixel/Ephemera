@@ -20,7 +20,9 @@ public final class VisualsDiagnostics {
 
 	public static void acquire() {
 		frames.reset();
-		nextUpdate = 0;
+		snapshot = FrameMetrics.Snapshot.EMPTY;
+		count = 0;
+		nextUpdate = System.nanoTime();
 	}
 
 	public static void release() {
@@ -30,7 +32,7 @@ public final class VisualsDiagnostics {
 	public static void onFrame() {
 		long now = System.nanoTime();
 		frames.recordTimestamp(now);
-		if (now >= nextUpdate) {
+		if (now - nextUpdate >= 0L) {
 			snapshot = frames.snapshot();
 			count = frames.copyRecentMs(samples, samples.length);
 			nextUpdate = now + 100_000_000L;

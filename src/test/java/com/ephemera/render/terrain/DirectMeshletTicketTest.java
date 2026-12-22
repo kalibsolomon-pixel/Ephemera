@@ -130,6 +130,25 @@ final class DirectMeshletTicketTest {
 		assertEquals(0, DirectMeshletPolicy.decide(false, false, true, true));
 	}
 
+	@Test
+	void clearDropsQueuedTicketsAndLeavesPendingZeroForNextOffer() {
+		DirectMeshletUploads.useSinkForTest(sink);
+		CompiledSectionMesh stale = mesh();
+		CompiledSectionMesh live = mesh();
+		DirectMeshletUploads.offer(null, stale, ChunkSectionLayer.SOLID, 1);
+		assertTrue(DirectMeshletUploads.hasPending());
+		DirectMeshletUploads.clear();
+		assertFalse(DirectMeshletUploads.hasPending());
+		assertEquals(0, DirectMeshletUploads.pending());
+		DirectMeshletUploads.offer(null, live, ChunkSectionLayer.SOLID, 2);
+		assertTrue(DirectMeshletUploads.hasPending());
+		assertEquals(1, DirectMeshletUploads.pending());
+		assertEquals(1 << ChunkSectionLayer.SOLID.ordinal(), DirectMeshletUploads.drain(null, 2));
+		assertEquals(1, sink.uploads);
+		assertEquals(0, DirectMeshletUploads.pending());
+		assertFalse(DirectMeshletUploads.hasPending());
+	}
+
 	private static CompiledSectionMesh mesh() {
 		try {
 			return (CompiledSectionMesh) UNSAFE.allocateInstance(CompiledSectionMesh.class);

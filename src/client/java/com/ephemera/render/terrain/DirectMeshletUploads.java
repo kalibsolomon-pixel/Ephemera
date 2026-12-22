@@ -54,12 +54,16 @@ public final class DirectMeshletUploads {
 	public static void offer(SectionRenderDispatcher.RenderSection section, CompiledSectionMesh mesh,
 							 ChunkSectionLayer layer, int epoch) {
 		DirectMeshletPolicy.issued();
-		PENDING.incrementAndGet();
 		QUEUE.add(new Ticket(section, mesh, layer, epoch));
+		PENDING.incrementAndGet();
 	}
 
 	public static int pending() {
-		return PENDING.get();
+		return Math.max(0, PENDING.get());
+	}
+
+	public static boolean hasPending() {
+		return !QUEUE.isEmpty();
 	}
 
 	/** Ranks waiting meshes alongside their staged vertex and index data. */
@@ -74,7 +78,7 @@ public final class DirectMeshletUploads {
 	 * admitted, or all of them when it is null. Returns the layer bits of completed tickets.
 	 */
 	public static int drain(@Nullable TerrainUploadQueue queue, int policyEpoch) {
-		if (PENDING.get() == 0) {
+		if (QUEUE.isEmpty()) {
 			return 0;
 		}
 		Sink s = sink;
@@ -130,9 +134,10 @@ public final class DirectMeshletUploads {
 
 	/** Dispatcher disposed: its sections and meshes are gone. */
 	public static void clear() {
-		QUEUE.clear();
 		RETRY.clear();
-		PENDING.set(0);
+		while (QUEUE.poll() != null) {
+			PENDING.decrementAndGet();
+		}
 	}
 
 	static void useSinkForTest(Sink testSink) {

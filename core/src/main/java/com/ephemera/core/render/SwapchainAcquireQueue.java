@@ -92,6 +92,15 @@ public final class SwapchainAcquireQueue {
 	 * (those semaphores must be waited on before reuse) and empties the queue.
 	 */
 	public int drain(int success, int suboptimal, IntConsumer signaled) {
+		return drain(success, suboptimal, signaled, null);
+	}
+
+	/**
+	 * Render thread, worker idle: hands unconsumed successful acquires to {@code signaled} and
+	 * unconsumed failed/skipped acquires to {@code unsignaled} (when non-null) so callers can
+	 * release their semaphore slots back to the pool.
+	 */
+	public int drain(int success, int suboptimal, IntConsumer signaled, IntConsumer unsignaled) {
 		if (published != offered) {
 			throw new IllegalStateException("Acquire worker is still running");
 		}
@@ -100,6 +109,8 @@ public final class SwapchainAcquireQueue {
 			if (lastSignaled(success, suboptimal)) {
 				signaled.accept(lastSemaphore);
 				count++;
+			} else if (unsignaled != null) {
+				unsignaled.accept(lastSemaphore);
 			}
 		}
 		return count;

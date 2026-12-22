@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/mixin/client/gui/HudLayerReplayMixin.java
 +++ client/java/com/ephemera/mixin/client/gui/HudLayerReplayMixin.java
-@@ -29,12 +29,12 @@
+@@ -35,19 +35,19 @@
  
  	@WrapOperation(
  		method = "extractChat",
@@ -10,9 +10,17 @@
  	private void ephemera$replayChat(ChatComponent chat, GuiGraphicsExtractor graphics, Font font, int ticks,
 -			int mouseX, int mouseY, ChatComponent.DisplayMode mode, boolean changeCursor, Operation<Void> original) {
 +			ChatComponent.DisplayMode mode, boolean changeCursor, Operation<Void> original) {
- 		if (HudLayerReplay.CHAT.replay(graphics, chat)) return;
--		original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
-+		original.call(chat, graphics, font, ticks, mode, changeCursor);
- 		HudLayerReplay.CHAT.record(graphics);
- 	}
- }
+ 		if (changeCursor) {
+ 			HudLayerReplay.CHAT.invalidate();
+-			original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
++			original.call(chat, graphics, font, ticks, mode, changeCursor);
+ 			return;
+ 		}
+ 		if (HudLayerReplay.CHAT.replay(graphics, chat, mode, 0)) return;
+ 		boolean ok = false;
+ 		try {
+-			original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
++			original.call(chat, graphics, font, ticks, mode, changeCursor);
+ 			ok = true;
+ 		} finally {
+ 			if (ok) HudLayerReplay.CHAT.record(graphics);

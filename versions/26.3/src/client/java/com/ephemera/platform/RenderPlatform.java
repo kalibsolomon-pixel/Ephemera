@@ -13,6 +13,7 @@ import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
 import com.ephemera.render.gui.TextureSetupCache;
+import com.ephemera.render.instancing.InstancedGpu;
 import com.ephemera.render.terrain.ChunkRenderBatcher;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.ephemera.visuals.AnisotropyService;
@@ -74,6 +75,7 @@ public final class RenderPlatform {
 		TextureSetupCache.clear();
 		RenderThreadTextureBindings.INSTANCE.clear();
 		ChunkRenderBatcher.get().release();
+		InstancedGpu.onWorldUnload();
 	}
 
 	/** Resource reload finished: textures and samplers were recreated. */

@@ -63,6 +63,8 @@ public final class HudLayerReplay {
 	// Everything outside the layer that its output depends on, compared before each replay.
 	private final Matrix3x2f pose = new Matrix3x2f();
 	private Object owner;
+	private Object secondaryKey;
+	private int extraKey;
 	private int width;
 	private int height;
 	private long epoch;
@@ -88,9 +90,24 @@ public final class HudLayerReplay {
 		recording = false;
 		root = null;
 		owner = null;
+		secondaryKey = null;
+		extraKey = 0;
 		lastBounds = null;
 		size = 0;
 		Arrays.fill(states, null);
+		Arrays.fill(previous, null);
+	}
+
+	/** Cancels an active recording (e.g. if extraction threw) without pinning the node graph. */
+	public void abort() {
+		recording = false;
+		root = null;
+	}
+
+	/** Discards any cached recording so the next eligible frame re-extracts freshly. */
+	public void invalidate() {
+		abort();
+		policy.discard();
 	}
 
 	/**
@@ -98,10 +115,15 @@ public final class HudLayerReplay {
 	 * After an extraction the caller passes the same graphics to {@link #record}.
 	 */
 	public boolean replay(GuiGraphicsExtractor graphics, Object owner) {
+		return replay(graphics, owner, null, 0);
+	}
+
+	/** Overload keyed on an additional object and integer state (e.g. chat mode/tick or tab objective/width). */
+	public boolean replay(GuiGraphicsExtractor graphics, Object owner, Object secondary, int extra) {
 		recording = false;
 		return GuiFeatures.get().hudLayerReplay && graphics.scissorStack.peek() == null
-			&& replay(graphics.guiRenderState, owner, graphics.guiWidth(), graphics.guiHeight(), graphics.pose(),
-				System.nanoTime(), GuiItemBakingManager.textureTicks());
+			&& replay(graphics.guiRenderState, owner, secondary, extra, graphics.guiWidth(), graphics.guiHeight(),
+				graphics.pose(), System.nanoTime(), GuiItemBakingManager.textureTicks());
 	}
 
 	/** Reads back what the layer added since {@link #replay} returned false. */
@@ -110,6 +132,11 @@ public final class HudLayerReplay {
 	}
 
 	boolean replay(GuiRenderState target, Object owner, int width, int height, Matrix3x2fc pose, long now, long tick) {
+		return replay(target, owner, null, 0, width, height, pose, now, tick);
+	}
+
+	boolean replay(GuiRenderState target, Object owner, Object secondary, int extra, int width, int height,
+			Matrix3x2fc pose, long now, long tick) {
 		recording = false;
 		if (this.owner != owner) {
 			policy.reset();
@@ -119,17 +146,23 @@ public final class HudLayerReplay {
 			return false;
 		}
 		long epoch = GuiRetainedFrameInvalidator.epoch();
-		if (this.owner != owner || this.width != width || this.height != height
+		if (this.owner != owner || this.secondaryKey != secondary || this.extraKey != extra
+				|| this.width != width || this.height != height
 				|| this.epoch != epoch || !this.pose.equals(pose)) {
 			policy.discard();
 			this.owner = owner;
+			this.secondaryKey = secondary;
+			this.extraKey = extra;
 			this.width = width;
 			this.height = height;
 			this.epoch = epoch;
 			this.pose.set(pose);
-		} else if (policy.mayReplay(now, tick) && texturesOpen()) {
-			add(target, state, node);
-			return true;
+		} else if (policy.mayReplay(now, tick)) {
+			if (texturesOpen()) {
+				add(target, state, node);
+				return true;
+			}
+			policy.discard();
 		}
 		root = node;
 		strata = state.ephemera$strata().size();

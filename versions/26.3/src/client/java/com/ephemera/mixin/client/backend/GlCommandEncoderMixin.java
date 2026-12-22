@@ -78,6 +78,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
 		this.ephemera$cachedFence = null;
 		this.ephemera$cachedFenceSubmitIndex = -1L;
+		this.ephemera$parkedPass = null;
+		this.ephemera$activePass = null;
+		this.ephemera$lentDefaultScissor = null;
+		this.ephemera$openPasses = 0;
 		for (int i = 0; i < this.fences.length; i++) {
 			long f = this.fences[i];
 			if (f != 0L) {
@@ -133,10 +137,15 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
-		ephemera$hadOpenPass = ephemera$openPasses++ != 0;
+		ephemera$hadOpenPass = ephemera$openPasses != 0;
 		if (ephemera$hadOpenPass) ephemera$activePass = null;
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	@Inject(method = "createRenderPass", at = @At("RETURN"))
+	private void ephemera$markPassOpened(CallbackInfoReturnable<?> cir) {
+		ephemera$openPasses++;
 	}
 
 	/**
@@ -189,7 +198,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	private void ephemera$onSubmitRenderPass(CallbackInfo ci) {
 		GlRenderPass pass = ephemera$activePass;
 		ephemera$activePass = null;
-		if (--ephemera$openPasses == 0 && (Object) pass instanceof GlPassReuse reusable) {
+		if (ephemera$openPasses > 0 && --ephemera$openPasses == 0 && (Object) pass instanceof GlPassReuse reusable) {
 			reusable.ephemera$clear();
 			ephemera$parkedPass = pass;
 		}

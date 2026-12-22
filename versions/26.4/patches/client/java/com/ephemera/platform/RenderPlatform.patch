@@ -8,7 +8,7 @@
  import com.ephemera.render.backend.VulkanLowLatencyRuntime;
  import com.ephemera.render.backend.VulkanModernCapabilities;
  import com.ephemera.render.fastwrite.FastGlyphWriter;
-@@ -61,10 +60,10 @@
+@@ -62,10 +61,10 @@
  	/** Use the atlas's existing views and restrict Vulkan's attachment clears to the updated slots. */
  	public static boolean clearItemRow(GpuTextureView color, GpuTextureView depth, int x, int y, int width, int height) {
  		if (!(color instanceof VulkanGpuTextureView) || !(depth instanceof VulkanGpuTextureView)) return false;
@@ -23,7 +23,7 @@
  		RenderSystem.getDevice().createCommandEncoder().createRenderPass(pass).close();
  		return true;
  	}
-@@ -80,9 +79,6 @@
+@@ -82,9 +81,6 @@
  	public static void onResourceReloadComplete() {
  		TextureSetupCache.clear();
  		RenderThreadTextureBindings.INSTANCE.clear();
@@ -33,7 +33,7 @@
  		AnisotropyService.clearCache();
  		ShaderPatchService.clearTextCache();
  		VulkanMeshTerrainEngine.get().prewarm();
-@@ -279,7 +275,7 @@
+@@ -281,7 +277,7 @@
  
  	/** Standard (non-multidraw) terrain pipeline for {@code layer}. */
  	public static RenderPipeline terrainPipeline(ChunkSectionLayer layer) {

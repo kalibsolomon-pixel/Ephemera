@@ -84,4 +84,21 @@ class DynamicLightFadesTest {
 		fades.beginScan(0.05f);
 		assertEquals(0, fades.track(12, 0));
 	}
+
+	@Test
+	void duplicateEntityIdInSingleScanDoesNotClobberNextEntity() {
+		fades.beginScan(0.5f);
+		assertEquals(10f, fades.track(1, 10));
+		assertEquals(12f, fades.track(1, 12));
+		assertEquals(6f, fades.track(2, 6));
+		grid.clear();
+		int s1 = grid.insert(0, 0, 0, 0, 0, 0, 12, 0);
+		int s2 = grid.insert(20, 0, 0, 0, 0, 0, 6, 400);
+		ids[s1] = 1;
+		ids[s2] = 2;
+		fades.bind(grid, ids);
+		fades.sample(grid, 0.5f);
+		assertEquals(12f, grid.lightAt(0, 0, 0), 1e-4f);
+		assertEquals(6f, grid.lightAt(20, 0, 0), 1e-4f);
+	}
 }

@@ -41,6 +41,10 @@ abstract class GlFallbackTransientMemoryMixin {
 
 	@Inject(method = "close", at = @At("TAIL"))
 	private void ephemera$releaseOnClose(CallbackInfo ci) {
+		if (ephemera$scratch != 0L) {
+			MemoryUtil.nmemFree(ephemera$scratch);
+			ephemera$scratch = 0L;
+		}
 		ephemera$inFlight.drain();
 		blockAllocator.close();
 	}

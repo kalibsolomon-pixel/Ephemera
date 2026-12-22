@@ -1,7 +1,9 @@
 package com.ephemera.engine.chunk;
 
+import net.minecraft.core.Registry;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
@@ -21,10 +23,14 @@ public interface LocalChunkTransferAccess {
 	}
 
 	interface Section {
-		void ephemera$importSection(LevelChunkSection source, LevelChunk target, boolean sameBiomes);
+		void ephemera$importSection(LevelChunkSection source, LevelChunk target, @Nullable Registry<Biome> clientBiomes, boolean sameBiomes);
 	}
 
 	interface Palette {
 		void ephemera$importStates(PalettedContainer<?> source);
+
+		@Nullable Object ephemera$singleValue();
+
+		PalettedContainer<?> ephemera$createSingle(Object value);
 	}
 }

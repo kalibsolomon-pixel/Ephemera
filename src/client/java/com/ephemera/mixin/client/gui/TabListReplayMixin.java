@@ -20,8 +20,14 @@ abstract class TabListReplayMixin {
 	)
 	private void ephemera$replayTabList(PlayerTabOverlay tabList, GuiGraphicsExtractor graphics, int width,
 			Scoreboard scoreboard, Objective objective, Operation<Void> original) {
-		if (HudLayerReplay.TAB_LIST.replay(graphics, scoreboard)) return;
-		original.call(tabList, graphics, width, scoreboard, objective);
-		HudLayerReplay.TAB_LIST.record(graphics);
+		if (HudLayerReplay.TAB_LIST.replay(graphics, scoreboard, objective, width)) return;
+		boolean ok = false;
+		try {
+			original.call(tabList, graphics, width, scoreboard, objective);
+			ok = true;
+		} finally {
+			if (ok) HudLayerReplay.TAB_LIST.record(graphics);
+			else HudLayerReplay.TAB_LIST.abort();
+		}
 	}
 }

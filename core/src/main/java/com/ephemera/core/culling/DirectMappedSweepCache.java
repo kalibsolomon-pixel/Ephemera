@@ -10,16 +10,18 @@ public final class DirectMappedSweepCache {
     public static final long TTL_JITTER_STEP_NANOS = 31_250_000L;
     public static final int TTL_JITTER_MASK = 31;
     public static final int MISS = -1, VISIBLE = 0, OCCLUDED = 1;
-    private final long[] ids, stamps, times;
-    private final int[][] coordinates;
+    // Packed per-slot arrays keep metadata (24 B) and 9 coordinates (36 B) in 2-3 cache lines per hit.
+    private final long[] meta;
+    private final int[] coordinates;
     private final byte[] results;
     private final int mask;
 
     public DirectMappedSweepCache(int slots) {
         if (slots < 1 || Integer.bitCount(slots) != 1) throw new IllegalArgumentException("power of two required");
         mask = slots - 1;
-        ids = new long[slots]; stamps = new long[slots]; times = new long[slots];
-        coordinates = new int[9][slots]; results = new byte[slots];
+        meta = new long[slots * 3];
+        coordinates = new int[slots * 9];
+        results = new byte[slots];
         clear();
     }
     public void clear() { Arrays.fill(results, (byte) MISS); }
@@ -32,7 +34,7 @@ public final class DirectMappedSweepCache {
     }
     public int lastResultForId(long id) {
         int s = slot(id);
-        return ids[s] == id ? results[s] : MISS;
+        return meta[s * 3] == id ? results[s] : MISS;
     }
     public long ttlForId(long id) {
         return ttlForSlot(slot(id));
@@ -43,20 +45,33 @@ public final class DirectMappedSweepCache {
     public int lookup(long id, long stamp, long now, int cx, int cy, int cz,
                       int x0, int y0, int z0, int x1, int y1, int z1) {
         int s = slot(id);
-        long age = now - times[s];
-        if (results[s] == MISS || ids[s] != id || stamps[s] != stamp || age < 0 || age >= ttlForSlot(s)
-                || coordinates[0][s] != cx || coordinates[1][s] != cy || coordinates[2][s] != cz
-                || coordinates[3][s] != x0 || coordinates[4][s] != y0 || coordinates[5][s] != z0
-                || coordinates[6][s] != x1 || coordinates[7][s] != y1 || coordinates[8][s] != z1) return MISS;
-        return results[s];
+        byte r = results[s];
+        if (r == MISS) return MISS;
+        int m = s * 3;
+        long[] meta = this.meta;
+        if (meta[m] != id || meta[m + 1] != stamp) return MISS;
+        long age = now - meta[m + 2];
+        if (age < 0 || age >= ttlForSlot(s)) return MISS;
+        int c = s * 9;
+        int[] coords = this.coordinates;
+        if (coords[c] != cx || coords[c + 1] != cy || coords[c + 2] != cz
+                || coords[c + 3] != x0 || coords[c + 4] != y0 || coords[c + 5] != z0
+                || coords[c + 6] != x1 || coords[c + 7] != y1 || coords[c + 8] != z1) return MISS;
+        return r;
     }
     public void put(long id, long stamp, long now, int cx, int cy, int cz,
                     int x0, int y0, int z0, int x1, int y1, int z1, boolean occluded) {
         int s = slot(id);
-        ids[s] = id; stamps[s] = stamp; times[s] = now;
-        coordinates[0][s] = cx; coordinates[1][s] = cy; coordinates[2][s] = cz;
-        coordinates[3][s] = x0; coordinates[4][s] = y0; coordinates[5][s] = z0;
-        coordinates[6][s] = x1; coordinates[7][s] = y1; coordinates[8][s] = z1;
+        int m = s * 3;
+        long[] meta = this.meta;
+        meta[m] = id;
+        meta[m + 1] = stamp;
+        meta[m + 2] = now;
+        int c = s * 9;
+        int[] coords = this.coordinates;
+        coords[c] = cx; coords[c + 1] = cy; coords[c + 2] = cz;
+        coords[c + 3] = x0; coords[c + 4] = y0; coords[c + 5] = z0;
+        coords[c + 6] = x1; coords[c + 7] = y1; coords[c + 8] = z1;
         results[s] = (byte) (occluded ? OCCLUDED : VISIBLE);
     }
 }

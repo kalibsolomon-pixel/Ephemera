@@ -35,6 +35,8 @@ public final class ModelInstancing {
 		ModelGeometry geometry;
 		int instances;
 		final InstanceStaging data = new InstanceStaging();
+		private long windowPeak;
+		private int windowFrames;
 		/** First texel of this batch in the uploaded instance buffer. */
 		public int texelBase;
 		/** Byte offset of this batch's info record in the uploaded info buffer. */
@@ -71,7 +73,28 @@ public final class ModelInstancing {
 			instances = 0;
 			texelBase = 0;
 			infoOffset = 0L;
+			long used = data.used();
+			if (used > windowPeak) {
+				windowPeak = used;
+			}
 			data.reset();
+			if (++windowFrames >= 240) {
+				data.trim(windowPeak);
+				windowPeak = 0L;
+				windowFrames = 0;
+			}
+		}
+
+		void free() {
+			renderType = null;
+			prepared = null;
+			geometry = null;
+			instances = 0;
+			texelBase = 0;
+			infoOffset = 0L;
+			windowPeak = 0L;
+			windowFrames = 0;
+			data.free();
 		}
 	}
 
@@ -136,12 +159,16 @@ public final class ModelInstancing {
 			ModelGeometryCache.applyPendingClear();
 		}
 
-		/** Returns every batch to the pool; the GPU side has fenced its upload already. */
+		/** Returns every batch to the pool in reverse order so each batch reuses its own staging next frame. */
 		public void finish() {
-			for (int i = 0; i < active.size(); i++) {
+			for (int i = active.size() - 1; i >= 0; i--) {
 				Batch batch = active.get(i);
-				batch.clear();
-				pool.add(batch);
+				if (pool.size() < 256) {
+					batch.clear();
+					pool.add(batch);
+				} else {
+					batch.free();
+				}
 			}
 			active.clear();
 			open = false;

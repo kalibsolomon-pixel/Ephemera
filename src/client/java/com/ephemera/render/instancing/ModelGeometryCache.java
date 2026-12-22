@@ -53,10 +53,11 @@ public final class ModelGeometryCache {
 		int used = arenaVertices * ModelGeometry.VERTEX_BYTES;
 		if (used + bytes > arenaCapacity) {
 			int capacity = Math.max(64 * 1024, Integer.highestOneBit(used + bytes - 1) << 1);
-			arena = arena == 0L ? MemoryUtil.nmemAlloc(capacity) : MemoryUtil.nmemRealloc(arena, capacity);
-			if (arena == 0L) {
+			long next = arena == 0L ? MemoryUtil.nmemAlloc(capacity) : MemoryUtil.nmemRealloc(arena, capacity);
+			if (next == 0L) {
 				throw new OutOfMemoryError("Ephemera instanced model arena");
 			}
+			arena = next;
 			arenaCapacity = capacity;
 		}
 		MemoryUtil.memByteBuffer(arena + used, bytes).put(geometry.vertices.duplicate());
@@ -89,6 +90,11 @@ public final class ModelGeometryCache {
 		clearPending = false;
 		GEOMETRY.clear();
 		arenaVertices = 0;
+		if (arena != 0L) {
+			MemoryUtil.nmemFree(arena);
+			arena = 0L;
+			arenaCapacity = 0;
+		}
 		epoch++;
 		contentVersion++;
 	}

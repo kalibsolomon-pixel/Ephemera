@@ -30,7 +30,7 @@
  				|| !rp.ephemera$hasDepth() || rp.ephemera$device() != device || rp.ephemera$encoder() != frameBridge) {
  				return false;
 @@ -558,5 +563,6 @@
- 				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
+ 				pushGraphicsDescriptors(cmd, projSlice, fogSlice, vkGlobals,
  					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
 +				pushEnvironment(cmd, fog, waterMask, vkLightmap);
  			}
@@ -111,31 +111,41 @@
  
  			LongBuffer out = stack.callocLong(1);
  			int result = VK12.vkCreateGraphicsPipelines(dev, pipelineCache, gpInfo, null, out);
-@@ -920,6 +924,34 @@
+@@ -920,6 +924,44 @@
  				MemoryUtil.memPutAddress(w.address() + VkWriteDescriptorSet.PBUFFERINFO, bufs.address(i));
  			}
  			KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, computePipelineLayout, 0, writes);
 +		}
 +	}
 +
++	private static @Nullable VulkanGpuTextureView validVulkanView(@Nullable GpuTextureView view) {
++		return view instanceof VulkanGpuTextureView vk && !vk.isClosed() ? vk : null;
++	}
++
 +	// The opaque pass owns these views. Push valid placeholders for optional, statically
 +	// referenced samplers and tell the fragment stage which views belong to this frame.
 +	private void pushEnvironment(VkCommandBuffer cmd, ChunkSectionsToRender.@Nullable ImprovedFogTextures fog,
 +								 boolean waterMask, VulkanGpuTextureView placeholder) {
-+		boolean clouds = fog != null && fog.cloudsView() != null;
-+		int flags = (fog != null ? 1 : 0) | (clouds ? 2 : 0) | (waterMask ? 4 : 0);
++		VulkanGpuTextureView sky = fog != null ? validVulkanView(fog.skyView()) : null;
++		VulkanGpuTextureView cloudsView = fog != null ? validVulkanView(fog.cloudsView()) : null;
++		VulkanGpuTextureView cloudsDepth = fog != null ? validVulkanView(fog.cloudsDepthView()) : null;
++		VulkanGpuTextureView mask = waterMask && Minecraft.getInstance().levelRenderer instanceof BakedOriginAware aware
++			? validVulkanView(aware.ephemera$waterMask()) : null;
++		boolean hasFog = sky != null;
++		boolean hasClouds = hasFog && cloudsView != null && cloudsDepth != null;
++		int flags = (hasFog ? 1 : 0) | (hasClouds ? 2 : 0) | (mask != null ? 4 : 0);
 +		var sampler = (VulkanGpuSampler) RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
 +		try (MemoryStack stack = MemoryStack.stackPush()) {
 +			var images = VkDescriptorImageInfo.calloc(4, stack);
 +			var writes = VkWriteDescriptorSet.calloc(4, stack);
 +			for (int i = 0; i < 4; i++) {
-+				GpuTextureView view = switch (i) {
-+					case 0 -> fog != null ? fog.skyView() : placeholder;
-+					case 1 -> clouds ? fog.cloudsView() : placeholder;
-+					case 2 -> clouds ? fog.cloudsDepthView() : placeholder;
-+					default -> waterMask ? ((BakedOriginAware) Minecraft.getInstance().levelRenderer).ephemera$waterMask() : placeholder;
++				VulkanGpuTextureView view = switch (i) {
++					case 0 -> hasFog ? sky : placeholder;
++					case 1 -> hasClouds ? cloudsView : placeholder;
++					case 2 -> hasClouds ? cloudsDepth : placeholder;
++					default -> mask != null ? mask : placeholder;
 +				};
-+				images.get(i).sampler(sampler.vkSampler()).imageView(((VulkanGpuTextureView) view).vkImageView())
++				images.get(i).sampler(sampler.vkSampler()).imageView(view.vkImageView())
 +					.imageLayout(VK12.VK_IMAGE_LAYOUT_GENERAL);
 +				var write = writes.get(i).sType$Default().dstBinding(12 + i).descriptorCount(1)
 +					.descriptorType(VK12.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);

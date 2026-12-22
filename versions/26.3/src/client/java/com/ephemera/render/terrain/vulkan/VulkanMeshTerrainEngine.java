@@ -524,7 +524,7 @@ public final class VulkanMeshTerrainEngine {
 			GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
 			GpuBuffer globalsBuf = RenderSystem.getGlobalSettingsUniform();
 			if (!validUniform(projSlice) || !validUniform(fogSlice)
-				|| !(globalsBuf instanceof VulkanGpuBuffer) || globalsBuf.isClosed()
+				|| !(globalsBuf instanceof VulkanGpuBuffer vkGlobals) || vkGlobals.isClosed()
 				|| !(atlas instanceof VulkanGpuTextureView vkAtlas) || vkAtlas.isClosed()
 				|| !(atlasSampler instanceof VulkanGpuSampler vkAtlasSampler)
 				|| !(lightmap instanceof VulkanGpuTextureView vkLightmap) || vkLightmap.isClosed()
@@ -555,7 +555,7 @@ public final class VulkanMeshTerrainEngine {
 					writeMatrix(meshFrame.mappedPtr, mvpMatrix.set(levelProjection).mul(frameModelView));
 					arena.flushAllocation(meshFrame, 64L);
 				}
-				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
+				pushGraphicsDescriptors(cmd, projSlice, fogSlice, vkGlobals,
 					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
 			}
 
@@ -924,7 +924,7 @@ public final class VulkanMeshTerrainEngine {
 	}
 
 	private void pushGraphicsDescriptors(VkCommandBuffer cmd,
-										 GpuBufferSlice projSlice, GpuBufferSlice fogSlice, GpuBufferSlice globalsSlice,
+										 GpuBufferSlice projSlice, GpuBufferSlice fogSlice, VulkanGpuBuffer globalsBuf,
 										 VulkanMeshArena.GpuBuf meshFrame, VulkanMeshArena.GpuBuf cullParams,
 										 VulkanGpuTextureView atlas, VulkanGpuSampler atlasSampler,
 										 VulkanGpuTextureView lightmap, VulkanGpuSampler lightmapSampler) {
@@ -934,7 +934,7 @@ public final class VulkanMeshTerrainEngine {
 			long b = meshBufInfosAddr;
 			putBufferInfo(b, projSlice);
 			putBufferInfo(b + VkDescriptorBufferInfo.SIZEOF, fogSlice);
-			putBufferInfo(b + 2L * VkDescriptorBufferInfo.SIZEOF, globalsSlice);
+			putBufferInfo(b + 2L * VkDescriptorBufferInfo.SIZEOF, globalsBuf);
 			MemoryUtil.memPutLong(b + 3L * VkDescriptorBufferInfo.SIZEOF + VkDescriptorBufferInfo.BUFFER, meshFrame.buffer);
 			MemoryUtil.memPutLong(b + 4L * VkDescriptorBufferInfo.SIZEOF + VkDescriptorBufferInfo.BUFFER, arena.quadBuf.buffer);
 			MemoryUtil.memPutLong(b + 5L * VkDescriptorBufferInfo.SIZEOF + VkDescriptorBufferInfo.BUFFER, arena.meshletBuf.buffer);
@@ -957,7 +957,7 @@ public final class VulkanMeshTerrainEngine {
 			VkDescriptorBufferInfo.Buffer bufs = VkDescriptorBufferInfo.calloc(bufCount, stack);
 			bufs.get(0).buffer(((VulkanGpuBuffer) projSlice.buffer()).vkBuffer()).offset(projSlice.offset()).range(projSlice.length());
 			bufs.get(1).buffer(((VulkanGpuBuffer) fogSlice.buffer()).vkBuffer()).offset(fogSlice.offset()).range(fogSlice.length());
-			bufs.get(2).buffer(((VulkanGpuBuffer) globalsSlice.buffer()).vkBuffer()).offset(globalsSlice.offset()).range(globalsSlice.length());
+			bufs.get(2).buffer(globalsBuf.vkBuffer()).offset(0L).range(globalsBuf.size());
 			bufs.get(3).buffer(meshFrame.buffer).offset(0L).range(VulkanMeshArena.MESH_FRAME_BYTES);
 			bufs.get(4).buffer(arena.quadBuf.buffer).offset(0L).range(VK12.VK_WHOLE_SIZE);
 			bufs.get(5).buffer(arena.meshletBuf.buffer).offset(0L).range(VK12.VK_WHOLE_SIZE);
@@ -1005,6 +1005,12 @@ public final class VulkanMeshTerrainEngine {
 		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.BUFFER, ((VulkanGpuBuffer) slice.buffer()).vkBuffer());
 		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.OFFSET, slice.offset());
 		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.RANGE, slice.length());
+	}
+
+	private static void putBufferInfo(long addr, VulkanGpuBuffer buffer) {
+		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.BUFFER, buffer.vkBuffer());
+		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.OFFSET, 0L);
+		MemoryUtil.memPutLong(addr + VkDescriptorBufferInfo.RANGE, buffer.size());
 	}
 
 	/** 8-byte push constant range (two ints) written from the preallocated native slot when available. */

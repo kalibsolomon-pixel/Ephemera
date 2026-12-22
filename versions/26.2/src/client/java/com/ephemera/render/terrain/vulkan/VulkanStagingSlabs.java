@@ -28,8 +28,18 @@ final class VulkanStagingSlabs {
 
 	VulkanStagingSlabs(Backing backing) {
 		this.backing = backing;
-		for (int i = 0; i < MIN_SLABS; i++) {
-			buffers[i] = backing.create(SLAB_BYTES);
+		try {
+			for (int i = 0; i < MIN_SLABS; i++) {
+				buffers[i] = backing.create(SLAB_BYTES);
+			}
+		} catch (Throwable t) {
+			for (int i = 0; i < MIN_SLABS; i++) {
+				if (buffers[i] != null) {
+					backing.destroyLater(buffers[i]);
+					buffers[i] = null;
+				}
+			}
+			throw t;
 		}
 	}
 

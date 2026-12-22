@@ -219,8 +219,8 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique
 	private void ephemera$drainAcquire() {
 		VulkanAsyncPresenter.setDeepPipeline(false);
-		VulkanAsyncPresenter.drainAcquires(ephemera$drainSink);
 		AcquireSemaphorePool pool = ephemera$semaphores();
+		VulkanAsyncPresenter.drainAcquires(ephemera$drainSink, sem -> pool.acquired(sem, false));
 		int count = ephemera$drainCount;
 		ephemera$drainCount = 0;
 		if (count > 0) {

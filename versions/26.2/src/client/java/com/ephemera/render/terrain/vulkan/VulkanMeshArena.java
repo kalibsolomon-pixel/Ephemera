@@ -554,6 +554,9 @@ final class VulkanMeshArena {
 		long totalStage = align16(quadBytes) + align16(meshletBytes) + SECTION_META_BYTES;
 		long global = staging.reserve(totalStage, recordSubmit, bridge.ephemera$completedSubmitIndex());
 		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
+			global = staging.reserve(totalStage, recordSubmit, bridge.ephemera$pollCompletedSubmitIndex());
+		}
+		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
 			quadAlloc.free(qHandle);
 			meshletAlloc.free(mHandle);
 			return null;
@@ -655,6 +658,9 @@ final class VulkanMeshArena {
 		recordSubmit = bridge.ephemera$currentSubmitIndex();
 		destroyEncoder = encoder;
 		long global = staging.reserve(bytes, recordSubmit, bridge.ephemera$completedSubmitIndex());
+		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
+			global = staging.reserve(bytes, recordSubmit, bridge.ephemera$pollCompletedSubmitIndex());
+		}
 		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
 			return;
 		}
@@ -818,6 +824,14 @@ final class VulkanMeshArena {
 		metaCopies.clear();
 		pendingOffThreadFrees.clear();
 		Arrays.fill(ringTasksVersion, 0L);
+		if (staging != null && encoder instanceof VulkanEncoderBridge b) {
+			int before = staging.slabCount();
+			staging.trim(b.ephemera$pollCompletedSubmitIndex());
+			int trimmed = before - staging.slabCount();
+			if (trimmed > 0) {
+				MemoryPressurePolicy.recordNativeReclaimed(trimmed * VulkanStagingSlabs.SLAB_BYTES);
+			}
+		}
 	}
 
 	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, long newBytes, int usage) {
@@ -841,6 +855,7 @@ final class VulkanMeshArena {
 			return;
 		}
 		closed = true;
+		destroyEncoder = null;
 		pendingOffThreadFrees.clear();
 		if (copyRegionAddr != 0L) {
 			MemoryUtil.nmemFree(copyRegionAddr);

@@ -50,4 +50,14 @@ public final class InstanceStaging {
 			capacity = 0L;
 		}
 	}
+
+	/** Frees the off-heap buffer immediately (world unload / teardown). */
+	public void free() {
+		if (address != 0L) {
+			MemoryUtil.nmemFree(address);
+			address = 0L;
+			capacity = 0L;
+		}
+		used = 0L;
+	}
 }

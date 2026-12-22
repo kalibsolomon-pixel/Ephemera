@@ -58,7 +58,7 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer implements com.ephemera
 	}
 
 	// Render-thread-only view cache indexed by offset / length; see class javadoc.
-	@Unique private static Thread ephemera$renderThread;
+	@Unique private static volatile Thread ephemera$renderThread;
 	@Unique private GpuBufferSlice.MappedView[] ephemera$leases;
 	@Unique private int ephemera$activeLease = -1;
 

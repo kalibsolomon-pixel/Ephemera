@@ -214,8 +214,14 @@ final class InstanceBuffers {
 		slot = new Slot();
 		slot.texels = device.createBuffer(() -> "Ephemera instance texels", TEXEL_USAGE, wantTexels);
 		slot.texelBytes = wantTexels;
-		slot.info = device.createBuffer(() -> "Ephemera instance info",
-			GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, wantInfo);
+		try {
+			slot.info = device.createBuffer(() -> "Ephemera instance info",
+				GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, wantInfo);
+		} catch (Throwable t) {
+			slot.texels.close();
+			slot.texels = null;
+			throw t;
+		}
 		slot.infoBytes = wantInfo;
 		POOL.created();
 		return slot;
@@ -275,6 +281,25 @@ final class InstanceBuffers {
 		Slot retired = new Slot();
 		retired.texels = buffer;
 		UNFENCED_ARENAS.add(retired);
+	}
+
+	/** Returns a freshly acquired slot that failed before any draw read it. */
+	static void releaseUnused(Slot slot) {
+		if (slot != null) {
+			POOL.retire(slot);
+		}
+	}
+
+	/** Reclaims completed retired arenas and frees idle pooled GPU slots. */
+	static void trimFree() {
+		pollRetiredArenas();
+		POOL.trimFree();
+	}
+
+	/** World unload (outside any render pass): fences deferred buffers and trims free slots. */
+	static void onWorldUnload() {
+		finish(null, false);
+		trimFree();
 	}
 
 	static void finish(Object gpu, boolean particles) {

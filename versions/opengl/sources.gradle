@@ -6,8 +6,11 @@ def remapped = plugins.hasPlugin('net.fabricmc.fabric-loom-remap')
 def shared = [
 	main: ['EphemeraCommon', 'mixin/*', 'engine/*', 'engine/text/*', 'engine/worldgen/BlenderDensityAccumulator',
 		'engine/worldgen/BlendingDataFastAccess', 'engine/worldgen/XoroshiroPositionalFastAccess',
-		'engine/chunk/SkyLightColumn', 'engine/common/BlockTraversalSetPool', 'engine/common/CowLongIntOpenHashMap',
-		'engine/common/EntityClassIndex', 'engine/common/FastChunkLookup', 'engine/common/FastEntitySectionQuery',
+		'engine/chunk/SkyLightColumn', 'engine/chunk/PalettedContainerDataCowAccess',
+		'engine/chunk/SectionPaletteWriter', 'engine/chunk/ScheduledTickWriter',
+		'engine/common/BlockTraversalSetPool', 'engine/common/CowLongIntOpenHashMap',
+		'engine/common/EntityClassIndex', 'engine/common/FastChunkLookup', 'engine/common/FastCubeCollision',
+		'engine/common/FastEntitySectionQuery', 'engine/common/SectionHintAccess',
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
 		'engine/common/PacketUtf8'],
 	client: ['mixin/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
@@ -16,7 +19,8 @@ def shared = [
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
 		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
-		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting'],
+		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
+		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess'],
 	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
@@ -61,6 +65,7 @@ shared.each { name, paths ->
 					line.replace('ChunkPos.pack(', 'ChunkPos.asLong(')
 						.replace('"extractRenderState"', '"render"')
 						.replace('renderer/state/level/CameraRenderState;', 'renderer/state/CameraRenderState;')
+						.replace('net.minecraft.client.renderer.state.gui.', 'net.minecraft.client.gui.render.state.')
 						.replace('getLightDampening()', 'getLightBlock()')
 						.replace('pos.x() == chunkX && pos.z() == chunkZ', 'pos.x == chunkX && pos.z == chunkZ')
 				}
@@ -68,6 +73,7 @@ shared.each { name, paths ->
 			filter { String line ->
 				line.replace('Matrix4f createMatrix()', 'Matrix4f getMatrix()')
 					.replace('.levelExtractor.setSectionDirty(', '.levelRenderer.setSectionDirty(')
+					.replace('if (mc != null && mc.gameRenderer != null)', 'if (mc != null && mc.options != null)')
 					.replace('mc.gameRenderer.gameRenderState().optionsRenderState.glintSpeed', 'mc.options.glintSpeed().get()')
 					.replace('markPosForPostProcessing(', 'markPosForPostprocessing(')
 			}

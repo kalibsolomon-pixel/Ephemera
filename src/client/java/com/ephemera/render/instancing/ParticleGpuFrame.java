@@ -70,6 +70,22 @@ public final class ParticleGpuFrame {
 		frame++;
 	}
 
+	/** World unload: drops all references to snapshots and trims oversized scratch storage. */
+	public static void clear() {
+		for (int i = 0; i < RUNS.size(); i++) {
+			RUNS.get(i).clear();
+		}
+		RUNS.clear();
+		runCount = 0;
+		visibleCount = 0;
+		if (gpu == null) {
+			uploaded = false;
+		}
+		if (visible.length > 16384) {
+			visible = new int[4096];
+		}
+	}
+
 	public static long frame() {
 		return frame;
 	}

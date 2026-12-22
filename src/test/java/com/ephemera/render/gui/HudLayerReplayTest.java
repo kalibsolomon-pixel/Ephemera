@@ -217,4 +217,34 @@ class HudLayerReplayTest {
 		assertTrue(replayed < 100, replayed + " of 20000 frames");
 	}
 
+	@Test
+	void secondaryKeyAndExtraKeyChangesInvalidateReplay() {
+		Object modeA = new Object();
+		Object modeB = new Object();
+		var s1 = new State();
+		s1.nextStratum();
+		now += 1_000;
+		assertFalse(replay.replay(s1, OWNER, modeA, 10, 320, 240, POSE, now, 0));
+		s1.addGuiElement(line);
+		replay.record(s1);
+
+		var s2 = new State();
+		s2.nextStratum();
+		now += 1_000;
+		assertTrue(replay.replay(s2, OWNER, modeA, 10, 320, 240, POSE, now, 0));
+
+		var s3 = new State();
+		s3.nextStratum();
+		now += 1_000;
+		assertFalse(replay.replay(s3, OWNER, modeB, 10, 320, 240, POSE, now, 0));
+		s3.addGuiElement(line);
+		replay.record(s3);
+
+		var s4 = new State();
+		s4.nextStratum();
+		now += 1_000;
+		assertFalse(replay.replay(s4, OWNER, modeB, 11, 320, 240, POSE, now, 0));
+		replay.abort();
+	}
+
 }
