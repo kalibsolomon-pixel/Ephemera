@@ -92,6 +92,11 @@ final class FullscreenModeBinding extends Binding<FullscreenModeBinding.Mode> {
 	}
 
 	@Override
+	Mode valueIn(EphemeraSettingsScreen.UndoState state) {
+		return modeOf(state.valueOf(options.fullscreen()), state.valueOf(options.exclusiveFullscreen()));
+	}
+
+	@Override
 	void set(Mode mode) {
 		if (mode == Mode.WINDOWED) {
 			options.fullscreen().set(false);

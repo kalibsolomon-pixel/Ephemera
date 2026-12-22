@@ -22,6 +22,7 @@ import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.FontDescription;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.RandomSource;
 
 import java.io.IOException;
@@ -36,12 +37,17 @@ final class VideoFont implements Font.Provider, UnbakedGlyph.Stitcher {
 	// same 9-unit Fira Sans Medium we ship. Leave other families, weights and sizes alone.
 	private static final FontDescription AURORA_BODY = new FontDescription.Resource(Identifier.fromNamespaceAndPath("aurora", "fira_sans_medium"));
 	private static final FontDescription AURORA_SDF = new FontDescription.Resource(Identifier.fromNamespaceAndPath("aurora", "fira_sans_medium_sdf"));
+	private static Font.Provider sharedDelegate;
+	private static VideoFont sharedVideo;
+	private static Font sharedFont;
+
 	private final Font.Provider delegate;
 	private final GlyphStitcher atlas;
 	private final Map<Object, Ink> measurements = new HashMap<>();
 	private Face body, heading, icons;
 	private int scale;
 	private Language language;
+	private ResourceManager resources;
 
 	private VideoFont(Font.Provider delegate) {
 		this.delegate = delegate;
@@ -50,8 +56,18 @@ final class VideoFont implements Font.Provider, UnbakedGlyph.Stitcher {
 	}
 
 	static Font create(Font original) {
-		return original instanceof FontProviderAccessor accessor
-			? new Font(new VideoFont(accessor.ephemera$provider())) : original;
+		if (!(original instanceof FontProviderAccessor accessor)) return original;
+		Font.Provider provider = accessor.ephemera$provider();
+		if (sharedFont != null && sharedDelegate == provider) {
+			return sharedFont;
+		}
+		if (sharedVideo != null) {
+			sharedVideo.close();
+		}
+		sharedDelegate = provider;
+		sharedVideo = new VideoFont(provider);
+		sharedFont = new Font(sharedVideo);
+		return sharedFont;
 	}
 
 	static Component heading(Font font, Component text) {
@@ -61,11 +77,15 @@ final class VideoFont implements Font.Provider, UnbakedGlyph.Stitcher {
 
 	static void refresh(Font font) {
 		if (font instanceof FontProviderAccessor accessor && accessor.ephemera$provider() instanceof VideoFont video) {
-			int scale = Minecraft.getInstance().getWindow().getGuiScale();
-			if (scale == video.scale && video.language == Language.getInstance()) return;
+			Minecraft mc = Minecraft.getInstance();
+			int scale = mc.getWindow().getGuiScale();
+			Language lang = Language.getInstance();
+			ResourceManager rm = mc.getResourceManager();
+			if (scale == video.scale && video.language == lang && video.resources == rm) return;
 			video.close();
 			video.scale = scale;
-			video.language = Language.getInstance();
+			video.language = lang;
+			video.resources = rm;
 			video.body = video.load("fira-sans-medium.ttf", 9, 0);
 			video.heading = video.load("fira-sans-medium.ttf", 11, 2);
 			video.icons = video.load("settings-icons.ttf", 13, 3);
@@ -73,7 +93,11 @@ final class VideoFont implements Font.Provider, UnbakedGlyph.Stitcher {
 	}
 
 	static void release(Font font) {
-		if (font instanceof FontProviderAccessor accessor && accessor.ephemera$provider() instanceof VideoFont video) video.close();
+		// Retain the shared settings font atlas across opens so reopening never re-parses 3 TTF files
+		// or invalidates world text caches. Scale, language, or resource-pack changes rebuild in refresh().
+		if (font instanceof FontProviderAccessor accessor && accessor.ephemera$provider() instanceof VideoFont video && video != sharedVideo) {
+			video.close();
+		}
 	}
 
 	private void close() {

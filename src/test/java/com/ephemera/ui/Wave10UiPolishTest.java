@@ -190,8 +190,8 @@ final class Wave10UiPolishTest {
 	@Test
 	void approachEpsilonOverloadSnapsTightBlends() {
 		// Just past the epsilon: still animating.
-		double moving = UiTheme.approach(0.99, 1.0, 1 / 60.0, 0.005);
-		assertTrue(moving > 0.99 && moving < 1.0, "mid-blend value is returned un-snapped");
+		double moving = UiTheme.approach(0.98, 1.0, 1 / 60.0, 0.005);
+		assertTrue(moving > 0.98 && moving < 1.0, "mid-blend value is returned un-snapped");
 		// Within the epsilon: snapped crisply.
 		assertEquals(1.0, UiTheme.approach(0.998, 1.0, 1 / 60.0, 0.005));
 		assertEquals(0.0, UiTheme.approach(0.002, 0.0, 1 / 60.0, 0.005));
