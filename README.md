@@ -23,6 +23,8 @@
 
 On **Minecraft 1.21.11 and 26.1.2**, Ephemera keeps the vanilla OpenGL renderer and speeds up chunk visibility, biome colors, translucent sorting, GUI drawing, lighting, world generation, memory use and networking. Open **Options &rarr; Video Settings** for Ephemera's custom screen. Search across pages, undo changes, or choose **Vanilla screen** to use Minecraft's controls. **Done** or **Esc** saves your changes. Ephemera optimizations take effect after restarting Minecraft. The custom terrain renderer, Vulkan, frame pacing and world visuals described below require Minecraft 26.2 or later.
 
+On **Minecraft 1.21.11**, Ephemera detects Intel HD Graphics 2500 and 4000 automatically. With terrain multi-draw and directional face culling enabled, it skips groups of block faces that point away from you. On systems with up to four logical processors, it also limits automatic chunk building to two sections at a time. This can leave more CPU time for rendering while exploring, though new chunks may appear more slowly. Look for `Ivy Bridge terrain` in the game log to confirm detection.
+
 ## Why Ephemera?
 
 | Advantage | What It Delivers |

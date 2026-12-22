@@ -48,6 +48,7 @@ public final class ArenaTerrain {
 	private static @Nullable RenderPipeline solid, cutout;
 	/** -1 undecided, 0 off, 1 on. Section builders read it from their threads. */
 	private static volatile int state = -1;
+	private static volatile boolean standardVertexShader;
 	private static int maxIndices;
 	private static boolean anything;
 
@@ -61,6 +62,11 @@ public final class ArenaTerrain {
 	/** For threads that cannot decide it. Until the render thread has, sections go the game's way. */
 	public static boolean active() {
 		return state > 0;
+	}
+
+	/** The game's vertex transform can be used for face culling even if the driver fails the multi-draw probe. */
+	static boolean standardVertexShader() {
+		return standardVertexShader;
 	}
 
 	private static boolean resolve() {
@@ -80,6 +86,7 @@ public final class ArenaTerrain {
 				}
 			}
 		}
+		standardVertexShader = true;
 		if (!VertexNumbering.includesBaseVertex()) {
 			LOGGER.info("This driver numbers vertices its own way; terrain multi-draw stands down");
 			return false;
@@ -117,6 +124,7 @@ public final class ArenaTerrain {
 
 	/** Resource reload: the game rebuilds all sections afterwards. */
 	public static void onResourceReload() {
+		standardVertexShader = false;
 		state = -1;
 	}
 
@@ -147,13 +155,20 @@ public final class ArenaTerrain {
 
 	/** Adds one layer of a visible section, nearest first. {@code info} is its uniform while it fades in, else -1. */
 	public static void add(SectionArena.Slot slot, boolean cutoutLayer, int info) {
-		anything = true;
-		maxIndices = Math.max(maxIndices, slot.indexCount);
 		if (info >= 0) {
+			anything = true;
+			maxIndices = Math.max(maxIndices, slot.indexCount);
 			FADING.add(new Fading(slot, cutoutLayer, info));
 		} else {
-			(cutoutLayer ? slot.arena.cutout : slot.arena.solid).add(slot.indexCount, slot.page << SectionArena.PAGE_SHIFT);
+			addRange(slot, cutoutLayer, 0, slot.indexCount);
 		}
+	}
+
+	/** Shift the base vertex so every range can use the same sequential indices starting at zero. */
+	static void addRange(SectionArena.Slot slot, boolean cutoutLayer, int firstVertex, int indexCount) {
+		anything = true;
+		maxIndices = Math.max(maxIndices, indexCount);
+		(cutoutLayer ? slot.arena.cutout : slot.arena.solid).add(indexCount, (slot.page << SectionArena.PAGE_SHIFT) + firstVertex);
 	}
 
 	/** {@code infos} holds the fading sections' uniforms; {@code whole} is one that is fully visible. */
