@@ -11,10 +11,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.effect.MobEffectInstance;
 
-import java.util.Locale;
+import java.util.Optional;
 
 /** Compact corner frame-time and culling readout, enabled by {@code diagnosticsHudOverlay}. */
 public final class DiagnosticsHud {
@@ -53,6 +54,24 @@ public final class DiagnosticsHud {
 	private static final float[] FRAME_MS = new float[GRAPH_BARS];
 	private static final int[] COL_H = new int[MAX_SPARK_COLS];
 	private static final int[] COL_COLOR = new int[MAX_SPARK_COLS];
+
+	private static final StringBuilder HUD_SB = new StringBuilder(64);
+	private static Language templateLang;
+	private static String[] tplFps, tplOnePct, tplPtOnePct, tplMedian, tplP99, tplJitter, tplHitches, tplCulling;
+	private static String cachedSeg0Version, cachedSeg0Backend;
+	private static int lastAvgFpsInt = Integer.MIN_VALUE;
+	private static int lastOnePctInt = Integer.MIN_VALUE;
+	private static int lastPtOnePctInt = Integer.MIN_VALUE;
+	private static boolean lastHasPtOnePct;
+	private static int lastMedianCenti = Integer.MIN_VALUE;
+	private static int lastP99Centi = Integer.MIN_VALUE;
+	private static String lastJitterVal;
+	private static String lastHitchVal;
+	private static int lastCullVis = Integer.MIN_VALUE;
+	private static int lastCullEnt = Integer.MIN_VALUE;
+	private static int lastCullBe = Integer.MIN_VALUE;
+	private static boolean lastNoSamples;
+	private static int lastFallbackFpsVal = Integer.MIN_VALUE;
 
 	private static String version = "";
 	private static long cachedTextAtNs;
@@ -290,10 +309,13 @@ public final class DiagnosticsHud {
 		if (version.isEmpty()) {
 			// Resolved once; retrying until the API registers is free because an unresolved
 			// version stays empty and re-checks on the next 10 Hz refresh.
-			String v = EphemeraApi.get().map(EphemeraApi.Service::version).orElse("");
-			if (!v.isEmpty()) {
-				version = v;
-				versionResolvedNow = true;
+			Optional<EphemeraApi.Service> api = EphemeraApi.get();
+			if (api.isPresent()) {
+				String v = api.get().version();
+				if (v != null && !v.isEmpty()) {
+					version = v;
+					versionResolvedNow = true;
+				}
 			}
 		}
 		String backend = VisualsDiagnostics.backendName();
@@ -308,7 +330,7 @@ public final class DiagnosticsHud {
 		if (SEG_COUNT[0] != 0 && !versionResolvedNow && s == lastSnapshot && fallbackFps == lastSnapshotFps
 			&& targetFps == lastTargetFps && visSections == lastVisSections
 			&& occEntities == lastOccEntities && occBlockEntities == lastOccBlockEntities
-			&& backend.equals(lastBackend)) {
+			&& backend.equals(lastBackend) && templateLang == Language.getInstance()) {
 			return false;
 		}
 		lastSnapshot = s;
@@ -319,39 +341,229 @@ public final class DiagnosticsHud {
 		lastOccBlockEntities = occBlockEntities;
 		lastBackend = backend;
 
+		var hitches = VisualsDiagnostics.gameplayHitches();
+		String hitchText = hitches == null ? null : VisualsDiagnostics.hitchText();
+		formatHudSegments(s, fallbackFps, version, backend, cachedTargetFps, cachedBudgetMs,
+			s.samples() == 0 ? null : VisualsDiagnostics.inputJitter(),
+			hitches != null && hitches.count() > 0, hitchText, visSections, occEntities, occBlockEntities);
+		return true;
+	}
+
+	/** Populates HUD segment strings with language-cached templates and primitive dirty checks (zero Formatter/Component churn). */
+	static void formatHudSegments(FrameMetrics.Snapshot s, int fallbackFps, String versionStr, String backend,
+		int targetFps, float budgetMs, String jitter, boolean hasHitches, String hitchText,
+		int visSections, int occEntities, int occBlockEntities) {
+		Language lang = Language.getInstance();
+		boolean langChanged = templateLang != lang;
+		if (langChanged) {
+			templateLang = lang;
+			tplFps = splitTemplate(lang, "ephemera.hud.fps", 1);
+			tplOnePct = splitTemplate(lang, "ephemera.hud.onePercentLow", 1);
+			tplPtOnePct = splitTemplate(lang, "ephemera.hud.pointOnePercentLow", 1);
+			tplMedian = splitTemplate(lang, "ephemera.hud.medianMs", 1);
+			tplP99 = splitTemplate(lang, "ephemera.hud.p99Ms", 1);
+			tplJitter = splitTemplate(lang, "ephemera.hud.inputJitter", 1);
+			tplHitches = splitTemplate(lang, "ephemera.hud.hitches", 1);
+			tplCulling = splitTemplate(lang, "ephemera.hud.culling", 3);
+			lastAvgFpsInt = lastOnePctInt = lastPtOnePctInt = Integer.MIN_VALUE;
+			lastMedianCenti = lastP99Centi = Integer.MIN_VALUE;
+			lastFallbackFpsVal = Integer.MIN_VALUE;
+			lastJitterVal = null;
+			lastHitchVal = null;
+			lastCullVis = lastCullEnt = lastCullBe = Integer.MIN_VALUE;
+		}
+
 		// The version is empty until the API registers, so collapse the gap instead of printing one.
-		setSeg(0, version.isEmpty() ? "Ephemera  " + backend : "Ephemera " + version + "  " + backend, UiTheme.TEXT);
+		if (SEG_COUNT[0] == 0 || !versionStr.equals(cachedSeg0Version) || !backend.equals(cachedSeg0Backend)) {
+			cachedSeg0Version = versionStr;
+			cachedSeg0Backend = backend;
+			HUD_SB.setLength(0);
+			HUD_SB.append("Ephemera ");
+			if (!versionStr.isEmpty()) HUD_SB.append(versionStr).append(' ');
+			HUD_SB.append(' ').append(backend);
+			setSeg(0, HUD_SB.toString(), UiTheme.TEXT);
+		}
 		if (s.samples() == 0) {
-			setSeg(1, hudText("ephemera.hud.fps", fallbackFps), UiTheme.TEXT);
-			setSeg(2, "...", UiTheme.TEXT);
+			if (!lastNoSamples || fallbackFps != lastFallbackFpsVal) {
+				lastNoSamples = true;
+				lastFallbackFpsVal = fallbackFps;
+				setSeg(1, formatIntTemplate("ephemera.hud.fps", tplFps, fallbackFps), UiTheme.TEXT);
+				setSeg(2, "...", UiTheme.TEXT);
+			}
 		} else {
-			// FPS stays bright white; only the low-percentile and p99 tokens carry target-aware health colors.
-			set(1, 0, hudText("ephemera.hud.fps", String.format(Locale.ROOT, "%.0f", s.avgFps())), UiTheme.TEXT);
-			set(1, 1, hudText("ephemera.hud.onePercentLow", String.format(Locale.ROOT, "%.0f", s.onePercentLowFps())),
-				UiTheme.lowFpsColor(s.onePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
-			set(1, 2, hudText("ephemera.hud.pointOnePercentLow", s.hasPointOnePercentLow() ? String.format(Locale.ROOT, "%.0f", s.pointOnePercentLowFps()) : "..."),
-				UiTheme.lowFpsColor(s.pointOnePercentLowFps(), cachedTargetFps, UiTheme.TEXT));
+			boolean modeSwitched = lastNoSamples;
+			lastNoSamples = false;
+			int avgFps = (int) Math.round(s.avgFps());
+			if (modeSwitched || avgFps != lastAvgFpsInt || SEGS[1][0] == null) {
+				lastAvgFpsInt = avgFps;
+				set(1, 0, formatIntTemplate("ephemera.hud.fps", tplFps, avgFps), UiTheme.TEXT);
+			} else {
+				SEG_COLORS[1][0] = UiTheme.TEXT;
+			}
+			int onePct = (int) Math.round(s.onePercentLowFps());
+			int onePctColor = UiTheme.lowFpsColor(s.onePercentLowFps(), targetFps, UiTheme.TEXT);
+			if (modeSwitched || onePct != lastOnePctInt || SEGS[1][1] == null) {
+				lastOnePctInt = onePct;
+				set(1, 1, formatIntTemplate("ephemera.hud.onePercentLow", tplOnePct, onePct), onePctColor);
+			} else {
+				SEG_COLORS[1][1] = onePctColor;
+			}
+			boolean hasPt1 = s.hasPointOnePercentLow();
+			int pt1 = hasPt1 ? (int) Math.round(s.pointOnePercentLowFps()) : -1;
+			int pt1Color = UiTheme.lowFpsColor(s.pointOnePercentLowFps(), targetFps, UiTheme.TEXT);
+			if (modeSwitched || hasPt1 != lastHasPtOnePct || pt1 != lastPtOnePctInt || SEGS[1][2] == null) {
+				lastHasPtOnePct = hasPt1;
+				lastPtOnePctInt = pt1;
+				String seg = hasPt1
+					? formatIntTemplate("ephemera.hud.pointOnePercentLow", tplPtOnePct, pt1)
+					: formatStrTemplate("ephemera.hud.pointOnePercentLow", tplPtOnePct, "...");
+				set(1, 2, seg, pt1Color);
+			} else {
+				SEG_COLORS[1][2] = pt1Color;
+			}
 			SEG_COUNT[1] = 3;
-			set(2, 0, hudText("ephemera.hud.medianMs", String.format(Locale.ROOT, "%.2f", s.medianMs())), UiTheme.TEXT);
-			set(2, 1, hudText("ephemera.hud.p99Ms", String.format(Locale.ROOT, "%.2f", s.p99Ms())),
-				UiTheme.frameTimeColor((float) s.p99Ms(), cachedBudgetMs));
-			SEG_COUNT[2] = 2;
-			String jitter = VisualsDiagnostics.inputJitter();
+
+			int medCenti = (int) Math.round(s.medianMs() * 100.0);
+			if (modeSwitched || medCenti != lastMedianCenti || SEGS[2][0] == null) {
+				lastMedianCenti = medCenti;
+				set(2, 0, formatFixed2Template("ephemera.hud.medianMs", tplMedian, medCenti), UiTheme.TEXT);
+			} else {
+				SEG_COLORS[2][0] = UiTheme.TEXT;
+			}
+			int p99Centi = (int) Math.round(s.p99Ms() * 100.0);
+			int p99Color = UiTheme.frameTimeColor((float) s.p99Ms(), budgetMs);
+			if (modeSwitched || p99Centi != lastP99Centi || SEGS[2][1] == null) {
+				lastP99Centi = p99Centi;
+				set(2, 1, formatFixed2Template("ephemera.hud.p99Ms", tplP99, p99Centi), p99Color);
+			} else {
+				SEG_COLORS[2][1] = p99Color;
+			}
 			if (jitter != null) {
-				set(2, 2, hudText("ephemera.hud.inputJitter", jitter), UiTheme.TEXT_DIM);
+				if (modeSwitched || !jitter.equals(lastJitterVal) || SEGS[2][2] == null) {
+					lastJitterVal = jitter;
+					set(2, 2, formatStrTemplate("ephemera.hud.inputJitter", tplJitter, jitter), UiTheme.TEXT_DIM);
+				} else {
+					SEG_COLORS[2][2] = UiTheme.TEXT_DIM;
+				}
 				SEG_COUNT[2] = 3;
+			} else {
+				lastJitterVal = null;
+				SEG_COUNT[2] = 2;
 			}
 		}
-		var hitches = VisualsDiagnostics.gameplayHitches();
-		setSeg(3, hitches == null ? "" : hudText("ephemera.hud.hitches", VisualsDiagnostics.hitchText()),
-			hitches != null && hitches.count() > 0 ? UiTheme.WARN : UiTheme.TEXT_DIM);
+		int hitchColor = hasHitches ? UiTheme.WARN : UiTheme.TEXT_DIM;
+		if (hitchText == null) {
+			lastHitchVal = null;
+			setSeg(3, "", hitchColor);
+		} else if (!hitchText.equals(lastHitchVal) || SEGS[3][0] == null) {
+			lastHitchVal = hitchText;
+			setSeg(3, formatStrTemplate("ephemera.hud.hitches", tplHitches, hitchText), hitchColor);
+		} else {
+			SEG_COLORS[3][0] = hitchColor;
+		}
 		if (visSections >= 0 || occEntities >= 0 || occBlockEntities >= 0) {
-			setSeg(4, hudText("ephemera.hud.culling",
-				formatStat(visSections), formatStat(occEntities), formatStat(occBlockEntities)), UiTheme.TEXT_DIM);
+			if (visSections != lastCullVis || occEntities != lastCullEnt || occBlockEntities != lastCullBe || SEG_COUNT[4] == 0) {
+				lastCullVis = visSections;
+				lastCullEnt = occEntities;
+				lastCullBe = occBlockEntities;
+				setSeg(4, formatCullingTemplate(tplCulling, visSections, occEntities, occBlockEntities), UiTheme.TEXT_DIM);
+			}
 		} else {
 			SEG_COUNT[4] = 0;
 		}
-		return true;
+	}
+
+	private static String[] splitTemplate(Language lang, String key, int expectedArgs) {
+		String raw = lang.getOrDefault(key);
+		String[] parts = new String[expectedArgs + 1];
+		StringBuilder cur = new StringBuilder(raw.length());
+		int arg = 0;
+		for (int i = 0, n = raw.length(); i < n; i++) {
+			char ch = raw.charAt(i);
+			if (ch == '%' && i + 1 < n) {
+				char next = raw.charAt(i + 1);
+				if (next == '%') {
+					cur.append('%');
+					i++;
+					continue;
+				}
+				if (next == 's' && arg < expectedArgs) {
+					parts[arg++] = cur.toString();
+					cur.setLength(0);
+					i++;
+					continue;
+				}
+				return null;
+			}
+			cur.append(ch);
+		}
+		if (arg == 0 && raw.indexOf('%') < 0) {
+			return new String[]{raw};
+		}
+		if (arg != expectedArgs) return null;
+		parts[expectedArgs] = cur.toString();
+		return parts;
+	}
+
+	private static String formatIntTemplate(String key, String[] parts, int value) {
+		if (parts == null) return hudText(key, value);
+		if (parts.length == 1) return parts[0];
+		HUD_SB.setLength(0);
+		HUD_SB.append(parts[0]).append(value).append(parts[1]);
+		return HUD_SB.toString();
+	}
+
+	private static String formatStrTemplate(String key, String[] parts, String value) {
+		if (parts == null) return hudText(key, value);
+		if (parts.length == 1) return parts[0];
+		HUD_SB.setLength(0);
+		HUD_SB.append(parts[0]).append(value).append(parts[1]);
+		return HUD_SB.toString();
+	}
+
+	private static String formatFixed2Template(String key, String[] parts, int centis) {
+		if (parts == null) {
+			HUD_SB.setLength(0);
+			appendFixed2(HUD_SB, centis);
+			return hudText(key, HUD_SB.toString());
+		}
+		if (parts.length == 1) return parts[0];
+		HUD_SB.setLength(0);
+		HUD_SB.append(parts[0]);
+		appendFixed2(HUD_SB, centis);
+		HUD_SB.append(parts[1]);
+		return HUD_SB.toString();
+	}
+
+	private static String formatCullingTemplate(String[] parts, int a, int b, int c) {
+		if (parts == null) return hudText("ephemera.hud.culling", formatStat(a), formatStat(b), formatStat(c));
+		if (parts.length == 1) return parts[0];
+		HUD_SB.setLength(0);
+		HUD_SB.append(parts[0]);
+		appendStat(HUD_SB, a);
+		HUD_SB.append(parts[1]);
+		appendStat(HUD_SB, b);
+		HUD_SB.append(parts[2]);
+		appendStat(HUD_SB, c);
+		HUD_SB.append(parts[3]);
+		return HUD_SB.toString();
+	}
+
+	private static void appendStat(StringBuilder sb, int value) {
+		if (value < 0) sb.append('–');
+		else sb.append(value);
+	}
+
+	private static void appendFixed2(StringBuilder sb, int centis) {
+		if (centis < 0) {
+			sb.append('-');
+			centis = -centis;
+		}
+		int whole = centis / 100;
+		int frac = centis % 100;
+		sb.append(whole).append('.');
+		if (frac < 10) sb.append('0');
+		sb.append(frac);
 	}
 
 	private static String hudText(String key, Object... args) {

@@ -7,14 +7,14 @@
 -import com.ephemera.render.gui.WorldPreparedTextCache;
  import com.mojang.blaze3d.font.GlyphBitmap;
  import com.mojang.blaze3d.font.GlyphInfo;
-@@ -79,6 +77,4 @@
+@@ -103,6 +101,4 @@
  	private void close() {
  		if (scale == 0) return;
 -		WorldPreparedTextCache.invalidate();
 -		GuiRetainedFrameInvalidator.bump();
  		measurements.clear();
  		atlas.reset();
-@@ -151,5 +147,5 @@
+@@ -175,5 +171,5 @@
  			size, scale, new TrueTypeGlyphProviderDefinition.Shift(0, shift), "");
  		try {
 -			return new Face(definition.unpack().left().orElseThrow().load(Minecraft.getInstance().getResourceManager()));

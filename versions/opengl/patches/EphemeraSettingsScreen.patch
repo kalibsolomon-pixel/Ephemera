@@ -18,8 +18,7 @@
 +import com.ephemera.visuals.IrisCompatService;
  import com.google.common.collect.ImmutableList;
  import com.mojang.blaze3d.platform.InputConstants;
-@@ -58,19 +49,9 @@
- 
+@@ -61,18 +52,8 @@
  /**
 - * Left-aligned video settings with delayed option tooltips. Changes apply live and Done or Esc saves them.
 + * Left-aligned video settings with delayed option tooltips. Done or Esc saves the staged Ephemera options for the next launch.
@@ -38,45 +37,44 @@
 -	private static final String[] HUD_CACHE_CONFLICT_MODS = {
 -		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
  	private static final String VERSION = modVersion(EphemeraCommon.MOD_ID);
- 	private static final String MC_VERSION = modVersion("minecraft");
-@@ -101,5 +82,5 @@
+ 	private static final String VERSION_TAG = VERSION.isEmpty() ? "" : "v" + VERSION;
+@@ -106,5 +87,5 @@
  	static final String RESTART_QUERY = ":restart";
  	static final String SHADERS_QUERY = ":shaders";
 -	static final List<String> FILTER_TOKENS = List.of(MODIFIED_QUERY, RESTART_QUERY, SHADERS_QUERY);
 +	static final List<String> FILTER_TOKENS = List.of(MODIFIED_QUERY, RESTART_QUERY);
  	private static final int MAX_UNDO_STEPS = 64;
  	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
-@@ -116,5 +97,6 @@
- 
+@@ -127,4 +108,5 @@
  	private final Screen parent;
 -	private final EphemeraConfig cfg = EphemeraCommon.config();
 +	private final ConfigStore store = new ConfigStore(FabricLoader.getInstance().getConfigDir().resolve("ephemera.json"));
 +	private final EphemeraConfig cfg = store.load();
  	private final EphemeraConfig openingConfig = copyOf(cfg);
  	private final VanillaVideoOptions vanilla;
-@@ -144,6 +126,4 @@
+@@ -156,6 +138,4 @@
  	private boolean resetArmed;
  	private boolean shadersDirty;
 -	private boolean lastAppliedTearFree = cfg.backendVulkanTearFreeUncapped;
 -	private boolean lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
  	private boolean dirty;
  	private boolean watching;
-@@ -237,5 +217,5 @@
+@@ -260,5 +240,5 @@
  		super(Minecraft.getInstance(), VideoFont.create(Minecraft.getInstance().font), Component.translatable("ephemera.settings.title"));
  		this.parent = parent;
 -		RestartGate.capture(cfg);
 +		RestartGate.capture(EphemeraCommon.config());
  		if (appliedShaders == null) {
  			appliedShaders = ShaderSettings.from(cfg);
-@@ -247,7 +227,4 @@
+@@ -271,7 +251,4 @@
  			gpuWarnings.dismissWarning();
  		}
 -		// The Window Mode pill compares against the mode the screen opened with, not the factory
 -		// default, so fullscreen players are not permanently "modified".
 -		FullscreenModeBinding.captureOpeningMode(minecraft);
- 		this.rows = tab.rows(cfg, vanilla);
- 		for (SettingsTab t : TABS) {
-@@ -441,15 +418,7 @@
+ 		this.rows = tabRowsFor(tab);
+ 		this.lastCommittedState = captureState();
+@@ -516,14 +493,6 @@
  	public void onClose() {
  		ConfigStore.sanitize(cfg);
 -		GuiFeatures.init();
@@ -92,8 +90,7 @@
 -			reloadShaders();
 -		}
  	}
- 
-@@ -557,9 +526,4 @@
+@@ -632,9 +601,4 @@
  	private void afterBulkChange() {
  		ConfigStore.sanitize(cfg);
 -		GuiFeatures.init();
@@ -103,7 +100,7 @@
 -		applyDisplayRuntime();
  		recomputeDirty();
  		refreshCachedGates();
-@@ -637,32 +601,8 @@
+@@ -712,31 +676,7 @@
  	}
  
 -	private boolean meshShadersActive() {
@@ -137,8 +134,7 @@
 +		pendingRestartFields.addAll(RestartGate.changedSinceStartup(cfg));
 +		restartRequiredCached = !pendingRestartFields.isEmpty() || VideoWindow.restartRequired(vanilla.options);
  	}
- 
-@@ -672,8 +612,4 @@
+@@ -751,7 +691,3 @@
  			changes.refresh();
  		}
 -	}
@@ -146,15 +142,13 @@
 -	private boolean shaderReloadPending() {
 -		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
  	}
- 
-@@ -690,5 +626,5 @@
+@@ -769,4 +705,4 @@
  	@Override
  	public void copyDiagnosticsReport() {
 -		minecraft.keyboardHandler.setClipboard(SettingsTab.buildDiagnosticsReport(cfg));
 +		minecraft.keyboardHandler.setClipboard(VisualsDiagnostics.report(VERSION, MC_VERSION));
  	}
- 
-@@ -721,25 +657,4 @@
+@@ -800,24 +736,3 @@
  	public String highlight() {
  		return query;
 -	}
@@ -179,8 +173,7 @@
 -			}
 -		}
  	}
- 
-@@ -880,21 +795,5 @@
+@@ -960,20 +875,4 @@
  			return;
  		}
 -		String field = binding.id();
@@ -201,14 +194,13 @@
 -			}
 -		}
  	}
- 
-@@ -990,4 +889,5 @@
+@@ -1070,4 +969,5 @@
  	@Override
  	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
 +		VisualsDiagnostics.onFrame();
  		if (VideoPalette.refresh()) {
  			searchBox.setTextColor(colors.text);
-@@ -1094,8 +994,8 @@
+@@ -1175,8 +1075,8 @@
  		}
  
 -		int hz = EphemeraPacerRuntime.detectedRefreshRate(minecraft);
@@ -219,21 +211,20 @@
 +			String api = VisualsDiagnostics.backendName();
  			displayLabel = hz > 0 && api != null ? api + " · " + hz + " Hz" : VisualsDiagnostics.backendName();
  		}
-@@ -1111,5 +1011,5 @@
+@@ -1192,5 +1092,5 @@
  		// Live health dot: red while a mixin failed, amber under external shader packs, else green.
  		int dotColor = MixinHealth.hasAnyFailure() ? UiTheme.BAD
 -			: VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.GOOD;
 +			: IrisCompatService.INSTANCE.isExternalShaderPackActive() ? UiTheme.WARN : UiTheme.GOOD;
  		int dotY = titleY + (TOP_ROW_H - dot) / 2;
  		VideoSurface.draw(g, startX, dotY, dot, dot, 2, dotColor, 0);
-@@ -1910,5 +1810,5 @@
- 	private Component status(StatusKind kind) {
- 		if (kind == StatusKind.RESTART) {
--			return Component.translatable("options.restartRequired");
-+			return Component.translatable("ephemera.ui.gate.restart");
- 		}
- 		if (kind == StatusKind.SHADER) {
-@@ -1924,35 +1824,4 @@
+@@ -1988,4 +1888,4 @@
+ 
+-	private static final Component STATUS_RESTART = Component.translatable("options.restartRequired");
++	private static final Component STATUS_RESTART = Component.translatable("ephemera.ui.gate.restart");
+ 	private static final Component STATUS_SHADER = Component.translatable("ephemera.ui.shaderReload");
+ 	private static final Component STATUS_UNSAVED = Component.translatable("ephemera.ui.unsaved");
+@@ -2007,34 +1907,3 @@
  	private boolean restartRequired() {
  		return restartRequiredCached;
 -	}
@@ -268,8 +259,7 @@
 -		}
 -		return false;
  	}
- 
-@@ -1963,14 +1832,9 @@
+@@ -2046,14 +1915,9 @@
  	public static final class RestartGate {
  		public static final Set<String> RESTART_REQUIRED_FIELDS = Set.of(
 -			"terrainEngineEnabled", "terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
@@ -289,7 +279,7 @@
 +			"networkFastVarInt", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay");
  		private static final Field[] FIELDS = resolve();
  		private static EphemeraConfig startupConfig;
-@@ -1992,20 +1856,4 @@
+@@ -2075,19 +1939,3 @@
  		public static synchronized List<String> changedSinceStartup(EphemeraConfig cfg) {
  			return startupConfig == null ? List.of() : changed(startupConfig, cfg);
 -		}
@@ -309,4 +299,3 @@
 -			}
 -			return cfg.guiHudFrameCache && "config".equals(hudCacheStandDown) && !hudCacheBlockedByMod;
  		}
- 
