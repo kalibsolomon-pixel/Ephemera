@@ -5,12 +5,14 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "FramePhaseBenchMixin",
+    "FramerateLimitBenchMixin",
     "ExtractionPhaseBenchMixin",
     "MouseHandlerBenchMixin",
     "AttackInvoker",
     "CombatEntityMixin",
     "CombatPacketMixin",
     "GameRendererBenchMixin",
+    "GpuPassBenchMixin",
     "MinecraftBenchMixin"
   ],
   "injectors": {

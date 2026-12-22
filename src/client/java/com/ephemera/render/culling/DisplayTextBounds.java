@@ -33,4 +33,9 @@ final class DisplayTextBounds implements FormattedText.ContentConsumer<Void> {
 		longest = Math.max(longest, chars);
 		chars = 0;
 	}
+
+	/** Of the text last measured, in blocks. */
+	float height(float scale) {
+		return lines * .25f * scale;
+	}
 }

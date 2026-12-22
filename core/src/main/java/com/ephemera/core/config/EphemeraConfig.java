@@ -69,6 +69,16 @@ public final class EphemeraConfig {
 	public boolean paintingBackfaceCulling = true;
 	public boolean weatherCulling = true;
 	public boolean cloudFaceCulling = true;
+	/** Do not draw things beyond the distances below, in blocks. */
+	public boolean drawDistanceLimits = false;
+	public int drawDistancePlayers = 64;
+	public int drawDistanceMobs = 32;
+	/** Dropped items, item frames, paintings and display entities. */
+	public int drawDistanceDetails = 24;
+	public int drawDistanceBlockEntities = 32;
+	public int drawDistanceSignText = 16;
+	public int drawDistanceNameTags = 48;
+	public int drawDistanceParticles = 24;
 
 	// --- GUI, HUD, Text & Immediate-Mode ---
 	public boolean guiLayerIndexing = true;
@@ -82,6 +92,8 @@ public final class EphemeraConfig {
 	public boolean guiSkipTextTranslucencySort = true;
 	public boolean guiHudLayerReplay = true;
 	public boolean guiHudFrameCache = false; // opt-in
+	/** Lay the HUD out once per display refresh, not once per frame. */
+	public boolean guiHudRefreshPacing = true;
 
 	// --- Particles ---
 	public boolean particleCulling = true;
@@ -102,12 +114,18 @@ public final class EphemeraConfig {
 	public boolean loadingSkipTitleFade = true;
 	public boolean loadingSkipLevelLoadDelay = true;
 	public boolean loadingFastIpPing = true;
+	/** Load classes and prepare the crash reporter beside the main thread. */
+	public boolean loadingParallelStartup = true;
 	public boolean engineFastLighting = true;
 	public boolean engineFastChunkLookup = true;
 	public boolean engineFastCollisions = true;
 	public boolean engineFastEntityLookup = true;
 	public boolean engineFastPalettedStorage = true;
 	public boolean engineDirectLocalChunkTransfer = true;
+	/** Singleplayer: read more than four chunks at a time when there are processors for it. Costs FPS meanwhile. */
+	public boolean engineParallelChunkLoading = false;
+	/** Do not write a chunk back to disk just because it was read. */
+	public boolean engineSkipUnchangedChunkSaves = true;
 	public boolean engineFastWorldgenNoise = true;
 	public boolean engineFastBiomeLookup = true;
 	public boolean engineWorkerPriorityIsolation = true;
@@ -115,6 +133,8 @@ public final class EphemeraConfig {
 	public boolean engineSoundListenerThrottle = true;
 	public boolean engineDebugHudCache = true;
 	public boolean engineIdleShortCircuits = true;
+	/** Run ambience, particle and texture ticks in the frames after the tick. */
+	public boolean engineTickSpreading = true;
 	public boolean networkFlushConsolidation = true;
 	public boolean networkFastVarInt = true;
 

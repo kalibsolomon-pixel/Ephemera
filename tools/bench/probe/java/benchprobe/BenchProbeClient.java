@@ -45,6 +45,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static final String BACKEND = System.getProperty("ephemera.bench.backend", "OPENGL").toLowerCase();
 	private static final boolean JFR_ENABLED = Boolean.parseBoolean(System.getProperty("ephemera.bench.jfr", "true"));
 	private static final boolean JFR_ALLOC_ENABLED = Boolean.parseBoolean(System.getProperty("ephemera.bench.jfrAlloc", "false"));
+	/** Writes every measured frame interval (ns, little-endian longs) next to the results. */
+	private static final boolean RAW_FRAMES = Boolean.getBoolean("ephemera.bench.rawFrames");
 	private static final boolean SPARK_ENABLED = Boolean.parseBoolean(System.getProperty("ephemera.bench.spark", "false"));
 	private static final int DURATION_SEC = Integer.parseInt(System.getProperty("ephemera.bench.durationSec", "6"));
 	private static final int VISTA_RD = Integer.parseInt(System.getProperty("ephemera.bench.rd", "20"));
@@ -86,6 +88,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 		SERVER_SETUP,
 		SERVER_SETTLE,
 		SERVER_MEASURE,
+		ATTACH_SETTLE,
+		ATTACH_MEASURE,
 		FINISH,
 		DONE
 	}
@@ -102,6 +106,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long lastFrameNs = 0L;
 	private static long currentRenderStartNs = 0L;
 	private static boolean measuringFrames = false;
+	/** Runs client ticks this often while measuring, to profile the tick itself. 0 leaves them alone. */
+	private static final float TICK_MS = Float.parseFloat(System.getProperty("ephemera.bench.tickMs", "0"));
+	private static boolean focusedAtStart = false;
 
 	// Camera motion modes during frame measurement
 	private static int motionMode = 0; // 0=none, 1=sweep, 2=flick, 3=flight, 4=frontier, 5=timed camera pan, 6=arena sway
@@ -114,6 +121,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 	/** Pool, stained glass and flowing water: every translucent terrain path, for compatibility checks. */
 	private static final boolean WATER = "water".equals(SUITE);
 	private static final boolean SERVER = MATCH || WATER;
+	/** Joins whatever the launch arguments name and only watches: the player's own options, no commands. */
+	private static final boolean ATTACH = "attach".equals(SUITE);
+	private static final int ATTACH_SETTLE_SEC = Integer.getInteger("ephemera.bench.settleSec", 20);
 	private static final String SERVER_SCENE = WATER ? "water" : "server_match";
 	private static final boolean MOTION = "motion".equals(SUITE) || STRESS;
 	private static final String FIRST_SCENE = STRESS ? SUITE : MOTION ? "camera_pan" : SCENE1_NAME;
@@ -209,7 +219,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
-		if (MOTION || SERVER) {
+		if (MOTION || SERVER || ATTACH) {
 			if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
 		}
 		if (MOTION) {
@@ -248,6 +258,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			long dt = now - lastFrameNs;
 			if (dt > 0L) {
 				FRAME_DELTAS[frameCount++] = dt;
+				if (AbSwitch.ENABLED) AbSwitch.frame(now, dt, renderCount > 0 ? RENDER_DURATIONS[renderCount - 1] : 0L, currentRenderAllocBytes());
 				if (gcDuringFrame && dt > gcFrameMaxNs) {
 					gcFrameMaxNs = dt;
 				}
@@ -366,6 +377,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 	/** Include the pre-present pacing wait, which occurs after GameRenderer.render returns. */
 	public static void onFrameComplete() {
+		GpuPassTimer.nextFrame();
+		LoadTimes.frame();
 		if (!MOTION || !measuringFrames) return;
 		long now = System.nanoTime();
 		CAMERA_PAN.frameComplete(now);
@@ -375,7 +388,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 		lastCompletionNs = now;
 	}
 
+	public static float tickMillis() {
+		return measuringFrames ? TICK_MS : 0f;
+	}
+
 	public static void onClientTick() {
+		AbSwitch.tick();
 		ticked = true;
 		if (MOTION) motionTicks++;
 		Minecraft mc = Minecraft.getInstance();
@@ -395,7 +413,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		switch (phase) {
 			case WAIT_FOR_WORLD -> {
 				if (mc.level != null && mc.player != null && mc.getConnection() != null) {
-					enter(Phase.INIT_WORLD, now);
+					enter(ATTACH ? Phase.ATTACH_SETTLE : Phase.INIT_WORLD, now);
 				}
 			}
 			case INIT_WORLD -> {
@@ -432,6 +450,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 				// Wait for initial chunk compilation + JIT warmup (at least 4s, up to 12s or 24s at high RD)
 				double elapsed = (now - phaseStartNs) / 1e9;
 				double maxWait = VISTA_RD > 20 ? 24.0 : 12.0;
+				if (LoadTimes.ENABLED) {
+					if (LoadTimes.done() || elapsed > 180.0) enter(Phase.FINISH, now);
+					return;
+				}
 				boolean chunksReady = mc.levelRenderer != null && mc.levelRenderer.hasRenderedAllSections();
 				if (elapsed >= maxWait || (elapsed >= 4.0 && chunksReady)) {
 					if (SPARK_ENABLED && FabricLoader.getInstance().isModLoaded("spark")) {
@@ -800,7 +822,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
 					mc.options.renderDistance().set(10);
-				} else if (phaseTicks == 6) {
+				} else if (phaseTicks >= 6 && arenaLoaded(mc)) {
 					if (WATER) setupWater(mc);
 					else setupServer(mc);
 					enter(Phase.SERVER_SETTLE, now);
@@ -827,8 +849,32 @@ public final class BenchProbeClient implements ClientModInitializer {
 				else tickServer(mc);
 				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
 					motionMode = 0;
-					endMeasure(SERVER_SCENE, now, Map.of("unfocusedFrames", unfocusedFrames));
+					endMeasure(SERVER_SCENE, now, Map.of("unfocusedFrames", unfocusedFrames,
+						"dead", mc.player.isDeadOrDying()));
 					captureScreenshot(mc, "scene_" + SERVER_SCENE + "_end");
+					enter(Phase.FINISH, now);
+				}
+			}
+			case ATTACH_SETTLE -> {
+				if (phaseTicks == 1 && Boolean.getBoolean("ephemera.bench.forceUnlimited")) mc.options.framerateLimit().set(260);
+				if (phaseTicks % 20 == 0) raiseBorderlessWindow();
+				if (now - phaseStartNs >= ATTACH_SETTLE_SEC * 1_000_000_000L) {
+					captureScreenshot(mc, "attach");
+					motionMode = 6;
+					sweepStartNs = now;
+					beginMeasure("attach", now);
+					enter(Phase.ATTACH_MEASURE, now);
+				}
+			}
+			case ATTACH_MEASURE -> {
+				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
+					motionMode = 0;
+					int[] entities = {0};
+					if (mc.level != null) mc.level.entitiesForRendering().forEach(e -> entities[0]++);
+					endMeasure("attach", now, Map.of("unfocusedFrames", unfocusedFrames,
+						"dead", mc.player == null || mc.player.isDeadOrDying(), "entities", entities[0],
+						"fpsCounter", mc.getFps(), "screen", mc.gui.screen() == null ? "" : mc.gui.screen().getClass().getSimpleName()));
+					captureScreenshot(mc, "attach_end");
 					enter(Phase.FINISH, now);
 				}
 			}
@@ -855,6 +901,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 				}
 				writeResults(mc);
 				enter(Phase.DONE, now);
+				releaseScreen();
 				mc.stop();
 			}
 			case DONE -> {}
@@ -883,6 +930,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 		if (phaseTicks % 40 == 0) {
 			send(mc, "setblock 0 134 19 minecraft:" + (phaseTicks % 80 == 0 ? "water" : "air"));
 		}
+	}
+
+	/** The server refuses to build where chunks are still missing, and the player then falls to death. */
+	private static boolean arenaLoaded(Minecraft mc) {
+		var server = mc.getSingleplayerServer();
+		var level = server == null ? null : server.getLevel(mc.level.dimension());
+		if (level == null) return true;
+		for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) if (!level.hasChunk(x, z)) return false;
+		return true;
 	}
 
 	private static void setupServer(Minecraft mc) {
@@ -993,7 +1049,36 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 	}
 
+	/**
+	 * Windows refuses focus to a window started from a background process, so a borderless run can
+	 * sit behind the desktop's other windows and measure composition instead of direct
+	 * presentation. Keep our own window on top; no other window is touched.
+	 */
+	private static void raiseBorderlessWindow() {
+		if (!BORDERLESS_ENABLED) return;
+		long window = Minecraft.getInstance().getWindow().handle();
+		WindowOps.onTop(window, true);
+		if (!osFocused()) WindowOps.focus(window);
+	}
+
+	/** A game that hangs while closing must not leave its last frame on top of the desktop. */
+	private static void releaseScreen() {
+		if (!BORDERLESS_ENABLED) return;
+		long window = Minecraft.getInstance().getWindow().handle();
+		WindowOps.onTop(window, false);
+		WindowOps.hide(window);
+	}
+
+	/** The OS focus state. Minecraft's own flag stays true for a window that never had focus. */
+	private static boolean osFocused() {
+		return WindowOps.focused(Minecraft.getInstance().getWindow().handle());
+	}
+
 	private static void beginMeasure(String sceneName, long now) {
+		raiseBorderlessWindow();
+		GpuPassTimer.reset();
+		SectionProfile.reset();
+		focusedAtStart = osFocused();
 		unfocusedFrames = 0;
 		frameCount = 0;
 		renderCount = 0;
@@ -1002,6 +1087,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		sceneMeasureStartNs = now;
 		sceneMeasureStartEpochMs = System.currentTimeMillis();
 		sceneStartAllocBytes = currentRenderAllocBytes();
+		AbSwitch.reset(now, sceneStartAllocBytes);
 		sceneStartGcCount = GC.count();
 		sceneStartGcTimeMs = GC.timeMs();
 		sceneStartCycles = CONCURRENT_GC.count();
@@ -1021,10 +1107,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 				activeRecording.enable("jdk.ExecutionSample").withPeriod(Duration.ofMillis(1));
 				activeRecording.enable("jdk.GarbageCollection");
 				activeRecording.enable("jdk.GCPhasePause").withoutThreshold();
+				// A blocked render thread or a driver call disappears from Java execution samples.
+				Duration millisecond = Duration.ofMillis(1);
+				activeRecording.enable("jdk.NativeMethodSample").withPeriod(millisecond);
 				if (MOTION) {
-					// A blocked render thread disappears from Java execution samples.
-					Duration millisecond = Duration.ofMillis(1);
-					activeRecording.enable("jdk.NativeMethodSample").withPeriod(millisecond);
 					for (String event : new String[]{"jdk.ThreadPark", "jdk.JavaMonitorEnter",
 							"jdk.JavaMonitorWait", "jdk.ThreadSleep", "jdk.FileRead", "jdk.FileWrite"}) {
 						activeRecording.enable(event).withThreshold(millisecond).withStackTrace();
@@ -1071,8 +1157,26 @@ public final class BenchProbeClient implements ClientModInitializer {
 
 		int n = frameCount;
 		int rn = renderCount;
+		if (RAW_FRAMES) {
+			try {
+				var raw = java.nio.ByteBuffer.allocate(n * Long.BYTES).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+				raw.asLongBuffer().put(FRAME_DELTAS, 0, n);
+				Files.createDirectories(OUT_DIR);
+				Files.write(OUT_DIR.resolve("frames-" + LABEL + "-" + BACKEND + "-" + sceneName + ".bin"), raw.array());
+			} catch (Exception e) {
+				LOGGER.warn("Failed to write raw frames for {}: {}", sceneName, e.getMessage());
+			}
+		}
 		Map<String, Object> row = new LinkedHashMap<>();
 		row.put("samples", n);
+		row.put("osFocusedStart", focusedAtStart);
+		row.put("osFocusedEnd", osFocused());
+		if (GpuPassTimer.ENABLED) row.put("gpuPassMicros", GpuPassTimer.report());
+		if (SectionProfile.ENABLED) row.put("sectionMicros", SectionProfile.report());
+		if (AbSwitch.ENABLED) {
+			AbSwitch.finish();
+			row.put("ab", AbSwitch.report());
+		}
 		row.put("startEpochMs", sceneMeasureStartEpochMs);
 		row.put("endEpochMs", endEpochMs);
 		row.put("startRelSec", round3((sceneMeasureStartNs - PROBE_INIT_NS) / 1e9));
@@ -1203,6 +1307,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			root.put("vsync", VSYNC_ENABLED);
 			root.put("borderless", BORDERLESS_ENABLED);
 			root.put("probeStartEpochMs", PROBE_INIT_EPOCH_MS);
+			root.put("loadMillis", LoadTimes.report());
 			try {
 				root.put("deviceInfo", String.valueOf(RenderSystem.getDevice().getDeviceInfo()));
 			} catch (Throwable ignored) {}

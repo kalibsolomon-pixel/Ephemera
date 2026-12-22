@@ -22,3 +22,4 @@ accessible	class	com/mojang/renderpearl/backend/opengl/GlRenderPass
 accessible	class	com/mojang/renderpearl/backend/opengl/GlDevice
 accessible	class	net/minecraft/client/renderer/state/gui/GuiRenderState$Node
 accessible	method	net/minecraft/client/renderer/state/gui/GuiRenderState$Node	<init>	(Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;)V
+accessible	class	net/minecraft/server/level/ServerChunkCache$MainThreadExecutor

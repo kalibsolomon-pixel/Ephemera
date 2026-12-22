@@ -5,6 +5,7 @@ import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.render.culling.DormantBlockEntityFilter;
+import com.ephemera.render.instancing.StillModels;
 import com.ephemera.render.terrain.SectionMeshSwapHook;
 import com.ephemera.render.terrain.TerrainTopology;
 import com.ephemera.visuals.VisualsRuntime;
@@ -76,6 +77,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 	@Inject(method = {"setLevel", "allChanged"}, at = @At("HEAD"))
 	private void ephemera$invalidateBeCacheOnReset(CallbackInfo ci) {
 		DormantBlockEntityFilter.invalidate();
+		StillModels.invalidate();
 		ephemera$clearBeCache();
 	}
 
@@ -125,12 +127,15 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		LevelRenderState levelRenderState,
 		Operation<Void> original
 	) {
+		StillModels.Frame still = StillModels.frame(levelRenderState);
 		if (!EphemeraCommon.config().terrainFastFrustumAndGrid) {
+			still.clear();
 			ephemera$clearBeCache();
 			original.call(camera, partialTick, levelRenderState);
 			return;
 		}
 		// This replacement skips the vanilla body's HEAD/RETURN injections.
+		still.begin(camera.position(), partialTick, this.level.getGameTime());
 		RenderStatePool.beginBlockEntityExtract();
 		try {
 			ephemera$extractPooledBlockEntities(camera, partialTick, levelRenderState);
@@ -175,7 +180,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 					SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
 					now = ephemera$extractSectionBlockEntities(
 						section, true, now, vanillaFadeMs, effectiveFadeMs, smoothFade,
-						camX, camY, camZ, partialTick, dispatcher, outStates, destruction, hasDestruction
+						camX, camY, camZ, partialTick, dispatcher, levelRenderState, destruction, hasDestruction
 					);
 				}
 			} else {
@@ -263,7 +268,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 					for (int k = 0; k < cnt; k++) {
 						now = ephemera$extractSectionBlockEntities(
 							cached[k], true, now, vanillaFadeMs, effectiveFadeMs, smoothFade,
-							camX, camY, camZ, partialTick, dispatcher, outStates, destruction, hasDestruction
+							camX, camY, camZ, partialTick, dispatcher, levelRenderState, destruction, hasDestruction
 						);
 					}
 				} else {
@@ -271,7 +276,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 						SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
 						now = ephemera$extractSectionBlockEntities(
 							section, true, now, vanillaFadeMs, effectiveFadeMs, smoothFade,
-							camX, camY, camZ, partialTick, dispatcher, outStates, destruction, hasDestruction
+							camX, camY, camZ, partialTick, dispatcher, levelRenderState, destruction, hasDestruction
 						);
 					}
 				}
@@ -282,7 +287,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 				SectionRenderDispatcher.RenderSection section = (SectionRenderDispatcher.RenderSection) elements[i];
 				now = ephemera$extractSectionBlockEntities(
 					section, useHook, now, vanillaFadeMs, effectiveFadeMs, smoothFade,
-					camX, camY, camZ, partialTick, dispatcher, outStates, destruction, hasDestruction
+					camX, camY, camZ, partialTick, dispatcher, levelRenderState, destruction, hasDestruction
 				);
 			}
 		}
@@ -317,7 +322,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 		double camZ,
 		float partialTick,
 		BlockEntityRenderDispatcher dispatcher,
-		List<BlockEntityRenderState> outStates,
+		LevelRenderState levelRenderState,
 		Long2ObjectMap<SortedSet<BlockDestructionProgress>> destruction,
 		boolean hasDestruction
 	) {
@@ -343,9 +348,12 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 				return now;
 			}
 		}
+		List<BlockEntityRenderState> outStates = levelRenderState.blockEntityRenderStates;
+		StillModels.Frame still = StillModels.frame(levelRenderState);
 		for (int j = 0; j < beCount; j++) {
 			BlockEntity blockEntity = blockEntities.get(j);
-			if (DormantBlockEntityFilter.isDormantVanillaBrushable(blockEntity, dispatcher)) {
+			if (!(hasDestruction && destruction.containsKey(blockEntity.getBlockPos().asLong())) && still.takes(blockEntity)
+					|| DormantBlockEntityFilter.isDormantVanillaBrushable(blockEntity, dispatcher)) {
 				continue;
 			}
 			ModelFeatureRenderer.CrumblingOverlay overlay = null;
@@ -361,7 +369,7 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 				}
 			}
 			BlockEntityRenderState state = dispatcher.tryExtractRenderState(blockEntity, partialTick, overlay, false);
-			if (state != null) {
+			if (state != null && !still.keep(blockEntity, state, dispatcher, levelRenderState.cameraRenderState)) {
 				outStates.add(state);
 			}
 		}

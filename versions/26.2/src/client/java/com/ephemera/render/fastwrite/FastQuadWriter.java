@@ -105,8 +105,10 @@ public final class FastQuadWriter {
 		}
 		BakedQuad[] array = null;
 		boolean skipPosCheck = false;
+		Vector3fc[] slanted = null;
 		if (quads instanceof CachedItemQuadList cached) {
 			array = cached.array;
+			slanted = cached.slanted;
 			skipPosCheck = cached.allPositionsNonNull;
 		}
 		if (!skipPosCheck) {
@@ -185,7 +187,10 @@ public final class FastQuadWriter {
 			int dirOrd = q.direction().ordinal();
 			int bit = 1 << dirOrd;
 			int normal;
-			if ((normalMask & bit) == 0) {
+			if (slanted != null && slanted[i] != null) {
+				Vector3fc face = slanted[i];
+				normal = FastVertexTransforms.normal(normalMat, trusted, face.x(), face.y(), face.z());
+			} else if ((normalMask & bit) == 0) {
 				normal = FastVertexTransforms.cardinalNormal(normalMat, trusted, q.direction());
 				normalMask |= bit;
 				switch (dirOrd) {

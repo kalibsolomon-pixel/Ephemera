@@ -335,6 +335,8 @@ public final class EphemeraPacerRuntime {
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
 			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
+		} else {
+			RenderPlatform.skipVulkanLowLatencyPreFrame();
 		}
 		runPollInputNs = System.nanoTime();
 	}

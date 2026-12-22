@@ -6,7 +6,8 @@ package com.ephemera.core.render;
  * <p>The engine bumps the simulation revision after every {@code ParticleEngine.tick}. The first
  * extraction of a new revision is a tick frame: it runs the existing CPU path, because tick frames
  * already carry the tick's work. The next extraction builds the snapshot, and every later
- * extraction of the same revision reuses it. A light invalidation, a world change, a reload or a
+ * extraction of the same revision reuses it. A tick that already ran outside its own frame builds at
+ * once, because more frames of the same revision are certain to follow. A light invalidation, a world change, a reload or a
  * snapshot older than {@link #MAX_AGE_NS} forces a rebuild. Not thread-safe; render thread only.
  */
 public final class ParticleSnapshotState {
@@ -29,6 +30,11 @@ public final class ParticleSnapshotState {
 	private boolean valid;
 
 	public Mode begin(long revision, long generation, long nowNs, boolean enabled) {
+		return begin(revision, generation, nowNs, enabled, false);
+	}
+
+	/** @param spreadTick the simulation ran outside the frame of its tick */
+	public Mode begin(long revision, long generation, long nowNs, boolean enabled, boolean spreadTick) {
 		if (!enabled) {
 			valid = false;
 			seenRevision = revision;
@@ -37,7 +43,7 @@ public final class ParticleSnapshotState {
 		if (revision != seenRevision) {
 			seenRevision = revision;
 			valid = false;
-			return Mode.CPU;
+			return spreadTick ? Mode.BUILD : Mode.CPU;
 		}
 		if (valid && builtRevision == revision && builtGeneration == generation && nowNs - builtAtNs < MAX_AGE_NS) {
 			return Mode.REUSE;

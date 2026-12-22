@@ -6,7 +6,7 @@ import com.ephemera.core.pacing.VulkanReflexController;
 
 /**
  * Render-thread coordinator for Vulkan low-latency queue control: driver-native NVIDIA Reflex
- * ({@link VulkanNativeLowLatency}) when the device exposes it, otherwise Ephemera's Reflex-style
+ * ({@link VulkanNativeLowLatency}) or Radeon Anti-Lag 2 ({@link VulkanAntiLag}) when the device exposes it, otherwise Ephemera's Reflex-style
  * emulation and Ultra 1-frame-in-flight mode.
  */
 public final class VulkanLowLatencyRuntime {
@@ -62,16 +62,23 @@ public final class VulkanLowLatencyRuntime {
 		return VulkanNativeLowLatency.available();
 	}
 
+	/** In place of {@link #awaitPreFrame} for capped frames. */
+	public static void skipPreFrame() {
+		VulkanAntiLag.newFrame();
+	}
+
 	/**
 	 * Invoked inside {@code Minecraft.run()} immediately before {@code RenderSystem.pollEvents(...)}.
 	 * Returns {@code true} if the render thread waited on Vulkan GPU/queue sync.
 	 */
 	public static boolean awaitPreFrame(boolean nextFrameIsTick) {
+		VulkanAntiLag.newFrame();
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		if (VulkanNativeLowLatency.available()) {
 			// Runs for OFF too, so turning Reflex off reaches the driver.
 			return VulkanNativeLowLatency.sleep(mode);
 		}
+		if (VulkanAntiLag.available()) return VulkanAntiLag.sleep();
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {
 				CONTROLLER.reset();

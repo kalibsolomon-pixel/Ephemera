@@ -8,20 +8,24 @@ def shared = [
 		'engine/worldgen/BlendingDataFastAccess', 'engine/worldgen/XoroshiroPositionalFastAccess',
 		'engine/chunk/SkyLightColumn', 'engine/chunk/PalettedContainerDataCowAccess',
 		'engine/chunk/SectionPaletteWriter', 'engine/chunk/ScheduledTickWriter',
+		'engine/chunk/ChunkLoadParallelism', 'engine/chunk/ChunkResave', 'engine/chunk/LightNotifications',
+		'engine/worldgen/YieldingQueue',
 		'engine/common/BlockTraversalSetPool', 'engine/common/CowLongIntOpenHashMap',
-		'engine/common/EntityClassIndex', 'engine/common/FastChunkLookup', 'engine/common/FastCubeCollision',
+		'engine/common/EntityClassIndex', 'engine/common/GameNames', 'engine/common/FastChunkLookup', 'engine/common/FastCubeCollision',
 		'engine/common/FastEntitySectionQuery', 'engine/common/SectionHintAccess',
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
 		'engine/common/PacketUtf8'],
-	client: ['mixin/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
+	client: ['mixin/*', 'startup/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
 		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp',
 		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph',
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
 		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
 		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
-		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess'],
-	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'network/Wave3CommonVarCodecTest',
+		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
+		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
+		'render/instancing/InstanceStaging'],
+	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]
@@ -40,7 +44,12 @@ shared.each { name, paths ->
 		inputs.file(file('versions/opengl/sources.gradle'))
 		duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 		from(new File(overlay, "${name}/java"))
-		from(new File(base, "${name}/java"))
+		from(new File(base, "${name}/java")) {
+			filteringCharset = 'UTF-8'
+			if (remapped) filter { String line ->
+				line.replace('net.minecraft.client.renderer.state.gui.', 'net.minecraft.client.gui.render.state.')
+			}
+		}
 		from(["src/${name}/java", "versions/26.2/src/${name}/java"]) {
 			include includes
 			filesMatching('**/GuiVideoSettingsMixin.java') {
@@ -141,6 +150,8 @@ processClientResources {
 	from('src/client/resources') {
 		include 'assets/ephemera/lang/*.json', 'assets/ephemera/font/*'
 		exclude 'assets/ephemera/lang/en_us.json'
+		// 1.21.11 has other class names while it runs.
+		if (!remapped) include 'ephemera-startup-classes.txt'
 	}
 }
 
@@ -172,9 +183,15 @@ def production = tasks.named(remapped ? 'remapJar' : 'jar')
 		classpath = libraries + configurations.loaderLibraries + loader + files(game)
 		def expected = expectedMixins.main + (client ? expectedMixins.client : [])
 		systemProperty 'ephemera.audit.expected', expected.join(',')
+		// Fail the build instead of waiting for someone to close Fabric's error window.
+		systemProperty 'java.awt.headless', 'true'
 		workingDir = layout.buildDirectory.dir("audit/${side}").get().asFile
 		doFirst {
 			workingDir.mkdirs()
+			// Features that are off by default are checked too.
+			def config = new File(workingDir, 'config/ephemera.json')
+			config.parentFile.mkdirs()
+			config.text = '{"engineParallelChunkLoading": true}'
 			systemProperty 'fabric.addMods', files(production, auditMod).asPath
 		}
 	}

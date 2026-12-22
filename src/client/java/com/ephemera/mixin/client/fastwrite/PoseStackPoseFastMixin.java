@@ -1,7 +1,6 @@
 package com.ephemera.mixin.client.fastwrite;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
-import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.vertex.PoseStack;
 import org.joml.Math;
 import org.joml.Matrix3f;
@@ -54,7 +53,7 @@ abstract class PoseStackPoseFastMixin {
 		at = @At(value = "INVOKE", target = "Lorg/joml/Matrix3f;mul(Lorg/joml/Matrix3fc;)Lorg/joml/Matrix3f;"),
 		require = 1
 	)
-	private Matrix3f ephemera$mulUpper3x3(Matrix3f normal, Matrix3fc right, @Local(argsOnly = true) Matrix4fc m) {
+	private Matrix3f ephemera$mulUpper3x3(Matrix3f normal, Matrix3fc right, Matrix4fc m) {
 		if (right != EPHEMERA$UPPER_3X3_MARKER) {
 			return normal.mul(right);
 		}

@@ -64,7 +64,12 @@ enum SettingsTab {
 				r.add(new SettingRow.Header("ephemera.section.chunks"));
 				toggles(r, c, "terrainFastFrustumAndGrid", "terrainFastTranslucentSort",
 					"terrainPrefixSumBiomeBlend", "terrainBitmaskMeshing");
+				toggles(r, c, "terrainMultiDraw");
 				vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
+				r.add(new SettingRow.Header("ephemera.section.entities"));
+				toggles(r, c, "entityGpuInstancing");
+				r.add(new SettingRow.Header("ephemera.section.gui"));
+				toggles(r, c, "guiHudRefreshPacing");
 			}
 			case ENGINE -> {
 				r.add(new SettingRow.Header("ephemera.section.engine"));
@@ -73,7 +78,8 @@ enum SettingsTab {
 				r.add(new SettingRow.Header("ephemera.section.memory"));
 				toggles(r, c, "memoryCompactBlockStates", "memoryDeduplicateShapes");
 				r.add(new SettingRow.Header("ephemera.section.loading"));
-				toggles(r, c, "loadingSkipTitleFade", "loadingSkipLevelLoadDelay");
+				toggles(r, c, "loadingParallelStartup", "engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
+					"loadingSkipTitleFade", "loadingSkipLevelLoadDelay");
 			}
 			case DIAGNOSTICS -> {
 				r.add(new SettingRow.Header("ephemera.tab.diagnostics"));

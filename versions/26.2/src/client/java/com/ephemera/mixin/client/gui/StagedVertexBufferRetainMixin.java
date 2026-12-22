@@ -2,7 +2,6 @@ package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.backend.StagedDrawExecuteInfoCache;
 import com.ephemera.render.gui.StagedVertexBufferRetainAccess;
-import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -49,7 +48,7 @@ abstract class StagedVertexBufferRetainMixin implements StagedVertexBufferRetain
 		int baseVertex,
 		int firstIndex,
 		int indexCount,
-		@Local(argsOnly = true) StagedVertexBuffer.Draw draw
+		StagedVertexBuffer.Draw draw
 	) {
 		if (draw instanceof StagedDrawExecuteInfoCache cache) {
 			StagedVertexBuffer.ExecuteInfo hit = cache.ephemera$findExecuteInfo(

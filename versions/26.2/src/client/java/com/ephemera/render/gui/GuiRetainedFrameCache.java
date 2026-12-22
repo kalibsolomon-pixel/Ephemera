@@ -394,22 +394,8 @@ public final class GuiRetainedFrameCache {
 			return false;
 		}
 		// Validate GPU texture liveness on every retained Draw before refreshing item slots.
-		GpuTextureView currentLightmap = Minecraft.getInstance().gameRenderer.lightmap();
-		for (int d = 0, dc = retainedDraws.size(); d < dc; d++) {
-			Object drawObj = retainedDraws.get(d);
-			if (!(drawObj instanceof StagedVertexBufferRetainAccess.DrawAccess da)) {
-				return false;
-			}
-			TextureSetup ts = da.ephemera$textureSetup();
-			if (ts != null) {
-				if (!isTextureOpen(ts.texure0()) || !isTextureOpen(ts.texure1())) {
-					return false;
-				}
-				GpuTextureView t2 = ts.texure2();
-				if (t2 != null && (t2 != currentLightmap || !isTextureOpen(t2))) {
-					return false;
-				}
-			}
+		if (!drawsLive(retainedDraws, vertexBuffer)) {
+			return false;
 		}
 		// Refresh and verify animated/foil item atlas SlotViews so Aurora glint (which leaves
 		// isAnimated() == false on glint-only items) & Ephemera foil redraws stay live, while
@@ -907,6 +893,32 @@ public final class GuiRetainedFrameCache {
 		matchSink.mismatch = false;
 		FormattedCharSequence seq = access.ephemera$text();
 		return seq != null && seq.accept(matchSink) && !matchSink.mismatch && matchSink.cursor == matchSink.end;
+	}
+
+	/** Whether kept draws can be submitted again: live vertices, and no texture closed since. */
+	public static boolean drawsLive(List<?> draws, Object vertexBuffer) {
+		if (draws.isEmpty() || !(vertexBuffer instanceof StagedVertexBufferRetainAccess vb)
+				|| !vb.ephemera$hasLiveUploadedBuffer()) {
+			return false;
+		}
+		GpuTextureView currentLightmap = Minecraft.getInstance().gameRenderer.lightmap();
+		for (int d = 0, dc = draws.size(); d < dc; d++) {
+			Object drawObj = draws.get(d);
+			if (!(drawObj instanceof StagedVertexBufferRetainAccess.DrawAccess da)) {
+				return false;
+			}
+			TextureSetup ts = da.ephemera$textureSetup();
+			if (ts != null) {
+				if (!isTextureOpen(ts.texure0()) || !isTextureOpen(ts.texure1())) {
+					return false;
+				}
+				GpuTextureView t2 = ts.texure2();
+				if (t2 != null && (t2 != currentLightmap || !isTextureOpen(t2))) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	private static boolean isTextureOpen(GpuTextureView view) {

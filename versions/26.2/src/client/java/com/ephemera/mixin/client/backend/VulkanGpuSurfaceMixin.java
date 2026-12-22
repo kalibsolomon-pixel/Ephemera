@@ -478,6 +478,7 @@ abstract class VulkanGpuSurfaceMixin {
 				createInfo.pNext(withoutLatency);
 				res = original.call(vkDevice, createInfo, allocator, pSwapchain);
 			}
+			if (res == VK12.VK_SUCCESS) VulkanNativeLowLatency.onDevice(vkDevice);
 			if (res == VK12.VK_SUCCESS && latencySwapchain) {
 				VulkanNativeLowLatency.onSwapchainCreated(vkDevice, pSwapchain.get(pSwapchain.position()));
 			}
@@ -842,7 +843,7 @@ abstract class VulkanGpuSurfaceMixin {
 			VulkanAsyncPresenter.setDeepPipeline(false);
 			ephemera$skipPresent = false;
 			currentImageIndex = -1;
-			VulkanNativeLowLatency.takePresentId();
+			VulkanNativeLowLatency.skipPresent();
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;
@@ -912,6 +913,10 @@ abstract class VulkanGpuSurfaceMixin {
 	private int ephemera$tagReflexPresent(VkQueue queue, VkPresentInfoKHR info, Operation<Integer> original) {
 		long presentId = VulkanNativeLowLatency.takePresentId();
 		if (presentId == 0L) {
+			return original.call(queue, info);
+		}
+		if (!VulkanNativeLowLatency.chainsPresentIds()) {
+			VulkanNativeLowLatency.markPresent(presentId, true);
 			return original.call(queue, info);
 		}
 		long prevPNext = info.pNext();

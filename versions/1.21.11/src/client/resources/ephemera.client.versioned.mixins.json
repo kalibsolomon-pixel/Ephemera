@@ -5,6 +5,16 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "engine.FeatureRenderDispatcherModelsMixin",
+    "fastwrite.ItemQuadMixin",
+    "fastwrite.ItemQuadRunMixin",
+    "fastwrite.VertexRunPairMixin",
+    "fastwrite.VertexRunQuadMixin",
+    "gui.CameraRotationUseMixin",
+    "gui.GameRendererHudPaceMixin",
+    "gui.GameRendererProjectionUseMixin",
+    "terrain.ArenaLevelRendererMixin",
+    "terrain.ArenaSectionMeshMixin",
     "terrain.FrustumFastMixin",
     "terrain.VisGraphFastMixin",
     "ui.VideoSettingsScreenMixin"

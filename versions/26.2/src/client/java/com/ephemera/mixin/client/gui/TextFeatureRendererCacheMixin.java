@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.gui.WorldPreparedTextCache;
+import com.ephemera.render.instancing.StillText;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.gui.Font;
@@ -42,6 +43,7 @@ abstract class TextFeatureRendererCacheMixin {
 		boolean dropShadow, boolean includeEmpty, int backgroundColor,
 		Operation<Font.PreparedText> original
 	) {
+		if (seq instanceof StillText.Frame still) return still;
 		Font.PreparedText cached = WorldPreparedTextCache.lookup(
 			font, seq, x, y, color, dropShadow, includeEmpty, backgroundColor);
 		if (cached != null) {

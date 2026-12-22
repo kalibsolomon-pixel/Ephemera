@@ -91,6 +91,10 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "SamplerContextCacheCellAccessor", "SamplerContextCloseMixin",
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
+			case "ChunkHolderLightMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin", "LitChunkFlagMixin",
+				 "ServerLightUpdatesMixin", "SilentChunkChangesMixin", "StructureReferenceMixin" -> cfg.engineSkipUnchangedChunkSaves;
+			case "StructureRingsMixin" -> cfg.engineParallelChunkLoading;
+			case "ChunkTaskPriorityQueueAccessor", "ChunkTicketBacklogMixin", "ChunkTicketThrottleMixin" -> cfg.engineParallelChunkLoading;
 			case "UtilWorkerPriorityMixin" -> cfg.engineWorkerPriorityIsolation;
 			case "ChunkSkyLightSourcesMixin", "LightChunkCacheMixin", "LightPacketOwnershipMixin", "LightSectionCacheMixin", "LightWorkMixin",
 				 "LayerLightSectionStorageFastMixin",
@@ -170,6 +174,13 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("PalettedContainerDataCowMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PackedLongArrayMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("ChunkSectionSaveMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
+		registerYield("ChunkTaskPriorityQueueAccessor", "c2me", "moonrise", "vmp");
+		registerYield("ChunkTicketBacklogMixin", "c2me", "moonrise", "vmp");
+		registerYield("ChunkTicketThrottleMixin", "c2me", "moonrise", "vmp");
+		for (String m : new String[] {"ChunkHolderLightMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin",
+				"LitChunkFlagMixin", "ServerLightUpdatesMixin", "SilentChunkChangesMixin", "StructureReferenceMixin"}) {
+			registerYield(m, "c2me", "moonrise", "scalablelux", "starlight");
+		}
 		registerYield("AquiferFastMixin", "c2me", "noisium");
 		registerYield("BlenderFastMixin", "c2me", "noisium");
 		registerYield("BlendingDataFastMixin", "c2me", "noisium");

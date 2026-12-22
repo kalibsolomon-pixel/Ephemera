@@ -1,5 +1,6 @@
 package com.ephemera.render.instancing;
 
+import com.ephemera.engine.common.GameNames;
 import com.ephemera.core.render.InstanceRecordLayout;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -35,8 +36,8 @@ public final class ModelGeometry {
 	static {
 		try {
 			MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(ModelPart.class, MethodHandles.lookup());
-			CUBES = lookup.findVarHandle(ModelPart.class, "cubes", List.class);
-			CHILDREN = lookup.findVarHandle(ModelPart.class, "children", Map.class);
+			CUBES = lookup.findVarHandle(ModelPart.class, GameNames.member("cubes"), List.class);
+			CHILDREN = lookup.findVarHandle(ModelPart.class, GameNames.member("children"), Map.class);
 		} catch (ReflectiveOperationException e) {
 			throw new ExceptionInInitializerError(e);
 		}

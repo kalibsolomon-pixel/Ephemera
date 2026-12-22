@@ -1,0 +1,10 @@
+--- client/java/com/ephemera/mixin/client/engine/MinecraftTickSpreadMixin.java
++++ client/java/com/ephemera/mixin/client/engine/MinecraftTickSpreadMixin.java
+@@ -9,1 +9,1 @@
+-import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.client.resources.model.sprite.AtlasManager;
+@@ -24,2 +24,2 @@
+-	@WrapOperation(method = "runTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/texture/TextureManager;tick()V"))
+-	private void ephemera$textures(TextureManager textures, Operation<Void> original) {
++	@WrapOperation(method = "runTick", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/resources/model/sprite/AtlasManager;tick()V"))
++	private void ephemera$textures(AtlasManager textures, Operation<Void> original) {

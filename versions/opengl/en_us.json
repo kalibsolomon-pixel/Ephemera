@@ -1,4 +1,5 @@
 {
+  "ephemera.section.entities": "Entities",
   "ephemera.tab.general.subtitle": "View distance, brightness, display and frame rate",
   "ephemera.tab.quality.subtitle": "World detail, textures, effects and camera",
   "ephemera.tab.rendering.subtitle": "Chunk visibility, translucent sorting and biome colors",

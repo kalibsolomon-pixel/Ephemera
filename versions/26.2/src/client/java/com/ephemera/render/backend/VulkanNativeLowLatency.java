@@ -51,6 +51,11 @@ public final class VulkanNativeLowLatency {
 		return !failed && swapchain != 0L && VulkanModernCapabilities.get().nvLowLatencyEnabled();
 	}
 
+	/** Whether presents carry their id to the driver. Radeon Anti-Lag gets it from its own call. */
+	public static boolean chainsPresentIds() {
+		return swapchain != 0L;
+	}
+
 	/** Whether swapchains should be created latency-enabled (the device extension is on). */
 	public static boolean wantsLatencySwapchain() {
 		return !failed && VulkanModernCapabilities.get().nvLowLatencyEnabled();
@@ -59,7 +64,7 @@ public final class VulkanNativeLowLatency {
 	/** Short label for diagnostics. */
 	public static String statusLabel(EphemeraConfig.VulkanLowLatencyMode mode) {
 		if (!VulkanModernCapabilities.get().nvLowLatencyEnabled()) {
-			return null;
+			return VulkanAntiLag.available() ? "Radeon Anti-Lag 2" : null;
 		}
 		if (failed) {
 			return "NVIDIA Reflex unavailable (emulated)";
@@ -68,6 +73,11 @@ public final class VulkanNativeLowLatency {
 			return "NVIDIA Reflex (off)";
 		}
 		return mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA ? "NVIDIA Reflex + Boost" : "NVIDIA Reflex";
+	}
+
+	/** Called after any swapchain was created. */
+	public static void onDevice(VkDevice vkDevice) {
+		VulkanAntiLag.attach(vkDevice);
 	}
 
 	/** Called after a swapchain was created with {@code VkSwapchainLatencyCreateInfoNV}. */
@@ -102,6 +112,7 @@ public final class VulkanNativeLowLatency {
 
 	/** Called when the surface closes; the device is still alive. */
 	public static void onSurfaceClosed() {
+		VulkanAntiLag.detach();
 		onSwapchainDestroyed();
 		if (semaphore != 0L && device != null) {
 			VK12.vkDestroySemaphore(device, semaphore, null);
@@ -113,6 +124,12 @@ public final class VulkanNativeLowLatency {
 
 	/** Releases the timeline semaphore while its owning device is still alive. */
 	public static void onDeviceClosed(VkDevice closing) {
+		try {
+			// A present may still be on its way to the driver.
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (RuntimeException e) {
+			VulkanModernCapabilities.LOGGER.warn("A present failed while the graphics device was closing", e);
+		}
 		if (device == closing || device == null) {
 			onSurfaceClosed();
 			failed = false;
@@ -224,10 +241,16 @@ public final class VulkanNativeLowLatency {
 	 */
 	public static long takePresentId() {
 		if (!frameOpen) {
-			return 0L;
+			return VulkanAntiLag.takeFrame();
 		}
 		frameOpen = false;
 		return swapchain != 0L ? frameId : 0L;
+	}
+
+	/** Render thread, when the frame ends without a present. */
+	public static void skipPresent() {
+		frameOpen = false;
+		VulkanAntiLag.newFrame();
 	}
 
 	/**
@@ -236,6 +259,10 @@ public final class VulkanNativeLowLatency {
 	 */
 	public static void markPresent(long presentId, boolean start) {
 		long sc = swapchain;
+		if (presentId != 0L && sc == 0L && start) {
+			VulkanAntiLag.beforePresent(presentId);
+			return;
+		}
 		if (presentId == 0L || sc == 0L || failed) {
 			return;
 		}

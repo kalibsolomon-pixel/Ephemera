@@ -26,6 +26,7 @@ public final class InstancingPolicy {
 		"shaders/core/entity.vsh", "shaders/core/entity.fsh", "shaders/include/light.glsl", "shaders/include/fog.glsl",
 		"shaders/include/dynamictransforms.glsl", "shaders/include/projection.glsl",
 		"shaders/include/sample_lightmap.glsl", "shaders/include/globals.glsl");
+	private static final List<String> GLINT_SHADERS = List.of("shaders/core/glint.vsh");
 	private static final List<String> PARTICLE_SHADERS = List.of(
 		"shaders/core/particle.vsh", "shaders/core/particle.fsh", "shaders/include/fog.glsl",
 		"shaders/include/dynamictransforms.glsl", "shaders/include/projection.glsl",
@@ -37,6 +38,7 @@ public final class InstancingPolicy {
 	private static boolean overridesChecked;
 	private static boolean entityShadersOverridden;
 	private static boolean particleShadersOverridden;
+	private static boolean glintShadersOverridden;
 	private static final Set<String> LOGGED_MODELS = new HashSet<>();
 	private static final Set<String> LOGGED_PARTICLES = new HashSet<>();
 	private static final Set<String> LOGGED_PIPELINES = new HashSet<>();
@@ -57,6 +59,12 @@ public final class InstancingPolicy {
 			return false;
 		}
 		return true;
+	}
+
+	/** A pack that moves the glint's vertices keeps it, and the armor under it, on the CPU path. */
+	static boolean glintShaderVanilla() {
+		checkOverrides();
+		return overridesChecked && !glintShadersOverridden;
 	}
 
 	public static boolean particlesEnabled() {
@@ -168,6 +176,7 @@ public final class InstancingPolicy {
 		overridesChecked = true;
 		entityShadersOverridden = anyOverridden(resources, ENTITY_SHADERS);
 		particleShadersOverridden = anyOverridden(resources, PARTICLE_SHADERS);
+		glintShadersOverridden = anyOverridden(resources, GLINT_SHADERS);
 		if (entityShadersOverridden || particleShadersOverridden) {
 			LOGGER.info("Resource packs replace vanilla shaders; GPU instancing stands down (models: {}, particles: {})",
 				entityShadersOverridden, particleShadersOverridden);

@@ -78,6 +78,7 @@ abstract class RenderTypeFeatureRendererGroupFastMixin implements RenderTypeGrou
 		this.drawRenderTypes.clear();
 		this.lastRenderType = null;
 		this.lastDraw = null;
+		ephemera$forgetPrepared();
 		return retainable;
 	}
 }

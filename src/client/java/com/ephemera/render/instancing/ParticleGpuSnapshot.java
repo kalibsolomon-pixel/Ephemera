@@ -35,6 +35,8 @@ public final class ParticleGpuSnapshot {
 	public int queueSize;
 	/** {@code DynamicLightTracker.epoch()} the records were classified against. */
 	public long dynamicLightEpoch;
+	/** The draw distance its particles were chosen by. */
+	public double maxDistanceSq;
 
 	// GPU records, structure of arrays for culling.
 	public double[] xo = new double[0], yo = xo, zo = xo, x = xo, y = xo, z = xo;

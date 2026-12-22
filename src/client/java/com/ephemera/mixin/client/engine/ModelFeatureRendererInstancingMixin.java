@@ -1,10 +1,12 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.render.instancing.ModelInstancing;
+import com.ephemera.render.instancing.StillModels;
 import java.util.List;
 import net.minecraft.client.renderer.feature.FeatureFrameContext;
 import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -43,9 +45,17 @@ abstract class ModelFeatureRendererInstancingMixin implements ModelInstancing.Cy
 		ModelInstancing.endGroup();
 	}
 
+	@Shadow
+	private <S> void prepareModel(ModelFeatureRenderer.Submit<S> submit) {}
+
 	@Inject(method = "prepareModel", at = @At("HEAD"), cancellable = true)
 	private void ephemera$instanceModel(ModelFeatureRenderer.Submit<?> submit, CallbackInfo ci) {
-		if (ModelInstancing.tryInstance(submit)) {
+		if (submit.state() instanceof StillModels.Many many) {
+			if (!ModelInstancing.tryInstance(many)) {
+				for (int i = 0; i < many.size(); i++) prepareModel(many.submit(i));
+			}
+			ci.cancel();
+		} else if (ModelInstancing.tryInstance(submit)) {
 			ci.cancel();
 		}
 	}

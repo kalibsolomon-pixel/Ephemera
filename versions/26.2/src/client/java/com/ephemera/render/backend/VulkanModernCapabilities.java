@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vulkan.init.VulkanFeature;
 import java.util.Collection;
 import java.util.Set;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.AMDAntiLag;
 import org.lwjgl.vulkan.EXTFullScreenExclusive;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.EXTPresentModeFifoLatestReady;
@@ -20,6 +21,7 @@ import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VK13;
 import org.lwjgl.vulkan.VkPhysicalDevice;
+import org.lwjgl.vulkan.VkPhysicalDeviceAntiLagFeaturesAMD;
 import org.lwjgl.vulkan.VkPhysicalDeviceFeatures2;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderPropertiesEXT;
@@ -53,6 +55,10 @@ public final class VulkanModernCapabilities {
 	public static final VulkanFeature DRAW_INDIRECT_COUNT_FEATURE = VulkanFeatureDefs.DRAW_INDIRECT_COUNT;
 	public static final VulkanFeature FIFO_LATEST_READY_FEATURE = VulkanFeatureDefs.FIFO_LATEST_READY;
 	public static final VulkanFeature PRESENT_ID_FEATURE = VulkanFeatureDefs.PRESENT_ID;
+	public static final VulkanFeature ANTI_LAG_FEATURE = VulkanFeatureDefs.ANTI_LAG;
+	/** Kill switch for Radeon Anti-Lag 2 ({@code -Dephemera.vulkan.amdAntiLag=false}). */
+	private static final boolean AMD_ANTI_LAG_ALLOWED =
+		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.amdAntiLag"));
 	/** Kill switch for the driver-native NVIDIA Reflex path ({@code -Dephemera.vulkan.nvLowLatency=false}). */
 	private static final boolean NV_LOW_LATENCY_ALLOWED =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.nvLowLatency"));
@@ -95,6 +101,7 @@ public final class VulkanModernCapabilities {
 		boolean fullScreenExclusiveEnabled,
 		boolean fifoLatestReadyEnabled,
 		boolean nvLowLatencyEnabled,
+		boolean amdAntiLagEnabled,
 		boolean computeSubgroupBallot,
 		boolean taskSubgroupBallot,
 		int preferredMeshWorkGroupSize,
@@ -106,7 +113,7 @@ public final class VulkanModernCapabilities {
 		int maxDrawIndirectCount
 	) {
 		static final Snapshot INACTIVE = new Snapshot(
-			false, 0, "", 0, false, false, false, false, false, false, false, false, false, false, 0, 0, 0, 0, 0, 0, 1
+			false, 0, "", 0, false, false, false, false, false, false, false, false, false, false, false, 0, 0, 0, 0, 0, 0, 1
 		);
 
 		public String vendorLabel() {
@@ -222,6 +229,7 @@ public final class VulkanModernCapabilities {
 		boolean fullScreenExclusive = false;
 		boolean fifoLatestReady = false;
 		boolean nvLowLatency = false;
+		boolean amdAntiLag = false;
 		boolean subgroupBallot = false;
 		boolean taskSubgroupBallot = false;
 		int preferredMeshWg = 32;
@@ -313,6 +321,14 @@ public final class VulkanModernCapabilities {
 				presentIdFeats.pNext(feats2.pNext());
 				feats2.pNext(presentIdFeats.address());
 			}
+			VkPhysicalDeviceAntiLagFeaturesAMD antiLagFeats = AMD_ANTI_LAG_ALLOWED && cfg.backendVulkanModernGpu
+				&& physicalDevice.hasDeviceExtension(AMDAntiLag.VK_AMD_ANTI_LAG_EXTENSION_NAME)
+				? VkPhysicalDeviceAntiLagFeaturesAMD.calloc(stack).sType$Default()
+				: null;
+			if (antiLagFeats != null) {
+				antiLagFeats.pNext(feats2.pNext());
+				feats2.pNext(antiLagFeats.address());
+			}
 			VK12.vkGetPhysicalDeviceFeatures2(vkPhys, feats2);
 
 			if (cfg.backendVulkanModernGpu && vk12Feats.drawIndirectCount()) {
@@ -337,6 +353,12 @@ public final class VulkanModernCapabilities {
 				extensions.add(NVLowLatency2.VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 				features.add(PRESENT_ID_FEATURE);
 				nvLowLatency = true;
+			}
+
+			if (antiLagFeats != null && antiLagFeats.antiLag()) {
+				extensions.add(AMDAntiLag.VK_AMD_ANTI_LAG_EXTENSION_NAME);
+				features.add(ANTI_LAG_FEATURE);
+				amdAntiLag = true;
 			}
 
 			if (hasMeshExt && meshFeats != null && meshProps != null && meshFeats.meshShader()) {
@@ -371,12 +393,15 @@ public final class VulkanModernCapabilities {
 			extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);
 			extensions.remove(NVLowLatency2.VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+			extensions.remove(AMDAntiLag.VK_AMD_ANTI_LAG_EXTENSION_NAME);
 			features.remove(MESH_SHADER_FEATURE);
 			features.remove(TASK_SHADER_FEATURE);
 			features.remove(DRAW_INDIRECT_COUNT_FEATURE);
 			features.remove(FIFO_LATEST_READY_FEATURE);
 			features.remove(PRESENT_ID_FEATURE);
+			features.remove(ANTI_LAG_FEATURE);
 			nvLowLatency = false;
+			amdAntiLag = false;
 			meshEnabled = false;
 			taskEnabled = false;
 			drawIndirectCount = false;
@@ -388,7 +413,7 @@ public final class VulkanModernCapabilities {
 		Snapshot snap = new Snapshot(
 			true, vendorId, deviceName, apiVersion,
 			cfg.backendVulkanModernGpu, checkpointsBypassed,
-			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency,
+			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, amdAntiLag,
 			subgroupBallot, taskSubgroupBallot,
 			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX, maxTaskWgX, maxComputeWgX, maxDrawIndirectCount
 		);
@@ -396,13 +421,13 @@ public final class VulkanModernCapabilities {
 		meshEngineActive = false;
 		setPresentMode(PresentMode.UNKNOWN);
 
-		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, nvLowLatency2={}, subgroups={}, taskBallot={}",
+		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, nvLowLatency2={}, amdAntiLag={}, subgroups={}, taskBallot={}",
 			snap.vendorLabel(), deviceName, snap.modernSyncEnabled(), snap.checkpointsBypassed(),
 			bypassedCheckpointExt != null ? bypassedCheckpointExt : "none",
 			meshEnabled, taskEnabled, preferredMeshWg, maxMeshVerts, maxMeshPrims,
-			drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, subgroupBallot, taskSubgroupBallot);
+			drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, amdAntiLag, subgroupBallot, taskSubgroupBallot);
 
-		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency);
+		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency || amdAntiLag);
 	}
 
 	/** Called if vkCreateDevice fails and we retry without optional modern extensions. */
@@ -413,16 +438,18 @@ public final class VulkanModernCapabilities {
 		extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);
 		extensions.remove(NVLowLatency2.VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+		extensions.remove(AMDAntiLag.VK_AMD_ANTI_LAG_EXTENSION_NAME);
 		features.remove(MESH_SHADER_FEATURE);
 		features.remove(TASK_SHADER_FEATURE);
 		features.remove(DRAW_INDIRECT_COUNT_FEATURE);
 		features.remove(FIFO_LATEST_READY_FEATURE);
 		features.remove(PRESENT_ID_FEATURE);
+		features.remove(ANTI_LAG_FEATURE);
 		Snapshot old = current;
 		current = new Snapshot(
 			old.initialized(), old.vendorId(), old.deviceName(), old.apiVersion(),
 			old.modernSyncEnabled(), old.checkpointsBypassed(),
-			false, false, false, false, false, false, old.computeSubgroupBallot(), false,
+			false, false, false, false, false, false, false, old.computeSubgroupBallot(), false,
 			0, 0, 0, 0, 0, old.maxComputeWorkGroupCountX(), old.maxDrawIndirectCount()
 		);
 		meshEngineActive = false;
@@ -430,9 +457,9 @@ public final class VulkanModernCapabilities {
 	}
 
 	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount,
-							  boolean fullScreenExclusive, boolean fifoLatestReady, boolean nvLowLatency) {
+							  boolean fullScreenExclusive, boolean fifoLatestReady, boolean driverLowLatency) {
 		public boolean anyAdded() {
-			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive || fifoLatestReady || nvLowLatency;
+			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive || fifoLatestReady || driverLowLatency;
 		}
 	}
 }

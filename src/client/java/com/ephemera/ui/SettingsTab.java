@@ -5,6 +5,7 @@ import static com.ephemera.ui.VideoPalette.colors;
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.culling.DrawDistancePolicy;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.diagnostics.StutterRecorder;
 import com.ephemera.core.memory.MemoryPressurePolicy;
@@ -242,7 +243,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.gui"));
 		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
 		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort",
-			"guiHudLayerReplay", "guiHudFrameCache");
+			"guiHudLayerReplay", "guiHudRefreshPacing", "guiHudFrameCache");
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
 		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
@@ -257,6 +258,20 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.occlusion"));
 		toggles(r, c, "entityOcclusionCulling", "blockEntityOcclusionCulling", "entityRendererDirectCache", "blockEntityRendererDirectCache",
 			"entityGpuInstancing");
+		r.add(new SettingRow.Header("ephemera.section.drawDistances"));
+		toggles(r, c, "drawDistanceLimits");
+		for (String field : List.of("drawDistancePlayers", "drawDistanceNameTags", "drawDistanceMobs", "drawDistanceDetails",
+				"drawDistanceBlockEntities", "drawDistanceSignText", "drawDistanceParticles")) {
+			boolean particles = field.equals("drawDistanceParticles");
+			var row = slider(c, field, DrawDistancePolicy.MIN, DrawDistancePolicy.MAX, 4, v -> text("ephemera.unit.blocks", v.intValue()))
+				.dependsOn(() -> particles && c.drawDistanceLimits ? "particleCulling" : "drawDistanceLimits",
+					() -> c.drawDistanceLimits && (!particles || c.particleCulling));
+			disableIfReplaced(row, switch (field) {
+				case "drawDistanceParticles" -> "QuadParticleCullingMixin";
+				default -> "";
+			});
+			r.add(row);
+		}
 		r.add(new SettingRow.Header("ephemera.section.blocks"));
 		toggles(r, c, "blockStateCulling");
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
@@ -275,25 +290,31 @@ enum SettingsTab {
 		toggles(r, c, "memoryCompactBlockStates", "memoryFreeSpriteMipmaps", "memoryDeduplicateShapes",
 			"memoryDeduplicateModels", "memoryLeakGuard", "memoryTrimNativeBuffers");
 		r.add(new SettingRow.Header("ephemera.section.loading"));
-		toggles(r, c, "loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
+		toggles(r, c, "loadingParallelStartup", "engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
+			"loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
 		r.add(new SettingRow.Header("ephemera.section.engine"));
 		toggles(r, c, "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
 			"engineFastEntityLookup", "engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
 			"engineWorkerPriorityIsolation", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
-			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
+			"engineIdleShortCircuits", "engineTickSpreading", "networkFlushConsolidation", "networkFastVarInt");
 		r.add(new SettingRow.Header("ephemera.section.compat"));
 		toggles(r, c, "modStandDownEnabled");
 	}
 
 	private static SettingRow.Toggle cameraToggle(EphemeraConfig config, String field, String mixin) {
 		SettingRow.Toggle row = toggle(config, field);
+		disableIfReplaced(row, mixin);
+		return row;
+	}
+
+	/** Greys a row out while another mod does its job. */
+	private static void disableIfReplaced(SettingRow.OptionRow<?> row, String mixin) {
 		String blocker = MixinHealth.stoodDown().get(mixin);
 		if (blocker != null && !blocker.isBlank() && !"config".equals(blocker)) {
 			row.disable(FabricLoader.getInstance().isModLoaded(blocker)
 				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(blocker))
 				: Component.translatable("ephemera.ui.off"));
 		}
-		return row;
 	}
 
 	private static void visuals(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {

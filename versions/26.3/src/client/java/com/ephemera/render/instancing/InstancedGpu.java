@@ -191,6 +191,18 @@ public final class InstancedGpu {
 		return kind;
 	}
 
+	/**
+	 * 26.3 draws blended models in order-independent stages and glint inside the base shader, so the
+	 * separate paths of 26.2 do not apply. Such layers stay on the CPU with their whole group.
+	 */
+	static boolean drawsBlendedModels() {
+		return false;
+	}
+
+	static boolean opaqueTexels(RenderType renderType, long stamp) {
+		return false;
+	}
+
 	/** Dispatch preflight only inspects state. Pipeline derivation belongs to eligible groups. */
 	static boolean isOrderSensitive(RenderType renderType) {
 		Integer kind = CLASSES.get(renderType);

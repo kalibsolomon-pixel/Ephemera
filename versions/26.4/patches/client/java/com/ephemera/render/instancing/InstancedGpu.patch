@@ -60,7 +60,7 @@
  
  	private static @Nullable GpuBuffer arena;
  	private static long arenaVersion;
-@@ -199,7 +212,7 @@
+@@ -211,7 +224,7 @@
  	}
  
  	private static @Nullable RenderPipeline modelPipeline(RenderType renderType) {
@@ -69,7 +69,7 @@
  	}
  
  	private static boolean isOrderSensitive(RenderType renderType, @Nullable RenderPipeline pipeline) {
-@@ -235,15 +248,19 @@
+@@ -247,15 +260,19 @@
  
  	/** True when this layer's instanced particle pipeline compiled, for every OIT stage it may draw in. */
  	public static boolean particleLayerReady(SingleQuadParticle.Layer layer) {
@@ -98,7 +98,7 @@
  			}
  		}
  		return true;
-@@ -251,11 +268,7 @@
+@@ -263,11 +280,7 @@
  
  	/** The pipeline vanilla would draw {@code layer} with in {@code stage}, or {@code null} if it would throw. */
  	private static @Nullable RenderPipeline particleBasePipeline(SingleQuadParticle.Layer layer, @Nullable OitStage stage) {
@@ -111,7 +111,7 @@
  	}
  
  	/**
-@@ -302,15 +315,10 @@
+@@ -314,15 +327,10 @@
  				stages.put(ShaderType.VERTEX, vertex);
  				Identifier location = Identifier.fromNamespaceAndPath("ephemera",
  					tag + "/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
@@ -130,7 +130,7 @@
  			}
  		} catch (Throwable t) {
  			InstancingPolicy.pipelineUnavailable(tag, base.getLocation().toString(), t);
-@@ -448,13 +456,7 @@
+@@ -460,13 +468,7 @@
  	/** Mirrors {@code PreparedRenderType.draw} with the instanced pipeline and geometry. */
  	private static void drawModelBatch(ModelInstancing.Batch batch, Slot slot, RenderPass pass, @Nullable OitStage stage) {
  		PreparedRenderType prepared = batch.prepared();
@@ -145,7 +145,7 @@
  		RenderPipeline pipeline = base != null ? instancedModelPipeline(base) : null;
  		if (pipeline == null || batch.instances() == 0) {
  			return;
-@@ -462,10 +464,4 @@
+@@ -474,10 +476,4 @@
  		ModelGeometry geometry = batch.geometry();
  		int indexCount = geometry.quadCount() * 6;
 -		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
@@ -157,7 +157,7 @@
 -		}
 +		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
  		pass.setUniform("DynamicTransforms", prepared.dynamicTransforms());
-@@ -590,7 +586,7 @@
+@@ -602,7 +598,7 @@
  	 * layer's staged draw), then its GPU run. Returns {@code false} to let vanilla draw.
  	 */
  	public static boolean drawParticleLayers(StagedVertexBuffer staged, Map<SingleQuadParticle.Layer, StagedVertexBuffer.Draw> layers,
@@ -166,7 +166,7 @@
  			List<QuadParticleFeatureRenderer.Submit> submits) {
  		if (ParticleGpuFrame.runCount() == 0 || !anyRuns(submits)) {
  			return false;
-@@ -609,7 +605,7 @@
+@@ -621,7 +617,7 @@
  			for (int i = 0; i < PARTICLE_LAYERS.size; i++) {
  				SingleQuadParticle.Layer layer = PARTICLE_LAYERS.keys[i];
  				StagedVertexBuffer.ExecuteInfo info = staged.getExecuteInfo(PARTICLE_LAYERS.draws[i]);
@@ -175,7 +175,7 @@
  				RenderPipeline layerPipeline = particleBasePipeline(layer, stage);
  				if (layerPipeline == null) {
  					throw new IllegalStateException("No OIT pipeline for particle layer " + layer);
-@@ -623,10 +619,10 @@
+@@ -635,10 +631,10 @@
  					}
  					int cpu = info == null ? 0 : Math.min(cpuQuads(state, layer), info.indexCount() / 6 - quadCursor);
  					if (cpu > 0) {
@@ -188,7 +188,7 @@
  						pass.drawIndexed(cpu * 6, 1, info.firstIndex() + quadCursor * 6, info.baseVertex(), 0);
  						quadCursor += cpu;
  						drew = true;
-@@ -638,7 +634,7 @@
+@@ -650,7 +646,7 @@
  							continue;
  						}
 -						pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
@@ -198,7 +198,7 @@
  						// CPU layers in this same pass bind slot 0. The attribute-less pipeline has
  						// no stride for that slot and the GL VAO code trusts every non-null slice.
  						if (!"Vulkan".equals(backend)) pass.setVertexBuffer(0, null);
-@@ -653,10 +649,10 @@
+@@ -665,10 +661,10 @@
  				}
  				if (info != null && quadCursor * 6 < info.indexCount()) {
  					// Quads this reconstruction did not attribute to a submit: draw them as vanilla would.

@@ -17,8 +17,11 @@ gradle.projectsEvaluated {
 	def benchVsync = (p.findProperty('ephemera.benchVsync') ?: 'false').toString()
 	def benchBorderless = (p.findProperty('ephemera.benchBorderless') ?: 'false').toString()
 
+	// Window library and GPU backend differ from 26.3 on.
+	def benchOn262 = (p.findProperty('ephemera.minecraft') ?: '26.2').toString() == '26.2'
 	def probe = p.sourceSets.create('benchprobe') {
 		java.srcDir p.file('tools/bench/probe/java')
+		java.srcDir p.file(benchOn262 ? 'tools/bench/probe/java-26.2' : 'tools/bench/probe/java-26.3')
 		resources.srcDir p.file('tools/bench/probe/resources')
 		compileClasspath = p.sourceSets.client.compileClasspath
 		runtimeClasspath = output + compileClasspath
@@ -31,9 +34,11 @@ gradle.projectsEvaluated {
 	// Keep the additional timing hooks out of throughput and gameplay suites.
 	p.tasks.named('processBenchprobeResources') {
 		inputs.property('motionPhases', motionPhases)
+		inputs.property('gpuPasses', benchOn262)
 		inputs.property('combat', benchSuite == 'combat')
 		filesMatching('benchprobe.mixins.json') {
 			filter { String line ->
+				if (!benchOn262 && line.contains('"GpuPassBenchMixin"')) return null
 				if (!motionPhases && (line.contains('PhaseBenchMixin"') || line.contains('"MouseHandlerBenchMixin"'))) return null
 				if (benchSuite != 'combat' && (line.contains('"Combat') || line.contains('"AttackInvoker"'))) return null
 				return line

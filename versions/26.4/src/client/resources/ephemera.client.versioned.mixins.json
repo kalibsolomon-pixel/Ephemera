@@ -94,6 +94,7 @@
     "fastwrite.SheetedDecalFastWriteMixin",
     "fastwrite.SpriteCoordinateExpanderFastWriteMixin",
     "fastwrite.SubmitNodeStorageFastMixin",
+    "model.SubmitModelPartMixin",
     "fastwrite.VertexFormatFastMixin",
     "gui.GuiGraphicsExtractorTooltipMixin",
     "gui.GuiRendererDrawAccessMixin",

@@ -3,6 +3,7 @@ package com.ephemera.render.culling;
 import java.util.List;
 import net.minecraft.client.renderer.blockentity.state.BedRenderState;
 import net.minecraft.client.renderer.blockentity.state.ChestRenderState;
+import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.entity.state.ChickenRenderState;
 import net.minecraft.client.renderer.entity.state.CowRenderState;
 import net.minecraft.client.renderer.entity.state.CreeperRenderState;
@@ -41,12 +42,59 @@ final class RenderStatePoolTest {
 			CreeperRenderState.class,
 			LivingEntityRenderState.class,
 			TextDisplayEntityRenderState.class,
+			net.minecraft.client.renderer.entity.state.BlockDisplayEntityRenderState.class,
+			net.minecraft.client.renderer.entity.state.ItemDisplayEntityRenderState.class,
+			AvatarRenderState.class,
 			ChestRenderState.class,
 			BedRenderState.class
 		)) {
 			assertTrue(RenderStatePool.verifyHierarchyFields(cls),
 				"Unexpected or unreset field in " + cls.getName());
 		}
+	}
+
+	/** Compares every field with a new state, so a field a Minecraft update adds cannot be missed. */
+	@Test
+	void resetPlayerStateMatchesANewOne() throws Exception {
+		net.minecraft.SharedConstants.tryDetectVersion();
+		net.minecraft.server.Bootstrap.bootStrap();
+		var used = new AvatarRenderState();
+		var fresh = new AvatarRenderState();
+		for (Class<?> c = AvatarRenderState.class; c != Object.class; c = c.getSuperclass()) {
+			for (var f : c.getDeclaredFields()) {
+				if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || java.lang.reflect.Modifier.isFinal(f.getModifiers())) continue;
+				f.setAccessible(true);
+				Class<?> t = f.getType();
+				if (t == float.class) f.setFloat(used, 0.25f);
+				else if (t == double.class) f.setDouble(used, 0.25);
+				else if (t == int.class) f.setInt(used, 7);
+				else if (t == boolean.class) f.setBoolean(used, !f.getBoolean(fresh));
+				else if (t.isEnum()) {
+					for (Object value : t.getEnumConstants()) if (value != f.get(fresh)) f.set(used, value);
+				} else f.set(used, someOther(t));
+			}
+		}
+		RenderStatePool.resetEntityState(RenderStatePool.SLOT_AVATAR, used);
+		for (Class<?> c = AvatarRenderState.class; c != Object.class; c = c.getSuperclass()) {
+			for (var f : c.getDeclaredFields()) {
+				if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || java.lang.reflect.Modifier.isFinal(f.getModifiers())) continue;
+				f.setAccessible(true);
+				assertEquals(f.get(fresh), f.get(used), f.getName());
+			}
+		}
+	}
+
+	/** An instance no constructor made, only to see that it is replaced. */
+	private static Object someOther(Class<?> type) throws Exception {
+		if (type == List.class) return new java.util.ArrayList<>(List.of("used"));
+		if (type.isInterface()) {
+			return java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) ->
+				method.getName().equals("equals") ? (Object) (proxy == args[0]) : method.getName().equals("toString") ? "used" : 0);
+		}
+		if (type.isSealed()) type = type.getPermittedSubclasses()[0];
+		var unsafe = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+		unsafe.setAccessible(true);
+		return ((sun.misc.Unsafe) unsafe.get(null)).allocateInstance(type);
 	}
 
 	@Test

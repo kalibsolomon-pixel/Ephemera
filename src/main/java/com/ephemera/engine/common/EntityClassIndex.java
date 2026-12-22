@@ -41,12 +41,13 @@ public final class EntityClassIndex {
 
 	/** True when the hierarchy up to (excluding) {@link BlockBehaviour} declares {@code entityInside}. */
 	public static boolean hasEntityInside(Class<?> type) {
-		return lookup(HAS_ENTITY_INSIDE, type, BlockBehaviour.class, "entityInside", null);
+		return lookup(HAS_ENTITY_INSIDE, type, BlockBehaviour.class, GameNames.member("entityInside"), null);
 	}
 
 	/** True when the hierarchy up to (excluding) {@link Entity} declares a collide override. */
 	public static boolean canCollideOverride(Class<?> type) {
-		return lookup(CAN_COLLIDE_OVERRIDE, type, Entity.class, "canCollideWith", "canBeCollidedWith");
+		return lookup(CAN_COLLIDE_OVERRIDE, type, Entity.class,
+			GameNames.member("canCollideWith"), GameNames.member("canBeCollidedWith"));
 	}
 
 	/**
@@ -56,12 +57,12 @@ public final class EntityClassIndex {
 	 * cells contain must fall back to vanilla instead of taking the air-only fast path.
 	 */
 	public static boolean hasOnInsideBlockOverride(Class<?> type) {
-		return lookup(HAS_ON_INSIDE_BLOCK, type, Entity.class, "onInsideBlock", null);
+		return lookup(HAS_ON_INSIDE_BLOCK, type, Entity.class, GameNames.member("onInsideBlock"), null);
 	}
 
 	/** True when the hierarchy up to (excluding) {@link Entity} overrides {@code makeBoundingBox(Vec3)}. */
 	public static boolean hasMakeBoundingBoxOverride(Class<?> type) {
-		return lookup(HAS_MAKE_BOUNDING_BOX, type, Entity.class, "makeBoundingBox", null);
+		return lookup(HAS_MAKE_BOUNDING_BOX, type, Entity.class, GameNames.member("makeBoundingBox"), null);
 	}
 
 	/**
@@ -72,7 +73,7 @@ public final class EntityClassIndex {
 	 * standable source fluids — a shape the empty-context 2-arg query can never produce.
 	 */
 	public static boolean canStandOnFluidOverride(Class<?> type) {
-		return lookup(CAN_STAND_ON_FLUID_OVERRIDE, type, LivingEntity.class, "canStandOnFluid", null);
+		return lookup(CAN_STAND_ON_FLUID_OVERRIDE, type, LivingEntity.class, GameNames.member("canStandOnFluid"), null);
 	}
 
 	private static boolean lookup(ConcurrentHashMap<Class<?>, Boolean> cache, Class<?> type,

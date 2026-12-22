@@ -33,7 +33,7 @@
  		AnisotropyService.clearCache();
  		ShaderPatchService.clearTextCache();
  		VulkanMeshTerrainEngine.get().prewarm();
-@@ -281,7 +277,7 @@
+@@ -286,7 +282,7 @@
  
  	/** Standard (non-multidraw) terrain pipeline for {@code layer}. */
  	public static RenderPipeline terrainPipeline(ChunkSectionLayer layer) {

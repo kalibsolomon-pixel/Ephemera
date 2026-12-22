@@ -25,6 +25,7 @@ abstract class EntityRenderStateShadowPoolMixin implements ShadowPiecesListPool.
 	@Shadow @Final @Mutable public List<EntityRenderState.ShadowPiece> shadowPieces;
 
 	@Unique private boolean ephemera$shadowListPooled;
+	@Unique private boolean ephemera$poolable;
 
 	@Redirect(method = "<init>", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
 	private ArrayList<EntityRenderState.ShadowPiece> ephemera$borrowShadowPiecesList() {
@@ -36,8 +37,13 @@ abstract class EntityRenderStateShadowPoolMixin implements ShadowPiecesListPool.
 	}
 
 	@Override
+	public void ephemera$allowPooling() {
+		this.ephemera$poolable = true;
+	}
+
+	@Override
 	public boolean ephemera$claimForRenderStatePool() {
-		if (!(this.shadowPieces instanceof ArrayList<?>)) {
+		if (!this.ephemera$poolable || !(this.shadowPieces instanceof ArrayList<?>)) {
 			return false;
 		}
 		// Transfer list ownership to the pooled EntityRenderState so ShadowPiecesListPool never detaches it.

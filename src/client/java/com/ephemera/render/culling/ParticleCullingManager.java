@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.culling.ParticleCellOcclusion;
 import com.ephemera.core.render.ParticleSnapshotLayout;
 import com.ephemera.core.render.ParticleSnapshotState;
+import com.ephemera.engine.client.TickSpreader;
 import com.ephemera.core.render.SheetCaps;
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.mixin.client.fastwrite.QuadParticleStorageAccess;
@@ -73,6 +74,8 @@ public final class ParticleCullingManager {
     private static boolean frameOcclusionReady;
     private static boolean frameLightmapCache;
     private static int frameMaxPerSheet;
+    /** Squared draw distance around the camera, infinite without a limit. */
+    private static double frameMaxDistanceSq = Double.POSITIVE_INFINITY;
     private static int frameQuadCount;
     private static ClientLevel frameLevel;
     private static Camera frameCamera;
@@ -404,6 +407,8 @@ public final class ParticleCullingManager {
         frameLightmapCache = cfg.particleLightmapCache;
         frameMaxPerSheet = cfg.maxParticlesPerSheet;
         ClientLevel lvl = Minecraft.getInstance().level;
+        frameMaxDistanceSq = DrawDistanceLimits.particleDistanceSq();
+        if (frameMaxDistanceSq != Double.POSITIVE_INFINITY && lvl != null) DrawDistanceLimits.holdParticleCamera(lvl.getGameTime());
         frameLevel = lvl;
         long nowNs = EntityOcclusionManager.frameTimeNs();
         if (lvl != lastLightLevel || nowNs - lastLightEpochNs >= LIGHT_CACHE_TTL_NS) {
@@ -903,6 +908,7 @@ public final class ParticleCullingManager {
         final boolean inlineExtract = grpInlineExtract;
         final QuadParticleStateDirectAccess directState = (inlineExtract && state instanceof QuadParticleStateDirectAccess ds) ? ds : null;
         final int maxPerSheet = frameMaxPerSheet;
+        final boolean limited = frameMaxDistanceSq != Double.POSITIVE_INFINITY;
         final int[] sheetCounts = SHEET_COUNTS;
         SingleQuadParticle.Layer lastLayer = lastSheetLayer;
         int lastIdx = lastSheetIdx;
@@ -947,6 +953,9 @@ public final class ParticleCullingManager {
                             emitAdded = 0;
                         }
                         extractVirtual(particle, state, camera, tick, Float.NaN);
+                        continue;
+                    }
+                    if (limited && tooFar(p)) {
                         continue;
                     }
                     double depthForOcc = Double.NaN;
@@ -1345,7 +1354,7 @@ public final class ParticleCullingManager {
     ) {
         lastExtractedParticle = null;
         ParticleAccessor p = (ParticleAccessor) particle;
-        if (!frustum.pointInFrustum(p.ephemera$x(), p.ephemera$y(), p.ephemera$z())) {
+        if (tooFar(p) || !frustum.pointInFrustum(p.ephemera$x(), p.ephemera$y(), p.ephemera$z())) {
             return;
         }
         try {
@@ -1422,14 +1431,17 @@ public final class ParticleCullingManager {
                 + " dynamicLights=" + grpDynamicLights + " drawHook=" + ParticleGpuFrame.drawHookPresent());
         }
         ParticleSnapshotState.Mode mode = snapshot.state.begin(
-            ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs(), enabled);
+            ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs(), enabled,
+            TickSpreader.particlesSpread());
         if (mode == ParticleSnapshotState.Mode.REUSE && snapshot.queueSize != particles.size()) {
             // The queue only changes during ticks; anything else rebuilds rather than trusting the order.
             snapshot.state.invalidate();
             mode = ParticleSnapshotState.Mode.BUILD;
         }
-        if (mode == ParticleSnapshotState.Mode.REUSE && snapshot.dynamicLightEpoch != grpDynamicLightEpoch) {
+        if (mode == ParticleSnapshotState.Mode.REUSE
+                && (snapshot.dynamicLightEpoch != grpDynamicLightEpoch || snapshot.maxDistanceSq != frameMaxDistanceSq)) {
             // Records near a dynamic light stay on the CPU; a changed light set reclassifies them.
+            // Particles beyond the draw distance are left out, so a new distance needs new records.
             snapshot.state.invalidate();
             mode = ParticleSnapshotState.Mode.BUILD;
         }
@@ -1559,6 +1571,7 @@ public final class ParticleCullingManager {
                     int kind;
                     if (slot < layerCount && layerGpu[slot] && snap.recordCount() < maxRecords
                             && (kind = gpuKind(particle, cache, flags)) >= 0) {
+                        if (tooFar((ParticleAccessor) particle)) continue;
                         addGpuRecord(snap, particle, cache, flags, kind, slot);
                         continue;
                     }
@@ -1571,8 +1584,19 @@ public final class ParticleCullingManager {
         }
         snap.finishBuild();
         snap.dynamicLightEpoch = grpDynamicLightEpoch;
+        snap.maxDistanceSq = frameMaxDistanceSq;
         snap.state.built(ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs());
         reuseSnapshotLoop(state, particleType, frustum, camera, tick, snap);
+    }
+
+    private static double square(double v) {
+        return v * v;
+    }
+
+    /** Decided once per tick, so a particle cannot flicker between its snapshot and the direct path. */
+    private static boolean tooFar(ParticleAccessor p) {
+        return frameMaxDistanceSq != Double.POSITIVE_INFINITY
+            && DrawDistanceLimits.hidesParticle(p.ephemera$x(), p.ephemera$y(), p.ephemera$z());
     }
 
     private static void reuseSnapshotLoop(
@@ -1777,6 +1801,9 @@ public final class ParticleCullingManager {
             double radius = Math.abs(quadSize) * 1.415 + 0.125;
             if (!Double.isFinite(x + y + z + radius)) {
                 extractVirtual(particle, state, camera, tick, Float.NaN);
+                return;
+            }
+            if (tooFar(p)) {
                 return;
             }
             double depthForOcc = Double.NaN;

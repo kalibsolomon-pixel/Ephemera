@@ -15,4 +15,7 @@ public interface RenderTypeGroupResettable {
 	 * the bounded pooling capacity.
 	 */
 	boolean ephemera$tryRelease();
+
+	/** Drops render types that were kept while the group was built. */
+	default void ephemera$forgetPrepared() {}
 }

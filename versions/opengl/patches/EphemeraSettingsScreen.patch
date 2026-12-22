@@ -269,7 +269,7 @@
 -		return false;
  	}
  
-@@ -1963,14 +1832,9 @@
+@@ -1963,15 +1832,10 @@
  	public static final class RestartGate {
  		public static final Set<String> RESTART_REQUIRED_FIELDS = Set.of(
 -			"terrainEngineEnabled", "terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
@@ -279,17 +279,19 @@
 -			"memoryDeduplicateModels", "memoryTrimNativeBuffers", "loadingNonBlockingReload",
 -			"engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
 -			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
--			"engineLightmapCaching", "engineIdleShortCircuits",
+-			"engineLightmapCaching", "engineIdleShortCircuits", "guiHudRefreshPacing", "loadingParallelStartup",
+-			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
 -			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",
 -			"modStandDownEnabled");
 +			"terrainFastFrustumAndGrid", "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend",
 +			"terrainBitmaskMeshing", "memoryCompactBlockStates", "memoryDeduplicateShapes",
 +			"engineFastChunkLookup", "engineFastLighting", "engineFastEntityLookup",
 +			"engineFastWorldgenNoise", "engineFastBiomeLookup", "engineWorkerPriorityIsolation",
-+			"networkFastVarInt", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay");
++			"guiHudRefreshPacing", "networkFastVarInt", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingParallelStartup",
++			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves");
  		private static final Field[] FIELDS = resolve();
  		private static EphemeraConfig startupConfig;
-@@ -1992,20 +1856,4 @@
+@@ -1993,20 +1857,4 @@
  		public static synchronized List<String> changedSinceStartup(EphemeraConfig cfg) {
  			return startupConfig == null ? List.of() : changed(startupConfig, cfg);
 -		}

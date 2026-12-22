@@ -1969,7 +1969,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			"memoryDeduplicateModels", "memoryTrimNativeBuffers", "loadingNonBlockingReload",
 			"engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
 			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
-			"engineLightmapCaching", "engineIdleShortCircuits",
+			"engineLightmapCaching", "engineIdleShortCircuits", "guiHudRefreshPacing", "loadingParallelStartup",
+			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
 			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",
 			"modStandDownEnabled");
 		private static final Field[] FIELDS = resolve();

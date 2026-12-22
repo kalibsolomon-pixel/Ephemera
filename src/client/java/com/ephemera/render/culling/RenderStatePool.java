@@ -9,21 +9,31 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.renderer.blockentity.state.BedRenderState;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
 import net.minecraft.client.renderer.blockentity.state.ChestRenderState;
+import net.minecraft.client.renderer.entity.state.ArmedEntityRenderState;
+import net.minecraft.client.renderer.entity.state.AvatarRenderState;
+import net.minecraft.client.renderer.entity.state.BlockDisplayEntityRenderState;
+import net.minecraft.client.renderer.entity.state.ItemDisplayEntityRenderState;
 import net.minecraft.client.renderer.entity.state.ChickenRenderState;
 import net.minecraft.client.renderer.entity.state.CowRenderState;
 import net.minecraft.client.renderer.entity.state.CreeperRenderState;
 import net.minecraft.client.renderer.entity.state.DisplayEntityRenderState;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.renderer.entity.state.HumanoidRenderState;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
 import net.minecraft.client.renderer.entity.state.PigRenderState;
 import net.minecraft.client.renderer.entity.state.SheepRenderState;
 import net.minecraft.client.renderer.entity.state.SquidRenderState;
 import net.minecraft.client.renderer.entity.state.TextDisplayEntityRenderState;
+import net.minecraft.client.renderer.item.ItemStackRenderState;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
@@ -57,6 +67,9 @@ public final class RenderStatePool {
 	}
 
 	public interface EntityStatePoolOwnership {
+		/** This state came from a renderer that {@link #resolveEntityPoolSlot} accepted. */
+		void ephemera$allowPooling();
+
 		boolean ephemera$claimForRenderStatePool();
 	}
 
@@ -68,7 +81,10 @@ public final class RenderStatePool {
 	public static final int SLOT_CREEPER = 5;
 	public static final int SLOT_LIVING = 6;
 	public static final int SLOT_TEXT_DISPLAY = 7;
-	private static final int ENTITY_SLOT_COUNT = 8;
+	public static final int SLOT_AVATAR = 8;
+	public static final int SLOT_BLOCK_DISPLAY = 9;
+	public static final int SLOT_ITEM_DISPLAY = 10;
+	private static final int ENTITY_SLOT_COUNT = 11;
 
 	public static final int BE_SLOT_CHEST = 0;
 	public static final int BE_SLOT_BED = 1;
@@ -92,12 +108,33 @@ public final class RenderStatePool {
 		"renderState", "interpolationProgress", "entityYRot", "entityXRot", "cameraYRot", "cameraXRot"
 	);
 	private static final Set<String> TEXT_DISPLAY_FIELDS = Set.of("textRenderState", "cachedInfo");
+	private static final Set<String> BLOCK_DISPLAY_FIELDS = Set.of("blockModel");
+	private static final Set<String> ITEM_DISPLAY_FIELDS = Set.of("item");
 	private static final Set<String> LIVING_BASE_FIELDS = Set.of(
 		"bodyRot", "yRot", "xRot", "deathTime", "walkAnimationPos", "walkAnimationSpeed",
 		"scale", "ageScale", "ticksSinceKineticHitFeedback",
 		"isUpsideDown", "isFullyFrozen", "isBaby", "isInWater", "isAutoSpinAttack",
 		"hasRedOverlay", "isInvisibleToPlayer", "bedOrientation", "pose",
 		"headItem", "wornHeadAnimationPos", "wornHeadType", "wornHeadProfile"
+	);
+	private static final Set<String> ARMED_FIELDS = Set.of(
+		"mainArm", "attackArm", "rightArmPose", "rightHandItemState", "rightHandItemStack",
+		"leftArmPose", "leftHandItemState", "leftHandItemStack",
+		"swingAnimationType", "attackTime", "currentSwing", "swingAnimation"
+	);
+	private static final Set<String> HUMANOID_FIELDS = Set.of(
+		"swimAmount", "speedValue", "maxCrossbowChargeDuration", "ticksUsingItem", "useItemHand",
+		"isCrouching", "isFallFlying", "isVisuallySwimming", "isPassenger", "isUsingItem",
+		"elytraRotX", "elytraRotY", "elytraRotZ",
+		"headEquipment", "chestEquipment", "legsEquipment", "feetEquipment"
+	);
+	/** Aurora's sampled pose: its extraction hook sets the weight of a reused one to 0 first. */
+	private static final String AURORA_POSE = "aurora$sample";
+	private static final Set<String> AVATAR_FIELDS = Set.of(
+		"skin", "capeFlap", "capeLean", "capeLean2", "arrowCount", "stingerCount", "isSpectator",
+		"showHat", "showJacket", "showLeftPants", "showRightPants", "showLeftSleeve", "showRightSleeve",
+		"showCape", "fallFlyingTimeInTicks", "shouldApplyFlyingYRot", "flyingYRot",
+		"parrotOnLeftShoulder", "parrotOnRightShoulder", "id", "showExtraEars", "heldOnHead", AURORA_POSE
 	);
 	private static final Set<String> PIG_FIELDS = Set.of("saddle", "variant");
 	private static final Set<String> SQUID_FIELDS = Set.of("tentacleAngle", "xBodyRot", "zBodyRot");
@@ -133,6 +170,8 @@ public final class RenderStatePool {
 	private static volatile Thread renderThread;
 	private static boolean entityExtractActive;
 	private static boolean blockEntityExtractActive;
+	/** Whether the state being extracted came from a renderer that no other mod changed. */
+	private static boolean ownExtraction;
 
 	private RenderStatePool() {}
 
@@ -288,16 +327,22 @@ public final class RenderStatePool {
 		}
 		for (int i = 0; i < n && stagedBeCount < MAX_STAGED_BES; i++) {
 			BlockEntityRenderState state = states.get(i);
-			if (state == null) {
-				continue;
-			}
-			int slot = blockEntitySlotForClass(state.getClass());
-			if (slot >= 0 && BE_SLOT_VERIFIED[slot] == 1
-				&& state instanceof BlockEntityStateResetAccess) {
-				int idx = stagedBeCount++;
-				STAGED_BES[idx] = state;
-				STAGED_BE_SLOTS[idx] = (byte) slot;
-			}
+			if (state != null) stage(state);
+		}
+	}
+
+	/** For a state that never reached the frame's list. Reusable from the next frame on, like the others. */
+	public static void stageBlockEntity(BlockEntityRenderState state) {
+		if (stagedBeCount < MAX_STAGED_BES && isRenderThread() && EphemeraCommon.config().blockEntityRendererDirectCache) stage(state);
+	}
+
+	private static void stage(BlockEntityRenderState state) {
+		int slot = blockEntitySlotForClass(state.getClass());
+		if (slot >= 0 && BE_SLOT_VERIFIED[slot] == 1
+			&& state instanceof BlockEntityStateResetAccess) {
+			int idx = stagedBeCount++;
+			STAGED_BES[idx] = state;
+			STAGED_BE_SLOTS[idx] = (byte) slot;
 		}
 	}
 
@@ -380,6 +425,8 @@ public final class RenderStatePool {
 
 	static int entitySlotForClass(Class<?> cls) {
 		if (cls == TextDisplayEntityRenderState.class) return SLOT_TEXT_DISPLAY;
+		if (cls == BlockDisplayEntityRenderState.class) return SLOT_BLOCK_DISPLAY;
+		if (cls == ItemDisplayEntityRenderState.class) return SLOT_ITEM_DISPLAY;
 		if (cls == PigRenderState.class) return SLOT_PIG;
 		if (cls == SquidRenderState.class) return SLOT_SQUID;
 		if (cls == CowRenderState.class) return SLOT_COW;
@@ -387,6 +434,7 @@ public final class RenderStatePool {
 		if (cls == ChickenRenderState.class) return SLOT_CHICKEN;
 		if (cls == CreeperRenderState.class) return SLOT_CREEPER;
 		if (cls == LivingEntityRenderState.class) return SLOT_LIVING;
+		if (cls == AvatarRenderState.class) return SLOT_AVATAR;
 		return -1;
 	}
 
@@ -450,6 +498,11 @@ public final class RenderStatePool {
 		if (c == LivingEntityRenderState.class) return LIVING_BASE_FIELDS;
 		if (c == DisplayEntityRenderState.class) return DISPLAY_BASE_FIELDS;
 		if (c == TextDisplayEntityRenderState.class) return TEXT_DISPLAY_FIELDS;
+		if (c == BlockDisplayEntityRenderState.class) return BLOCK_DISPLAY_FIELDS;
+		if (c == ItemDisplayEntityRenderState.class) return ITEM_DISPLAY_FIELDS;
+		if (c == ArmedEntityRenderState.class) return ARMED_FIELDS;
+		if (c == HumanoidRenderState.class) return HUMANOID_FIELDS;
+		if (c == AvatarRenderState.class) return AVATAR_FIELDS;
 		if (c == PigRenderState.class) return PIG_FIELDS;
 		if (c == SquidRenderState.class) return SQUID_FIELDS;
 		if (c == CowRenderState.class) return COW_FIELDS;
@@ -466,6 +519,20 @@ public final class RenderStatePool {
 		resetEntityBase(state);
 		if (slot == SLOT_TEXT_DISPLAY) {
 			resetTextDisplay((TextDisplayEntityRenderState) state);
+			return;
+		}
+		if (slot == SLOT_BLOCK_DISPLAY) {
+			BlockDisplayEntityRenderState s = (BlockDisplayEntityRenderState) state;
+			resetDisplayBase(s);
+			s.blockModel.clear();
+			clearFabricExtraData(s.blockModel);
+			return;
+		}
+		if (slot == SLOT_ITEM_DISPLAY) {
+			ItemDisplayEntityRenderState s = (ItemDisplayEntityRenderState) state;
+			resetDisplayBase(s);
+			clearItem(s.item);
+			clearFabricExtraData(s.item);
 			return;
 		}
 		resetLivingBase((LivingEntityRenderState) state);
@@ -501,11 +568,67 @@ public final class RenderStatePool {
 				s.swelling = 0.0f;
 				s.isPowered = false;
 			}
+			case SLOT_AVATAR -> resetAvatar((AvatarRenderState) state);
 			case SLOT_LIVING -> {
 				// Already reset by resetLivingBase.
 			}
 			default -> throw new IllegalArgumentException("Unknown entity pool slot: " + slot);
 		}
+	}
+
+	private static void resetAvatar(AvatarRenderState s) {
+		s.mainArm = HumanoidArm.RIGHT;
+		SwingStateReset.reset(s);
+		s.rightArmPose = s.leftArmPose = HumanoidModel.ArmPose.EMPTY;
+		clearItem(s.rightHandItemState);
+		clearItem(s.leftHandItemState);
+		s.rightHandItemStack = s.leftHandItemStack = ItemStack.EMPTY;
+
+		s.swimAmount = 0.0f;
+		s.speedValue = 1.0f;
+		s.maxCrossbowChargeDuration = 0;
+		s.ticksUsingItem = 0.0f;
+		s.useItemHand = InteractionHand.MAIN_HAND;
+		s.isCrouching = s.isFallFlying = s.isVisuallySwimming = s.isPassenger = s.isUsingItem = false;
+		s.elytraRotX = s.elytraRotY = s.elytraRotZ = 0.0f;
+		s.headEquipment = s.chestEquipment = s.legsEquipment = s.feetEquipment = ItemStack.EMPTY;
+
+		s.skin = DefaultPlayerSkin.getDefaultSkin();
+		s.capeFlap = s.capeLean = s.capeLean2 = 0.0f;
+		s.arrowCount = s.stingerCount = 0;
+		s.isSpectator = false;
+		s.showHat = s.showJacket = s.showCape = true;
+		s.showLeftPants = s.showRightPants = s.showLeftSleeve = s.showRightSleeve = true;
+		s.fallFlyingTimeInTicks = 0.0f;
+		s.shouldApplyFlyingYRot = false;
+		s.flyingYRot = 0.0f;
+		s.parrotOnLeftShoulder = s.parrotOnRightShoulder = null;
+		s.id = 0;
+		s.showExtraEars = false;
+		clearItem(s.heldOnHead);
+	}
+
+	private static void clearItem(ItemStackRenderState item) {
+		if (item != null && item != SharedEmptyItemRenderState.INSTANCE) {
+			item.clear();
+		}
+	}
+
+	/** Called for each new or reused state, with the slot of its renderer. */
+	public static EntityRenderState begin(EntityRenderState state, int slot) {
+		ownExtraction = slot >= 0;
+		if (slot >= 0 && state instanceof EntityStatePoolOwnership own) {
+			own.ephemera$allowPooling();
+		}
+		return state;
+	}
+
+	/**
+	 * Vanilla copies every worn and held stack into the state. A state extracted here is drawn and
+	 * dropped before anything can change the stack, so it can point at the entity's own.
+	 */
+	public static ItemStack stackForState(ItemStack stack) {
+		return ownExtraction && isEntityExtractActive() ? stack : stack.copy();
 	}
 
 	private static void resetEntityBase(EntityRenderState s) {
@@ -535,10 +658,14 @@ public final class RenderStatePool {
 		clearFabricExtraData(s);
 	}
 
-	private static void resetTextDisplay(TextDisplayEntityRenderState s) {
+	private static void resetDisplayBase(DisplayEntityRenderState s) {
 		s.renderState = null;
 		s.interpolationProgress = 0.0f;
 		s.entityYRot = s.entityXRot = s.cameraYRot = s.cameraXRot = 0.0f;
+	}
+
+	private static void resetTextDisplay(TextDisplayEntityRenderState s) {
+		resetDisplayBase(s);
 		s.textRenderState = null;
 		s.cachedInfo = null;
 	}
@@ -562,9 +689,7 @@ public final class RenderStatePool {
 		s.isInvisibleToPlayer = false;
 		s.bedOrientation = null;
 		s.pose = Pose.STANDING;
-		if (s.headItem != null && s.headItem != SharedEmptyItemRenderState.INSTANCE) {
-			s.headItem.clear();
-		}
+		clearItem(s.headItem);
 		s.wornHeadAnimationPos = 0.0f;
 		s.wornHeadType = null;
 		s.wornHeadProfile = null;

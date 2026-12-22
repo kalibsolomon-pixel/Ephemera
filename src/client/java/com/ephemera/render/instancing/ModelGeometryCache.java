@@ -26,6 +26,7 @@ public final class ModelGeometryCache {
 	private static long epoch = 1L;
 	private static long contentVersion = 1L;
 	private static boolean clearPending;
+	private static int stale;
 
 	private ModelGeometryCache() {}
 
@@ -80,6 +81,12 @@ public final class ModelGeometryCache {
 	 */
 	public static void requestClear() {
 		clearPending = true;
+		stale++;
+	}
+
+	/** Changes when recorded geometry must not be drawn again. */
+	static int generation() {
+		return stale;
 	}
 
 	/** Called between feature-render cycles, when no recorded batch references the arena. */

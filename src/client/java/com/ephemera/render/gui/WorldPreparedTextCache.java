@@ -60,8 +60,13 @@ public final class WorldPreparedTextCache {
 		deferred = true;
 	}
 
-	static boolean isDeferred() {
+	public static boolean isDeferred() {
 		return deferred;
+	}
+
+	/** Changes when glyphs prepared earlier must not be drawn again. */
+	public static long generation() {
+		return generation;
 	}
 
 	/** Clears all cached glyph lists on resource reload, font reload, or world switch. */

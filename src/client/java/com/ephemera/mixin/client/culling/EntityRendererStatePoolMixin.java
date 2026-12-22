@@ -30,17 +30,17 @@ abstract class EntityRendererStatePoolMixin {
 		if (slot >= 0) {
 			EntityRenderState pooled = RenderStatePool.borrowEntity(slot);
 			if (pooled != null) {
-				return pooled;
+				return RenderStatePool.begin(pooled, slot);
 			}
-			return renderer.createRenderState();
+			return RenderStatePool.begin(renderer.createRenderState(), slot);
 		}
 		if (slot == EPHEMERA$SLOT_UNRESOLVED && RenderStatePool.isEntityExtractActive()) {
 			EntityRenderState created = renderer.createRenderState();
 			if (created != null) {
 				this.ephemera$poolSlot = RenderStatePool.resolveEntityPoolSlot(renderer.getClass(), created.getClass());
 			}
-			return created;
+			return RenderStatePool.begin(created, this.ephemera$poolSlot);
 		}
-		return renderer.createRenderState();
+		return RenderStatePool.begin(renderer.createRenderState(), -1);
 	}
 }
