@@ -1,6 +1,5 @@
 package com.ephemera.mixin.common;
 
-import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,8 +24,8 @@ abstract class FluidStateFastMixin {
 	@Unique private byte ephemera$randomTickState; // 0 = unknown, 1 = true, -1 = false
 
 	@Inject(method = "<init>", at = @At("TAIL"))
-	private void ephemera$cacheEmpty(Fluid owner, Property<?>[] properties, Comparable<?>[] values, CallbackInfo ci) {
-		this.ephemera$empty = ((FluidAccess) owner).ephemera$isEmpty();
+	private void ephemera$cacheEmpty(CallbackInfo ci) {
+		this.ephemera$empty = ((FluidAccess) getType()).ephemera$isEmpty();
 	}
 
 	/**

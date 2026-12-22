@@ -1,0 +1,12 @@
+{
+  "ephemera.tab.general.subtitle": "View distance, brightness, display and frame rate",
+  "ephemera.tab.quality.subtitle": "World detail, textures, effects and camera",
+  "ephemera.tab.rendering.subtitle": "Chunk visibility, translucent sorting and biome colors",
+  "ephemera.tab.engine.subtitle": "Lighting, world generation, memory, networking and loading",
+  "ephemera.tab.diagnostics.subtitle": "Frame times while this menu is open and mixin health",
+  "ephemera.tooltip.copyReport": "Copies your game version, Ephemera version, graphics backend, menu frame times and mixin health.",
+  "ephemera.option.terrainFastFrustumAndGrid": "Fast Frustum Checks",
+  "ephemera.tooltip.terrainFastFrustumAndGrid": "Speeds up checks for objects inside the camera view.",
+  "ephemera.option.terrainBitmaskMeshing": "Fast Chunk Visibility",
+  "ephemera.tooltip.terrainBitmaskMeshing": "Uses compact masks to track which sides of a chunk section are visible."
+}

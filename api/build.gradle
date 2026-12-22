@@ -6,12 +6,12 @@ group = rootProject.property('maven_group')
 version = rootProject.property('mod_version')
 
 java {
-	sourceCompatibility = JavaVersion.VERSION_25
-	targetCompatibility = JavaVersion.VERSION_25
+	sourceCompatibility = JavaVersion.toVersion(rootProject.javaRelease)
+	targetCompatibility = JavaVersion.toVersion(rootProject.javaRelease)
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 25
+	it.options.release = rootProject.javaRelease
 	it.options.encoding = 'UTF-8'
 	// Shipped classes keep file/line info for stack traces but drop local-variable tables (~7% of
 	// class bytes); nothing reads Ephemera's own locals at runtime.

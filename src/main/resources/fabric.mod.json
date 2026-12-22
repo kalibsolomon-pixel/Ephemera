@@ -3,7 +3,7 @@
   "id": "ephemera",
   "version": "${version}",
   "name": "Ephemera",
-  "description": "High-performance Minecraft rendering, culling, memory, lighting, and worldgen engine for native Vulkan and OpenGL — designed as a standalone Fabric mod and the default performance engine for Aurora Launcher.",
+  "description": "High-performance Minecraft rendering, culling, memory, lighting, and worldgen engine for ${graphics_backends} — designed as a standalone Fabric mod and the default performance engine for Aurora Launcher.",
   "authors": [
     "Kalib"
   ],
@@ -43,6 +43,6 @@
   "depends": {
     "fabricloader": ">=0.20.0",
     "minecraft": "${minecraft_dependency}",
-    "java": ">=25"
+    "java": ">=${java_release}"
   }
 }

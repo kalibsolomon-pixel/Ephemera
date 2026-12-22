@@ -3,7 +3,7 @@
 Each Minecraft version gets its own jar (`ephemera-<version>-mc<minecraft>.jar`).
 
 - `gradle/minecraft-versions.json` lists every version the build understands, with its
-  Fabric API version and a `status`. CI builds and tests only the `supported` entries;
+  dependencies and a `status`. CI builds and tests only the `supported` entries;
   `porting` entries compile on demand while they are being ported.
 - `./gradlew build` builds the default version from `gradle.properties` into `build/`.
   `./gradlew build -Pephemera.minecraft=26.3` builds another version into
@@ -29,6 +29,43 @@ Each Minecraft version gets its own jar (`ephemera-<version>-mc<minecraft>.jar`)
   The access widener is per version too.
 - `verifyMixinConfigs` (part of `check`) fails the build when a mixin source file is not
   listed in exactly one config for the selected version, or a listed mixin has no source.
+
+## Minecraft 1.21.11 and 26.1.2
+
+Build both OpenGL targets with JDK 25. Each jar requires Fabric Loader 0.20.0+
+and the exact Minecraft version in its filename. Fabric API is optional.
+
+```bash
+./gradlew -Pephemera.minecraft=1.21.11 check build
+./gradlew -Pephemera.minecraft=26.1.2 check build
+```
+
+Install the jar from `build/minecraft-<version>/libs/`. For 1.21.11, Loom uses
+official Mojang mappings and remaps the jar to intermediary names. The mod,
+API and core target Java 21. The indirect draw writer uses the newer Java
+foreign memory API and runs only in tests on this target. The 26.1.2 jar
+uses official names and targets Java 25.
+
+The `openGlOnly` flag selects `versions/opengl/sources.gradle`. Both releases
+share the client, settings screen, common mixin lists and startup checks under
+`versions/opengl/src/`. Each has its own access widener and additional mixin
+lists in `versions/<minecraft>/src/`. The lists select compatible mixins from
+`src/` and `versions/26.2/src/`. Add shared helpers and small API renames to
+the Gradle script. Java files under the version's own overlay take precedence
+over both the OpenGL and shared sources.
+
+The OpenGL builds reuse the custom Video Settings screen and controls from
+`src/client/java/com/ephemera/ui/`. The patches in `versions/opengl/patches/`
+apply before the GUI method renames for 1.21.11. The OpenGL `SettingsTab`
+lists available controls, and `VideoWindow` handles the fullscreen differences.
+When adding a startup option, update the restart fields and test that the
+pending value survives reopening the screen without changing the running game.
+Diagnostics measures frames while the settings screen is open.
+
+`check` launches the packaged jar through Fabric in isolated client and server
+processes. Both load mixin targets before game startup and fail on injection
+errors. No game account, graphics device, or existing world is needed. When
+porting shared changes, also test Video Settings and world loading in game.
 
 ## Minecraft 26.4 and 26.4.1
 
@@ -62,11 +99,12 @@ changed is logged as `Mixin apply for mod ephemera failed ...` (the configs are 
 
 | Minecraft | Status | State |
 |---|---|---|
+| 1.21.11 | supported | Java 21, vanilla OpenGL with visibility, sorting, biome blending and GUI optimizations, plus shared client/server engine optimizations. |
+| 26.1.2 | supported | Java 25, the same OpenGL and engine optimizations as 1.21.11 plus accelerated Perlin noise for world generation. |
 | 26.2 | supported | Full feature set (188 mixins applied, 3 stood down, 0 failed). |
 | 26.3 | supported | Full feature parity on OpenGL & Vulkan (197 mixins applied, 3 stood down, 0 failed; 0 GL errors under `glDebugVerbosity:4`; OIT & classic transparency, SDL `KHR_no_error`, regional multi-draw, Vulkan `VK_EXT_mesh_shader` Task+Mesh, fast-write, and worldgen optimizations active). |
 | 26.4 | supported | Packed terrain, OpenGL multi-draw, Vulkan Task+Mesh and the updated Video Settings screen. |
 | 26.4.1 | supported | Shares the 26.4 renderer and adapts graphics device startup to 26.4.1. |
-| 26.1.2 | porting | Not started: about 1,060 compile errors against shared `src/`, mostly the Vulkan mesh terrain and backend code. |
 
 ### 26.3 performance vs 26.2 (2026-11-22)
 

@@ -4,7 +4,11 @@
   "package": "com.ephemera.mixin.client",
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
-  "client": [],
+  "client": [
+    "terrain.FrustumFastMixin",
+    "terrain.VisGraphFastMixin",
+    "ui.VideoSettingsScreenMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   }

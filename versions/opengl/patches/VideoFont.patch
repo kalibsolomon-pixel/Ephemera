@@ -1,0 +1,23 @@
+--- VideoFont.java
++++ VideoFont.java
+@@ -3,6 +3,4 @@
+ import com.ephemera.EphemeraClient;
+ import com.ephemera.mixin.client.ui.FontProviderAccessor;
+-import com.ephemera.render.gui.GuiRetainedFrameInvalidator;
+-import com.ephemera.render.gui.WorldPreparedTextCache;
+ import com.mojang.blaze3d.font.GlyphBitmap;
+ import com.mojang.blaze3d.font.GlyphInfo;
+@@ -79,6 +77,4 @@
+ 	private void close() {
+ 		if (scale == 0) return;
+-		WorldPreparedTextCache.invalidate();
+-		GuiRetainedFrameInvalidator.bump();
+ 		measurements.clear();
+ 		atlas.reset();
+@@ -151,5 +147,5 @@
+ 			size, scale, new TrueTypeGlyphProviderDefinition.Shift(0, shift), "");
+ 		try {
+-			return new Face(definition.unpack().left().orElseThrow().load(Minecraft.getInstance().getResourceManager()));
++			return new Face(VideoResources.load(definition));
+ 		} catch (IOException | RuntimeException e) {
+ 			EphemeraClient.LOGGER.warn("Could not load settings font {}", file, e);

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "ephemera_audit",
+  "version": "1.0.0",
+  "entrypoints": {
+    "preLaunch": ["com.ephemera.audit.ProductionMixinAudit"]
+  },
+  "depends": {"ephemera": "*"}
+}

@@ -6,17 +6,27 @@ group = rootProject.property('maven_group')
 version = rootProject.property('mod_version')
 
 java {
-	sourceCompatibility = JavaVersion.VERSION_25
-	targetCompatibility = JavaVersion.VERSION_25
+	sourceCompatibility = JavaVersion.toVersion(rootProject.javaRelease)
+	targetCompatibility = JavaVersion.toVersion(rootProject.javaRelease)
 }
 
 tasks.withType(JavaCompile).configureEach {
-	it.options.release = 25
+	it.options.release = rootProject.javaRelease
 	it.options.encoding = 'UTF-8'
 	// Shipped classes keep file/line info for stack traces but drop local-variable tables (~7% of
 	// class bytes); nothing reads Ephemera's own locals at runtime.
 	if (!it.name.contains('Test')) {
 		it.options.debugOptions.debugLevel = 'source,lines'
+	}
+}
+
+// The 26.x indirect draw writer uses the final Foreign Memory API (Java 22+).
+// Keep exercising it in tests on the build JDK, without shipping it on Java 21.
+if (rootProject.javaRelease < 22) {
+	sourceSets.main.java.exclude '**/IndirectCommandList.java'
+	tasks.named('compileTestJava') {
+		source file('src/main/java/com/ephemera/core/terrain/IndirectCommandList.java')
+		options.release = 25
 	}
 }
 

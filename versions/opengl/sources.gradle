@@ -1,0 +1,176 @@
+// Both OpenGL-only releases use the same client, with a small overlay for
+// game-specific mixins. Only 1.21.11 needs intermediary mappings.
+def base = file('versions/opengl/src')
+def overlay = file("versions/${project.minecraft_version}/src")
+def remapped = plugins.hasPlugin('net.fabricmc.fabric-loom-remap')
+def shared = [
+	main: ['EphemeraCommon', 'mixin/*', 'engine/*', 'engine/text/*', 'engine/worldgen/BlenderDensityAccumulator',
+		'engine/worldgen/BlendingDataFastAccess', 'engine/worldgen/XoroshiroPositionalFastAccess',
+		'engine/chunk/SkyLightColumn', 'engine/common/BlockTraversalSetPool', 'engine/common/CowLongIntOpenHashMap',
+		'engine/common/EntityClassIndex', 'engine/common/FastChunkLookup', 'engine/common/FastEntitySectionQuery',
+		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
+		'engine/common/PacketUtf8'],
+	client: ['mixin/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
+		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp',
+		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph',
+		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
+		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
+		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
+		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting'],
+	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'network/Wave3CommonVarCodecTest',
+		'mixin/common/WaveLCommonParityTest',
+		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
+]
+def expectedMixins = [main: [], client: []]
+shared.each { name, paths ->
+	def resources = [overlay, base].collect { new File(it, "${name}/resources") }
+	def includes = paths.collect { "com/ephemera/${it}.java".toString() }
+	files(resources).asFileTree.matching { include '*.mixins.json' }.each { config ->
+		def cfg = new groovy.json.JsonSlurper().parse(config)
+		(cfg.mixins ?: cfg.client ?: []).each { mixin ->
+			expectedMixins[name].add(mixin.tokenize('.').last())
+			includes.add((cfg.package + '.' + mixin).replace('.', '/') + '.java')
+		}
+	}
+	def collectSources = tasks.register("collect${name.capitalize()}Sources", Sync) {
+		inputs.file(file('versions/opengl/sources.gradle'))
+		duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+		from(new File(overlay, "${name}/java"))
+		from(new File(base, "${name}/java"))
+		from(["src/${name}/java", "versions/26.2/src/${name}/java"]) {
+			include includes
+			filesMatching('**/GuiVideoSettingsMixin.java') {
+				filter { String line -> line.replace('net.minecraft.client.gui.Gui;', 'net.minecraft.client.Minecraft;')
+					.replace('@Mixin(Gui.class)', '@Mixin(Minecraft.class)') }
+			}
+			filteringCharset = 'UTF-8'
+			if (remapped) {
+				// These shared handlers also list 26.3-only overloads. Loom must see
+				// only the 1.21.11 descriptors when translating them to intermediary.
+				filesMatching('**/StateTestingPredicateFastMixin.java') {
+					filter { String line -> line.contains('"test(Lnet/minecraft/world/level/LevelAccessor;') ? null : line }
+				}
+				filesMatching('**/MonsterRoomFeatureFastMixin.java') {
+					filter { String line ->
+						def extra = line.contains('"place(Lnet/minecraft/world/level/WorldGenLevel;') ||
+							line.contains('+ "Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z"')
+						extra ? null : line
+					}
+				}
+				filter { String line ->
+					line.replace('ChunkPos.pack(', 'ChunkPos.asLong(')
+						.replace('"extractRenderState"', '"render"')
+						.replace('renderer/state/level/CameraRenderState;', 'renderer/state/CameraRenderState;')
+						.replace('getLightDampening()', 'getLightBlock()')
+						.replace('pos.x() == chunkX && pos.z() == chunkZ', 'pos.x == chunkX && pos.z == chunkZ')
+				}
+			}
+			filter { String line ->
+				line.replace('Matrix4f createMatrix()', 'Matrix4f getMatrix()')
+					.replace('.levelExtractor.setSectionDirty(', '.levelRenderer.setSectionDirty(')
+					.replace('mc.gameRenderer.gameRenderState().optionsRenderState.glintSpeed', 'mc.options.glintSpeed().get()')
+					.replace('markPosForPostProcessing(', 'markPosForPostprocessing(')
+			}
+		}
+		if (name == 'client') {
+			def patches = file('versions/opengl/patches')
+			def adapt = project.ext.applyJavaPatches
+			inputs.files(fileTree(patches))
+			inputs.file(buildFile)
+			doLast {
+				def target = new File(destinationDir, 'com/ephemera/ui')
+				adapt(target, patches)
+				// Both games use Minecraft.setScreen. 1.21.11 predates the GUI extraction names.
+				target.eachFileMatch(~/.*\.java/) { source ->
+					if (source.name == 'VideoResources.java') return
+					def text = source.getText('UTF-8')
+						.replace('minecraft.gui.setScreen(', 'minecraft.setScreen(')
+						.replace('minecraft.levelExtractor.', 'minecraft.levelRenderer.')
+						.replace('Component.translatable(', 'VideoResources.tr(')
+						.replace('Language.getInstance().has(', 'VideoResources.has(')
+					if (remapped) {
+						text = text.replace('GuiGraphicsExtractor', 'GuiGraphics')
+							.replace('extractRenderState(', 'render(')
+							.replace('extractBackground(', 'renderBackground(')
+							.replace('extractBlurredBackground(', 'renderBlurredBackground(')
+							.replace('extractPanorama(', 'renderPanorama(')
+							.replace('g.text(', 'g.drawString(')
+					}
+					source.setText(text, 'UTF-8')
+				}
+			}
+		}
+		into(layout.buildDirectory.dir("adapted/${name}/java"))
+	}
+	def set = sourceSets.getByName(name)
+	set.java.setSrcDirs([collectSources])
+	set.resources.setSrcDirs(resources)
+}
+
+def javaLevel = project.javaRelease
+tasks.withType(ProcessResources).configureEach {
+	filesMatching('*.mixins.json') {
+		expand 'java_release': javaLevel
+	}
+}
+
+// Keep the same keys for resource packs and the loader-only fallback.
+def videoLabels = tasks.register('generateVideoLabels') {
+	def english = file('src/client/resources/assets/ephemera/lang/en_us.json')
+	def overrides = file('versions/opengl/en_us.json')
+	def labels = layout.buildDirectory.file('generated/video/assets/ephemera/lang/en_us.json')
+	inputs.files(english, overrides)
+	outputs.dir(layout.buildDirectory.dir('generated/video'))
+	doLast {
+		def json = new groovy.json.JsonSlurper()
+		def merged = json.parse(english, 'UTF-8') + json.parse(overrides, 'UTF-8')
+		def output = labels.get().asFile
+		output.parentFile.mkdirs()
+		output.setText(groovy.json.JsonOutput.toJson(merged), 'UTF-8')
+	}
+}
+
+processClientResources {
+	from(videoLabels)
+	from('src/client/resources') {
+		include 'assets/ephemera/lang/*.json', 'assets/ephemera/font/*'
+		exclude 'assets/ephemera/lang/en_us.json'
+	}
+}
+
+processResources {
+	from('src/main/resources') {
+		include 'fabric.mod.json', 'assets/ephemera/icon.png'
+	}
+}
+
+// Load the release jar with only Fabric Loader and the vanilla game.
+// Optional mixin failures would otherwise go unnoticed until gameplay.
+def auditMod = tasks.register('auditMod', Jar) {
+	from(sourceSets.test.output) {
+		include 'fabric.mod.json', 'com/ephemera/audit/**'
+	}
+	archiveClassifier = 'audit'
+	destinationDirectory = layout.buildDirectory.dir('audit')
+}
+def loader = configurations.detachedConfiguration(dependencies.create("net.fabricmc:fabric-loader:${project.loader_version}"))
+if (remapped) loader.dependencies.add(dependencies.create("net.fabricmc:intermediary:${project.minecraft_version}:v2"))
+def production = tasks.named(remapped ? 'remapJar' : 'jar')
+['Client', 'Server'].each { side ->
+	def audit = tasks.register("verifyProduction${side}Mixins", JavaExec) {
+		dependsOn production, auditMod
+		mainClass = "net.fabricmc.loader.impl.launch.knot.Knot${side}"
+		def client = side == 'Client'
+		def game = client ? loom.minecraftProvider.minecraftClientJar : loom.minecraftProvider.minecraftExtractedServerJar
+		def libraries = client ? configurations.minecraftClientRuntimeLibraries : configurations.minecraftServerRuntimeLibraries
+		classpath = libraries + configurations.loaderLibraries + loader + files(game)
+		def expected = expectedMixins.main + (client ? expectedMixins.client : [])
+		systemProperty 'ephemera.audit.expected', expected.join(',')
+		workingDir = layout.buildDirectory.dir("audit/${side}").get().asFile
+		doFirst {
+			workingDir.mkdirs()
+			systemProperty 'fabric.addMods', files(production, auditMod).asPath
+		}
+	}
+	tasks.named('check') { dependsOn audit }
+}
