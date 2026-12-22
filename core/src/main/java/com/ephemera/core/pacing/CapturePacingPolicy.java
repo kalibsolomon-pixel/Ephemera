@@ -90,8 +90,10 @@ public final class CapturePacingPolicy {
 	 * pre-acquires the next image immediately behind {@code vkQueuePresentKHR} while 2 GPU frames
 	 * are in flight, and the compositor/DWM (windowed, borderless, or FSE-disallowed exclusive)
 	 * or a capture hook holds the just-presented image; requesting 4 images prevents
-	 * {@code vkAcquireNextImageKHR} stalls without adding queue latency. FIFO/VSync modes keep
-	 * vanilla's count so presentation latency is unchanged.
+	 * {@code vkAcquireNextImageKHR} stalls without adding queue latency. Uncapped modes also ask for
+	 * {@code surfaceMinImages + 2}, the count the presenter's 2-deep pre-acquire needs: a surface
+	 * that reports a minimum of 3 would otherwise get 4 images and never pre-acquire twice.
+	 * FIFO/VSync modes keep vanilla's count so presentation latency is unchanged.
 	 */
 	public static int preferredVulkanSwapchainImages(
 		int surfaceMinImages,
@@ -104,7 +106,7 @@ public final class CapturePacingPolicy {
 		int minImg = Math.max(1, surfaceMinImages);
 		int desired = Math.max(vanillaRequestedImages, minImg);
 		if (uncappedPresentMode) {
-			desired = Math.max(desired, 4);
+			desired = Math.max(desired, Math.max(4, minImg + 2));
 		}
 		if (surfaceMaxImages > 0) {
 			desired = Math.min(desired, surfaceMaxImages);

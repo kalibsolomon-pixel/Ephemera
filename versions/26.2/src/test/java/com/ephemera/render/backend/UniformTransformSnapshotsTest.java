@@ -63,4 +63,60 @@ class UniformTransformSnapshotsTest {
 		assertEquals(next, last);
 		assertEquals(bytes(next), bytes(last));
 	}
+
+	@Test
+	void directWritesMatchVanillaIncludingPaddingAndPosition() {
+		var view = new Matrix4f().rotateXYZ(1, 2, 3).translate(4, 5, 6);
+		var tint = new Vector4f(0.5f, 0.6f, 0.7f, 0.8f);
+		var offset = new Vector3f(-2, 3, 4);
+		var texture = new Matrix4f().scale(2).rotateY(1);
+		var expected = ByteBuffer.allocateDirect(224).order(ByteOrder.nativeOrder());
+		var actual = ByteBuffer.allocateDirect(224).order(ByteOrder.nativeOrder());
+		for (int i = 0; i < 224; i++) {
+			expected.put(i, (byte) 0x5a);
+			actual.put(i, (byte) 0x5a);
+		}
+		new Transform(view, tint, offset, texture).write(expected.position(32));
+		UniformTransformSnapshot.write(actual.position(32), view, tint, offset, texture);
+		assertEquals(expected.position(), actual.position());
+		assertEquals(expected.clear(), actual.clear());
+	}
+
+	@Test
+	void cacheHitsRequireTheLastSuccessfulUploadInThisRing() {
+		var cache = new UniformTransformSnapshot();
+		var view = new Matrix4f();
+		var tint = new Vector4f(1);
+		var offset = new Vector3f();
+		var texture = new Matrix4f();
+		var key = cache.capture(view, tint, offset, texture);
+		assertTrue(cache.matches(key, new Matrix4f(view), tint, offset, texture));
+		assertFalse(cache.matches(null, view, tint, offset, texture));
+		assertFalse(cache.matches(new Object(), view, tint, offset, texture));
+		view.translate(4, 3, 2);
+		assertFalse(cache.matches(key, view, tint, offset, texture));
+		assertTrue(cache.matches(key, new Matrix4f(), tint, offset, texture));
+		assertSame(key, cache.capture(view, tint, offset, texture));
+		assertTrue(cache.matches(key, view, tint, offset, texture));
+	}
+
+	@Test
+	void vanillaRotationAndResizeBothClearTheComparisonKeyAndBlockCursor() throws Exception {
+		var type = new org.objectweb.asm.tree.ClassNode();
+		try (var in = Transform.class.getResourceAsStream("DynamicUniformStorage.class")) {
+			new org.objectweb.asm.ClassReader(in).accept(type, org.objectweb.asm.ClassReader.SKIP_DEBUG);
+		}
+		for (String name : new String[] {"endFrame", "resizeBuffers"}) {
+			var method = type.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
+			var stores = new java.util.HashMap<String, Integer>();
+			for (var insn : method.instructions) {
+				if (insn instanceof org.objectweb.asm.tree.FieldInsnNode field
+						&& field.getOpcode() == org.objectweb.asm.Opcodes.PUTFIELD) {
+					stores.put(field.name, field.getPrevious().getOpcode());
+				}
+			}
+			assertEquals(org.objectweb.asm.Opcodes.ACONST_NULL, stores.get("lastUniform"));
+			assertEquals(org.objectweb.asm.Opcodes.ICONST_0, stores.get("nextBlock"));
+		}
+	}
 }

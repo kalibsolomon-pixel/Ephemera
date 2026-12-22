@@ -1,0 +1,10 @@
+--- client/java/com/ephemera/render/backend/GlPassReuse.java
++++ client/java/com/ephemera/render/backend/GlPassReuse.java
+@@ -6,6 +6,6 @@
+ public interface GlPassReuse {
+ 	boolean ENABLED = Boolean.parseBoolean(System.getProperty("ephemera.gl.passPool", "true"));
+ 
+-	void ephemera$begin(int colors, ScissorState scissor);
++	void ephemera$begin(ScissorState scissor, com.mojang.renderpearl.api.pipeline.RenderPassLayout layout);
+ 	void ephemera$clear();
+ }

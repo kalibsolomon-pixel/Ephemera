@@ -39,7 +39,28 @@ public final class TranslucentBucketSorter {
 		if (count < 0 || keys.length < count || out.length < count) {
 			throw new IllegalArgumentException("buffer too small");
 		}
-		if (count == 0) {
+		if (count <= 1) {
+			if (count == 1) out[0] = 0;
+			return;
+		}
+		if (count == 2) {
+			int first = Float.compare(keys[1], keys[0]) > 0 ? 1 : 0;
+			out[0] = first;
+			out[1] = 1 - first;
+			return;
+		}
+		if (count <= 24) {
+			// Insert indices directly into the output. Strict comparison preserves ties.
+			out[0] = 0;
+			for (int i = 1; i < count; i++) {
+				float key = keys[i];
+				int j = i;
+				while (j > 0 && Float.compare(key, keys[out[j - 1]]) > 0) {
+					out[j] = out[j - 1];
+					j--;
+				}
+				out[j] = i;
+			}
 			return;
 		}
 		ensureCapacity(count);

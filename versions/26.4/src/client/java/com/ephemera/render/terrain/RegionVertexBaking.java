@@ -25,7 +25,6 @@ public final class RegionVertexBaking {
 	private byte[] buckets = new byte[0];
 	private byte[] sorted = new byte[0];
 	private final MeshletBaker meshlets = new MeshletBaker();
-	private ByteBuffer expanded = ByteBuffer.allocate(0);
 
 	public static void bake(SectionPos pos, SectionCompiler.Results results) {
 		boolean directional = TerrainFeatures.bakeDirectionalBuckets();
@@ -65,36 +64,38 @@ public final class RegionVertexBaking {
 
 	// Convert only the opaque layers needed by the mesh shader. Keep the GPU upload in
 	// Minecraft's original format so the indexed path can draw pending or unsupported layers.
+	// Face records stream straight into the meshlet payload, one pass, with no expanded copy.
 	void pack(ByteBuffer data, int count, int layer, @Nullable QuadBuckets layout, MeshletBaker output) {
 		if (count <= 0 || count > data.remaining() / 32) return;
 		int table = data.position() + count * 32;
 		int available = (data.limit() - table) / 128;
 		if ((data.limit() - table) % 128 != 0) return;
-		int size = count * 4 * MeshletBaker.BLOCK_STRIDE;
-		if (expanded.capacity() < size) expanded = ByteBuffer.allocate(size + size / 2).order(ByteOrder.nativeOrder());
-		ByteBuffer dst = expanded.clear();
 		ByteBuffer src = data.duplicate().order(ByteOrder.nativeOrder());
+		MeshletBaker.LayerWriter writer = output.beginLayer(layer, count, layout);
 		for (int i = 0, p = src.position(); i < count; i++, p += 32) {
 			int index = src.getInt(p + 20);
-			if (index < 0 || index >= available) return;
+			if (index < 0 || index >= available) {
+				writer.endLayer();
+				return;
+			}
 			int offset = src.getInt(p);
 			int color = src.getInt(p + 4);
 			int brightness = src.getInt(p + 8);
+			float ox = ((offset & 255) - 7) / 15f;
+			float oy = ((offset >>> 8 & 255) - 7) / 15f;
+			float oz = ((offset >>> 16 & 255) - 7) / 15f;
 			for (int v = 0, q = table + index * 128; v < 4; v++, q += 32) {
-				dst.putFloat(src.getFloat(q) + ((offset & 255) - 7) / 15f);
-				dst.putFloat(src.getFloat(q + 4) + ((offset >>> 8 & 255) - 7) / 15f);
-				dst.putFloat(src.getFloat(q + 8) + ((offset >>> 16 & 255) - 7) / 15f);
 				int shade = brightness >>> (8 * v) & 255;
 				int r = ((color >>> 8 & 255) * shade + 127) / 255;
 				int g = ((color >>> 16 & 255) * shade + 127) / 255;
 				int b = ((color >>> 24) * shade + 127) / 255;
-				dst.putInt(0xff000000 | b << 16 | g << 8 | r);
-				dst.putFloat(src.getFloat(q + 12)).putFloat(src.getFloat(q + 16));
 				int light = src.getShort(p + 12 + v * 2) & 65535;
-				dst.putInt((light & 255) | (light & 0xff00) << 8);
+				writer.putVertex(src.getFloat(q) + ox, src.getFloat(q + 4) + oy, src.getFloat(q + 8) + oz,
+					0xff000000 | b << 16 | g << 8 | r, src.getFloat(q + 12), src.getFloat(q + 16),
+					light & 255, light >>> 8);
 			}
 		}
-		output.bakeLayer(dst.flip(), count * 4, layout, layer, 0, 0, 0, null);
+		writer.endLayer();
 	}
 
 	@Nullable QuadBuckets sort(ByteBuffer data, int faces, int faceSize, int bakedSize) {

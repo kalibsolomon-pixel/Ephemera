@@ -84,11 +84,14 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 	@Unique
 	private boolean ephemera$hasAnimatedSprites;
 	@Unique
-	private long ephemera$lastSpriteStampMs = Long.MIN_VALUE / 4;
+	private long ephemera$lastSpriteTick = Long.MIN_VALUE / 4;
 	@Unique
 	private volatile boolean ephemera$closed;
 	@Unique
 	private boolean ephemera$pendingMeshUpload;
+	// Written by the compile worker before the mesh is published, read on the render thread after.
+	@Unique
+	private volatile int ephemera$meshOnlyMask;
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void ephemera$captureDraws(TranslucencyPointOfView translucencyPointOfView, SectionCompiler.Results results,
@@ -142,6 +145,16 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 	@Override
 	public boolean ephemera$isClosed() {
 		return ephemera$closed;
+	}
+
+	@Override
+	public int ephemera$meshOnlyMask() {
+		return ephemera$meshOnlyMask;
+	}
+
+	@Override
+	public void ephemera$addMeshOnlyLayers(int mask) {
+		ephemera$meshOnlyMask |= mask;
 	}
 
 	@Override
@@ -202,14 +215,12 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 		}
 		allocations[slot] = allocation;
 		int layer = slot >> 1;
+		int previousMask = ephemera$readyMask;
 		ephemera$drawState.refresh(layer, ephemera$draw(layer), ephemera$layout,
 			allocations[SectionMeshRenderCache.vertexSlot(layer)], allocations[SectionMeshRenderCache.indexSlot(layer)]);
 		ephemera$readyMask = ephemera$drawState.readyMask;
-		if ((slot & 1) == 1) {
-			TerrainTopology.bumpIndexReplace();
-		} else {
-			TerrainTopology.bumpTopology();
-		}
+		TerrainTopology.allocationChanged((slot & 1) == 1 && layer == ChunkSectionLayer.TRANSLUCENT.ordinal(),
+			previousMask, ephemera$readyMask);
 	}
 
 	@Override
@@ -249,13 +260,13 @@ public abstract class TerrainCompiledSectionMeshMixin implements SectionMeshRend
 	}
 
 	@Override
-	public long ephemera$lastSpriteStampMs() {
-		return ephemera$lastSpriteStampMs;
+	public long ephemera$lastSpriteTick() {
+		return ephemera$lastSpriteTick;
 	}
 
 	@Override
-	public void ephemera$setLastSpriteStampMs(long nowMs) {
-		this.ephemera$lastSpriteStampMs = nowMs;
+	public void ephemera$setLastSpriteTick(long tick) {
+		this.ephemera$lastSpriteTick = tick;
 	}
 
 	@Override

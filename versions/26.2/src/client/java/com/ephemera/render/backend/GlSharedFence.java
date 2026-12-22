@@ -8,7 +8,7 @@ import com.mojang.blaze3d.buffers.GpuFence;
  * no-op so closing one caller's fence handle never affects other buffer pools awaiting the same
  * submit index.
  */
-public final class GlSharedFence implements GpuFence {
+public final class GlSharedFence implements GpuFence, SubmitIndexedFence {
 	private final GlEncoderBridge encoder;
 	private final long submitIndex;
 	private boolean completed;
@@ -21,6 +21,11 @@ public final class GlSharedFence implements GpuFence {
 	/** At equality the submit still owns its slot. Only older indices have been recycled. */
 	public static boolean retired(long next, long submit, int slots) {
 		return next - submit > slots;
+	}
+
+	@Override
+	public long ephemera$submitIndex() {
+		return this.submitIndex;
 	}
 
 	@Override

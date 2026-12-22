@@ -101,6 +101,10 @@ MOD_SETS = {
         "disable_ephemera": False,
         "mods": ["aurora-3.6.0-mc26.2.jar"],
     },
+    "ephemera+aurora314": {
+        "disable_ephemera": False,
+        "mods": ["aurora-3.14.4-mc26.2.jar"],
+    },
     "ephemera+aurora37": {
         "disable_ephemera": False,
         "mods": ["aurora-3.7.0-mc26.2.jar"],
@@ -200,16 +204,17 @@ def native_fps_setting(fps_cap: int) -> int:
     return fps_cap if 10 <= fps_cap <= 250 and fps_cap % 10 == 0 else 260
 
 
-def configure_ephemera_cap(run_dir: Path, fps_cap: int, *, disable_flip: bool = False) -> None:
+def configure_ephemera_cap(run_dir: Path, fps_cap: int, *, disable_flip: bool = False, overrides: dict | None = None) -> None:
     config = run_dir / "config" / "ephemera.json"
     cap = fps_cap if native_fps_setting(fps_cap) == 260 else 0
-    if not cap and not disable_flip and not config.exists():
+    if not cap and not disable_flip and not overrides and not config.exists():
         return
     config.parent.mkdir(exist_ok=True)
     settings = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
     settings["extendedFpsLimit"] = cap
     if disable_flip:
         settings["borderlessFlipOptimization"] = False
+    settings.update(overrides or {})
     config.write_text(json.dumps(settings), encoding="utf-8")
 
 
@@ -224,6 +229,12 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
     for pat in mod_patterns:
         src = find_mod(pat)
         shutil.copy2(src, mods_dst / src.name)
+    if any(mods_dst.glob("aurora-*.jar")):
+        # Configure only this disposable instance. F1 would also hide the
+        # vanilla hotbar, chat and other parts of the scripted HUD workload.
+        config = run_dir / "config"
+        config.mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).with_name("aurora-no-hud.json"), config / "aurora.json")
     # Clean standardized options.txt
     effective_fps = native_fps_setting(fps_cap)
     opts = [
@@ -245,6 +256,7 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
         "soundCategory_master:0.0",
         "pauseOnLostFocus:false",
         "tutorialStep:none",
+        f"glDebugVerbosity:{os.environ.get('EPHEMERA_BENCH_GL_DEBUG', '1')}",
         "onboardAccessibility:false",
         "skipMultiplayerWarning:true",
         f"preferredGraphicsBackend:\"{'vulkan' if backend == 'VULKAN' else 'opengl'}\"",
@@ -252,7 +264,7 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
     (run_dir / "options.txt").write_text("\n".join(opts) + "\n", encoding="utf-8")
 
 
-def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0, disable_flip: bool = False) -> dict | None:
+def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0, disable_flip: bool = False, overrides: dict | None = None) -> dict | None:
     spec = MOD_SETS[target]
     if disable_flip and (not borderless or spec["disable_ephemera"] or os.name != "nt"):
         raise ValueError("--no-borderless-flip requires --borderless and Ephemera on Windows")
@@ -265,7 +277,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
     run_dir = REPO / "build" / "bench" / f"game-{label}-{backend.lower()}"
     prepare_run_dir(run_dir, spec["mods"], backend, render_distance, fps_cap=fps_cap, vsync=vsync, borderless=borderless)
     if not spec["disable_ephemera"]:
-        configure_ephemera_cap(run_dir, fps_cap, disable_flip=disable_flip)
+        configure_ephemera_cap(run_dir, fps_cap, disable_flip=disable_flip, overrides=overrides)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     result_file = out_dir / f"bench-{label}-{backend.lower()}.json"
@@ -450,11 +462,26 @@ def validation_errors(run: dict, require_display: bool) -> list[str]:
     if not scenes:
         errors.append("missing scenes")
     for name, scene in scenes.items():
+        if name in ("camera_pan", "flight", "combat"):
+            samples = scene.get("samples", 0)
+            interpolation = scene.get("interpolation") or {}
+            completion = scene.get("mouseSampleToCompletion") or {}
+            if (scene.get("unfocusedFrames") != 0 or scene.get("cameraTruncated") is not False
+                    or not samples or scene.get("cameraSteps") != samples
+                    or (scene.get("mouseSampleInterval") or {}).get("samples") != samples
+                    or completion.get("tickSamples") != interpolation.get("tickSamples")
+                    or completion.get("normalSamples") != interpolation.get("normalSamples")
+                    or interpolation.get("tickSamples", 0) + interpolation.get("normalSamples", 0) != samples):
+                errors.append(f"{name}: incomplete or unfocused motion capture")
+            # Only the steady pan scripts one turn per rendered frame. The other
+            # scenes intentionally flick, reverse and sometimes have no mouse report.
+            if name == "camera_pan" and (scene.get("scriptedTurns") != samples + 1
+                                         or scene.get("pairedTurns") != samples + 1):
+                errors.append("camera_pan: unpaired input and rendered turns")
         if name in ("flight", "combat"):
-            if (scene.get("ungrabbedSamples") or scene.get("unfocusedFrames")
-                    or not scene.get("syntheticReports") or not scene.get("cameraDistanceDegrees")
-                    or not scene.get("mouseSampleToCompletion")):
-                errors.append(f"{name}: incomplete input or lost focus")
+            if (scene.get("ungrabbedSamples") != 0 or not scene.get("syntheticReports")
+                    or not scene.get("cameraDistanceDegrees")):
+                errors.append(f"{name}: incomplete input")
             if not scene.get("travelXBlocks") or (name == "flight" and scene.get("displacementXBlocks", 0) <= 0):
                 errors.append(f"{name}: missing movement")
             if name == "combat":
@@ -479,10 +506,12 @@ def main() -> None:
     ap.add_argument("--out", default=str(REPO / "build" / "bench" / "results"))
     ap.add_argument("--duration", type=int, default=6)
     ap.add_argument("--no-jfr", action="store_true")
+    ap.add_argument("--config", action="append", default=[], metavar="KEY=JSON",
+                    help="Ephemera setting for this run, e.g. guiHudLayerReplay=false (repeatable)")
     ap.add_argument("--spark", action="store_true")
     ap.add_argument("--extra-jvm", default="")
     ap.add_argument("--render-distance", type=int, default=20)
-    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat"])
+    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
     ap.add_argument("--fps-cap", type=int, default=0, help="explicit FPS cap for frame-pacing validation (0 = uncapped)")
     ap.add_argument("--refresh-hz", type=int, default=0, help="reference refresh for motion, flight and combat (0 = off)")
@@ -496,6 +525,10 @@ def main() -> None:
                     help="fail a motion, flight or combat run without a focused, complete PresentMon trace")
     ap.add_argument("--clock-offset-ms", type=int, default=0, help="Add this verified offset to PresentMon timestamps")
     args = ap.parse_args()
+    try:
+        overrides = {key: json.loads(value) for key, value in (item.split("=", 1) for item in args.config)}
+    except ValueError as exc:
+        ap.error(f"--config needs KEY=JSON ({exc})")
     if args.require_display_timing:
         if args.suite not in ("motion", "flight", "combat"):
             ap.error("--require-display-timing needs --suite motion, flight or combat")
@@ -527,6 +560,7 @@ def main() -> None:
                     args.render_distance, args.suite, args.spark, minecraft,
                     fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
                     clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
+                    overrides=overrides,
                 )
                 if res:
                     errors = validation_errors(res, args.require_display_timing)

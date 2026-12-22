@@ -69,7 +69,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			case "EntityEquipmentFastMixin", "EntitySectionStorageFastMixin", "LevelDragonPartsFastMixin",
 				 "TrackedEntityFastMixin", "LeavesBlockFastMixin" -> cfg.engineFastEntityLookup;
 			case "SimpleBitStorageFastMixin", "LinearPaletteFastMixin", "PalettedContainerCopyInvoker",
-				 "PalettedContainerFastMixin", "PalettedContainerDataCowMixin", "ChunkSectionSaveMixin" -> cfg.engineFastPalettedStorage;
+				 "PalettedContainerFastMixin", "PalettedContainerDataCowMixin", "ChunkSectionSaveMixin", "PackedLongArrayMixin" -> cfg.engineFastPalettedStorage;
 			case "AquiferFastMixin", "BlenderFastMixin", "BlendingDataFastMixin", "BulkSectionAccessFastMixin", "CubicSplineFastMixin",
 				 "DensityFunctionsAp2FastMixin", "GradientNoiseFastMixin", "ImprovedNoiseFastMixin",
 				 "MaterialColumnFastMixin", "MaterialRuleContextPoolMixin", "MaterialSystemFastMixin",
@@ -85,7 +85,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "DensitySplineIdentityMixin", "SplineCoordinateIdentityMixin",
 				 "FeaturePlacementFastMixin", "FeaturePlacerFastMixin", "PlacementFilterShouldPlaceAccessor",
 				 "HeightRangePlacementAccessor", "RandomOffsetPlacementAccessor", "RepeatingPlacementInvoker",
-				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseChunkCloseMixin", "NoiseInterpolatorAccess", "SurfaceRulesSequenceFastMixin",
+				 "BeardifierFastMixin", "NoiseChunkFastMixin", "NoiseChunkCloseMixin", "NoiseInterpolatorAccess", "NoiseSliceMixin",
+				 "SurfaceRulesSequenceFastMixin", "SurfaceRuleBuilderMixin",
 				 "AnyOfRuleTestFastMixin", "ChunkGeneratorBiomePoolMixin", "MultiNoiseBiomeSourcePoolMixin",
 				 "SamplerContextCacheCellAccessor", "SamplerContextCloseMixin",
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
@@ -147,6 +148,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("LevelDragonPartsFastMixin", "lithium", "radium", "canary", "vmp");
 		registerYield("TrackedEntityFastMixin", "lithium", "radium", "canary", "vmp");
 		registerYield("ServerChunkCacheFastMixin", "lithium", "radium", "canary", "vmp", "c2me");
+		registerYield("SurfaceRuleBuilderMixin", "c2me", "noisium", "lithium", "radium", "canary", "vmp");
 		registerYield("SurfaceRulesSequenceFastMixin", "c2me", "noisium", "lithium", "radium", "canary", "vmp");
 		for (String m : new String[] {
 			"DensityShiftAIdentityMixin", "DensityShiftBIdentityMixin", "DensityShiftIdentityMixin",
@@ -166,6 +168,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("PalettedContainerCopyInvoker", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PalettedContainerFastMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("PalettedContainerDataCowMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
+		registerYield("PackedLongArrayMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("ChunkSectionSaveMixin", "lithium", "radium", "canary", "c2me", "noisium", "moonrise");
 		registerYield("AquiferFastMixin", "c2me", "noisium");
 		registerYield("BlenderFastMixin", "c2me", "noisium");
@@ -187,6 +190,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("XoroshiroPositionalFastMixin", "c2me", "noisium");
 		registerYield("BeardifierFastMixin", "c2me", "lithium", "radium", "canary");
 		registerYield("NoiseChunkFastMixin", "c2me", "noisium");
+		registerYield("NoiseSliceMixin", "c2me", "noisium");
 		registerYield("NoiseInterpolatorAccess", "c2me", "noisium");
 		registerYield("StateTestingPredicateFastMixin", "c2me", "noisium");
 		registerYield("MonsterRoomFeatureFastMixin", "c2me", "noisium");

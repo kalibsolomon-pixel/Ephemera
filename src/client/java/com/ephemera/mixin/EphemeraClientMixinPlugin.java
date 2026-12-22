@@ -3,6 +3,8 @@ package com.ephemera.mixin;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
 import net.fabricmc.loader.api.FabricLoader;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
 import java.util.Set;
 
@@ -22,6 +24,14 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	}
 
 	@Override
+	public void postApply(String targetName, ClassNode target, String mixinName, IMixinInfo info) {
+		super.postApply(targetName, target, mixinName, info);
+		if ("com.ephemera.mixin.client.gui.HudScoreboardFastMixin".equals(mixinName)) {
+			SidebarPipeline.link(target);
+		}
+	}
+
+	@Override
 	public void onLoad(String mixinPackage) {
 		ensureErrorHandlerRegistered();
 		// Terrain engine yields to Sodium when both are installed
@@ -37,12 +47,24 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"RenderSectionReleaseMixin",
 			"RotatingSectionStorageFastMixin",
 			"SectionCopyFastMixin",
+			"SectionTaskDynamicQueueMixin",
+			"SectionTaskStateMixin",
+			"LoadedChunkEpochMixin",
+			"ChunkStorageEpochMixin",
+			"LightColumnEpochMixin",
+			"RenderRegionCacheMixin",
 			"SectionDirtyStateEpochMixin",
 			"SectionOcclusionGraphExecutorMixin",
 			"SectionUpdateTrackerFastMixin",
 			"RenderSectionEmergencyFlushMixin",
+			"RenderSectionDirectMeshletMixin",
+			"RenderSectionUploadInvoker",
+			"StagingBufferHandleReleaseMixin",
 			"UberGpuBufferHeapHysteresisMixin",
 			"SectionOcclusionGraphDigestMixin",
+			"SectionOcclusionGraphRayMarchMixin",
+			"SectionOcclusionGraphFlatMixin",
+			"ViewAreaStorageAccessor",
 			"CompileTaskSpinParkMixin",
 			"ResortTaskSpinParkMixin",
 			"SingleVariantAccessor",
@@ -91,7 +113,15 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ByteBufferBuilderResultPoolMixin", "vulkanmod");
 		registerYield("BufferBuilderDirectFinishMixin", "vulkanmod");
 		registerYield("FrameGraphPassPoolMixin", "vulkanmod");
+		registerYield("FrameGraphHandlePoolMixin", "vulkanmod");
+		registerYield("FrameGraphVirtualResourceMixin", "vulkanmod");
+		registerYield("MappableRingBufferDepthMixin", "vulkanmod");
+		registerYield("GlSubmitDepthMixin", "sodium", "vulkanmod");
+		registerYield("GlPersistentMappingDepthMixin", "sodium", "vulkanmod");
+		registerYield("GlProgramSlotsMixin", "sodium", "vulkanmod");
 		registerYield("GlCommandEncoderMixin", "sodium", "vulkanmod");
+		registerYield("StagedWriteLeaseMixin", "sodium", "vulkanmod");
+		registerYield("GlCoherentStorageMixin", "sodium", "vulkanmod");
 		registerYield("GlDirectBufferFlushMixin", "sodium", "vulkanmod");
 		registerYield("GlRenderPassMixin", "sodium", "vulkanmod");
 		registerYield("StagedVertexBufferPoolMixin", "vulkanmod");
@@ -113,6 +143,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("PreparedGroupSliceMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
+		registerYield("GlFallbackTransientMemoryMixin", "vulkanmod");
+		registerYield("GlIntelGen7BufferStorageMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlSurfaceMixin", "vulkanmod");
@@ -160,6 +192,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 
 		// Culling, shadows, particles & MoreCulling block states
 		registerYield("EntityRendererCacheMixin", "badoptimizations");
+		registerYield("EntityRendererStatePoolMixin",
+			"entity_model_features", "entity_texture_features", "optifabric", "figura", "badoptimizations");
+		registerYield("BlockEntityRenderDispatcherPoolMixin", "badoptimizations");
 		registerYield("LivingEntityRendererLayersFastMixin",
 			"entity_model_features", "entity_texture_features", "optifabric", "figura");
 		registerYield("LivingEntityRenderStateHeadMixin",
@@ -193,6 +228,13 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ModelFeatureRendererSpriteExpanderMixin",
 			"entity_model_features", "entity_texture_features", "optifabric", "polytone",
 			"sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		// GPU-instanced models: scan, capture and draw hooks stand down together.
+		for (String m : new String[] {"PreparedFrameAccessor", "FeatureRenderDispatcherInstancingMixin",
+				"ModelFeatureRendererInstancingMixin", "RenderTypeFeatureRendererInstancingMixin"}) {
+			registerYield(m, "entity_model_features", "entity_texture_features", "optifabric", "polytone",
+				"sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		}
+		registerYield("QuadParticleFeatureRendererGpuMixin", "particle_core", "badoptimizations", "iris", "oculus", "vulkanmod");
 		registerYield("ParticleOcclusionCacheMixin", "particle_core", "badoptimizations");
 		registerYield("QuadParticleCullingMixin", "particle_core", "badoptimizations");
 		registerYield("SingleQuadParticleRotationMixin", "particle_core", "badoptimizations");
@@ -203,6 +245,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		// GUI, text & animated item baking
 		registerYield("GuiRenderStateMixin", "immediatelyfast", "modernui", "gnetum");
 		registerYield("GuiRenderStateNodeMixin", "immediatelyfast", "modernui", "gnetum");
+		registerYield("HudLayerReplayMixin", "immediatelyfast", "modernui", "caxton", "gnetum", "exordium");
+		registerYield("TabListReplayMixin", "immediatelyfast", "modernui", "caxton", "gnetum", "exordium");
 		registerYield("GuiRendererMixin", "immediatelyfast", "modernui");
 		registerYield("GuiRendererRetainedFrameMixin", "immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod");
 		registerYield("StagedVertexBufferRetainMixin", "vulkanmod");
@@ -221,7 +265,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GuiGraphicsExtractorTooltipMixin", "immediatelyfast", "gnetum", "polytone");
 		registerYield("AbstractContainerScreenTooltipMixin", "immediatelyfast");
 		// Durability reads the GuiPatchSnapshot interface installed by the component map.
-		for (String mixin : new String[] {"PatchedDataComponentMapMixin", "ItemStackDurabilityFastMixin"}) {
+		for (String mixin : new String[] {"DataComponentPatchMixin", "PatchedDataComponentMapMixin", "ItemStackDurabilityFastMixin"}) {
 			registerYield(mixin, "immediatelyfast", "gnetum", "polytone");
 		}
 		registerYield("FramerateLimitTrackerMixin", "dynamic_fps");
@@ -337,7 +381,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "SimpleFeatureRenderPhaseSortFastMixin", "SimpleFeatureRenderPhaseSubmitsFastMixin",
 				 "SubmitNodeStorageFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders;
-			case "GlCommandEncoderMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
+			case "GlCommandEncoderMixin", "GlProgramSlotsMixin", "StagedWriteLeaseMixin", "GlCoherentStorageMixin", "GlDirectBufferFlushMixin", "GlRenderPassCloseMixin", "GlRenderPassMixin", "GlSamplerCacheMixin",
 				 "GlStateManagerCacheMixin", "GlTextureBindingAccess",
 				 "GlTextureMixin", "FrameBufferCacheMixin", "SeparateVertexArrayCacheMixin",
 				 "VertexArrayIdAccess" -> cfg.backendGlDispatchCache;
@@ -354,6 +398,13 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;
 			case "TransientBlockAllocatorMixin" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
+			// Ring sizes are fixed at load; the deeper wait itself is chosen per submit.
+			case "MappableRingBufferDepthMixin" -> cfg.backendVulkanThroughputQueue || cfg.backendGlThroughputQueue;
+			case "VulkanSubmitDepthMixin" ->
+				cfg.backendVulkanThroughputQueue && (cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders);
+			// Needs GlCommandEncoderMixin's awaitSubmit, which indexes fences by the ring length.
+			case "GlSubmitDepthMixin", "GlPersistentMappingDepthMixin" ->
+				cfg.backendGlThroughputQueue && cfg.backendGlDispatchCache;
 			case "GlDeviceNoErrorMixin", "MinecraftGlDebugOptionsMixin", "WindowGlNoErrorMixin" -> cfg.backendGlNoErrorContext;
 			case "VulkanRenderPassMixin", "VulkanTextureBindingAccess", "VulkanDevicePipelineInvoker" ->
 				// 26.3 drops VulkanBufferViewMixin and caches buffer views inside this mixin instead;
@@ -405,6 +456,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "EntityRendererFrustumFastMixin", "SectionCopyFastMixin", "RenderSectionRegionFastMixin",
 				 "RenderSectionReleaseMixin" -> cfg.terrainFastFrustumAndGrid;
 			case "SectionOcclusionGraphExecutorMixin" -> cfg.terrainAsyncGraphUpdates;
+			case "SectionOcclusionGraphFlatMixin", "ViewAreaStorageAccessor" ->
+				cfg.terrainFastOcclusionGraph && cfg.terrainAsyncGraphUpdates && cfg.terrainFastFrustumAndGrid;
 			case "GuiRendererRetainedFrameMixin", "GuiRendererDrawAccessMixin",
 				 "StagedVertexBufferPoolEndFrameMixin" -> cfg.guiHudFrameCache;
 			case "StagedVertexBufferRetainMixin" ->

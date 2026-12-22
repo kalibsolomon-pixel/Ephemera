@@ -34,7 +34,7 @@ abstract class ModelFeatureRendererScopeMixin {
 				return false;
 			}
 			for (Class<?> c = type; c != null && c != Model.class; c = c.getSuperclass()) {
-				if (ClientMixinIntrospection.hasForeignMethodHooks(c)) {
+				if (ClientMixinIntrospection.hasForeignModelGeometryHooks(c)) {
 					return false;
 				}
 			}

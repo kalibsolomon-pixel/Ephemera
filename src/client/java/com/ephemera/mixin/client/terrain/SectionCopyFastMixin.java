@@ -27,6 +27,12 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
+import com.ephemera.core.terrain.SectionHints;
+import com.ephemera.engine.common.SectionHintAccess;
+import com.ephemera.render.terrain.RegionSnapshotCache;
+import com.ephemera.render.terrain.SectionHintBuilder;
+import com.google.common.collect.ImmutableMap;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Unwraps the immutable {@code PalettedContainer<BlockState>} snapshot once in
@@ -131,6 +137,30 @@ public abstract class SectionCopyFastMixin implements SectionCopyFastAccess {
 	@Overwrite
 	public @Nullable BlockEntity getBlockEntity(BlockPos pos) {
 		return this.ephemera$hasBlockEntities ? this.blockEntities.get(pos) : null;
+	}
+
+	@Unique private SectionHints.Slot ephemera$slot;
+	@Unique private long ephemera$revision, ephemera$generation;
+
+	@Redirect(method = "<init>", at = @At(value = "INVOKE",
+		target = "Lcom/google/common/collect/ImmutableMap;copyOf(Ljava/util/Map;)Lcom/google/common/collect/ImmutableMap;"))
+	private ImmutableMap<BlockPos, BlockEntity> ephemera$copyEntities(Map<BlockPos, BlockEntity> entities,
+			LevelChunk chunk, int index) {
+		var sections = chunk.getSections();
+		if (index >= 0 && index < sections.length && sections[index] instanceof SectionHintAccess access) {
+			ephemera$slot = access.ephemera$hints(true);
+			ephemera$revision = ephemera$slot.revision();
+			ephemera$generation = SectionHintAccess.Generation.current;
+		}
+		return RegionSnapshotCache.copy(chunk, entities);
+	}
+
+	@Override
+	public BlockState ephemera$uniformState() { return ephemera$singleState; }
+
+	@Override
+	public void ephemera$buildHints() {
+		if (section != null) SectionHintBuilder.build(this, ephemera$slot, ephemera$revision, ephemera$generation);
 	}
 
 	@Unique

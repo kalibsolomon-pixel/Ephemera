@@ -104,6 +104,10 @@ public final class RenderPlatform {
 		return VulkanMeshTerrainEngine.get().usesTaskShader() ? "VK_EXT_mesh_shader (Task+Mesh)" : "VK_EXT_mesh_shader";
 	}
 
+	public static boolean awaitVulkanAcquireReady() {
+		return VulkanAsyncPresenter.awaitAcquireReady();
+	}
+
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
 	}
@@ -205,7 +209,7 @@ public final class RenderPlatform {
 	/** True when the game window is minimized (zero framebuffer dimensions on 26.3). */
 	public static boolean isWindowMinimized(Minecraft mc) {
 		Window win = mc != null ? mc.getWindow() : null;
-		return win != null && (win.getWidth() == 0 || win.getHeight() == 0);
+		return win != null && (win.isIconified() || win.getWidth() == 0 || win.getHeight() == 0);
 	}
 
 	/**

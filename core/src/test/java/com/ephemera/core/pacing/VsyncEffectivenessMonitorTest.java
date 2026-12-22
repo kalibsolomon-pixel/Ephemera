@@ -241,19 +241,24 @@ final class VsyncEffectivenessMonitorTest {
 	}
 
 	@Test
+	void asyncLatestReadyDoesNotQuantizeFreeRunningPresents() {
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, true, false, false, 0, true, false));
+	}
+
+	@Test
 	void shouldQuantizeVsyncCoversHardwareVsyncAndUncappedFifoLatestReady() {
 		// Standard hardware VSync (visible, not bypassed, no sub-refresh software cap): quantize.
-		assertTrue(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, false, 0, true, false));
-		// Uncapped FIFO_LATEST_READY with VSync Off (e.g. AMD Windows Vulkan Mailbox Uncapped): quantize.
-		assertTrue(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, 0, true, false));
+		assertTrue(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, false, false, 0, true, false));
+		// Uncapped FIFO_LATEST_READY with VSync Off (e.g. synchronous tear-free fallback): quantize.
+		assertTrue(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, false, 0, true, false));
 		// Explicit software FPS cap under FIFO_LATEST_READY with VSync Off: two-stage pacer owns cadence.
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, 240, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, false, 240, true, false));
 		// Plain uncapped IMMEDIATE/MAILBOX without FIFO_LATEST_READY: never quantize.
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, false, false, false, 0, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, false, false, false, false, 0, true, false));
 		// Bypassed VSync, software sub-refresh sleep, unfocused, or minimized: never quantize.
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, true, false, 0, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, true, 120, true, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, 0, false, false));
-		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, 0, true, true));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, true, false, 0, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(true, false, false, false, true, 120, true, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, false, 0, false, false));
+		assertFalse(VsyncEffectivenessMonitor.shouldQuantizeVsync(false, true, false, false, false, 0, true, true));
 	}
 }

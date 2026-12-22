@@ -39,7 +39,7 @@ final class VulkanMeshShaders {
 	/**
 	 * Hardware Task Shader (1 Wave32 / Warp32 per section slice of up to 128 meshlets = 4,096 quads).
 	 * Culls fogged sections, backfacing directional buckets, and out-of-frustum meshlet AABBs,
-	 * precomputes {@code payload.mvp = ProjMat * ModelViewMat} once per section, and emits ONLY
+	 * reads {@code Mvp} from the frame UBO instead of carrying it in the payload, and emits ONLY
 	 * surviving meshlets via {@code EmitMeshTasksEXT} directly in on-chip payload memory.
 	 */
 	static final String TERRAIN_TASK_GLSL = """
@@ -51,14 +51,16 @@ final class VulkanMeshShaders {
 		struct SectionMeta {
 		    ivec4 originAndFlags;         // xyz = section block origin, w = flags
 		    vec4 visibilityAndPlanes012;  // x = visibility, y = DOWN, z = UP, w = NORTH
-		    vec4 planes345AndPad;         // x = SOUTH, y = WEST, z = EAST, w = 0
+		    vec3 planes345;               // x = SOUTH, y = WEST, z = EAST
+		    uint quadBase;                // first quad of the section in the arena
 		    uvec4 layerMeshletRanges;     // x = solidFirst, y = solidCount, z = cutoutFirst, w = cutoutCount
 		};
 
 		struct TaskPayload {
-		    mat4 mvp;
 		    vec3 secBase;
 		    float visibility;
+		    uint quadBase;                // first quad of the section in the arena
+		    uint meshletBase;             // meshlets[] below are relative to this
 		    uint meshlets[128];
 		};
 
@@ -67,18 +69,6 @@ final class VulkanMeshShaders {
 		layout(push_constant) uniform PushConstants {
 		    uint taskOffset;
 		    uint layerIdx;
-		};
-
-		layout(set = 0, binding = 0, std140) uniform Projection {
-		    mat4 ProjMat;
-		};
-
-		layout(set = 0, binding = 3, std140) uniform MeshFrame {
-		    mat4 ModelViewMat;
-		    ivec2 TextureSize;
-		    ivec2 _pad;
-		    vec4 HeldLightPos;
-		    vec4 HeldLightParam;
 		};
 
 		layout(set = 0, binding = 10, std140) uniform CullParams {
@@ -107,6 +97,33 @@ final class VulkanMeshShaders {
 		shared vec3 sSecRel;
 		shared uint sStartMeshlet;
 		shared uint sMeshletCount;
+		shared bool sNeedMeshletFrustum;
+
+		// 0 = outside a plane, 1 = intersecting, 2 = inside all six planes. Meshlet AABBs lie
+		// inside the section box, so a section inside every plane needs no per-meshlet test.
+		int classifyBoxInFrustum(vec3 bMin, vec3 bMax) {
+		    int result = 2;
+		    for (int i = 0; i < 6; i++) {
+		        vec4 p = frustumPlanes[i];
+		        vec3 pv = vec3(
+		            p.x >= 0.0 ? bMax.x : bMin.x,
+		            p.y >= 0.0 ? bMax.y : bMin.y,
+		            p.z >= 0.0 ? bMax.z : bMin.z
+		        );
+		        if (dot(p.xyz, pv) + p.w < 0.0) {
+		            return 0;
+		        }
+		        vec3 nv = vec3(
+		            p.x >= 0.0 ? bMin.x : bMax.x,
+		            p.y >= 0.0 ? bMin.y : bMax.y,
+		            p.z >= 0.0 ? bMin.z : bMax.z
+		        );
+		        if (dot(p.xyz, nv) + p.w < 0.0) {
+		            result = 1;
+		        }
+		    }
+		    return result;
+		}
 		shared uint sOutCount;
 
 		bool boxInFrustum(vec3 bMin, vec3 bMax) {
@@ -165,7 +182,12 @@ final class VulkanMeshShaders {
 		                vis = false;
 		            }
 		        }
-
+		        bool needMeshletFrustum = limits.y != 0u;
+		        if (vis && needMeshletFrustum) {
+		            int frustumClass = classifyBoxInFrustum(secRel - 2.0, secRel + 18.0);
+		            if (frustumClass == 0) vis = false;
+		            needMeshletFrustum = frustumClass != 2;
+		        }
 		        uint firstM = layerIdx == 0u ? meta.layerMeshletRanges.x : meta.layerMeshletRanges.z;
 		        uint totalM = layerIdx == 0u ? meta.layerMeshletRanges.y : meta.layerMeshletRanges.w;
 		        uint remain = totalM > chunkBase ? min(128u, totalM - chunkBase) : 0u;
@@ -181,9 +203,9 @@ final class VulkanMeshShaders {
 		            mask |= (camLocal.y < meta.visibilityAndPlanes012.y + m ? 1u : 0u) << 0u;
 		            mask |= (camLocal.y > meta.visibilityAndPlanes012.z - m ? 1u : 0u) << 1u;
 		            mask |= (camLocal.z < meta.visibilityAndPlanes012.w + m ? 1u : 0u) << 2u;
-		            mask |= (camLocal.z > meta.planes345AndPad.x        - m ? 1u : 0u) << 3u;
-		            mask |= (camLocal.x < meta.planes345AndPad.y        + m ? 1u : 0u) << 4u;
-		            mask |= (camLocal.x > meta.planes345AndPad.z        - m ? 1u : 0u) << 5u;
+		            mask |= (camLocal.z > meta.planes345.x        - m ? 1u : 0u) << 3u;
+		            mask |= (camLocal.x < meta.planes345.y        + m ? 1u : 0u) << 4u;
+		            mask |= (camLocal.x > meta.planes345.z        - m ? 1u : 0u) << 5u;
 		        }
 
 		        sVisible = vis;
@@ -191,11 +213,13 @@ final class VulkanMeshShaders {
 		        sSecRel = secRel;
 		        sStartMeshlet = firstM + chunkBase;
 		        sMeshletCount = remain;
+		        sNeedMeshletFrustum = needMeshletFrustum;
 		        sOutCount = 0u;
 		        if (vis) {
-		            payload.mvp = ProjMat * ModelViewMat;
 		            payload.secBase = secRel;
 		            payload.visibility = sectionVis[slot];
+		            payload.quadBase = meta.quadBase;
+		            payload.meshletBase = firstM + chunkBase;
 		        }
 		    }
 		    barrier();
@@ -209,7 +233,7 @@ final class VulkanMeshShaders {
 		    uint startM = sStartMeshlet;
 		    uint mask = sBucketMask;
 		    vec3 secRel = sSecRel;
-		    bool doFrustum = limits.y != 0u;
+		    bool doFrustum = sNeedMeshletFrustum;
 
 		    for (uint batch = 0u; batch < count; batch += 32u) {
 		        uint localIdx = batch + tid;
@@ -217,7 +241,7 @@ final class VulkanMeshShaders {
 		            uint mIdx = startM + localIdx;
 		            if (meshletVisible(meshlets[mIdx], mask, secRel, doFrustum)) {
 		                uint dst = atomicAdd(sOutCount, 1u);
-		                payload.meshlets[dst] = mIdx;
+		                payload.meshlets[dst] = localIdx;
 		            }
 		        }
 		    }
@@ -243,14 +267,16 @@ final class VulkanMeshShaders {
 		struct SectionMeta {
 		    ivec4 originAndFlags;         // xyz = section block origin, w = flags
 		    vec4 visibilityAndPlanes012;  // x = visibility, y = DOWN, z = UP, w = NORTH
-		    vec4 planes345AndPad;         // x = SOUTH, y = WEST, z = EAST, w = 0
+		    vec3 planes345;               // x = SOUTH, y = WEST, z = EAST
+		    uint quadBase;                // first quad of the section in the arena
 		    uvec4 layerMeshletRanges;     // x = solidFirst, y = solidCount, z = cutoutFirst, w = cutoutCount
 		};
 
 		struct TaskPayload {
-		    mat4 mvp;
 		    vec3 secBase;
 		    float visibility;
+		    uint quadBase;                // first quad of the section in the arena
+		    uint meshletBase;             // meshlets[] below are relative to this
 		    uint meshlets[128];
 		};
 
@@ -259,18 +285,6 @@ final class VulkanMeshShaders {
 		layout(push_constant) uniform PushConstants {
 		    uint taskOffset;
 		    uint layerIdx;
-		};
-
-		layout(set = 0, binding = 0, std140) uniform Projection {
-		    mat4 ProjMat;
-		};
-
-		layout(set = 0, binding = 3, std140) uniform MeshFrame {
-		    mat4 ModelViewMat;
-		    ivec2 TextureSize;
-		    ivec2 _pad;
-		    vec4 HeldLightPos;
-		    vec4 HeldLightParam;
 		};
 
 		layout(set = 0, binding = 10, std140) uniform CullParams {
@@ -299,6 +313,33 @@ final class VulkanMeshShaders {
 		shared vec3 sSecRel;
 		shared uint sStartMeshlet;
 		shared uint sMeshletCount;
+		shared bool sNeedMeshletFrustum;
+
+		// 0 = outside a plane, 1 = intersecting, 2 = inside all six planes. Meshlet AABBs lie
+		// inside the section box, so a section inside every plane needs no per-meshlet test.
+		int classifyBoxInFrustum(vec3 bMin, vec3 bMax) {
+		    int result = 2;
+		    for (int i = 0; i < 6; i++) {
+		        vec4 p = frustumPlanes[i];
+		        vec3 pv = vec3(
+		            p.x >= 0.0 ? bMax.x : bMin.x,
+		            p.y >= 0.0 ? bMax.y : bMin.y,
+		            p.z >= 0.0 ? bMax.z : bMin.z
+		        );
+		        if (dot(p.xyz, pv) + p.w < 0.0) {
+		            return 0;
+		        }
+		        vec3 nv = vec3(
+		            p.x >= 0.0 ? bMin.x : bMax.x,
+		            p.y >= 0.0 ? bMin.y : bMax.y,
+		            p.z >= 0.0 ? bMin.z : bMax.z
+		        );
+		        if (dot(p.xyz, nv) + p.w < 0.0) {
+		            result = 1;
+		        }
+		    }
+		    return result;
+		}
 
 		bool boxInFrustum(vec3 bMin, vec3 bMax) {
 		    for (int i = 0; i < 6; i++) {
@@ -356,7 +397,12 @@ final class VulkanMeshShaders {
 		                vis = false;
 		            }
 		        }
-
+		        bool needMeshletFrustum = limits.y != 0u;
+		        if (vis && needMeshletFrustum) {
+		            int frustumClass = classifyBoxInFrustum(secRel - 2.0, secRel + 18.0);
+		            if (frustumClass == 0) vis = false;
+		            needMeshletFrustum = frustumClass != 2;
+		        }
 		        uint firstM = layerIdx == 0u ? meta.layerMeshletRanges.x : meta.layerMeshletRanges.z;
 		        uint totalM = layerIdx == 0u ? meta.layerMeshletRanges.y : meta.layerMeshletRanges.w;
 		        uint remain = totalM > chunkBase ? min(128u, totalM - chunkBase) : 0u;
@@ -372,9 +418,9 @@ final class VulkanMeshShaders {
 		            mask |= (camLocal.y < meta.visibilityAndPlanes012.y + m ? 1u : 0u) << 0u;
 		            mask |= (camLocal.y > meta.visibilityAndPlanes012.z - m ? 1u : 0u) << 1u;
 		            mask |= (camLocal.z < meta.visibilityAndPlanes012.w + m ? 1u : 0u) << 2u;
-		            mask |= (camLocal.z > meta.planes345AndPad.x        - m ? 1u : 0u) << 3u;
-		            mask |= (camLocal.x < meta.planes345AndPad.y        + m ? 1u : 0u) << 4u;
-		            mask |= (camLocal.x > meta.planes345AndPad.z        - m ? 1u : 0u) << 5u;
+		            mask |= (camLocal.z > meta.planes345.x        - m ? 1u : 0u) << 3u;
+		            mask |= (camLocal.x < meta.planes345.y        + m ? 1u : 0u) << 4u;
+		            mask |= (camLocal.x > meta.planes345.z        - m ? 1u : 0u) << 5u;
 		        }
 
 		        sVisible = vis;
@@ -382,10 +428,12 @@ final class VulkanMeshShaders {
 		        sSecRel = secRel;
 		        sStartMeshlet = firstM + chunkBase;
 		        sMeshletCount = remain;
+		        sNeedMeshletFrustum = needMeshletFrustum;
 		        if (vis) {
-		            payload.mvp = ProjMat * ModelViewMat;
 		            payload.secBase = secRel;
 		            payload.visibility = sectionVis[slot];
+		            payload.quadBase = meta.quadBase;
+		            payload.meshletBase = firstM + chunkBase;
 		        }
 		    }
 		    barrier();
@@ -399,7 +447,7 @@ final class VulkanMeshShaders {
 		    uint startM = sStartMeshlet;
 		    uint mask = sBucketMask;
 		    vec3 secRel = sSecRel;
-		    bool doFrustum = limits.y != 0u;
+		    bool doFrustum = sNeedMeshletFrustum;
 
 		    // count is workgroup-uniform, so every lane runs every iteration and votes in
 		    // subgroupBallot; outCount stays uniform because each lane adds the same bit count
@@ -411,7 +459,7 @@ final class VulkanMeshShaders {
 		        uvec4 ballot = subgroupBallot(mVis);
 		        if (mVis) {
 		            uint dst = outCount + subgroupBallotExclusiveBitCount(ballot);
-		            payload.meshlets[dst] = mIdx;
+		            payload.meshlets[dst] = localIdx;
 		        }
 		        outCount += subgroupBallotBitCount(ballot);
 		    }
@@ -445,13 +493,22 @@ final class VulkanMeshShaders {
 		layout(triangles, max_vertices = 128, max_primitives = 64) out;
 
 		struct TaskPayload {
-		    mat4 mvp;
 		    vec3 secBase;
 		    float visibility;
+		    uint quadBase;                // first quad of the section in the arena
+		    uint meshletBase;             // meshlets[] below are relative to this
 		    uint meshlets[128];
 		};
 
 		taskPayloadSharedEXT TaskPayload payload;
+
+		layout(set = 0, binding = 3, std140) uniform MeshFrame {
+		    mat4 Mvp;
+		    ivec2 TextureSize;
+		    ivec2 _pad;
+		    vec4 HeldLightPos;
+		    vec4 HeldLightParam;
+		};
 
 		layout(set = 0, binding = 6, std430) readonly buffer QuadBuf {
 		    uvec4 quads[];
@@ -467,9 +524,9 @@ final class VulkanMeshShaders {
 		layout(location = 4) out float vVisibility[];
 
 		void main() {
-		    uint meshletIdx = payload.meshlets[gl_WorkGroupID.x];
+		    uint meshletIdx = payload.meshletBase + payload.meshlets[gl_WorkGroupID.x];
 		    uvec4 desc = meshlets[meshletIdx];
-		    uint firstQuad = desc.x;
+		    uint firstQuad = payload.quadBase + desc.x;
 		    uint quadCount = min(desc.y & 0x3Fu, 32u);
 
 		    SetMeshOutputsEXT(quadCount * 4u, quadCount * 2u);
@@ -479,7 +536,7 @@ final class VulkanMeshShaders {
 		        return;
 		    }
 
-		    mat4 mvp = payload.mvp;
+		    mat4 mvp = Mvp;
 		    vec3 secBase = payload.secBase;
 		    float vis = payload.visibility;
 		    uint baseV = tid * 4u;
@@ -521,16 +578,17 @@ final class VulkanMeshShaders {
 		layout(triangles, max_vertices = 128, max_primitives = 64) out;
 
 		struct TaskPayload {
-		    mat4 mvp;
 		    vec3 secBase;
 		    float visibility;
+		    uint quadBase;                // first quad of the section in the arena
+		    uint meshletBase;             // meshlets[] below are relative to this
 		    uint meshlets[128];
 		};
 
 		taskPayloadSharedEXT TaskPayload payload;
 
 		layout(set = 0, binding = 3, std140) uniform MeshFrame {
-		    mat4 ModelViewMat;
+		    mat4 Mvp;
 		    ivec2 TextureSize;
 		    ivec2 _pad;
 		    vec4 HeldLightPos;
@@ -551,9 +609,9 @@ final class VulkanMeshShaders {
 		layout(location = 4) out float vVisibility[];
 
 		void main() {
-		    uint meshletIdx = payload.meshlets[gl_WorkGroupID.x];
+		    uint meshletIdx = payload.meshletBase + payload.meshlets[gl_WorkGroupID.x];
 		    uvec4 desc = meshlets[meshletIdx];
-		    uint firstQuad = desc.x;
+		    uint firstQuad = payload.quadBase + desc.x;
 		    uint quadCount = min(desc.y & 0x3Fu, 32u);
 
 		    SetMeshOutputsEXT(quadCount * 4u, quadCount * 2u);
@@ -563,7 +621,7 @@ final class VulkanMeshShaders {
 		        return;
 		    }
 
-		    mat4 mvp = payload.mvp;
+		    mat4 mvp = Mvp;
 		    vec3 secBase = payload.secBase;
 		    float vis = payload.visibility;
 		    uint baseV = tid * 4u;
@@ -644,7 +702,8 @@ final class VulkanMeshShaders {
 		struct SectionMeta {
 		    ivec4 originAndFlags;
 		    vec4 visibilityAndPlanes012;
-		    vec4 planes345AndPad;
+		    vec3 planes345;
+		    uint quadBase;
 		    uvec4 layerMeshletRanges;
 		};
 
@@ -763,9 +822,9 @@ final class VulkanMeshShaders {
 		            mask |= (camLocal.y < meta.visibilityAndPlanes012.y + m ? 1u : 0u) << 0u;
 		            mask |= (camLocal.y > meta.visibilityAndPlanes012.z - m ? 1u : 0u) << 1u;
 		            mask |= (camLocal.z < meta.visibilityAndPlanes012.w + m ? 1u : 0u) << 2u;
-		            mask |= (camLocal.z > meta.planes345AndPad.x        - m ? 1u : 0u) << 3u;
-		            mask |= (camLocal.x < meta.planes345AndPad.y        + m ? 1u : 0u) << 4u;
-		            mask |= (camLocal.x > meta.planes345AndPad.z        - m ? 1u : 0u) << 5u;
+		            mask |= (camLocal.z > meta.planes345.x        - m ? 1u : 0u) << 3u;
+		            mask |= (camLocal.x < meta.planes345.y        + m ? 1u : 0u) << 4u;
+		            mask |= (camLocal.x > meta.planes345.z        - m ? 1u : 0u) << 5u;
 		        }
 		        sSectionVisible = vis;
 		        sBucketMask = mask;
@@ -780,7 +839,9 @@ final class VulkanMeshShaders {
 		    uint maxPerLayer = limits.x;
 		    bool doFrustum = limits.y != 0u;
 		    if (sSolidCount > 0u) emitLayer(sSolidFirst, sSolidCount, 0u, 0u, maxPerLayer, sBucketMask, sSecRelOrigin, doFrustum);
-		    if (sCutoutCount > 0u) emitLayer(sCutoutFirst, sCutoutCount, maxPerLayer, 3u, maxPerLayer, sBucketMask, sSecRelOrigin, doFrustum);
+		    // VulkanMeshArena.MAX_VISIBLE_MESHLETS_PER_LAYER: drawLayer reads cutout from there, and
+		    // limits.x can be lower on devices with a small maxMeshWorkGroupCount.
+		    if (sCutoutCount > 0u) emitLayer(sCutoutFirst, sCutoutCount, 131072u, 3u, maxPerLayer, sBucketMask, sSecRelOrigin, doFrustum);
 		}
 		""";
 
@@ -824,7 +885,8 @@ final class VulkanMeshShaders {
 		struct SectionMeta {
 		    ivec4 originAndFlags;
 		    vec4 visibilityAndPlanes012;
-		    vec4 planes345AndPad;
+		    vec3 planes345;
+		    uint quadBase;
 		    uvec4 layerMeshletRanges;
 		};
 
@@ -833,10 +895,9 @@ final class VulkanMeshShaders {
 		    uint maxVisible;
 		};
 
-		layout(set = 0, binding = 0, std140) uniform Projection { mat4 ProjMat; };
 		""" + globalsUboBlock() + """
 		layout(set = 0, binding = 3, std140) uniform MeshFrame {
-		    mat4 ModelViewMat;
+		    mat4 Mvp;
 		    ivec2 TextureSize;
 		    ivec2 _pad;
 		    vec4 HeldLightPos;
@@ -862,7 +923,6 @@ final class VulkanMeshShaders {
 		    }
 		    uint meshletIdx = visibleMeshlets[visibleOffset + wg];
 		    uvec4 desc = meshlets[meshletIdx];
-		    uint firstQuad = desc.x;
 		    uint quadCount = min(desc.y & 0x3Fu, 32u);
 		    uint sectionSlot = desc.y >> 10u;
 
@@ -874,7 +934,8 @@ final class VulkanMeshShaders {
 		    SectionMeta meta = sections[sectionSlot];
 		    vec3 secBase = vec3(meta.originAndFlags.xyz - CameraBlockPos) + CameraOffset;
 		    float vis = meta.visibilityAndPlanes012.x;
-		    mat4 mvp = ProjMat * ModelViewMat;
+		    mat4 mvp = Mvp;
+		    uint firstQuad = meta.quadBase + desc.x;
 
 		    uint baseV = tid * 4u;
 		    uint qBase = (firstQuad + tid) * 4u;
@@ -965,7 +1026,7 @@ final class VulkanMeshShaders {
 			""" + globalsUboBlock() + """
 
 			layout(set = 0, binding = 3, std140) uniform MeshFrame {
-			    mat4 ModelViewMat;
+			    mat4 Mvp;
 			    ivec2 TextureSize;
 			    ivec2 _pad;
 			    vec4 HeldLightPos;

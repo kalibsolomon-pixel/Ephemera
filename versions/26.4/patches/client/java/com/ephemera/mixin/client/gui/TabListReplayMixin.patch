@@ -1,0 +1,25 @@
+--- client/java/com/ephemera/mixin/client/gui/TabListReplayMixin.java
++++ client/java/com/ephemera/mixin/client/gui/TabListReplayMixin.java
+@@ -4,7 +4,6 @@
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import net.minecraft.client.gui.GuiGraphicsExtractor;
+-import net.minecraft.client.gui.Hud;
+ import net.minecraft.client.gui.components.PlayerTabOverlay;
+ import net.minecraft.world.scores.Objective;
+ import net.minecraft.world.scores.Scoreboard;
+@@ -12,11 +11,11 @@
+ import org.spongepowered.asm.mixin.injection.At;
+ 
+ /** Replays the held tab list between ticks. It re-sorts and measures up to 80 names per extraction. */
+-@Mixin(Hud.class)
++@Mixin(PlayerTabOverlay.class)
+ abstract class TabListReplayMixin {
+ 	@WrapOperation(
+-		method = "extractTabList",
+-		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/PlayerTabOverlay;extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;ILnet/minecraft/world/scores/Scoreboard;Lnet/minecraft/world/scores/Objective;)V")
++		method = "extractRenderState",
++		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/PlayerTabOverlay;extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;ILnet/minecraft/world/scores/Scoreboard;Lnet/minecraft/world/scores/Objective;)V")
+ 	)
+ 	private void ephemera$replayTabList(PlayerTabOverlay tabList, GuiGraphicsExtractor graphics, int width,
+ 			Scoreboard scoreboard, Objective objective, Operation<Void> original) {

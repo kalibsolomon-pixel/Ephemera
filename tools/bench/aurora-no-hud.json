@@ -1,0 +1,31 @@
+{
+  "armorHudEnabled": false,
+  "keystrokesEnabled": false,
+  "toggleSprintSneakHudEnabled": false,
+  "potionHudEnabled": false,
+  "saturationBarEnabled": false,
+  "crosshairEnabled": false,
+  "showFps": false,
+  "hitboxEnabled": false,
+  "hitboxTargetEnabled": false,
+  "moduleLayouts": {
+    "potion": {"anchor": "TOP_RIGHT", "offsetX": -6, "offsetY": 6, "enabled": false, "scale": 0.7979798, "locked": false},
+    "keystrokes": {"anchor": "TOP_LEFT", "offsetX": 8, "offsetY": 6, "enabled": false, "scale": 1.2931035, "locked": false},
+    "reach": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 80, "enabled": false, "scale": 1.0, "locked": false},
+    "ping": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 80, "enabled": false, "scale": 1.0, "locked": false},
+    "cps": {"anchor": "MIDDLE_LEFT", "offsetX": 176, "offsetY": -2, "enabled": false, "scale": 1.0, "locked": false},
+    "totem_pop": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 104, "enabled": false, "scale": 1.0, "locked": false},
+    "toggle_sprint_sneak": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 4, "enabled": false, "scale": 1.0, "locked": false},
+    "armor": {"anchor": "BOTTOM_RIGHT", "offsetX": -241, "offsetY": 0, "enabled": false, "scale": 0.8470449, "locked": false},
+    "armor_alert": {"anchor": "MIDDLE_LEFT", "offsetX": 4, "offsetY": -40, "enabled": false, "scale": 1.0, "locked": false},
+    "potion_alert": {"anchor": "MIDDLE_LEFT", "offsetX": 4, "offsetY": 40, "enabled": false, "scale": 1.0, "locked": false},
+    "minimap": {"anchor": "BOTTOM_RIGHT", "offsetX": -5, "offsetY": -4, "enabled": false, "scale": 1.0, "locked": false},
+    "toggle_sprint": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 4, "enabled": false, "scale": 1.0, "locked": false},
+    "info": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 4, "enabled": false, "scale": 1.0, "locked": false},
+    "toggle_sneak": {"anchor": "TOP_LEFT", "offsetX": 4, "offsetY": 26, "enabled": false, "scale": 1.0, "locked": false},
+    "inventory": {"anchor": "BOTTOM_LEFT", "offsetX": 6, "offsetY": -6, "enabled": false, "scale": 1.0, "locked": false},
+    "health": {"anchor": "BOTTOM_CENTER", "offsetX": -64, "offsetY": -51, "enabled": false, "scale": 1.0, "locked": false},
+    "scoreboard": {"anchor": "MIDDLE_RIGHT", "offsetX": -2, "offsetY": -6, "enabled": false, "scale": 1.0, "locked": false},
+    "now_playing": {"anchor": "TOP_CENTER", "offsetX": 0, "offsetY": 6, "enabled": false, "scale": 1.0, "locked": false}
+  }
+}

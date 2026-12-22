@@ -18,7 +18,13 @@ import org.spongepowered.asm.mixin.Shadow;
  * {@link SectionCopyFastAccess} with primitive coordinates during chunk meshing &amp; AO lighting.
  */
 @Mixin(RenderSectionRegion.class)
-public abstract class RenderSectionRegionFastMixin {
+public abstract class RenderSectionRegionFastMixin implements com.ephemera.render.terrain.SectionRegionAccess {
+	@Override
+	public SectionCopyFastAccess ephemera$copyAt(int x, int y, int z) {
+		int index = ((x >> 4) - minSectionX) + ((y >> 4) - minSectionY) * 3 + ((z >> 4) - minSectionZ) * 9;
+		return (SectionCopyFastAccess) (Object) sections[index];
+	}
+
 	@Shadow @Final private int minSectionX;
 	@Shadow @Final private int minSectionY;
 	@Shadow @Final private int minSectionZ;

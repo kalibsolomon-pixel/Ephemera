@@ -32,6 +32,34 @@ public final class FrameBudgetPacer {
 	private long currentFrameWorkStartNs;
 	private double ewmaFrameNs;
 	private double ewmaWorkNs;
+	private long optionalAllowanceNs = Long.MAX_VALUE;
+	private long priorOptionalNs;
+
+	/** Called before queued packets. Excludes simulation, input and mandatory GPU waits. */
+	public void beginOptionalWork(int ticksDue, boolean eligible) {
+		priorOptionalNs = 0;
+		optionalAllowanceNs = Long.MAX_VALUE;
+		if (!eligible || ticksDue > 1 || completedFrames < 8 || ewmaWorkNs <= 0 || ewmaWorkNs > 4_000_000) return;
+		long floor = ticksDue == 1 ? 100_000L : 150_000L;
+		long allowance = Math.max(floor, Math.round(ewmaWorkNs * (ticksDue == 1 ? 0.25 : 0.40)));
+		optionalAllowanceNs = Math.min(allowance, 1_500_000L);
+	}
+
+	public boolean sharingOptionalWork() { return optionalAllowanceNs != Long.MAX_VALUE; }
+
+	public long remainingOptionalNs() {
+		if (!sharingOptionalWork()) return Long.MAX_VALUE;
+		return Math.max(0L, optionalAllowanceNs - priorOptionalNs - frameStreamingSpentNs);
+	}
+
+	/** Charge work done before the first snapshot. Late re-entry can only tighten the existing slice. */
+	public void chargeOptional(long elapsedNs) {
+		if (!sharingOptionalWork() || elapsedNs <= 0) return;
+		priorOptionalNs += Math.min(elapsedNs, optionalAllowanceNs);
+		if (frameStreamingDeadlineSet) {
+			frameStreamingBudgetNs = Math.min(frameStreamingBudgetNs, Math.max(0, optionalAllowanceNs - priorOptionalNs));
+		}
+	}
 	private double ewmaDrawTailNs;
 	private long firstStreamingStartNs;
 	private double ewmaJitterNs;
@@ -264,6 +292,8 @@ public final class FrameBudgetPacer {
 		// Unconditional frame sequence for per-frame stamping (completedFrames only advances when
 		// work fits the sample cap, so it can stall across > 250 ms world-load hitch frames).
 		frameSequence++;
+		optionalAllowanceNs = Long.MAX_VALUE;
+		priorOptionalNs = 0;
 		resetFrameStreaming();
 	}
 
@@ -404,7 +434,7 @@ public final class FrameBudgetPacer {
 					computed = Math.min(computed, MIN_UPLOAD_BUDGET_NS);
 				}
 			}
-			long clamped = Math.max(0L, Math.min(computed, maxBudgetNs));
+			long clamped = Math.min(remainingOptionalNs(), Math.max(0L, Math.min(computed, maxBudgetNs)));
 			frameStreamingBudgetNs = clamped;
 			frameStreamingDeadlineNs = targetFps > 0
 				? Math.min(nowNs + clamped, cappedPeriodDeadlineNs(nowNs, targetFps))

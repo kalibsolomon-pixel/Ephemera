@@ -12,7 +12,7 @@
  import org.lwjgl.vulkan.VkPipelineShaderStageCreateInfo;
  import org.lwjgl.vulkan.VkPipelineViewportStateCreateInfo;
  import org.lwjgl.vulkan.VkPushConstantRange;
-@@ -468,12 +471,14 @@
+@@ -505,12 +508,14 @@
  	public boolean drawLayer(RenderPass pass, ChunkSectionLayer layer,
  							 GpuTextureView atlas, GpuSampler atlasSampler,
  							 GpuTextureView lightmap, GpuSampler lightmapSampler,
@@ -29,15 +29,14 @@
  				|| !(access.ephemera$backend() instanceof VulkanRenderPassBridge rp)
  				|| !rp.ephemera$hasDepth() || rp.ephemera$device() != device || rp.ephemera$encoder() != frameBridge) {
  				return false;
-@@ -513,6 +518,7 @@
- 			if (!descriptorsAlreadyPushed) {
+@@ -558,5 +563,6 @@
  				pushGraphicsDescriptors(cmd, projSlice, fogSlice, globalsBuf.slice(),
  					arena.meshFrameBuf(), arena.cullParamsBuf(), vkAtlas, vkAtlasSampler, vkLightmap, vkLightmapSampler);
 +				pushEnvironment(cmd, fog, waterMask, vkLightmap);
  			}
  
  			int layerIdx = layer == ChunkSectionLayer.SOLID ? 0 : 1;
-@@ -643,7 +649,11 @@
+@@ -694,7 +700,11 @@
  		int bindingCount = taskShaderMode ? 12 : 10;
  
  		try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -50,7 +49,7 @@
  			bindings.get(0).binding(0).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(taskShaderMode ? taskStage : meshStage);
  			bindings.get(1).binding(1).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(fragStage);
  			bindings.get(2).binding(2).descriptorType(VK12.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).descriptorCount(1).stageFlags(taskShaderMode ? fragStage : (meshStage | fragStage));
-@@ -667,10 +677,9 @@
+@@ -718,10 +728,9 @@
  			checkVk(VK12.vkCreateDescriptorSetLayout(dev, dsInfo, null, out), "vkCreateDescriptorSetLayout(mesh)");
  			meshSetLayout = out.get(0);
  
@@ -64,7 +63,7 @@
  			VkPipelineLayoutCreateInfo plInfo = VkPipelineLayoutCreateInfo.calloc(stack)
  				.sType$Default()
  				.pSetLayouts(stack.longs(meshSetLayout))
-@@ -714,13 +723,13 @@
+@@ -765,13 +774,13 @@
  			colorFormat, depthFormat, key, false,
  			(cf, df, vk) -> {
  				long activeMeshModule = resolveMeshShaderModule(dev, vk.heldWorldLight());
@@ -82,7 +81,7 @@
  					return new VulkanMeshPipelinePolicy.PipelinePair(builtSolid, builtCutout);
  				} catch (Throwable t) {
  					if (builtSolid != 0L) {
-@@ -760,7 +769,7 @@
+@@ -811,7 +820,7 @@
  	}
  
  	private long buildMeshGraphicsPipeline(VkDevice dev, long activeMeshModule, RenderPipeline template, float alphaCutout,
@@ -91,7 +90,7 @@
  		String fragGlsl = VulkanMeshShaders.buildFragmentGlsl(alphaCutout, visualOpts);
  		long fragModule = VulkanMeshShaders.compileShaderModule(dev,
  			alphaCutout > 0.0f ? "ephemera_terrain_cutout.frag" : "ephemera_terrain_solid.frag",
-@@ -812,11 +821,6 @@
+@@ -863,11 +872,6 @@
  				.sType$Default()
  				.pDynamicStates(stack.ints(VK12.VK_DYNAMIC_STATE_VIEWPORT, VK12.VK_DYNAMIC_STATE_SCISSOR));
  
@@ -103,7 +102,7 @@
  			VkGraphicsPipelineCreateInfo.Buffer gpInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack)
  				.sType$Default()
  				.pStages(stages)
-@@ -827,7 +831,7 @@
+@@ -878,7 +882,7 @@
  				.pMultisampleState(msaa)
  				.pDynamicState(dynamic)
  				.layout(meshPipelineLayout)
@@ -112,7 +111,7 @@
  
  			LongBuffer out = stack.callocLong(1);
  			int result = VK12.vkCreateGraphicsPipelines(dev, pipelineCache, gpInfo, null, out);
-@@ -869,6 +873,34 @@
+@@ -920,6 +924,34 @@
  				MemoryUtil.memPutAddress(w.address() + VkWriteDescriptorSet.PBUFFERINFO, bufs.address(i));
  			}
  			KHRPushDescriptor.vkCmdPushDescriptorSetKHR(cmd, VK12.VK_PIPELINE_BIND_POINT_COMPUTE, computePipelineLayout, 0, writes);

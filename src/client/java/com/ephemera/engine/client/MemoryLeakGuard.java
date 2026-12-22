@@ -14,7 +14,10 @@ import com.ephemera.render.engine.RenderTypesEntityCache;
 import com.ephemera.render.gui.GuiBlitCache;
 import com.ephemera.render.gui.GuiItemStateCache;
 import com.ephemera.render.gui.GuiTooltipCache;
+import com.ephemera.render.gui.HudLayerReplay;
 import com.ephemera.render.gui.WorldPreparedTextCache;
+import com.ephemera.render.instancing.InstancingPolicy;
+import com.ephemera.render.instancing.ModelInstancing;
 import com.ephemera.render.terrain.UberGpuBufferHysteresis;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
@@ -58,9 +61,11 @@ public final class MemoryLeakGuard {
 		// Model dedup tables and cross-tick item model render states must be cleared on every
 		// resource reload regardless of whether the full memory-leak sweep is enabled.
 		ModelInterning.onReloadComplete();
+		InstancingPolicy.onResourceReload();
 		GuiItemStateCache.clear();
 		GuiBlitCache.clearAll();
 		GuiTooltipCache.clear();
+		HudLayerReplay.clearAll();
 		if (!EphemeraCommon.config().memoryLeakGuard) {
 			return;
 		}
@@ -75,9 +80,11 @@ public final class MemoryLeakGuard {
 
 	/** Drops static references that would otherwise keep the previous {@code ClientLevel} and player reachable. */
 	private static void releaseLevelReferences() {
+		ModelInstancing.clearDispatch();
 		GuiItemStateCache.clear();
 		GuiBlitCache.clearAll();
 		GuiTooltipCache.clear();
+		HudLayerReplay.clearAll();
 		ReusableSubListView.clearRing();
 		DynamicLightTracker.clear();
 		HeldWorldLightTracker.clear();

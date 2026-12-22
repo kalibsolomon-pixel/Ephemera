@@ -1,0 +1,10 @@
+--- main/java/com/ephemera/mixin/common/ChunkSectionSaveMixin.java
++++ main/java/com/ephemera/mixin/common/ChunkSectionSaveMixin.java
+@@ -33,6 +33,7 @@
+ 		boolean supported = switch (key) {
+ 			case "block_states" -> codec == containerFactory.blockStatesContainerCodec();
+ 			case "biomes" -> codec == containerFactory.biomeContainerCodec();
++			case "noise_biomes" -> codec == containerFactory.noiseBiomeContainerCodec();
+ 			default -> false;
+ 		};
+ 		if (!supported) {

@@ -1,12 +1,15 @@
 package com.ephemera.engine.chunk;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import com.mojang.serialization.Codec;
 import net.minecraft.core.IdMapper;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.LongArrayTag;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.Strategy;
 import org.junit.jupiter.api.Test;
@@ -82,5 +85,52 @@ final class SectionPaletteWriterTest {
 		save("block_states", codec, stone);
 		save("block_states", PalettedContainer.codecRW(Codec.STRING, states, "stone"), stone);
 		assertEquals(5, encodes);
+	}
+
+	@Test
+	void onlyTheOriginalPackedStreamTransfersItsArrayOnce() {
+		for (String key : new String[]{"block_states", "biomes", "noise_biomes"}) {
+			var strategy = strategy(key.equals("block_states"));
+			var codec = PalettedContainer.codecRW(Codec.STRING, strategy, "air");
+			var section = new PalettedContainer<>("air", strategy);
+			section.set(1, 1, 1, "stone");
+			section.set(0, 0, 0, "stone"); // first encounter remaps the indices
+			var reference = new CompoundTag();
+			reference.store(key, codec, section);
+			var data = (LongArrayTag) reference.getCompoundOrEmpty(key).get("data");
+			var words = section.pack(strategy).storage().orElseThrow().toArray();
+			assertArrayEquals(data.getAsLongArray(), words);
+			writer.store(new CompoundTag(), key, codec, section, args -> {
+				var foreign = SectionPaletteWriter.packed(new Object(), words);
+				assertNotSame(words, SectionPaletteWriter.takePacked(foreign));
+				var transformed = SectionPaletteWriter.packed(section, words).map(x -> ~x);
+				assertEquals(~words[0], SectionPaletteWriter.takePacked(transformed)[0]);
+				var original = SectionPaletteWriter.packed(section, words);
+				var tag = new LongArrayTag(SectionPaletteWriter.takePacked(original));
+				assertSame(words, tag.getAsLongArray());
+				assertThrows(IllegalStateException.class, () -> SectionPaletteWriter.takePacked(original));
+				section.set(1, 1, 1, "air");
+				assertArrayEquals(data.getAsLongArray(), tag.getAsLongArray());
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void failedEncodingClearsOwnershipAndPropagatesTheOriginalError() {
+		var strategy = strategy(true);
+		var section = new PalettedContainer<>("air", strategy);
+		section.set(1, 1, 1, "stone");
+		var codec = PalettedContainer.codecRW(Codec.STRING, strategy, "air");
+		var failure = new IllegalArgumentException("codec");
+		long[] data = {1, 2};
+		var token = new java.util.concurrent.atomic.AtomicReference<java.util.stream.LongStream>();
+		assertSame(failure, assertThrows(IllegalArgumentException.class, () ->
+			writer.store(new CompoundTag(), "block_states", codec, section, args -> {
+				token.set(SectionPaletteWriter.packed(section, data));
+				throw failure;
+			})));
+		assertNotSame(data, SectionPaletteWriter.takePacked(token.get()));
+		save("block_states", codec, section);
 	}
 }

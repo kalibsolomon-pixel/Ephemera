@@ -93,7 +93,9 @@ public abstract class ClientLevelCullingMixin {
 			return;
 		}
 		long startNs = System.nanoTime();
-		if (!EphemeraCommon.config().framePacerAdaptiveUploadBudget || size <= 48) {
+		var budget = EphemeraPacerRuntime.budget();
+		boolean shared = budget.sharingOptionalWork();
+		if (!EphemeraCommon.config().framePacerAdaptiveUploadBudget || (size <= 48 && !shared)) {
 			ephemera$invalidateLightCaches(startNs, true);
 			return;
 		}
@@ -116,6 +118,12 @@ public abstract class ClientLevelCullingMixin {
 			target = Math.max(EPHEMERA$LIGHT_DRAIN_MIN_ITEMS, size / 8);
 		}
 		long streamingDeadline = EphemeraPacerRuntime.peekStreamingDeadlineNs(startNs);
+		if (shared) {
+			// Escalate under sustained pressure, but preserve FIFO and charge the whole drain.
+			long allowance = budget.remainingOptionalNs();
+			if (size >= 2048) allowance = Math.max(allowance, size >= 8192 ? 800_000L : 400_000L);
+			maxBudgetNs = Math.min(maxBudgetNs, allowance);
+		}
 		long deadlineNs = Math.min(startNs + maxBudgetNs, streamingDeadline);
 		int done = 0;
 		while (done < target) {
@@ -125,12 +133,14 @@ public abstract class ClientLevelCullingMixin {
 			}
 			r.run();
 			done++;
-			if (done >= EPHEMERA$LIGHT_DRAIN_MIN_ITEMS && (done & 7) == 0 && System.nanoTime() >= deadlineNs) {
+			if ((shared ? done == 1 || (done & 3) == 0 : done >= EPHEMERA$LIGHT_DRAIN_MIN_ITEMS && (done & 7) == 0)
+				&& System.nanoTime() >= deadlineNs) {
 				break;
 			}
 		}
 		// Force invalidation when the burst completes; otherwise rate-limit to 20 Hz so multi-frame
 		// throttled drains don't nuke shadow and particle light caches on every 240 FPS frame.
+		budget.chargeOptional(System.nanoTime() - startNs);
 		ephemera$invalidateLightCaches(startNs, this.lightUpdateQueue.isEmpty());
 		ci.cancel();
 	}

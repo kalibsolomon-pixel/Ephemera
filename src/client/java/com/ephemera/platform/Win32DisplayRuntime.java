@@ -211,6 +211,9 @@ public final class Win32DisplayRuntime {
 	private static long pGetCurrentThread;
 	private static long pSetThreadInformation;
 	private static long pSetThreadPriority;
+	private static long pGetCurrentProcessorNumber;
+	private static long pSetThreadIdealProcessor;
+	private static volatile int renderThreadProcessor = -1;
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
 	private static long pWaitForSingleObject;
@@ -354,6 +357,8 @@ public final class Win32DisplayRuntime {
 			pGetCurrentThread = kernel32Lib.getFunctionAddress("GetCurrentThread");
 			pSetThreadInformation = kernel32Lib.getFunctionAddress("SetThreadInformation");
 			pSetThreadPriority = kernel32Lib.getFunctionAddress("SetThreadPriority");
+			pGetCurrentProcessorNumber = kernel32Lib.getFunctionAddress("GetCurrentProcessorNumber");
+			pSetThreadIdealProcessor = kernel32Lib.getFunctionAddress("SetThreadIdealProcessor");
 			pCreateWaitableTimerExW = kernel32Lib.getFunctionAddress("CreateWaitableTimerExW");
 			pSetWaitableTimer = kernel32Lib.getFunctionAddress("SetWaitableTimer");
 			pWaitForSingleObject = kernel32Lib.getFunctionAddress("WaitForSingleObject");
@@ -520,6 +525,55 @@ public final class Win32DisplayRuntime {
 			}
 		} catch (Throwable ignored) {
 		}
+	}
+
+	/** Render thread: remembers the logical processor it is running on for {@link #preferCoreAwayFromRenderThread}. */
+	public static void noteRenderThreadProcessor() {
+		if (!IS_WINDOWS) {
+			return;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentProcessorNumber == 0L) {
+			return;
+		}
+		try {
+			renderThreadProcessor = JNI.invokeI(pGetCurrentProcessorNumber);
+		} catch (Throwable ignored) {
+		}
+	}
+
+	/**
+	 * Hints the scheduler to run the current worker on another physical core than the render
+	 * thread. Only the ideal processor changes, never the affinity mask, so Windows still moves
+	 * the thread when that core is busy. Assumes SMT siblings are adjacent logical processors.
+	 */
+	public static void preferCoreAwayFromRenderThread() {
+		int render = renderThreadProcessor;
+		if (!IS_WINDOWS || render < 0 || !EphemeraCommon.config().windowsLowLatencyRuntime) {
+			return;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentThread == 0L || pSetThreadIdealProcessor == 0L) {
+			return;
+		}
+		int ideal = idealProcessorAwayFrom(render, Runtime.getRuntime().availableProcessors());
+		if (ideal < 0) {
+			return;
+		}
+		try {
+			long hThread = JNI.invokeP(pGetCurrentThread);
+			JNI.invokePI(hThread, ideal, pSetThreadIdealProcessor);
+		} catch (Throwable ignored) {
+		}
+	}
+
+	/** Two logical processors away (outside the render thread's SMT pair), or -1 if there is no room. */
+	static int idealProcessorAwayFrom(int render, int processors) {
+		if (processors < 4 || render < 0 || render >= processors || processors > 64) {
+			return -1;
+		}
+		int pairBase = render & ~1;
+		return pairBase >= 2 ? pairBase - 2 : pairBase + 2;
 	}
 
 	private static void initHighResWaitTimer() {

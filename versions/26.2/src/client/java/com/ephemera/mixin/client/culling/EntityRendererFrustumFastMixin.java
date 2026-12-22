@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.culling.VisibilityBounds;
 import com.ephemera.render.terrain.FrustumFastCube;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
@@ -39,8 +40,9 @@ abstract class EntityRendererFrustumFastMixin<T extends Entity> {
 		if (!this.affectedByCulling(entity)) {
 			return true;
 		}
+		AABB raw = this.getBoundingBoxForCulling(entity);
+		VisibilityBounds.record(this, entity, raw);
 		if (EphemeraCommon.config().terrainFastFrustumAndGrid && frustum instanceof FrustumFastCube fastFrustum) {
-			AABB raw = this.getBoundingBoxForCulling(entity);
 			double minX = raw.minX - 0.5;
 			double minY = raw.minY - 0.5;
 			double minZ = raw.minZ - 0.5;
@@ -81,7 +83,7 @@ abstract class EntityRendererFrustumFastMixin<T extends Entity> {
 			return false;
 		}
 		// Exact vanilla fallback when disabled or non-standard Frustum subclass.
-		AABB box = this.getBoundingBoxForCulling(entity).inflate(0.5);
+		AABB box = raw.inflate(0.5);
 		if (box.hasNaN() || box.getSize() == 0.0) {
 			box = new AABB(entity.getX() - 2.0, entity.getY() - 2.0, entity.getZ() - 2.0,
 				entity.getX() + 2.0, entity.getY() + 2.0, entity.getZ() + 2.0);

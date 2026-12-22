@@ -55,10 +55,10 @@ public interface SectionMeshRenderCache {
 	/** True when animated sprites on this mesh must be stamped for {@code spriteGeneration}. */
 	boolean ephemera$needsSpriteStamp(int spriteGeneration);
 
-	/** Last wall-clock millisecond this mesh's animated sprites were stamped. */
-	long ephemera$lastSpriteStampMs();
+	/** Atlas generation and tick of this mesh's last visibility stamp. */
+	long ephemera$lastSpriteTick();
 
-	void ephemera$setLastSpriteStampMs(long nowMs);
+	void ephemera$setLastSpriteTick(long tick);
 
 	/** Vanilla {@code getSectionDraw(layer)} without the {@code EnumMap} lookup. */
 	SectionMesh.@Nullable SectionDraw ephemera$draw(int layerOrdinal);
@@ -82,6 +82,15 @@ public interface SectionMeshRenderCache {
 	com.ephemera.render.terrain.vulkan.@Nullable VulkanMeshSectionHandle ephemera$meshHandle();
 
 	void ephemera$setMeshHandle(com.ephemera.render.terrain.vulkan.@Nullable VulkanMeshSectionHandle handle);
+
+	/**
+	 * SOLID/CUTOUT bits ({@code 1 << ordinal}) of layers kept only as meshlets, with no vanilla
+	 * vertex allocation. Those layers draw through the mesh engine or not at all.
+	 */
+	int ephemera$meshOnlyMask();
+
+	/** Compile worker: the layer skipped vanilla's upload. */
+	void ephemera$addMeshOnlyLayers(int mask);
 
 	/** True once {@code CompiledSectionMesh.close()} has been invoked (prevents post-close VRAM uploads). */
 	boolean ephemera$isClosed();

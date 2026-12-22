@@ -12,6 +12,7 @@ import com.mojang.blaze3d.vulkan.VulkanTransientMemory;
 import java.nio.ByteBuffer;
 import java.util.List;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK12;
@@ -54,6 +55,24 @@ abstract class VulkanTransientMemoryMixin implements VulkanTransientMemoryFastAc
 
 	@Unique private final SingleByteBufferList ephemera$singleUpload = new SingleByteBufferList();
 	@Unique private boolean ephemera$singleInUse;
+
+	@Override
+	public boolean ephemera$stageForCopy(ByteBuffer data, long alignment, long[] bufferAndOffset) {
+		long size = data.remaining();
+		if (size <= 0L || size > Integer.MAX_VALUE) {
+			return false;
+		}
+		// The same allocate(size, alignment, size, count) call vanilla's single-buffer upload makes;
+		// the block retires with this submit exactly like a vanilla staging allocation.
+		TransientBlockAllocator.Allocation<?> allocation = this.stagingBlockAllocator.allocate(size, alignment, size, 1L);
+		if (!(allocation.block() instanceof VulkanTransientMemory.VulkanAllocation block)) {
+			return false;
+		}
+		MemoryUtil.memCopy(MemoryUtil.memAddress(data), block.hostPtr() + allocation.offset(), size);
+		bufferAndOffset[0] = block.vkBuffer();
+		bufferAndOffset[1] = allocation.offset();
+		return true;
+	}
 
 	@Override
 	public GpuBufferSlice ephemera$uploadStagingSingle(ByteBuffer data, long alignment, int usage) {

@@ -34,6 +34,25 @@ class TranslucentBucketSorterTest {
 	}
 
 	@Test
+	void smallBatchesMatchStableReferenceAcrossTheRadixBoundary() {
+		Random random = new Random(619);
+		var sorter = new TranslucentBucketSorter();
+		float[] specials = {0f, -0f, Float.NaN, Float.intBitsToFloat(0xffa12345), -1, 1,
+			Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+		for (int n = 0; n <= 26; n++) {
+			float[] keys = new float[n];
+			int[] out = new int[n + 1];
+			for (int trial = 0; trial < 80; trial++) {
+				Arrays.fill(out, -1);
+				for (int i = 0; i < n; i++) keys[i] = specials[random.nextInt(specials.length)];
+				sorter.sortDescending(keys, n, out);
+				assertArrayEquals(referenceDescending(keys, n), Arrays.copyOf(out, n));
+				assertEquals(-1, out[n]);
+			}
+		}
+	}
+
+	@Test
 	void tiesKeepAscendingIndexOrder() {
 		float[] keys = {4, 1, 4, 4, 2, 1};
 		int[] out = new int[6];

@@ -3,14 +3,12 @@ package com.ephemera.mixin.client.gui;
 import com.ephemera.render.gui.GuiElementOrder;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.GuiLayerIndex;
+import com.ephemera.render.gui.GuiNodePool;
 import com.ephemera.render.gui.GuiRenderStateAccess;
 import com.ephemera.render.gui.GuiRenderStateNodeAccess;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
@@ -40,11 +38,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(GuiRenderState.class)
 abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
-	@Unique private static final MethodHandle EPHEMERA$CURRENT_GETTER = ephemera$resolveCurrentGetter();
-	@Unique private static final MethodHandle EPHEMERA$CURRENT_SETTER = ephemera$resolveCurrentSetter();
+	@Shadow private GuiRenderState.Node current;
+	@Unique private static final boolean EPHEMERA$POOL_SAFE = GuiNodePool.safeLayout(GuiRenderState.Node.class);
+	@Unique private final GuiNodePool<GuiRenderState.Node> ephemera$nodes = new GuiNodePool<>();
 
 	@Shadow @Final private List<?> strata;
 	@Shadow private int firstStratumAfterBlur;
+	@Shadow private ScreenRectangle lastElementBounds;
 	@Shadow @Final @Mutable private Set<Object> itemModelIdentities;
 
 	@Shadow public abstract void up();
@@ -54,65 +54,18 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 	@Unique private Object ephemera$stratumTop;
 	@Unique private int ephemera$stratumCount;
 
-	@Unique
-	private static MethodHandle ephemera$resolveCurrentGetter() {
-		try {
-			Class<?> nodeClass = Class.forName("net.minecraft.client.renderer.state.gui.GuiRenderState$Node");
-			return MethodHandles.lookup()
-				.findGetter(GuiRenderState.class, "current", nodeClass)
-				.asType(MethodType.methodType(Object.class, Object.class));
-		} catch (ReflectiveOperationException e) {
-			throw new ExceptionInInitializerError(e);
+	@Redirect(method = {"nextStratum", "up"}, at = @At(value = "NEW",
+		target = "(Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;)Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;"))
+	private GuiRenderState.Node ephemera$acquireNode(GuiRenderState.Node parent) {
+		GuiRenderState.Node node = EPHEMERA$POOL_SAFE ? ephemera$nodes.take(parent) : null;
+		if (node == null) node = new GuiRenderState.Node(parent);
+		if (node instanceof GuiRenderStateNodeAccess access) {
+			access.ephemera$bindLayerIndex(ephemera$layerIndex);
 		}
-	}
-
-	@Unique
-	private static MethodHandle ephemera$resolveCurrentSetter() {
-		try {
-			Class<?> nodeClass = Class.forName("net.minecraft.client.renderer.state.gui.GuiRenderState$Node");
-			return MethodHandles.lookup()
-				.findSetter(GuiRenderState.class, "current", nodeClass)
-				.asType(MethodType.methodType(void.class, Object.class, Object.class));
-		} catch (ReflectiveOperationException e) {
-			throw new ExceptionInInitializerError(e);
-		}
-	}
-
-	@Unique
-	private Object ephemera$getCurrent() {
-		try {
-			return EPHEMERA$CURRENT_GETTER.invokeExact((Object) this);
-		} catch (Throwable t) {
-			throw new RuntimeException(t);
-		}
-	}
-
-	@Unique
-	private void ephemera$setCurrent(Object node) {
-		try {
-			EPHEMERA$CURRENT_SETTER.invokeExact((Object) this, node);
-		} catch (Throwable t) {
-			throw new RuntimeException(t);
-		}
-	}
-
-	@Inject(method = "nextStratum", at = @At("TAIL"))
-	private void ephemera$trackNewStratumTop(CallbackInfo ci) {
-		this.ephemera$stratumTop = ephemera$getCurrent();
-		if (this.ephemera$stratumTop instanceof GuiRenderStateNodeAccess node) {
-			node.ephemera$bindLayerIndex(this.ephemera$layerIndex);
-		}
-		this.ephemera$stratumCount = this.strata.size();
-	}
-
-	@Inject(method = "up", at = @At("TAIL"))
-	private void ephemera$trackStratumUp(CallbackInfo ci) {
-		Object cur = ephemera$getCurrent();
-		if (cur instanceof GuiRenderStateNodeAccess acc && acc.ephemera$up() == null) {
-			acc.ephemera$bindLayerIndex(this.ephemera$layerIndex);
-			this.ephemera$stratumTop = cur;
-			this.ephemera$stratumCount = this.strata.size();
-		}
+		// Only a new link changes the top. nextStratum appends the root just after NEW.
+		ephemera$stratumTop = node;
+		ephemera$stratumCount = strata.size() + (parent == null ? 1 : 0);
+		return node;
 	}
 
 	/**
@@ -163,7 +116,7 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 			}
 			node = (GuiRenderStateNodeAccess) parent;
 		}
-		ephemera$setCurrent(node);
+		this.current = (GuiRenderState.Node) node;
 		if (found) {
 			this.up();
 		}
@@ -193,7 +146,7 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 				node = (GuiRenderStateNodeAccess) parent;
 			}
 		}
-		ephemera$setCurrent(node);
+		this.current = (GuiRenderState.Node) node;
 		if (found) {
 			this.up();
 		}
@@ -241,6 +194,20 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 	private void ephemera$resetLayerIndex(CallbackInfo ci) {
 		this.ephemera$stratumTop = null;
 		this.ephemera$stratumCount = 0;
+		if (EPHEMERA$POOL_SAFE) {
+			ephemera$nodes.clear();
+			for (int i = 0, n = strata.size(); i < n; i++) {
+				Object next = strata.get(i);
+				GuiRenderState.Node parent = null;
+				while (next instanceof GuiRenderState.Node node && node.getClass() == GuiRenderState.Node.class
+						&& node.parent == parent && node instanceof GuiRenderStateNodeAccess access) {
+					next = node.up;
+					access.ephemera$resetNode();
+					ephemera$nodes.recycle(parent, node);
+					parent = node;
+				}
+			}
+		}
 		ephemera$layerIndex.clear();
 	}
 
@@ -252,5 +219,21 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 	@Override
 	public int ephemera$firstStratumAfterBlur() {
 		return this.firstStratumAfterBlur;
+	}
+
+	@Override
+	public Object ephemera$current() {
+		return this.current;
+	}
+
+	@Override
+	public ScreenRectangle ephemera$lastElementBounds() {
+		return this.lastElementBounds;
+	}
+
+	@Override
+	public void ephemera$resume(Object node, ScreenRectangle lastBounds) {
+		this.current = (GuiRenderState.Node) node;
+		this.lastElementBounds = lastBounds;
 	}
 }

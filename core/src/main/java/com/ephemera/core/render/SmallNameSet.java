@@ -1,90 +1,84 @@
 package com.ephemera.core.render;
 
+import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
-
 import java.util.AbstractSet;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
-/**
- * Compact {@link java.util.Set} of shader uniform/sampler names that keeps up to 16 entries in a
- * flat L1-resident array (identity-first linear scan, zero hashing, O(size) clear) and spills to
- * an {@link ObjectOpenHashSet} only when a pass exceeds 16 distinct names. Implements
- * {@link BiConsumer} so {@code Map.forEach(set)} populates it without allocating a
- * {@code KeyIterator}.
- */
+/** Bit set for common 26.2 GL bindings. Unknown names (including null) retain Set semantics. */
 public final class SmallNameSet extends AbstractSet<String> implements BiConsumer<String, Object> {
-	private static final int INLINE_LIMIT = 16;
+	private static final String[] NAMES = {
+		"Sampler0", "Sampler1", "Sampler2", "Projection", "DynamicTransforms", "Fog", "Globals",
+		"Lighting", "ChunkSection", "CloudFaces", "EphemeraInstanceInfo", "EphemeraInstances",
+		"EphemeraParticleInfo", "EphemeraParticleRecords", "EphemeraParticleIndices", "Sampler3",
+		"Sampler4", "Sampler5", "Sampler6", "Sampler7", "Lightmap", "ColorModulator", "ScreenSize",
+		"ModelViewMat", "ProjMat", "TextureMat", "GameTime", "InSampler", "OutSampler", "BlurConfig",
+		"BitsConfig", "BlitConfig", "BlurSampler", "CloudInfo", "CloudsDepthSampler",
+		"CloudsSampler", "ColorConfig", "CurrentSprite", "DissolveMaskSampler", "InvertConfig",
+		"ItemEntityDepthSampler", "ItemEntitySampler", "LightmapInfo", "MainDepthSampler", "MainSampler",
+		"NextSprite", "ParticlesDepthSampler", "ParticlesSampler", "RotScaleConfig", "SamplerInfo",
+		"SpiderConfig", "Sprite", "SpriteAnimationInfo", "TranslucentDepthSampler", "TranslucentSampler",
+		"WeatherDepthSampler", "WeatherSampler"
+	};
+	private static final Object2LongOpenHashMap<String> BITS = new Object2LongOpenHashMap<>(NAMES.length);
+	static {
+		if (NAMES.length > Long.SIZE) throw new AssertionError("Too many GL binding bits");
+		for (int i = 0; i < NAMES.length; i++) {
+			if (BITS.put(NAMES[i], 1L << i) != 0) throw new AssertionError(NAMES[i]);
+		}
+	}
 
-	private final String[] inline = new String[INLINE_LIMIT];
-	private int inlineSize;
+	private long mask;
 	private ObjectOpenHashSet<String> overflow;
 
-	public SmallNameSet(int initialCapacity) {
-		if (initialCapacity > INLINE_LIMIT) {
-			// Still start inline; typical GL render passes only touch 1-8 dirty uniforms even when
-			// pooled with a generous capacity hint.
-		}
+	public SmallNameSet(int initialCapacity) {}
+
+	/** Zero means the name needs the overflow set. Equality works for non-interned names too. */
+	public static long bit(String name) {
+		return BITS.getLong(name);
+	}
+
+	/** Unknown dirty names conservatively require a full program walk. */
+	public boolean mayIntersect(long bits) {
+		return (mask & bits) != 0 || (overflow != null && !overflow.isEmpty());
+	}
+
+	public void addMask(long bits) {
+		mask |= bits & (-1L >>> (Long.SIZE - NAMES.length));
 	}
 
 	@Override
 	public int size() {
-		return overflow != null ? overflow.size() : inlineSize;
+		return Long.bitCount(mask) + (overflow == null ? 0 : overflow.size());
 	}
 
 	@Override
 	public boolean isEmpty() {
-		return overflow != null ? overflow.isEmpty() : inlineSize == 0;
+		return mask == 0 && (overflow == null || overflow.isEmpty());
 	}
 
 	@Override
-	public boolean contains(Object o) {
-		if (o != null && !(o instanceof String)) {
-			return false;
-		}
-		if (overflow != null) {
-			return overflow.contains(o);
-		}
-		String[] arr = inline;
-		int n = inlineSize;
-		for (int i = 0; i < n; i++) {
-			String cur = arr[i];
-			if (cur == o || (cur != null && cur.equals(o))) {
-				return true;
-			}
-		}
-		return false;
+	public boolean contains(Object value) {
+		if (value != null && !(value instanceof String)) return false;
+		long bit = bit((String) value);
+		return bit != 0 ? (mask & bit) != 0 : overflow != null && overflow.contains(value);
 	}
 
 	@Override
-	public boolean add(String s) {
-		if (overflow != null) {
-			return overflow.add(s);
+	public boolean add(String name) {
+		long bit = bit(name);
+		if (bit == 0) {
+			if (overflow == null) overflow = new ObjectOpenHashSet<>(4);
+			return overflow.add(name);
 		}
-		String[] arr = inline;
-		int n = inlineSize;
-		for (int i = 0; i < n; i++) {
-			String cur = arr[i];
-			if (cur == s || (cur != null && cur.equals(s))) {
-				return false;
-			}
-		}
-		if (n < INLINE_LIMIT) {
-			arr[n] = s;
-			inlineSize = n + 1;
-			return true;
-		}
-		ObjectOpenHashSet<String> set = new ObjectOpenHashSet<>(32);
-		for (int i = 0; i < INLINE_LIMIT; i++) {
-			set.add(arr[i]);
-			arr[i] = null;
-		}
-		inlineSize = 0;
-		overflow = set;
-		return set.add(s);
+		long old = mask;
+		mask |= bit;
+		return mask != old;
 	}
 
 	@Override
@@ -93,94 +87,63 @@ public final class SmallNameSet extends AbstractSet<String> implements BiConsume
 	}
 
 	@Override
-	public boolean remove(Object o) {
-		if (o != null && !(o instanceof String)) {
-			return false;
-		}
-		if (overflow != null) {
-			return overflow.remove(o);
-		}
-		String[] arr = inline;
-		int n = inlineSize;
-		for (int i = 0; i < n; i++) {
-			String cur = arr[i];
-			if (cur == o || (cur != null && cur.equals(o))) {
-				int last = n - 1;
-				arr[i] = arr[last];
-				arr[last] = null;
-				inlineSize = last;
-				return true;
-			}
-		}
-		return false;
+	public boolean remove(Object value) {
+		if (value != null && !(value instanceof String)) return false;
+		long bit = bit((String) value);
+		if (bit == 0) return overflow != null && overflow.remove(value);
+		long old = mask;
+		mask &= ~bit;
+		return mask != old;
 	}
 
 	@Override
 	public void clear() {
-		if (overflow != null) {
-			overflow.clear();
-			overflow = null;
-			return;
-		}
-		String[] arr = inline;
-		int n = inlineSize;
-		for (int i = 0; i < n; i++) {
-			arr[i] = null;
-		}
-		inlineSize = 0;
+		mask = 0;
+		if (overflow != null) overflow.clear();
 	}
 
 	@Override
 	public void forEach(Consumer<? super String> action) {
 		Objects.requireNonNull(action);
-		if (overflow != null) {
-			overflow.forEach(action);
-			return;
+		for (long left = mask; left != 0; left &= left - 1) {
+			action.accept(NAMES[Long.numberOfTrailingZeros(left)]);
 		}
-		String[] arr = inline;
-		int n = inlineSize;
-		for (int i = 0; i < n; i++) {
-			action.accept(arr[i]);
-		}
+		if (overflow != null) overflow.forEach(action);
 	}
 
 	@Override
 	public Iterator<String> iterator() {
-		if (overflow != null) {
-			return overflow.iterator();
-		}
-		return new InlineIterator();
-	}
+		return new Iterator<>() {
+			private long remaining = mask;
+			private long lastBit;
+			private final Iterator<String> other = overflow == null ? Collections.emptyIterator() : overflow.iterator();
 
-	private final class InlineIterator implements Iterator<String> {
-		private int index;
-		private int lastReturned = -1;
-
-		@Override
-		public boolean hasNext() {
-			return index < inlineSize;
-		}
-
-		@Override
-		public String next() {
-			if (index >= inlineSize) {
-				throw new NoSuchElementException();
+			@Override
+			public boolean hasNext() {
+				return remaining != 0 || other.hasNext();
 			}
-			lastReturned = index;
-			return inline[index++];
-		}
 
-		@Override
-		public void remove() {
-			if (lastReturned < 0) {
-				throw new IllegalStateException();
+			@Override
+			public String next() {
+				if (remaining == 0) {
+					if (!other.hasNext()) throw new NoSuchElementException();
+					lastBit = 0;
+					return other.next();
+				}
+				lastBit = Long.lowestOneBit(remaining);
+				remaining ^= lastBit;
+				return NAMES[Long.numberOfTrailingZeros(lastBit)];
 			}
-			int last = inlineSize - 1;
-			inline[lastReturned] = inline[last];
-			inline[last] = null;
-			inlineSize = last;
-			index = lastReturned;
-			lastReturned = -1;
-		}
+
+			@Override
+			public void remove() {
+				if (lastBit == 0) {
+					other.remove();
+				} else {
+					mask &= ~lastBit;
+					lastBit = 0;
+				}
+			}
+		};
 	}
 }

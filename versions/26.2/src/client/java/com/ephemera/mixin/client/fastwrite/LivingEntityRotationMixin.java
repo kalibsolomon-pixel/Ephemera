@@ -1,11 +1,11 @@
 package com.ephemera.mixin.client.fastwrite;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
-import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import net.minecraft.client.renderer.entity.LivingEntityRenderer;
+import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
 import org.joml.Quaternionf;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -20,7 +20,8 @@ abstract class LivingEntityRotationMixin {
 
 	@Redirect(method = "setupRotations", at = @At(value = "INVOKE",
 		target = "Lcom/mojang/math/Axis;rotationDegrees(F)Lorg/joml/Quaternionf;", ordinal = 0), require = 0)
-	private Quaternionf ephemera$bodyYaw(Axis axis, float degrees, @Local(argsOnly = true) PoseStack stack) {
+	private Quaternionf ephemera$bodyYaw(Axis axis, float degrees, LivingEntityRenderState state,
+			PoseStack stack, float bodyYaw, float scale) {
 		if (axis != Axis.YP || stack.getClass() != PoseStack.class || !RenderSystem.isOnRenderThread()) {
 			return axis.rotationDegrees(degrees);
 		}

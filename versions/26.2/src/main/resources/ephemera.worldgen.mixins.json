@@ -29,6 +29,7 @@
     "ImprovedNoiseFastMixin",
     "NoiseChunkFastMixin",
     "NoiseInterpolatorAccess",
+    "NoiseSliceMixin",
     "OreFeatureFastMixin",
     "OreVeinifierFastMixin",
     "PerlinNoiseFastMixin",
@@ -38,6 +39,7 @@
     "SplineCoordinateIdentityMixin",
     "SurfaceColumnFastMixin",
     "SurfaceRulesSequenceFastMixin",
+    "SurfaceRuleBuilderMixin",
     "SurfaceSystemFastMixin",
     "VerticalGradientFastMixin",
     "XoroshiroPositionalFastMixin"

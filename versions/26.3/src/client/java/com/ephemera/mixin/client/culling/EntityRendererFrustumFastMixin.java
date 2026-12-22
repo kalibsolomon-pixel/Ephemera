@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.platform.EntityCullingBoxClassifier;
+import com.ephemera.render.culling.VisibilityBounds;
 import com.ephemera.render.terrain.FrustumFastCube;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
@@ -80,6 +81,9 @@ abstract class EntityRendererFrustumFastMixin<T extends Entity> {
 			if (kind == EntityCullingBoxClassifier.BOX_LIVING && entity instanceof LivingEntity living
 				&& living.getItemBySlot(EquipmentSlot.HEAD).is(Items.DRAGON_HEAD)) {
 				inflate = 1.0;
+			} else {
+				// The occlusion test uses the current box and adds the old-position sweep itself.
+				VisibilityBounds.record(this, entity, raw);
 			}
 			double ex = entity.getX();
 			double ey = entity.getY();
@@ -105,6 +109,7 @@ abstract class EntityRendererFrustumFastMixin<T extends Entity> {
 			}
 		} else {
 			AABB raw = this.getBoundingBoxForCulling(entity, partialTick);
+			if (partialTick == 1.0f) VisibilityBounds.record(this, entity, raw);
 			minX = raw.minX - 0.5;
 			minY = raw.minY - 0.5;
 			minZ = raw.minZ - 0.5;

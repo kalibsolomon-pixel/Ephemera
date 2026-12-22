@@ -69,7 +69,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		"guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations",
 		"guiFontAtlasResizing", "guiFontAtlasSize", "guiAnimatedItemBaking",
 		"guiGlintRateLimit", "guiGlintFps", "guiSkipTextTranslucencySort",
-		"guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
+		"guiHudLayerReplay", "guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
 	private static final String[] HUD_CACHE_CONFLICT_MODS = {
 		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
 	private static final String VERSION = modVersion(EphemeraCommon.MOD_ID);
@@ -143,6 +143,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	private int scrollGrab;
 	private boolean resetArmed;
 	private boolean shadersDirty;
+	private boolean lastAppliedTearFree = cfg.backendVulkanTearFreeUncapped;
 	private boolean lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
 	private boolean dirty;
 	private boolean watching;
@@ -731,9 +732,12 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			&& (Object) minecraft.getWindow() instanceof BorderlessFlipWindow window) {
 			window.ephemera$reapplyBorderlessFlip();
 		}
-		if (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped) {
+		if (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped || lastAppliedTearFree != cfg.backendVulkanTearFreeUncapped) {
+			boolean rebuild = (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped && VulkanModernCapabilities.canSwitchMailbox())
+				|| (lastAppliedTearFree != cfg.backendVulkanTearFreeUncapped && VulkanModernCapabilities.canSwitchTearFree());
+			lastAppliedTearFree = cfg.backendVulkanTearFreeUncapped;
 			lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
-			if (VulkanModernCapabilities.canSwitchMailbox()) {
+			if (rebuild) {
 				RenderPlatform.invalidateSurfaceConfiguration(minecraft);
 			}
 		}
@@ -881,7 +885,8 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			GuiFeatures.init();
 		}
 		refreshCachedGates();
-		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")) {
+		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")
+				|| field.equals("backendVulkanTearFreeUncapped")) {
 			applyDisplayRuntime();
 		}
 		if (field.equals("visualCrispMipmaps") || field.equals("visualAnisotropicLevel")) {

@@ -16,7 +16,7 @@ public final class DispatchSettings {
 	private DispatchSettings() {}
 
 	public interface GlUniformState {
-		boolean ephemera$hasDirtyUniforms();
+		boolean ephemera$hasDirtyUniforms(long uniformBufferMask);
 	}
 
 	/**

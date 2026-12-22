@@ -1,16 +1,11 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.render.gui.GuiPatchSnapshot;
-import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import it.unimi.dsi.fastutil.objects.Reference2ObjectMap;
-import net.minecraft.core.component.DataComponentMap;
 import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.component.PatchedDataComponentMap;
-import net.minecraft.util.Mth;
 import org.jspecify.annotations.Nullable;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -26,7 +21,6 @@ abstract class PatchedDataComponentMapMixin implements GuiPatchSnapshot {
 	@Unique private static final byte EPHEMERA$FLAG_LODESTONE_VALID = 8;
 	@Unique private static final byte EPHEMERA$FLAG_HAS_LODESTONE = 16;
 
-	@Shadow @Final private DataComponentMap prototype;
 	@Shadow private Reference2ObjectMap<DataComponentType<?>, ?> patch;
 	@Shadow private boolean copyOnWrite;
 	@Shadow public abstract <T> @Nullable T get(DataComponentType<? extends T> type);
@@ -37,19 +31,6 @@ abstract class PatchedDataComponentMapMixin implements GuiPatchSnapshot {
 	@Inject(method = "ensureMapOwnership", at = @At("HEAD"))
 	private void ephemera$invalidateFastFlags(CallbackInfo ci) {
 		this.ephemera$fastFlags = 0;
-	}
-
-	/**
-	 * Skips {@code patch.get(type)} map lookup on the ~95% of stacks whose patch map is empty,
-	 * while delegating non-empty patches to vanilla so both MC 26.2 ({@code Optional} patch values)
-	 * and MC 26.3 (unwrapped patch values) work identically without version-specific casts.
-	 */
-	@WrapMethod(method = "get")
-	private <T> @Nullable T ephemera$fastGetEmptyPatch(DataComponentType<? extends T> type, Operation<T> original) {
-		if (this.patch.isEmpty()) {
-			return this.prototype.get(type);
-		}
-		return original.call(type);
 	}
 
 	@Unique

@@ -1,0 +1,281 @@
+package com.ephemera.render.instancing;
+
+import com.ephemera.core.render.InstanceRecordLayout;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import net.minecraft.client.model.geom.ModelPart;
+import org.joml.Vector3fc;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Immutable local-space geometry of a vanilla {@link ModelPart} tree, baked for instanced drawing.
+ *
+ * <p>Parts are listed in the depth-first pre-order of {@code ModelPart.render}: a part's cubes come
+ * before its children, and children follow {@code children.values()}. Every part with cubes gets
+ * a drawable index; its vertices carry that index and the face's normal code. Vertices are the
+ * cube polygons' own {@code worldX/Y/Z} and UVs, so inflation, face subsets and mirrored winding
+ * are reproduced exactly. A tree with a {@code Cube} subclass or a non-quad or non-axis polygon is
+ * not baked and keeps the CPU path.
+ */
+public final class ModelGeometry {
+	/** {@code Position RGB32_FLOAT, UV0 RG32_FLOAT, PartFace RG16_SINT}. */
+	public static final int VERTEX_BYTES = 24;
+	/** Parts with more drawable parts than this stay on the CPU path. */
+	public static final int MAX_DRAWABLE_PARTS = 1024;
+
+	private static final VarHandle CUBES;
+	private static final VarHandle CHILDREN;
+
+	static {
+		try {
+			MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(ModelPart.class, MethodHandles.lookup());
+			CUBES = lookup.findVarHandle(ModelPart.class, "cubes", List.class);
+			CHILDREN = lookup.findVarHandle(ModelPart.class, "children", Map.class);
+		} catch (ReflectiveOperationException e) {
+			throw new ExceptionInInitializerError(e);
+		}
+	}
+
+	final ModelPart root;
+	/** Depth-first pre-order. */
+	final ModelPart[] parts;
+	final int[] depth;
+	/** Exclusive end of each part's subtree in {@link #parts}. */
+	final int[] subtreeEnd;
+	/** Drawable index of each part, or {@code -1} when it has no cubes. */
+	final int[] drawable;
+	final int drawableParts;
+	final int vertexCount;
+	final int quadCount;
+	/** Little-endian vertex data, {@link #VERTEX_BYTES} per vertex. */
+	final ByteBuffer vertices;
+
+	// Identity snapshot for mutation detection.
+	private final List<?>[] cubeLists;
+	private final Map<?, ?>[] childMaps;
+	private final ModelPart[][] children;
+	private final ModelPart.Cube[] cubes;
+	private final ModelPart.Polygon[][] polygonArrays;
+	private final ModelPart.Polygon[] polygons;
+	private final ModelPart.Vertex[][] vertexArrays;
+	private final ModelPart.Vertex[] vertexFlat;
+
+	/** Arena placement, owned by {@link ModelGeometryCache}. */
+	int baseVertex = -1;
+	private long validatedStamp;
+
+	private ModelGeometry(ModelPart root, ModelPart[] parts, int[] depth, int[] subtreeEnd, int[] drawable, int drawableParts,
+			List<?>[] cubeLists, Map<?, ?>[] childMaps, ModelPart[][] children, ModelPart.Cube[] cubes,
+			ModelPart.Polygon[][] polygonArrays, ModelPart.Polygon[] polygons, ModelPart.Vertex[][] vertexArrays, ByteBuffer vertices) {
+		this.root = root;
+		this.parts = parts;
+		this.depth = depth;
+		this.subtreeEnd = subtreeEnd;
+		this.drawable = drawable;
+		this.drawableParts = drawableParts;
+		this.cubeLists = cubeLists;
+		this.childMaps = childMaps;
+		this.children = children;
+		this.cubes = cubes;
+		this.polygonArrays = polygonArrays;
+		this.polygons = polygons;
+		this.vertexArrays = vertexArrays;
+		this.vertexFlat = new ModelPart.Vertex[polygons.length * 4];
+		for (int q = 0; q < polygons.length; q++) {
+			System.arraycopy(vertexArrays[q], 0, vertexFlat, q * 4, 4);
+		}
+		this.vertices = vertices;
+		this.vertexCount = polygons.length * 4;
+		this.quadCount = polygons.length;
+	}
+
+	public int drawableParts() {
+		return drawableParts;
+	}
+
+	public int vertexCount() {
+		return vertexCount;
+	}
+
+	public int quadCount() {
+		return quadCount;
+	}
+
+	public int baseVertex() {
+		return baseVertex;
+	}
+
+	public int instanceTexels() {
+		return InstanceRecordLayout.instanceTexels(drawableParts);
+	}
+
+	/** Bakes {@code root}, or returns {@code null} when the tree has anything the shader cannot reproduce. */
+	public static @Nullable ModelGeometry bake(ModelPart root) {
+		ArrayList<ModelPart> order = new ArrayList<>();
+		ArrayList<Integer> depths = new ArrayList<>();
+		collect(root, 0, order, depths);
+		int n = order.size();
+		ModelPart[] parts = order.toArray(new ModelPart[0]);
+		int[] depth = new int[n];
+		int[] subtreeEnd = new int[n];
+		int[] drawable = new int[n];
+		List<?>[] cubeLists = new List<?>[n];
+		Map<?, ?>[] childMaps = new Map<?, ?>[n];
+		ModelPart[][] children = new ModelPart[n][];
+		ArrayList<ModelPart.Cube> cubes = new ArrayList<>();
+		ArrayList<ModelPart.Polygon> polygons = new ArrayList<>();
+		ArrayList<Integer> polygonPart = new ArrayList<>();
+		for (int i = 0; i < n; i++) {
+			depth[i] = depths.get(i);
+		}
+		for (int i = 0; i < n; i++) {
+			int end = i + 1;
+			while (end < n && depth[end] > depth[i]) {
+				end++;
+			}
+			subtreeEnd[i] = end;
+		}
+		int drawableParts = 0;
+		for (int i = 0; i < n; i++) {
+			ModelPart part = parts[i];
+			List<?> list = (List<?>) CUBES.get(part);
+			Map<?, ?> map = (Map<?, ?>) CHILDREN.get(part);
+			cubeLists[i] = list;
+			childMaps[i] = map;
+			children[i] = childArray(map);
+			drawable[i] = list.isEmpty() ? -1 : drawableParts++;
+			for (Object o : list) {
+				if (o == null || o.getClass() != ModelPart.Cube.class) {
+					return null;
+				}
+				ModelPart.Cube cube = (ModelPart.Cube) o;
+				cubes.add(cube);
+				for (ModelPart.Polygon polygon : cube.polygons) {
+					if (polygon == null || polygon.vertices().length != 4) {
+						return null;
+					}
+					Vector3fc normal = polygon.normal();
+					if (InstanceRecordLayout.normalCode(normal.x(), normal.y(), normal.z()) < 0) {
+						return null;
+					}
+					polygons.add(polygon);
+					polygonPart.add(drawable[i]);
+				}
+			}
+		}
+		if (drawableParts == 0 || drawableParts > MAX_DRAWABLE_PARTS) {
+			return null;
+		}
+		int quads = polygons.size();
+		ByteBuffer data = ByteBuffer.allocate(quads * 4 * VERTEX_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+		ModelPart.Polygon[][] polygonArrays = new ModelPart.Polygon[cubes.size()][];
+		for (int c = 0; c < cubes.size(); c++) {
+			polygonArrays[c] = cubes.get(c).polygons;
+		}
+		ModelPart.Vertex[][] vertexArrays = new ModelPart.Vertex[quads][];
+		for (int q = 0; q < quads; q++) {
+			ModelPart.Polygon polygon = polygons.get(q);
+			ModelPart.Vertex[] verts = polygon.vertices();
+			vertexArrays[q] = verts;
+			Vector3fc normal = polygon.normal();
+			int code = InstanceRecordLayout.normalCode(normal.x(), normal.y(), normal.z());
+			int part = polygonPart.get(q);
+			for (ModelPart.Vertex v : verts) {
+				data.putFloat(v.worldX()).putFloat(v.worldY()).putFloat(v.worldZ());
+				data.putFloat(v.u()).putFloat(v.v());
+				data.putShort((short) part).putShort((short) code);
+			}
+		}
+		data.flip();
+		return new ModelGeometry(root, parts, depth, subtreeEnd, drawable, drawableParts, cubeLists, childMaps, children,
+			cubes.toArray(new ModelPart.Cube[0]), polygonArrays, polygons.toArray(new ModelPart.Polygon[0]), vertexArrays, data);
+	}
+
+	private static void collect(ModelPart part, int depth, List<ModelPart> order, List<Integer> depths) {
+		order.add(part);
+		depths.add(depth);
+		Map<?, ?> map = (Map<?, ?>) CHILDREN.get(part);
+		for (Object child : map.values()) {
+			collect((ModelPart) child, depth + 1, order, depths);
+		}
+	}
+
+	private static ModelPart[] childArray(Map<?, ?> map) {
+		Collection<?> values = map.values();
+		ModelPart[] out = new ModelPart[values.size()];
+		int i = 0;
+		for (Object child : values) {
+			out[i++] = (ModelPart) child;
+		}
+		return out;
+	}
+
+	/**
+	 * True when the tree, its cubes, polygons and vertices are still the baked objects. Checked
+	 * once per {@code stamp}, so shared models such as 40 pigs validate once per group.
+	 */
+	public boolean validate(long stamp) {
+		if (stamp != 0L && validatedStamp == stamp) {
+			return true;
+		}
+		for (int i = 0; i < parts.length; i++) {
+			ModelPart part = parts[i];
+			if (CUBES.get(part) != cubeLists[i]) {
+				return false;
+			}
+			Map<?, ?> map = (Map<?, ?>) CHILDREN.get(part);
+			ModelPart[] expected = children[i];
+			if (map != childMaps[i] || map.size() != expected.length) {
+				return false;
+			}
+			int c = 0;
+			for (Object child : map.values()) {
+				if (child != expected[c++]) {
+					return false;
+				}
+			}
+		}
+		int cube = 0;
+		int polygon = 0;
+		for (int i = 0; i < parts.length; i++) {
+			List<?> list = cubeLists[i];
+			if (list.size() + cube > cubes.length) {
+				return false;
+			}
+			for (Object o : list) {
+				ModelPart.Cube current = cubes[cube];
+				if (o != current) {
+					return false;
+				}
+				ModelPart.Polygon[] array = current.polygons;
+				if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
+					return false;
+				}
+				for (ModelPart.Polygon p : array) {
+					if (p != polygons[polygon]) {
+						return false;
+					}
+					ModelPart.Vertex[] verts = p.vertices();
+					int v = polygon * 4;
+					if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
+							|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+						return false;
+					}
+					polygon++;
+				}
+				cube++;
+			}
+		}
+		if (cube != cubes.length || polygon != polygons.length) {
+			return false;
+		}
+		validatedStamp = stamp;
+		return true;
+	}
+}

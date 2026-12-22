@@ -132,13 +132,15 @@ public final class FramePacketBudget {
 	public long computeBudgetNs(FrameBudgetPacer frame, long nowNs) {
 		int fps = frame.effectiveTargetFps();
 		if (fps > 0) {
-			return computeBudgetNs(fps, frame.remainingCappedPeriodHeadroomNs(nowNs), nowNs);
+			long slice = computeBudgetNs(fps, frame.remainingCappedPeriodHeadroomNs(nowNs), nowNs);
+			if (!frame.sharingOptionalWork() || slice == Long.MAX_VALUE) return slice;
+			return Math.min(slice, scaleForBacklog(Math.max(1L, frame.remainingOptionalNs()), nowNs));
 		}
 		double meanMs = frame.meanFrameMs();
 		long slice = meanMs > 0.0
 			? Math.clamp(Math.round(meanMs * 500_000.0), CAPPED_MIN_BUDGET_NS, UNCAPPED_BASE_BUDGET_NS)
 			: UNCAPPED_BASE_BUDGET_NS;
-		return scaleForBacklog(slice, nowNs);
+		return scaleForBacklog(Math.min(slice, Math.max(1L, frame.remainingOptionalNs())), nowNs);
 	}
 
 	/**

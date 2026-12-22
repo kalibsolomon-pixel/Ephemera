@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/render/terrain/vulkan/VulkanMeshShaders.java
 +++ client/java/com/ephemera/render/terrain/vulkan/VulkanMeshShaders.java
-@@ -501,7 +501,7 @@
+@@ -558,7 +558,7 @@
  		        vColor[outV] = unpackUnorm4x8(raw.z);
  		        vec2 uv0 = vec2(float(raw.w & 0xFFFFu), float(raw.w >> 16u)) * (1.0 / 32768.0);
  		        vec2 uv2 = clamp(
@@ -9,7 +9,7 @@
  		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
  		        );
  		        vTexAndLight[outV] = vec4(uv0, uv2);
-@@ -621,7 +621,7 @@
+@@ -679,7 +679,7 @@
  		            }
  		        }
  		        vec2 uv2 = clamp(
@@ -18,7 +18,7 @@
  		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
  		        );
  		        vTexAndLight[outV] = vec4(uv0, uv2);
-@@ -931,7 +931,7 @@
+@@ -992,7 +992,7 @@
  		            }
  		        }
  		        vec2 uv2 = clamp(
@@ -27,7 +27,7 @@
  		            vec2(0.5 / 16.0), vec2(15.5 / 16.0)
  		        );
  		        vTexAndLight[outV] = vec4(uv0, uv2);
-@@ -982,6 +982,21 @@
+@@ -1043,6 +1043,21 @@
  			layout(location = 4) in float vertexVisibility;
  
  			layout(location = 0) out vec4 fragColor;
@@ -49,7 +49,7 @@
  
  			float linear_fog_value(float vertexDistance, float fogStart, float fogEnd) {
  			    if (vertexDistance <= fogStart) {
-@@ -1055,13 +1070,20 @@
+@@ -1116,13 +1131,20 @@
  			    vec2 texCoord0 = texAndLight.xy;
  			    vec4 texel = UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0 / vec2(TextureSize)) : sampleNearest(Sampler0, texCoord0, 1.0 / vec2(TextureSize));
  			    vec4 color = texel * vertexColor * textureLod(Sampler2, texAndLight.zw, 0.0);

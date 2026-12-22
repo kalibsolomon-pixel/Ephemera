@@ -25,6 +25,20 @@ public final class TerrainTopology {
 	private static final AtomicLong BLOCK_ENTITY_MESHES = new AtomicLong(1L);
 	private static final AtomicInteger BLOCK_ENTITY_PUBLISH_IN_FLIGHT = new AtomicInteger();
 	private static volatile long visibleSections;
+	private static volatile long expectedChunksEpoch;
+	private static final AtomicLong LOADED_CHUNKS = new AtomicLong();
+
+	public static long loadedChunksEpoch() { return LOADED_CHUNKS.get(); }
+	public static void bumpLoadedChunks() { LOADED_CHUNKS.incrementAndGet(); }
+
+	/** Frontier membership may change without a change in size or backing set. */
+	public static long expectedChunksEpoch() {
+		return expectedChunksEpoch;
+	}
+
+	static void bumpExpectedChunks() {
+		expectedChunksEpoch++;
+	}
 
 	// Content digest of the freshly refilled visibleSections list, maintained incrementally by
 	// SectionOcclusionGraphDigestMixin as applyFrustum's visitor appends and reset by
@@ -50,6 +64,12 @@ public final class TerrainTopology {
 
 	public static long indexReplace() {
 		return INDEX_REPLACE.get();
+	}
+
+	public static void allocationChanged(boolean translucentIndex, int before, int after) {
+		// Changes of readiness alter membership even when only an index allocation was touched.
+		if (translucentIndex && before == after) bumpIndexReplace();
+		else bumpTopology();
 	}
 
 	public static void bumpIndexReplace() {

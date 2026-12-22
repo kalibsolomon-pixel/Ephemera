@@ -1,0 +1,260 @@
+package com.ephemera.render.backend;
+
+import com.ephemera.core.config.EphemeraConfig;
+import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkQueue;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.lwjgl.vulkan.KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR;
+import static org.lwjgl.vulkan.VK10.VK_SUCCESS;
+
+/** Runs the real presenter workers against a recording queue, without a GPU or native calls. */
+final class PresentPipelineOrderTest {
+	private static final long SWAPCHAIN = 1L;
+
+	private final List<String> calls = Collections.synchronizedList(new ArrayList<>());
+	private final AtomicInteger nextImage = new AtomicInteger();
+	private final AtomicLong submitEndNs = new AtomicLong();
+	private final AtomicLong presentStartNs = new AtomicLong();
+	private volatile long submitDelayMs;
+	private volatile int presentResult = VK_SUCCESS;
+	private volatile CountDownLatch presentGate;
+
+	private final VulkanAsyncPresenter.Backend queue = new VulkanAsyncPresenter.Backend() {
+		@Override
+		public void submit(VulkanQueue.Submission submission) {
+			sleep(submitDelayMs);
+			calls.add("submit");
+			submitEndNs.set(System.nanoTime());
+		}
+
+		@Override
+		public int present(VulkanAsyncPresenter.Jobs lane, VkQueue presentQueue, long swapchain, long semaphore,
+						   int imageIndex, long presentId) {
+			presentStartNs.set(System.nanoTime());
+			CountDownLatch gate = presentGate;
+			if (gate != null) {
+				try {
+					gate.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			calls.add("present " + imageIndex + " on " + Thread.currentThread().getName());
+			return presentResult;
+		}
+
+		@Override
+		public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice device, long swapchain, long semaphore) {
+			calls.add("acquire " + semaphore);
+			return VulkanAsyncPresenter.pack(VK_SUCCESS, nextImage.getAndIncrement());
+		}
+	};
+
+	@BeforeEach
+	void useRecordingQueue() throws Throwable {
+		var cfg = new EphemeraConfig();
+		cfg.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.OFF;
+		setCaptureConfig(() -> cfg);
+		VulkanAsyncPresenter.useTestHooks(queue, () -> {});
+		VulkanAsyncPresenter.resetForTest();
+	}
+
+	@AfterEach
+	void restore() throws Throwable {
+		CountDownLatch gate = presentGate;
+		if (gate != null) gate.countDown();
+		VulkanAsyncPresenter.awaitIdle();
+		VulkanAsyncPresenter.stopWorkersForTest();
+		VulkanAsyncPresenter.useTestHooks(null, null);
+		VulkanAsyncPresenter.resetForTest();
+		setCaptureConfig(null);
+	}
+
+	@Test
+	void singleLanePresentsAfterItsSubmitThenAcquires() {
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 200L, 3, 0L);
+		VulkanAsyncPresenter.harvest();
+		assertEquals(List.of("submit", "present 0 on Ephemera-VkPresent", "acquire 200"), calls);
+		assertTrue(VulkanAsyncPresenter.acquired());
+		assertEquals(3, VulkanAsyncPresenter.acquiredSemIndex());
+		assertEquals(0, VulkanAsyncPresenter.acquiredImageIndex());
+		assertTrue(VulkanAsyncPresenter.isSubmitted(5L));
+	}
+
+	@Test
+	void preInputWaitLeavesTheImageAndSemaphoreForBlit() {
+		assertFalse(VulkanAsyncPresenter.awaitAcquireReady());
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 201L, 3, 0L);
+		VulkanAsyncPresenter.awaitAcquireReady();
+		assertTrue(calls.contains("acquire 201"));
+		assertEquals(1, VulkanAsyncPresenter.outstandingAcquires());
+		assertFalse(VulkanAsyncPresenter.awaitAcquireReady());
+		VulkanAsyncPresenter.harvest();
+		assertTrue(VulkanAsyncPresenter.acquired());
+		assertEquals(3, VulkanAsyncPresenter.acquiredSemIndex());
+		assertEquals(0, VulkanAsyncPresenter.outstandingAcquires());
+	}
+
+	@Test
+	void earlyWaitIsNotCountedAgainAsAReadyImageAtHarvest() throws Exception {
+		var lookup = MethodHandles.privateLookupIn(VulkanAsyncPresenter.class, MethodHandles.lookup());
+		var waiter = lookup.findStaticVarHandle(VulkanAsyncPresenter.class, "renderWaiter", Thread.class);
+		var streak = lookup.findStaticVarHandle(VulkanAsyncPresenter.class, "longWaitStreak", int.class);
+		var ema = lookup.findStaticVarHandle(VulkanAsyncPresenter.class, "emaPresentWaitNs", long.class);
+		long original = (long) ema.get();
+		presentGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 201L, 3, 0L);
+		Thread release = Thread.ofPlatform().daemon().start(() -> {
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+			while (waiter.getVolatile() == null && System.nanoTime() < deadline) sleep(1);
+			presentGate.countDown();
+		});
+		try {
+			assertTrue(VulkanAsyncPresenter.awaitAcquireReady());
+			// Seed deterministic measurements, independent of worker scheduling and CPU count.
+			streak.set(2);
+			ema.set(1_000_000L);
+			VulkanAsyncPresenter.harvest();
+			assertEquals(2, (int) streak.get());
+			assertEquals(1_000_000L, (long) ema.get());
+			VulkanAsyncPresenter.enqueueAcquire(null, SWAPCHAIN, 202L, 4);
+			VulkanAsyncPresenter.awaitIdle();
+			VulkanAsyncPresenter.harvest();
+			assertEquals(0, (int) streak.get(), "the next ready image resets the streak");
+		} finally {
+			presentGate.countDown();
+			release.join(3500L);
+			ema.set(original);
+		}
+	}
+
+	@Test
+	void twoDeepHarvestNeverWaitsForTheLatestPresent() throws Exception {
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 201L, 1, 0L);
+		VulkanAsyncPresenter.enqueueAcquire(null, SWAPCHAIN, 202L, 2);
+		VulkanAsyncPresenter.awaitIdle();
+		VulkanAsyncPresenter.harvest();
+		assertEquals(1, VulkanAsyncPresenter.acquiredSemIndex());
+
+		// The next present blocks in the "driver"; the blit still gets the image acquired earlier.
+		presentGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 6L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 1, 203L, 3, 0L);
+		long start = System.nanoTime();
+		VulkanAsyncPresenter.harvest();
+		assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(500), "harvest waited for the present");
+		assertEquals(2, VulkanAsyncPresenter.acquiredSemIndex());
+		assertEquals(1, VulkanAsyncPresenter.outstandingAcquires(), "one acquire queued behind the present");
+		presentGate.countDown();
+		VulkanAsyncPresenter.harvest();
+		assertEquals(3, VulkanAsyncPresenter.acquiredSemIndex());
+	}
+
+	@Test
+	void secondLanePresentsOnlyAfterTheSubmitWasIssued() throws Exception {
+		VulkanAsyncPresenter.setDualQueue(allocate(VkQueue.class));
+		submitDelayMs = 50L;
+		VulkanAsyncPresenter.enqueueSubmit(null, 7L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 4, 300L, 5, 0L);
+		VulkanAsyncPresenter.harvest();
+		assertTrue(presentStartNs.get() >= submitEndNs.get(), "present ran before its submit was issued");
+		assertTrue(calls.contains("present 4 on Ephemera-VkPresent2"), calls.toString());
+		assertEquals(5, VulkanAsyncPresenter.acquiredSemIndex());
+	}
+
+	@Test
+	void failedPresentPublishesNoImageAndDrainOnlyReturnsSignaledOnes() {
+		presentResult = VK_ERROR_OUT_OF_DATE_KHR;
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 400L, 4, 0L);
+		VulkanAsyncPresenter.enqueueAcquire(null, SWAPCHAIN, 401L, 5);
+		VulkanAsyncPresenter.harvest();
+		assertEquals(VK_ERROR_OUT_OF_DATE_KHR, VulkanAsyncPresenter.presentResult());
+		assertFalse(VulkanAsyncPresenter.acquired());
+		List<Integer> drained = new ArrayList<>();
+		assertEquals(0, VulkanAsyncPresenter.drainAcquires(drained::add), "no semaphore was signaled");
+		assertFalse(calls.stream().anyMatch(c -> c.startsWith("acquire")), calls.toString());
+
+		// A fresh swapchain: two images acquired ahead and never blitted must both be drained, once.
+		presentResult = VK_SUCCESS;
+		VulkanAsyncPresenter.enqueueSubmit(null, 6L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 402L, 6, 0L);
+		VulkanAsyncPresenter.enqueueAcquire(null, SWAPCHAIN, 403L, 7);
+		assertEquals(2, VulkanAsyncPresenter.drainAcquires(drained::add));
+		assertEquals(List.of(6, 7), drained);
+		assertEquals(0, VulkanAsyncPresenter.drainAcquires(drained::add));
+		assertFalse(VulkanAsyncPresenter.hasPendingAcquire());
+	}
+
+	@Test
+	void ultraWaitsForEveryQueuedPresent() throws InterruptedException {
+		presentGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 0L, -1, 0L);
+		Thread release = Thread.ofPlatform().daemon().start(() -> {
+			sleep(30L);
+			presentGate.countDown();
+		});
+		assertTrue(VulkanAsyncPresenter.awaitPresentDone());
+		assertTrue(calls.contains("present 0 on Ephemera-VkPresent"));
+		assertFalse(VulkanAsyncPresenter.awaitPresentDone(), "nothing left to wait for");
+		assertEquals(0, presentGate.getCount());
+		release.join(1000L);
+	}
+
+	@Test
+	void longWaitStreakNeedsConsecutiveLongWaits() {
+		int streak = 0;
+		for (int i = 0; i < VulkanAsyncPresenter.LONG_WAIT_STREAK + 3; i++) {
+			streak = VulkanAsyncPresenter.nextLongWaitStreak(streak, VulkanAsyncPresenter.LONG_WAIT_NS);
+		}
+		assertEquals(VulkanAsyncPresenter.LONG_WAIT_STREAK, streak);
+		assertEquals(0, VulkanAsyncPresenter.nextLongWaitStreak(streak, VulkanAsyncPresenter.LONG_WAIT_NS - 1));
+	}
+
+	private static void sleep(long ms) {
+		if (ms <= 0L) return;
+		try {
+			Thread.sleep(ms);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	private static <T> T allocate(Class<T> type) throws Exception {
+		Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+		f.setAccessible(true);
+		Object unsafe = f.get(null);
+		return (T) unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, type);
+	}
+
+	private static void setCaptureConfig(Supplier<EphemeraConfig> supplier) throws Throwable {
+		Class<?> service = Class.forName("com.ephemera.render.pacing.CaptureOptimizationService");
+		MethodHandles.privateLookupIn(service, MethodHandles.lookup())
+			.findStatic(service, "setConfigSupplierForTest", MethodType.methodType(void.class, Supplier.class))
+			.invoke(supplier);
+	}
+}

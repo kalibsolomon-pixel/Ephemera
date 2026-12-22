@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java
 +++ client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java
-@@ -67,7 +67,7 @@
+@@ -107,7 +107,7 @@
  	@Unique private boolean ephemera$viewCacheDisabled;
  
  	protected GlDirectBufferFlushMixin(int usage, long size, int handle, boolean canPersistentMap) {
@@ -9,7 +9,7 @@
  	}
  
  	/**
-@@ -106,6 +106,8 @@
+@@ -146,6 +146,8 @@
  		int refBefore = this.mappingRefCount;
  		this.mappingRefCount = refBefore + 1;
  		if (this.mappedBuffer == null) {

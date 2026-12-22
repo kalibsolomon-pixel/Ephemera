@@ -20,7 +20,7 @@ public final class ClientMixinIntrospection {
 	 * mutate internal fields behind the cache's back.
 	 */
 	public static boolean hasForeignMixins(Class<?> target) {
-		return scanForeignMixins(target, false);
+		return target == null || (POLICIES.get(target) & FOREIGN_STATE) != 0;
 	}
 
 	/**
@@ -31,34 +31,58 @@ public final class ClientMixinIntrospection {
 	 * when another mod (e.g. Aurora Client's {@code ParticleAccessor}) adds accessor interfaces.
 	 */
 	public static boolean hasForeignMethodHooks(Class<?> target) {
-		return scanForeignMixins(target, true);
+		return target == null || (POLICIES.get(target) & FOREIGN_HOOKS) != 0;
 	}
 
-	private static boolean scanForeignMixins(Class<?> target, boolean allowAllAccessorsAndInvokers) {
-		if (target == null) {
-			return true;
-		}
-		try {
-			String targetName = target.getName();
-			for (Method m : target.getDeclaredMethods()) {
-				MixinMerged merged = m.getAnnotation(MixinMerged.class);
-				if (merged != null) {
-					String mixinName = merged.mixin();
-					if (mixinName == null) {
-						return true;
-					}
-					if (!mixinName.startsWith("com.ephemera.")
-							&& !isAllowedAccessorMethod(m, allowAllAccessorsAndInvokers)
-							&& !isAllowedFabricMixinMethod(targetName, mixinName, m.getName())
-							&& !isAllowedAuroraMixinMethod(targetName, mixinName, m.getName())) {
-						return true;
-					}
+	/** CPU geometry validation reads live poses. GPU pose capture retains the stricter hook policy. */
+	public static boolean hasForeignModelGeometryHooks(Class<?> target) {
+		return target == null || (POLICIES.get(target) & FOREIGN_GEOMETRY) != 0;
+	}
+
+	private static final int FOREIGN_STATE = 1;
+	private static final int FOREIGN_HOOKS = 2;
+	private static final int FOREIGN_GEOMETRY = 4;
+	private static final int ALL = FOREIGN_STATE | FOREIGN_HOOKS | FOREIGN_GEOMETRY;
+
+	private static final ClassValue<Integer> POLICIES = new ClassValue<>() {
+		@Override
+		protected Integer computeValue(Class<?> target) {
+			int flags = 0;
+			try {
+				String name = target.getName();
+				for (Method method : target.getDeclaredMethods()) {
+					MixinMerged merged = method.getAnnotation(MixinMerged.class);
+					if (merged == null) continue;
+					String mixin = merged.mixin();
+					if (mixin == null) return ALL;
+					String hook = method.getName();
+					if (mixin.startsWith("com.ephemera.") || isAllowedAccessorMethod(method, false)
+							|| isAllowedFabricMixinMethod(name, mixin, hook)
+							|| isAllowedAuroraMixinMethod(name, mixin, hook)) continue;
+					flags |= FOREIGN_STATE;
+					if (isAllowedAccessorMethod(method, true)) continue;
+					flags |= FOREIGN_HOOKS;
+					if (!isPoseOnly(name, mixin, hook)) return ALL;
 				}
+				return flags;
+			} catch (Throwable failure) {
+				return ALL;
 			}
-			return false;
-		} catch (Throwable t) {
-			return true;
 		}
+	};
+
+	private static boolean isPoseOnly(String target, String mixin, String method) {
+		if (!"net.minecraft.client.model.HumanoidModel".equals(target)
+				|| !"com.aurora.client.mixin.ThirdPersonPoseMixin".equals(mixin)) return false;
+		if (method.startsWith("handler$")) {
+			int suffix = method.lastIndexOf("$aurora$");
+			if (suffix < 0) return false;
+			method = method.substring(suffix + 1);
+		}
+		return switch (method) {
+			case "aurora$pose", "aurora$applyAction", "aurora$row", "aurora$arm" -> true;
+			default -> false;
+		};
 	}
 
 	static boolean isAllowedAccessorMethod(Method m, boolean allowMutatingAndInvokers) {

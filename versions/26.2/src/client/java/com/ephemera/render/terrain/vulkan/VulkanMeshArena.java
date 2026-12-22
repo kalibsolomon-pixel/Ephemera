@@ -55,9 +55,10 @@ final class VulkanMeshArena {
 	private static final int INITIAL_MESHLETS = 262_144; // 4 MB device-local (avoids mid-session grow copy+barriers at RD 20-32)
 	private static final int INITIAL_SECTIONS = 32_768; // 2 MB device-local
 	private static final int INITIAL_VISIBLE_TASKS = 32_768; // 128 KB/frame
-	private static final int RING_FRAMES = 3;
-	private static final int INITIAL_STAGING_BYTES = 8 * 1024 * 1024; // 8 MB/frame (avoids arena-switch staging grow/shrink thrash)
-	private static final int DEFER_FRAMES = 4;
+	// 3 submits in flight at uncapped depth 3 + 1 recording frame = 4 ring slots (zero mid-frame wait).
+	private static final int RING_FRAMES = 4;
+	// Idle staging slabs above the minimum are freed after this long without use.
+	private static final long STAGING_TRIM_INTERVAL_NS = 30_000_000_000L;
 
 	static final class GpuBuf {
 		long buffer;
@@ -68,23 +69,135 @@ final class VulkanMeshArena {
 		boolean coherent;
 	}
 
-	private static final class DeferredFreeQueue {
-		int[] slots = new int[64];
-		long[] quadHandles = new long[64];
-		long[] meshletHandles = new long[64];
-		int count;
+	/**
+	 * Section allocations released while the GPU may still read them. Each is tagged with the
+	 * submit that recorded its last possible use and freed once that submit completes, however
+	 * many frames or submits are in flight. Submits only grow, so the queue stays in retire order.
+	 */
+	static final class DeferredFrees {
+		interface Sink {
+			void free(int slot, long quadHandle, long meshletHandle);
+		}
 
-		void add(int slot, long quadHandle, long meshletHandle) {
-			if (count == slots.length) {
-				int next = count * 2;
-				slots = Arrays.copyOf(slots, next);
-				quadHandles = Arrays.copyOf(quadHandles, next);
-				meshletHandles = Arrays.copyOf(meshletHandles, next);
+		private int[] slots = new int[64];
+		private long[] quadHandles = new long[64];
+		private long[] meshletHandles = new long[64];
+		private long[] retireSubmits = new long[64];
+		private int head;
+		private int size;
+
+		void add(int slot, long quadHandle, long meshletHandle, long retireSubmit) {
+			if (size == slots.length) {
+				grow();
 			}
-			slots[count] = slot;
-			quadHandles[count] = quadHandle;
-			meshletHandles[count] = meshletHandle;
+			int i = (head + size) & (slots.length - 1);
+			slots[i] = slot;
+			quadHandles[i] = quadHandle;
+			meshletHandles[i] = meshletHandle;
+			retireSubmits[i] = retireSubmit;
+			size++;
+		}
+
+		/** Frees every entry whose submit has completed; returns how many. */
+		int reclaim(long completedSubmit, Sink sink) {
+			int freed = 0;
+			while (size > 0 && retireSubmits[head] <= completedSubmit) {
+				sink.free(slots[head], quadHandles[head], meshletHandles[head]);
+				head = (head + 1) & (slots.length - 1);
+				size--;
+				freed++;
+			}
+			return freed;
+		}
+
+		int size() {
+			return size;
+		}
+
+		void clear() {
+			head = 0;
+			size = 0;
+		}
+
+		private void grow() {
+			int n = slots.length;
+			int[] s2 = new int[n * 2];
+			long[] q2 = new long[n * 2];
+			long[] m2 = new long[n * 2];
+			long[] r2 = new long[n * 2];
+			for (int k = 0; k < size; k++) {
+				int i = (head + k) & (n - 1);
+				s2[k] = slots[i];
+				q2[k] = quadHandles[i];
+				m2[k] = meshletHandles[i];
+				r2[k] = retireSubmits[i];
+			}
+			slots = s2;
+			quadHandles = q2;
+			meshletHandles = m2;
+			retireSubmits = r2;
+			head = 0;
+		}
+	}
+
+	/**
+	 * Copies from staging into one destination pool, gathered across a drain and recorded as one
+	 * {@code vkCmdCopyBuffer} per staging slab instead of one per section.
+	 */
+	static final class CopyBatch {
+		private long[] srcOffsets = new long[256];
+		private long[] dstOffsets = new long[256];
+		private long[] sizes = new long[256];
+		private int count;
+		private long minDst = Long.MAX_VALUE;
+		private long maxDstEnd;
+
+		void add(long srcGlobalOffset, long dstOffset, long size) {
+			if (size <= 0L) {
+				return;
+			}
+			if (count == sizes.length) {
+				srcOffsets = Arrays.copyOf(srcOffsets, count * 2);
+				dstOffsets = Arrays.copyOf(dstOffsets, count * 2);
+				sizes = Arrays.copyOf(sizes, count * 2);
+			}
+			srcOffsets[count] = srcGlobalOffset;
+			dstOffsets[count] = dstOffset;
+			sizes[count] = size;
 			count++;
+			minDst = Math.min(minDst, dstOffset);
+			maxDstEnd = Math.max(maxDstEnd, dstOffset + size);
+		}
+
+		int count() {
+			return count;
+		}
+
+		long srcOffset(int i) {
+			return srcOffsets[i];
+		}
+
+		long dstOffset(int i) {
+			return dstOffsets[i];
+		}
+
+		long size(int i) {
+			return sizes[i];
+		}
+
+		/** Smallest destination range covering every pending copy. */
+		long minDst() {
+			return minDst;
+		}
+
+		long dstSpan() {
+			return count == 0 ? 0L : maxDstEnd - minDst;
+		}
+
+		void clear() {
+			count = 0;
+			minDst = Long.MAX_VALUE;
+			maxDstEnd = 0L;
 		}
 	}
 
@@ -102,7 +215,8 @@ final class VulkanMeshArena {
 	private final long[] ringTasksVersion = new long[RING_FRAMES];
 	private final GpuBuf[] cullParamsRing = new GpuBuf[RING_FRAMES];
 	private final GpuBuf[] meshFrameRing = new GpuBuf[RING_FRAMES];
-	private final GpuBuf[] stagingRing = new GpuBuf[RING_FRAMES];
+	// Submit that last read each per-frame ring slot, checked before the slot is rewritten.
+	private final long[] ringSubmits = new long[RING_FRAMES];
 	// Allocated ONLY in Task+Mesh mode: 3-frame ReBAR SSBO holding per-section visibility floats so
 	// chunk fading never emits vkCmdCopyBuffer or breaks dynamic render-pass coalescing.
 	private final GpuBuf[] sectionVisRing;
@@ -151,44 +265,15 @@ final class VulkanMeshArena {
 	private final GpuBuf[] visibleMeshletsRing;
 	private final GpuBuf[] indirectCmdRing;
 
-	private static final long STAGING_SHRINK_IDLE_NS = 120_000_000_000L; // 120 s idle before shrinking staging ring
 	private int ringSlot;
-	private final StagingCursor staging = new StagingCursor();
-	private final long[] stagingLastUsage = new long[RING_FRAMES];
-	private final long[] stagingIdleSinceNs = new long[RING_FRAMES];
-	// Frames left in which a reset lets an idle staging slot shrink without waiting for the idle timer.
-	// One pass around the ring, so each slot gets exactly one early-shrink chance per reset.
-	private int resetShrinkFrames;
-
-	static final class StagingCursor {
-		private long offset;
-		private long retiredBytes;
-
-		long replacementBytes(long capacity, long aligned) {
-			if (offset + aligned <= capacity) return 0;
-			// Earlier transfers still refer to their original buffers. Double the capacity
-			// or fit the entire burst so far, whichever would cover the next similar frame.
-			return Math.max(capacity * 2, retiredBytes + offset + aligned);
-		}
-
-		void replaced() {
-			retiredBytes += offset;
-			offset = 0;
-		}
-
-		long reserve(long aligned) {
-			long start = offset;
-			offset += aligned;
-			return start;
-		}
-
-		long finishFrame() {
-			long usage = retiredBytes + offset;
-			retiredBytes = 0;
-			offset = 0;
-			return usage;
-		}
-	}
+	private final VulkanStagingSlabs staging;
+	// Encoder that queues destruction of staging buffers retired outside a frame call.
+	private @Nullable VulkanCommandEncoder destroyEncoder;
+	private long lastStagingTrimNs = System.nanoTime();
+	private final CopyBatch quadCopies = new CopyBatch();
+	private final CopyBatch meshletCopies = new CopyBatch();
+	private final CopyBatch metaCopies = new CopyBatch();
+	private long copyRegionCapacity;
 
 	private MeshletSlabAllocator quadAlloc = new MeshletSlabAllocator(INITIAL_QUADS);
 	private boolean firstWorldFrame = true;
@@ -197,9 +282,17 @@ final class VulkanMeshArena {
 	private int[] freeSlots = new int[INITIAL_SECTIONS];
 	private int freeSlotCount;
 
-	private final DeferredFreeQueue[] deferRings = new DeferredFreeQueue[DEFER_FRAMES];
+	private final DeferredFrees deferredFrees = new DeferredFrees();
+	private final DeferredFrees.Sink freeSink = (slot, quadHandle, meshletHandle) -> {
+		if (slot >= 0) {
+			pushFreeSlot(slot);
+		}
+		quadAlloc.free(quadHandle);
+		meshletAlloc.free(meshletHandle);
+	};
 	private final ConcurrentLinkedQueue<VulkanMeshSectionHandle> pendingOffThreadFrees = new ConcurrentLinkedQueue<>();
-	private int frameCounter;
+	// Submit that commands recorded now belong to, refreshed on every frame and upload call.
+	private long recordSubmit = Long.MIN_VALUE;
 	// Process-wide so handles from a replaced arena (device change) never match a new arena's epoch.
 	// Arenas are created and reset on the render thread only.
 	private static int nextArenaEpoch = 1;
@@ -226,9 +319,25 @@ final class VulkanMeshArena {
 			freeSlots[i] = INITIAL_SECTIONS - 1 - i;
 		}
 		freeSlotCount = INITIAL_SECTIONS;
-		for (int i = 0; i < DEFER_FRAMES; i++) {
-			deferRings[i] = new DeferredFreeQueue();
-		}
+		Arrays.fill(ringSubmits, Long.MIN_VALUE);
+		staging = new VulkanStagingSlabs(new VulkanStagingSlabs.Backing() {
+			@Override
+			public GpuBuf create(long bytes) {
+				return createStagingBuffer(bytes);
+			}
+
+			@Override
+			public void destroyLater(GpuBuf buffer) {
+				long buf = buffer.buffer;
+				long alloc = buffer.allocation;
+				VulkanCommandEncoder encoder = destroyEncoder;
+				if (encoder != null) {
+					encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, buf, alloc));
+				} else {
+					Vma.vmaDestroyBuffer(vma, buf, alloc);
+				}
+			}
+		});
 
 		visibleMeshletsRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
 		indirectCmdRing = taskShaderMode ? null : new GpuBuf[RING_FRAMES];
@@ -258,7 +367,6 @@ final class VulkanMeshArena {
 					VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 				meshFrameRing[i] = createHostWriteBuffer(MESH_FRAME_BYTES,
 					VK12.VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-				stagingRing[i] = createStagingBuffer(INITIAL_STAGING_BYTES);
 				if (taskShaderMode) {
 					sectionVisRing[i] = createHostWriteBuffer((long) INITIAL_SECTIONS * 4L,
 						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -269,7 +377,8 @@ final class VulkanMeshArena {
 						VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 				}
 			}
-			copyRegionAddr = MemoryUtil.nmemCallocChecked(taskShaderMode ? 1L : VIS_COPY_BATCH, VkBufferCopy.SIZEOF);
+			copyRegionCapacity = VIS_COPY_BATCH;
+			copyRegionAddr = MemoryUtil.nmemCallocChecked(copyRegionCapacity, VkBufferCopy.SIZEOF);
 		} catch (Throwable failure) {
 			close(null);
 			throw failure;
@@ -331,61 +440,62 @@ final class VulkanMeshArena {
 		quadAlloc.grow(capacity);
 	}
 
-	/** Advances the 3-frame ring, reclaims retired section allocations, and shrinks oversized staging rings. */
+	/**
+	 * Advances the per-frame ring, frees section allocations whose last reader has completed, and
+	 * trims idle staging slabs.
+	 */
 	void beginFrame(VulkanDevice device, VulkanCommandEncoder encoder) {
 		if (firstWorldFrame) {
 			firstWorldFrame = false;
 			reserveWorldQuads(device, encoder);
 		}
-		stagingLastUsage[ringSlot] = staging.finishFrame();
-		frameCounter++;
-		ringSlot = (ringSlot + 1) % RING_FRAMES;
-		boolean resetShrink = resetShrinkFrames > 0;
-		if (resetShrink) {
-			resetShrinkFrames--;
+		VulkanEncoderBridge bridge = (VulkanEncoderBridge) encoder;
+		destroyEncoder = encoder;
+		// Copies gathered by an earlier drain must not wait for a later slab to wrap onto them.
+		flushUploads(encoder, bridge);
+		recordSubmit = bridge.ephemera$currentSubmitIndex();
+		long completed = bridge.ephemera$completedSubmitIndex();
+		boolean polled = false;
+		ringSlot = (ringSlot + 1) & (RING_FRAMES - 1);
+		// One frame per submit keeps the ring safe at any queue depth up to RING_FRAMES - 1. If frames
+		// ever outrun submits, poll once and wait for the slot's last reader instead of overwriting it.
+		long slotSubmit = ringSubmits[ringSlot];
+		if (slotSubmit > completed && slotSubmit < recordSubmit) {
+			completed = bridge.ephemera$pollCompletedSubmitIndex();
+			polled = true;
+			if (slotSubmit > completed) {
+				bridge.ephemera$awaitSubmitCompletion(slotSubmit, Long.MAX_VALUE);
+				completed = bridge.ephemera$pollCompletedSubmitIndex();
+			}
 		}
+		ringSubmits[ringSlot] = recordSubmit;
 
-		if (!EphemeraCommon.config().memoryTrimNativeBuffers) {
-			stagingIdleSinceNs[ringSlot] = 0L;
-		} else {
-			GpuBuf cur = stagingRing[ringSlot];
-			if (cur != null && cur.byteSize > INITIAL_STAGING_BYTES) {
-				// A reset skips only the idle timer: a slot whose last frame still needed the large
-				// buffer (e.g. the re-upload burst after a reset) is kept, so it cannot churn.
-				if (stagingLastUsage[ringSlot] <= INITIAL_STAGING_BYTES / 2L) {
-					long nowNs = System.nanoTime();
-					long sinceNs = stagingIdleSinceNs[ringSlot];
-					if (sinceNs == 0L) {
-						stagingIdleSinceNs[ringSlot] = nowNs;
-					}
-					if (resetShrink || (sinceNs != 0L && nowNs - sinceNs >= STAGING_SHRINK_IDLE_NS)) {
-						long oldBytes = cur.byteSize;
-						long oldBuf = cur.buffer;
-						long oldAlloc = cur.allocation;
-						stagingRing[ringSlot] = createStagingBuffer(INITIAL_STAGING_BYTES);
-						stagingIdleSinceNs[ringSlot] = 0L;
-						encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
-						MemoryPressurePolicy.recordNativeReclaimed(oldBytes - INITIAL_STAGING_BYTES);
-					}
-				} else {
-					stagingIdleSinceNs[ringSlot] = 0L;
+		if (EphemeraCommon.config().memoryTrimNativeBuffers) {
+			long nowNs = System.nanoTime();
+			if (nowNs - lastStagingTrimNs >= STAGING_TRIM_INTERVAL_NS) {
+				lastStagingTrimNs = nowNs;
+				if (!polled) {
+					completed = bridge.ephemera$pollCompletedSubmitIndex();
+					polled = true;
+				}
+				int before = staging.slabCount();
+				staging.trim(completed);
+				int trimmed = before - staging.slabCount();
+				if (trimmed > 0) {
+					MemoryPressurePolicy.recordNativeReclaimed(trimmed * VulkanStagingSlabs.SLAB_BYTES);
 				}
 			}
 		}
 
-		DeferredFreeQueue reclaim = deferRings[frameCounter & (DEFER_FRAMES - 1)];
-		for (int i = 0; i < reclaim.count; i++) {
-			int slot = reclaim.slots[i];
-			if (slot >= 0) {
-				pushFreeSlot(slot);
+		if (deferredFrees.size() > 0) {
+			if (!polled) {
+				completed = bridge.ephemera$pollCompletedSubmitIndex();
 			}
-			quadAlloc.free(reclaim.quadHandles[i]);
-			meshletAlloc.free(reclaim.meshletHandles[i]);
+			deferredFrees.reclaim(completed, freeSink);
 		}
-		reclaim.count = 0;
 
-		// Drain off-thread mesh releases (e.g. worker empty-mesh CompileTask.doTask) into the current
-		// defer bucket so they wait the full DEFER_FRAMES frames without ever racing deferRings.
+		// Off-thread mesh releases (e.g. worker empty-mesh CompileTask.doTask) join the queue here,
+		// tagged with the current submit like any render-thread release.
 		VulkanMeshSectionHandle offThread;
 		while ((offThread = pendingOffThreadFrees.poll()) != null) {
 			deferFreeSectionOnRenderThread(offThread);
@@ -393,14 +503,20 @@ final class VulkanMeshArena {
 	}
 
 	/**
-	 * Uploads one baked section's quads, relocated meshlets, and 64-byte {@code SectionMeta}
-	 * into the persistent device-local arena.
+	 * Uploads one baked section's quads, meshlets and 64-byte {@code SectionMeta} into the
+	 * persistent device-local arena. The copies are gathered; {@link #flushUploads} records them.
+	 *
+	 * <p>Task mode copies the baked meshlet words unchanged: they hold section-local quad indices,
+	 * and the task shader adds the section's {@code quadBase} from its {@code SectionMeta}. The
+	 * compute fallback reads meshlets without their section, so it still tags each with its slot.
 	 */
 	VulkanMeshSectionHandle uploadSection(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge,
 										  BakedSectionMeshlets baked, float initialVisibility) {
 		if (closed) {
 			return null;
 		}
+		destroyEncoder = encoder;
+		recordSubmit = bridge.ephemera$currentSubmitIndex();
 		if (freeSlotCount == 0 && !growSectionMeta(encoder, bridge)) {
 			return null;
 		}
@@ -428,7 +544,6 @@ final class VulkanMeshArena {
 			}
 		}
 
-		int slot = freeSlots[--freeSlotCount];
 		int quadBase = MeshletSlabAllocator.offsetOf(qHandle);
 		int meshletBase = MeshletSlabAllocator.offsetOf(mHandle);
 
@@ -437,36 +552,35 @@ final class VulkanMeshArena {
 		long quadBytes = (long) quadWordCount * 4L;
 		long meshletBytes = (long) meshletWordCount * 4L;
 		long totalStage = align16(quadBytes) + align16(meshletBytes) + SECTION_META_BYTES;
-		long stageBase = reserveStaging(encoder, totalStage);
-		if (stageBase < 0L) {
-			pushFreeSlot(slot);
+		long global = staging.reserve(totalStage, recordSubmit, bridge.ephemera$completedSubmitIndex());
+		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
 			quadAlloc.free(qHandle);
 			meshletAlloc.free(mHandle);
 			return null;
 		}
+		int slot = freeSlots[--freeSlotCount];
 
-		GpuBuf stage = stagingRing[ringSlot];
+		GpuBuf stage = staging.buffer(global);
+		long stageBase = staging.localOffset(global);
 		long ptr = stage.mappedPtr + stageBase;
 
-		int[] qw = baked.quadWords;
 		if (quadWordCount > 0) {
-			MemoryUtil.memIntBuffer(ptr, quadWordCount).put(qw, 0, quadWordCount);
+			MemoryUtil.memIntBuffer(ptr, quadWordCount).put(baked.quadWords, 0, quadWordCount);
 		}
 
-		long mStageOff = stageBase + align16(quadBytes);
-		long mPtr = stage.mappedPtr + mStageOff;
+		long mPtr = ptr + align16(quadBytes);
 		int[] mw = baked.meshletWords;
-		int slotShift = slot << 10;
-		for (int m = 0, off = 0; m < totalMeshlets; m++, off += 4) {
-			long dst = mPtr + ((long) off << 2);
-			MemoryUtil.memPutInt(dst, mw[off] + quadBase);
-			MemoryUtil.memPutInt(dst + 4L, mw[off + 1] | slotShift);
-			MemoryUtil.memPutInt(dst + 8L, mw[off + 2]);
-			MemoryUtil.memPutInt(dst + 12L, mw[off + 3]);
+		if (meshletWordCount > 0) {
+			MemoryUtil.memIntBuffer(mPtr, meshletWordCount).put(mw, 0, meshletWordCount);
+		}
+		if (!taskShaderMode) {
+			int slotShift = slot << 10;
+			for (int off = 1; off < meshletWordCount; off += 4) {
+				MemoryUtil.memPutInt(mPtr + ((long) off << 2), mw[off] | slotShift);
+			}
 		}
 
-		long sStageOff = mStageOff + align16(meshletBytes);
-		long sPtr = stage.mappedPtr + sStageOff;
+		long sPtr = mPtr + align16(meshletBytes);
 		MemoryUtil.memPutInt(sPtr, baked.sectionX);
 		MemoryUtil.memPutInt(sPtr + 4L, baked.sectionY);
 		MemoryUtil.memPutInt(sPtr + 8L, baked.sectionZ);
@@ -478,7 +592,7 @@ final class VulkanMeshArena {
 		MemoryUtil.memPutFloat(sPtr + 32L, baked.planes[3]);
 		MemoryUtil.memPutFloat(sPtr + 36L, baked.planes[4]);
 		MemoryUtil.memPutFloat(sPtr + 40L, baked.planes[5]);
-		MemoryUtil.memPutFloat(sPtr + 44L, 0.0f);
+		MemoryUtil.memPutInt(sPtr + 44L, quadBase);
 		MemoryUtil.memPutInt(sPtr + 48L, meshletBase);
 		MemoryUtil.memPutInt(sPtr + 52L, baked.solidMeshletCount);
 		MemoryUtil.memPutInt(sPtr + 56L, meshletBase + baked.solidMeshletCount);
@@ -488,11 +602,27 @@ final class VulkanMeshArena {
 			Vma.vmaFlushAllocation(vma, stage.allocation, stageBase, totalStage);
 		}
 
-		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
-		copyRegion(cmd, stage.buffer, stageBase, quadBuf.buffer, (long) quadBase * MeshletBaker.BYTES_PER_QUAD, quadBytes);
-		copyRegion(cmd, stage.buffer, mStageOff, meshletBuf.buffer, (long) meshletBase * MeshletBaker.BYTES_PER_MESHLET, meshletBytes);
-		copyRegion(cmd, stage.buffer, sStageOff, sectionMetaBuf.buffer, (long) slot * SECTION_META_BYTES, SECTION_META_BYTES);
-		bridge.ephemera$markTransferWrite();
+		long quadDst = (long) quadBase * MeshletBaker.BYTES_PER_QUAD;
+		long meshletDst = (long) meshletBase * MeshletBaker.BYTES_PER_MESHLET;
+		long metaDst = (long) slot * SECTION_META_BYTES;
+		long mOff = align16(quadBytes);
+		long sOff = mOff + align16(meshletBytes);
+		if (global == Long.MAX_VALUE) {
+			// A section larger than a slab: its dedicated buffer is copied out right away.
+			flushUploads(encoder, bridge);
+			VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+			bridge.ephemera$recordBufferTransferWrite(quadBuf.buffer, quadDst, quadBytes);
+			copyRegion(cmd, stage.buffer, 0L, quadBuf.buffer, quadDst, quadBytes);
+			bridge.ephemera$recordBufferTransferWrite(meshletBuf.buffer, meshletDst, meshletBytes);
+			copyRegion(cmd, stage.buffer, mOff, meshletBuf.buffer, meshletDst, meshletBytes);
+			bridge.ephemera$recordBufferTransferWrite(sectionMetaBuf.buffer, metaDst, SECTION_META_BYTES);
+			copyRegion(cmd, stage.buffer, sOff, sectionMetaBuf.buffer, metaDst, SECTION_META_BYTES);
+			staging.recorded(global, recordSubmit);
+		} else {
+			quadCopies.add(global, quadDst, quadBytes);
+			meshletCopies.add(global + mOff, meshletDst, meshletBytes);
+			metaCopies.add(global + sOff, metaDst, SECTION_META_BYTES);
+		}
 		if (taskShaderMode) {
 			recordSectionVisibility(slot, initialVisibility);
 		}
@@ -522,11 +652,14 @@ final class VulkanMeshArena {
 			return;
 		}
 		long bytes = (long) count * 4L;
-		long stageBase = reserveStaging(encoder, bytes);
-		if (stageBase < 0L) {
+		recordSubmit = bridge.ephemera$currentSubmitIndex();
+		destroyEncoder = encoder;
+		long global = staging.reserve(bytes, recordSubmit, bridge.ephemera$completedSubmitIndex());
+		if (global == com.ephemera.core.render.StagingSlabs.INVALID) {
 			return;
 		}
-		GpuBuf stage = stagingRing[ringSlot];
+		GpuBuf stage = staging.buffer(global);
+		long stageBase = staging.localOffset(global);
 		long ptr = stage.mappedPtr + stageBase;
 		for (int i = 0; i < count; i++) {
 			MemoryUtil.memPutFloat(ptr + ((long) i << 2), updates.value(i));
@@ -534,12 +667,15 @@ final class VulkanMeshArena {
 		if (!stage.coherent) {
 			Vma.vmaFlushAllocation(vma, stage.allocation, stageBase, bytes);
 		}
+		// Earlier section uploads may still target the same metadata buffer.
+		flushUploads(encoder, bridge);
 		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+		bridge.ephemera$recordBufferTransferWrite(sectionMetaBuf.buffer, 0L, sectionMetaBuf.byteSize);
 		for (int off = 0; off < count; off += VIS_COPY_BATCH) {
 			int batch = writeVisibilityCopies(copyRegionAddr, stageBase, updates, off);
 			VK12.nvkCmdCopyBuffer(cmd, stage.buffer, sectionMetaBuf.buffer, batch, copyRegionAddr);
 		}
-		bridge.ephemera$markTransferWrite();
+		staging.recorded(global, recordSubmit);
 		updates.uploaded();
 	}
 
@@ -633,7 +769,10 @@ final class VulkanMeshArena {
 			return;
 		}
 		handle.released = true;
-		deferRings[frameCounter & (DEFER_FRAMES - 1)].add(handle.slot, handle.quadHandle, handle.meshletHandle);
+		// Draws recorded into the current submit may still read the section.
+		long submit = destroyEncoder instanceof VulkanEncoderBridge bridge
+			? bridge.ephemera$currentSubmitIndex() : recordSubmit;
+		deferredFrees.add(handle.slot, handle.quadHandle, handle.meshletHandle, submit);
 	}
 
 	void resetAllSections(VulkanCommandEncoder encoder) {
@@ -673,14 +812,12 @@ final class VulkanMeshArena {
 		for (int i = 0; i < sectionCapacity; i++) {
 			freeSlots[i] = sectionCapacity - 1 - i;
 		}
-		for (DeferredFreeQueue q : deferRings) {
-			q.count = 0;
-		}
+		deferredFrees.clear();
+		quadCopies.clear();
+		meshletCopies.clear();
+		metaCopies.clear();
 		pendingOffThreadFrees.clear();
 		Arrays.fill(ringTasksVersion, 0L);
-		Arrays.fill(stagingIdleSinceNs, 0L);
-		// Trim idle oversized staging slots as each comes back around the ring (old buffers are destroyed deferred).
-		resetShrinkFrames = RING_FRAMES;
 	}
 
 	private void replaceDeviceBuffer(VulkanCommandEncoder encoder, GpuBuf target, long newBytes, int usage) {
@@ -720,7 +857,9 @@ final class VulkanMeshArena {
 		destroyBuffer(quadBuf);
 		destroyBuffer(meshletBuf);
 		destroyBuffer(sectionMetaBuf);
-		destroyRing(stagingRing);
+		if (staging != null) {
+			staging.forEachBuffer(this::destroyBuffer);
+		}
 		destroyRing(visibleTasksRing);
 		destroyRing(cullParamsRing);
 		destroyRing(meshFrameRing);
@@ -804,6 +943,8 @@ final class VulkanMeshArena {
 	}
 
 	private void growDeviceBuffer(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge, GpuBuf target, long newBytes) {
+		// Gathered copies still address the old buffer; record them before it is copied over.
+		flushUploads(encoder, bridge);
 		int ssboFlags = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 			| VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 		GpuBuf grown = createDeviceBuffer(newBytes, ssboFlags);
@@ -819,26 +960,60 @@ final class VulkanMeshArena {
 		// barriers are flushed ahead of the old->grown buffer copy.
 		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
 		bridge.ephemera$flushBarriers();
+		bridge.ephemera$recordBufferTransferWrite(grown.buffer, 0L, oldSize);
 		copyRegion(cmd, oldBuf, 0L, grown.buffer, 0L, oldSize);
 		// Flush immediately so subsequent section uploads into coalesced free holes (< oldSize)
 		// cannot race with the old->grown copy on the same command buffer (WAW transfer hazard).
-		bridge.ephemera$markTransferWrite();
 		bridge.ephemera$flushBarriers();
 	}
 
-	private long reserveStaging(VulkanCommandEncoder encoder, long bytes) {
-		long aligned = align16(bytes);
-		GpuBuf cur = stagingRing[ringSlot];
-		long newSize = staging.replacementBytes(cur.byteSize, aligned);
-		if (newSize != 0) {
-			GpuBuf bigger = createStagingBuffer(newSize);
-			long oldBuf = cur.buffer;
-			long oldAlloc = cur.allocation;
-			stagingRing[ringSlot] = bigger;
-			staging.replaced();
-			encoder.queueForDestroy(() -> Vma.vmaDestroyBuffer(vma, oldBuf, oldAlloc));
+	/**
+	 * Records every gathered section copy: one {@code vkCmdCopyBuffer} per destination pool and
+	 * staging slab. Call after a drain, before draws read the pools, and before a pool is replaced.
+	 */
+	void flushUploads(VulkanCommandEncoder encoder, VulkanEncoderBridge bridge) {
+		if (closed || quadCopies.count() + meshletCopies.count() + metaCopies.count() == 0) {
+			return;
 		}
-		return staging.reserve(aligned);
+		recordSubmit = bridge.ephemera$currentSubmitIndex();
+		VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+		recordCopies(cmd, bridge, quadCopies, quadBuf);
+		recordCopies(cmd, bridge, meshletCopies, meshletBuf);
+		recordCopies(cmd, bridge, metaCopies, sectionMetaBuf);
+	}
+
+	private void recordCopies(VkCommandBuffer cmd, VulkanEncoderBridge bridge, CopyBatch batch, GpuBuf dst) {
+		int count = batch.count();
+		if (count == 0) {
+			return;
+		}
+		if (copyRegionCapacity < count) {
+			long grown = Math.max(count, copyRegionCapacity * 2L);
+			long addr = MemoryUtil.nmemRealloc(copyRegionAddr, grown * VkBufferCopy.SIZEOF);
+			if (addr == 0L) {
+				throw new OutOfMemoryError("mesh arena copy regions");
+			}
+			copyRegionAddr = addr;
+			copyRegionCapacity = grown;
+		}
+		bridge.ephemera$recordBufferTransferWrite(dst.buffer, batch.minDst(), batch.dstSpan());
+		// Runs that read the same slab become one copy command.
+		int runStart = 0;
+		while (runStart < count) {
+			GpuBuf src = staging.buffer(batch.srcOffset(runStart));
+			int n = 0;
+			int i = runStart;
+			for (; i < count && staging.buffer(batch.srcOffset(i)) == src; i++, n++) {
+				long region = copyRegionAddr + (long) n * VkBufferCopy.SIZEOF;
+				MemoryUtil.memPutLong(region + VkBufferCopy.SRCOFFSET, staging.localOffset(batch.srcOffset(i)));
+				MemoryUtil.memPutLong(region + VkBufferCopy.DSTOFFSET, batch.dstOffset(i));
+				MemoryUtil.memPutLong(region + VkBufferCopy.SIZE, batch.size(i));
+				staging.recorded(batch.srcOffset(i), recordSubmit);
+			}
+			VK12.nvkCmdCopyBuffer(cmd, src.buffer, dst.buffer, n, copyRegionAddr);
+			runStart = i;
+		}
+		batch.clear();
 	}
 
 	private void pushFreeSlot(int slot) {

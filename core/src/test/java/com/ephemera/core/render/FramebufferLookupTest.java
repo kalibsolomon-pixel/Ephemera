@@ -3,8 +3,20 @@ package com.ephemera.core.render;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FramebufferLookupTest {
+	@Test
+	void offsetCopiesOnlyUseTheFastCacheWithoutDepth() {
+		assertTrue(FramebufferLookup.cacheableDepth(false, 0, 0));
+		assertTrue(FramebufferLookup.cacheableDepth(false, 0, 2));
+		assertTrue(FramebufferLookup.cacheableDepth(true, 6, 0));
+		assertFalse(FramebufferLookup.cacheableDepth(true, 0, 0));
+		assertFalse(FramebufferLookup.cacheableDepth(true, 6, 2));
+		assertFalse(FramebufferLookup.cacheableDepth(true, 6, -1));
+	}
+
 	@Test
 	void matchesAllFourKeyComponents() {
 		FramebufferLookup cache = new FramebufferLookup();
@@ -22,7 +34,7 @@ class FramebufferLookupTest {
 	@Test
 	void wrapsAndInvalidatesByDeletedFramebufferHandle() {
 		FramebufferLookup cache = new FramebufferLookup();
-		for (int color = 1; color <= 5; color++) {
+		for (int color = 1; color <= FramebufferLookup.CAPACITY + 1; color++) {
 			cache.remember(color, 0, 0, 0, 100 + color);
 		}
 		assertEquals(0, cache.find(1, 0, 0, 0));

@@ -73,11 +73,27 @@ abstract class FrameGraphResourcesMixin {
 		}
 		List<?> internals = this.internalResources;
 		List<?> externals = this.externalResources;
+		ephemera$recycleResourceHandles(internals);
+		ephemera$recycleResourceHandles(externals);
 		this.passes = List.of();
 		this.internalResources = List.of();
 		this.externalResources = List.of();
 		FrameGraphPool.recycleList(passList);
 		FrameGraphPool.recycleList(internals);
 		FrameGraphPool.recycleList(externals);
+	}
+
+	@Unique
+	private static void ephemera$recycleResourceHandles(List<?> resources) {
+		for (int i = 0, n = resources.size(); i < n; i++) {
+			if (resources.get(i) instanceof FrameGraphPool.ResourceHandleRoot root) {
+				FrameGraphPool.ReleasableHandle h = root.ephemera$initialHandle();
+				while (h != null) {
+					FrameGraphPool.ReleasableHandle next = h.ephemera$nextAliasedHandle();
+					h.ephemera$recycleHandleBitSet();
+					h = next;
+				}
+			}
+		}
 	}
 }

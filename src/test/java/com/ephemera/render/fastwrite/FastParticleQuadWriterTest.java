@@ -1,5 +1,6 @@
 package com.ephemera.render.fastwrite;
 
+import com.ephemera.core.render.ParticleSnapshotLayout;
 import java.nio.ByteBuffer;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
@@ -44,6 +45,48 @@ final class FastParticleQuadWriterTest {
 				assertEquals(corners[i][3], MemoryUtil.memGetFloat(vAddr + 16), "v corner " + i);
 				assertEquals(expectedColor, MemoryUtil.memGetInt(vAddr + 20), "color corner " + i);
 				assertEquals(expectedLight, MemoryUtil.memGetInt(vAddr + 24), "light corner " + i);
+			}
+		} finally {
+			MemoryUtil.memFree(buf);
+		}
+	}
+
+	/**
+	 * The GPU snapshot path rebuilds each quad in the vertex shader. Its CPU reference must produce
+	 * the quad this writer produces from the CPU path's inputs: camera rotation, the vanilla
+	 * rotateZ by the interpolated roll only when roll != 0, and the interpolated center.
+	 */
+	@Test
+	void snapshotShaderReferenceMatchesTheCpuQuadForZeroAndNonZeroRoll() {
+		int stride = FastVertexLayout.PARTICLE.stride;
+		ByteBuffer buf = MemoryUtil.memAlloc(stride * 4);
+		try {
+			long addr = MemoryUtil.memAddress(buf);
+			Quaternionf camera = new Quaternionf().rotationYXZ(0.7f, -0.3f, 0.05f);
+			float[] cam = {camera.x, camera.y, camera.z, camera.w};
+			float[] rel = {1f, 2f, 3f, 1.5f, 2.25f, 2.5f};
+			float[] offset = {0.25f, -0.5f, 0.125f};
+			float[] uv = {0.125f, 0.25f, 0.5f, 0.75f};
+			float t = 0.35f, size = 0.2f, oRoll = 0.2f;
+			float[] out = new float[5];
+			for (float roll : new float[] {0f, 0.6f, -2.5f}) {
+				Quaternionf q = new Quaternionf(camera);
+				if (roll != 0f) {
+					q.rotateZ(oRoll + t * (roll - oRoll));
+				}
+				float cx = rel[0] + (rel[3] - rel[0]) * t + offset[0];
+				float cy = rel[1] + (rel[4] - rel[1]) * t + offset[1];
+				float cz = rel[2] + (rel[5] - rel[2]) * t + offset[2];
+				FastParticleQuadWriter.writeQuad(addr, stride, cx, cy, cz, q.x, q.y, q.z, q.w, size, uv[0], uv[1], uv[2], uv[3], -1, 0);
+				for (int corner = 0; corner < 4; corner++) {
+					ParticleSnapshotLayout.corner(rel, oRoll, roll, size, uv, offset, cam, t, corner, out);
+					long v = addr + (long) corner * stride;
+					assertEquals(MemoryUtil.memGetFloat(v), out[0], 1e-6f, "x corner " + corner + " roll " + roll);
+					assertEquals(MemoryUtil.memGetFloat(v + 4), out[1], 1e-6f, "y corner " + corner + " roll " + roll);
+					assertEquals(MemoryUtil.memGetFloat(v + 8), out[2], 1e-6f, "z corner " + corner + " roll " + roll);
+					assertEquals(MemoryUtil.memGetFloat(v + 12), out[3], "u corner " + corner);
+					assertEquals(MemoryUtil.memGetFloat(v + 16), out[4], "v corner " + corner);
+				}
 			}
 		} finally {
 			MemoryUtil.memFree(buf);

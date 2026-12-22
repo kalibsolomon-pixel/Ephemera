@@ -2,7 +2,9 @@ package com.ephemera.render.terrain;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.render.GlVendor;
 import com.mojang.blaze3d.systems.DeviceFeatures;
+import com.mojang.blaze3d.systems.DeviceInfo;
 import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.UberGpuBuffer;
@@ -233,7 +235,10 @@ public final class TerrainFeatures {
 			boolean direct = features.multiDrawDirectSeparate();
 			// Prefer hardware multi-draw indirect on both OpenGL and Vulkan: AMD OpenGL emulates
 			// glMultiDrawElementsBaseVertex on CPU whereas ARB_multi_draw_indirect runs in hardware.
-			deviceDirectMultiDraw = direct && (!indirect || (FORCE_DIRECT && !FORCE_INDIRECT));
+			// Old Intel drivers advertise indirect multi-draw but corrupt it (sodium#179).
+			DeviceInfo info = device.getDeviceInfo();
+			boolean preferDirect = FORCE_DIRECT || GlVendor.couldBeIntelGen7(info.name(), info.vendorName());
+			deviceDirectMultiDraw = direct && (!indirect || (preferDirect && !FORCE_INDIRECT));
 			deviceMultiDraw = indirect || direct;
 			checkedDevice = device;
 			if (!deviceMultiDraw) {

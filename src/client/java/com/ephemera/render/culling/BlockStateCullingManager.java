@@ -19,47 +19,71 @@ import org.joml.Matrix4fc;
 
 public final class BlockStateCullingManager {
     private static final Direction[] DIRECTIONS = Direction.values();
-    private static final ThreadLocal<BlockPos.MutableBlockPos> LEAF_POS = ThreadLocal.withInitial(BlockPos.MutableBlockPos::new);
-    /** Active section region when {@code FastSectionCompiler} already runs bitmask-filtered CHECK_SURROUNDING leaf culling. */
-    private static final ThreadLocal<BlockAndTintGetter> COMPILER_LEAF_REGION = new ThreadLocal<>();
+    private static final class LeafScratch {
+        final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockAndTintGetter compilerRegion;
+        BlockAndTintGetter depthWorld;
+        int depthX, depthY, depthZ, depthLimit, depthMask;
+    }
+
+    private static final ThreadLocal<LeafScratch> LEAF_SCRATCH = ThreadLocal.withInitial(LeafScratch::new);
     private BlockStateCullingManager() { }
 
     public static void beginCompilerLeafCulling(BlockAndTintGetter region) {
-        COMPILER_LEAF_REGION.set(region);
+        LeafScratch scratch = LEAF_SCRATCH.get();
+        scratch.compilerRegion = region;
+        scratch.depthWorld = null;
     }
 
     public static void endCompilerLeafCulling() {
-        COMPILER_LEAF_REGION.remove();
+        LeafScratch scratch = LEAF_SCRATCH.get();
+        scratch.compilerRegion = null;
+        scratch.depthWorld = null;
     }
 
     public static boolean isCompilerHandlingCheckSurrounding(BlockAndTintGetter world) {
-        if (world == null || COMPILER_LEAF_REGION.get() != world) {
+        if (world == null || LEAF_SCRATCH.get().compilerRegion != world) {
             return false;
         }
         EphemeraConfig cfg = EphemeraCommon.config();
         return cfg.blockStateCulling && cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.CHECK_SURROUNDING;
     }
 
-    /** Whole-block leaf culling for CHECK_SURROUNDING (all 6 neighbors opaque solid). */
+    /** Whole-block leaf culling for CHECK_SURROUNDING (all 6 neighbors opaque solid) and single-pass DEPTH mask. */
     public static boolean enclosedLeaf(BlockAndTintGetter world, BlockPos pos, BlockState state) {
         EphemeraConfig cfg = EphemeraCommon.config();
         if (!cfg.blockStateCulling || cfg.leavesCullingMode == null || cfg.leavesCullingMode == EphemeraConfig.LeavesCullingMode.OFF
                 || !(state.getBlock() instanceof LeavesBlock) || state.hasOffsetFunction()) return false;
         LeafCullingPolicy.Mode mode = toPolicyMode(cfg.leavesCullingMode);
         if (mode == LeafCullingPolicy.Mode.FAST_OPAQUE) return false;
+        LeafScratch ls = LEAF_SCRATCH.get();
+        BlockPos.MutableBlockPos scratch = ls.pos;
         if (mode == LeafCullingPolicy.Mode.DEPTH) {
-            // Fast whole-block skip only when all 6 faces are covered to the configured depth
-            // (saves per-face model lookup for deeply buried canopy cores).
+            // Single-pass 6-bit depth mask: skip entire leaf if all 6 faces are covered, otherwise
+            // memoize the per-direction bits so ModelBlockRenderer.shouldRenderFace avoids re-walking
+            // the same 6 neighbor rays immediately afterwards.
             int depth = LeafCullingPolicy.clampDepth(cfg.leavesCullingDepth);
-            BlockPos.MutableBlockPos scratch = LEAF_POS.get();
+            int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+            int coveredMask = 0;
             for (Direction direction : DIRECTIONS) {
-                if (!leafDirectionCovered(world, pos.getX(), pos.getY(), pos.getZ(), direction, depth, scratch)) {
-                    return false;
+                if (leafDirectionCovered(world, x, y, z, direction, depth, scratch)) {
+                    coveredMask |= 1 << direction.get3DDataValue();
                 }
             }
-            return true;
+            if (coveredMask == 0x3F) {
+                ls.depthWorld = null;
+                return true;
+            }
+            if (ls.compilerRegion == world) {
+                ls.depthWorld = world;
+                ls.depthX = x;
+                ls.depthY = y;
+                ls.depthZ = z;
+                ls.depthLimit = depth;
+                ls.depthMask = coveredMask;
+            }
+            return false;
         }
-        BlockPos.MutableBlockPos scratch = LEAF_POS.get();
         int mask = 0;
         for (Direction direction : DIRECTIONS) {
             scratch.set(pos.getX() + direction.getStepX(),
@@ -82,10 +106,15 @@ public final class BlockStateCullingManager {
             return false;
         }
         int depth = LeafCullingPolicy.clampDepth(cfg.leavesCullingDepth);
-        BlockPos.MutableBlockPos scratch = LEAF_POS.get();
         int nx = neighborPos.getX(), ny = neighborPos.getY(), nz = neighborPos.getZ();
         int sx = direction.getStepX(), sy = direction.getStepY(), sz = direction.getStepZ();
-        int limit = Math.min(depth, lookaheadLimit(nx - sx, ny - sy, nz - sz, direction));
+        int lx = nx - sx, ly = ny - sy, lz = nz - sz;
+        LeafScratch ls = LEAF_SCRATCH.get();
+        if (ls.depthWorld == world && ls.depthX == lx && ls.depthY == ly && ls.depthZ == lz && ls.depthLimit == depth) {
+            return (ls.depthMask & (1 << direction.get3DDataValue())) != 0;
+        }
+        BlockPos.MutableBlockPos scratch = ls.pos;
+        int limit = Math.min(depth, lookaheadLimit(lx, ly, lz, direction));
         int cover = 0;
         for (int i = 0; i < limit; i++) {
             scratch.set(nx + sx * i, ny + sy * i, nz + sz * i);

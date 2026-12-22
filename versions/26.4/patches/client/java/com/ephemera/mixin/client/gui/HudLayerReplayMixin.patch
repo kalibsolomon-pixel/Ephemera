@@ -1,0 +1,18 @@
+--- client/java/com/ephemera/mixin/client/gui/HudLayerReplayMixin.java
++++ client/java/com/ephemera/mixin/client/gui/HudLayerReplayMixin.java
+@@ -29,12 +29,12 @@
+ 
+ 	@WrapOperation(
+ 		method = "extractChat",
+-		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;IIILnet/minecraft/client/gui/components/ChatComponent$DisplayMode;Z)V")
++		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;ILnet/minecraft/client/gui/components/ChatComponent$DisplayMode;Z)V")
+ 	)
+ 	private void ephemera$replayChat(ChatComponent chat, GuiGraphicsExtractor graphics, Font font, int ticks,
+-			int mouseX, int mouseY, ChatComponent.DisplayMode mode, boolean changeCursor, Operation<Void> original) {
++			ChatComponent.DisplayMode mode, boolean changeCursor, Operation<Void> original) {
+ 		if (HudLayerReplay.CHAT.replay(graphics, chat)) return;
+-		original.call(chat, graphics, font, ticks, mouseX, mouseY, mode, changeCursor);
++		original.call(chat, graphics, font, ticks, mode, changeCursor);
+ 		HudLayerReplay.CHAT.record(graphics);
+ 	}
+ }

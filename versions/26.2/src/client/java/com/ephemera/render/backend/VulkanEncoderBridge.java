@@ -20,6 +20,15 @@ public interface VulkanEncoderBridge {
 	/** Marks that a transfer write occurred on the current command buffer (deferred barrier). */
 	void ephemera$markTransferWrite();
 
+	/**
+	 * Records a buffer transfer write that reads only fresh staging memory. Call before recording
+	 * the copy: a range that overlaps a pending transfer or a tracked graphics read is synchronized
+	 * first, and unlike {@link #ephemera$markTransferWrite()} later disjoint transfers keep coalescing.
+	 */
+	default void ephemera$recordBufferTransferWrite(long buffer, long offset, long length) {
+		ephemera$markTransferWrite();
+	}
+
 	/** Records a graphics-stage buffer read so disjoint buffer transfers can skip premature graphics barriers. */
 	void ephemera$recordGraphicsBufferRead(long bufferHandle, long offset, long length);
 
@@ -43,4 +52,24 @@ public interface VulkanEncoderBridge {
 
 	/** Queries or waits for {@code submitIndex} completion on the encoder's timeline semaphore. */
 	boolean ephemera$awaitSubmitCompletion(long submitIndex, long timeoutNs);
+
+	/** Timeline value the commands recorded now will signal when submitted. */
+	default long ephemera$currentSubmitIndex() {
+		return Long.MAX_VALUE;
+	}
+
+	/** Newest submit known to have completed, without asking the GPU. */
+	default long ephemera$completedSubmitIndex() {
+		return Long.MIN_VALUE;
+	}
+
+	/** Newest completed submit after reading the timeline semaphore once. */
+	default long ephemera$pollCompletedSubmitIndex() {
+		return ephemera$completedSubmitIndex();
+	}
+
+	/** Submits the current {@code submit()} call keeps in flight, chosen once at its start. */
+	default long ephemera$submitWaitDepth() {
+		return com.ephemera.core.render.SubmitDepth.VANILLA;
+	}
 }

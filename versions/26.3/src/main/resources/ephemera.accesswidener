@@ -8,3 +8,11 @@ accessible	class	net/minecraft/client/renderer/StagedVertexBuffer$GpuBufferPool
 accessible	class	net/minecraft/client/renderer/StagedVertexBuffer$GpuBufferPool$PendingRecycle
 accessible	class	net/minecraft/client/gui/render/GuiRenderer$Draw
 accessible	method	net/minecraft/client/gui/render/GuiRenderer$Draw	<init>	(Lnet/minecraft/client/renderer/StagedVertexBuffer$Draw;Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lnet/minecraft/client/gui/render/TextureSetup;Lnet/minecraft/client/gui/navigation/ScreenRectangle;)V
+accessible	class	com/mojang/blaze3d/framegraph/FrameGraphBuilder$Handle
+accessible	class	com/mojang/renderpearl/backend/vulkan/VulkanTransientMemory$VulkanAllocation
+accessible	class	net/minecraft/client/renderer/feature/QuadParticleFeatureRenderer$PreparedGroup
+accessible	class	com/mojang/renderpearl/backend/opengl/GlCommandEncoder
+accessible	class	com/mojang/renderpearl/backend/opengl/GlRenderPass
+accessible	class	com/mojang/renderpearl/backend/opengl/GlDevice
+accessible	class	net/minecraft/client/renderer/state/gui/GuiRenderState$Node
+accessible	method	net/minecraft/client/renderer/state/gui/GuiRenderState$Node	<init>	(Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;)V

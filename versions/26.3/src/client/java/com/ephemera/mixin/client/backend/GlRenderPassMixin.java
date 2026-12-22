@@ -1,6 +1,9 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlPassReuse;
+import java.util.Arrays;
+import org.spongepowered.asm.mixin.Mutable;
 import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
@@ -21,18 +24,45 @@ import org.spongepowered.asm.mixin.Shadow;
  * unchanged, using {@code @Overwrite} to eliminate per-call {@code CallbackInfo} allocations.
  */
 @Mixin(targets = "com.mojang.renderpearl.backend.opengl.GlRenderPass")
-abstract class GlRenderPassMixin {
+abstract class GlRenderPassMixin implements GlPassReuse {
 	@Shadow protected GlRenderPipeline pipeline;
 	@Shadow protected boolean vertexBufferDirty;
 	@Shadow protected GpuBuffer indexBuffer;
 	@Shadow protected IndexType indexType;
 	@Shadow protected boolean indexBufferDirty;
-	@Shadow @Final private ScissorState defaultScissorState;
+	@Shadow @Final @Mutable private ScissorState defaultScissorState;
 	@Shadow @Final private ScissorState scissorState;
 	@Shadow protected boolean scissorStateDirty;
 	@Shadow @Final protected ReferenceList<Object> uniforms;
 	@Shadow @Final protected BooleanList dirtyUniforms;
 	@Shadow protected boolean anyUniformDirty;
+	@Shadow @Final protected GpuBufferSlice[] vertexBuffers;
+	@Shadow protected GpuBufferSlice pushConstants;
+	@Shadow protected boolean pushConstantsDirty;
+	@Shadow @Final @Mutable protected int colorAttachmentCount;
+
+	@Override
+	public void ephemera$begin(int colors, ScissorState scissor) {
+		colorAttachmentCount = colors;
+		defaultScissorState = scissor;
+		scissorState.setFrom(scissor);
+		scissorStateDirty = true;
+	}
+
+	@Override
+	public void ephemera$clear() {
+		pipeline = null;
+		Arrays.fill(vertexBuffers, null);
+		vertexBufferDirty = true;
+		indexBuffer = null;
+		indexType = IndexType.INT;
+		indexBufferDirty = false;
+		uniforms.clear();
+		dirtyUniforms.clear();
+		anyUniformDirty = false;
+		pushConstants = null;
+		pushConstantsDirty = false;
+	}
 
 	/**
 	 * @author Ephemera

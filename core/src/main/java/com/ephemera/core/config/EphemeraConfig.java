@@ -16,13 +16,18 @@ public final class EphemeraConfig {
 	public boolean terrainBitmaskMeshing = true;
 	public boolean terrainFogOcclusion = true;
 	public boolean terrainAsyncGraphUpdates = true;
+	public boolean terrainFastOcclusionGraph = true;
 	public boolean terrainAnimateOnlyVisibleTextures = true;
 	public boolean terrainFastTranslucentSort = true;
 	public boolean terrainPrefixSumBiomeBlend = true;
 	public boolean terrainVulkanMeshShaders = true;
 	public boolean terrainVulkanGpuCulling = true;
+	// Mesh-shader terrain keeps SOLID/CUTOUT only as meshlets, without a second indexed copy.
+	public boolean terrainDirectMeshlets = true;
+	// Vulkan chunk staging in independently recycled slabs instead of one rotating buffer.
+	public boolean terrainSlabStaging = true;
 	public boolean terrainFastFrustumAndGrid = true;
-	public int chunkBuilderThreads = 0; // 0 = vanilla shared background executor; 1-32 = dedicated chunk-build pool (applies on world reload)
+	public int chunkBuilderThreads = 0; // 0 = automatic dedicated pool (up to 8 threads); 1-32 = dedicated chunk-build pool (applies on world reload)
 	public int maxSectionUploadsPerFrameMs = 4;
 
 	// --- Backend Dispatch Optimization (OpenGL + Native Vulkan) ---
@@ -34,12 +39,28 @@ public final class EphemeraConfig {
 	public VulkanLowLatencyMode backendVulkanLowLatency = VulkanLowLatencyMode.REFLEX;
 	/** Prefer tear-free uncapped VK_PRESENT_MODE_MAILBOX_KHR over IMMEDIATE when VSync is off. */
 	public boolean backendVulkanMailboxUncapped = true;
+	/** Opt in to VBlank-paced Latest Ready when VSync is off and Mailbox is unavailable. */
+	public boolean backendVulkanTearFreeUncapped = false;
+	/**
+	 * Uncapped Vulkan frames (VSync off, no FPS cap, not Ultra or capture) keep three submits in
+	 * flight and two swapchain images acquired ahead, so a late frame no longer stalls the next.
+	 */
+	public boolean backendVulkanThroughputQueue = true;
+	/** Uncapped OpenGL frames keep three submits in flight instead of two. */
+	public boolean backendGlThroughputQueue = true;
+	/**
+	 * Experimental: present and acquire on a second Vulkan queue so they overlap the next submit.
+	 * Needs a present-capable compute queue; swapchain images are then shared concurrently.
+	 */
+	public boolean backendVulkanDualQueuePresent = false;
 
 	// --- Entity, Block Entity & Block State Culling ---
 	public boolean entityOcclusionCulling = true;
 	public boolean blockEntityOcclusionCulling = true;
 	public boolean entityRendererDirectCache = true;
 	public boolean blockEntityRendererDirectCache = true;
+	/** Draws vanilla entity and block-entity models with one GPU-instanced draw per model and render type. */
+	public boolean entityGpuInstancing = true;
 	public boolean blockStateCulling = true;
 	public LeavesCullingMode leavesCullingMode = LeavesCullingMode.DEPTH;
 	public int leavesCullingDepth = 2;
@@ -59,12 +80,15 @@ public final class EphemeraConfig {
 	public boolean guiGlintRateLimit = true;
 	public int guiGlintFps = 60;
 	public boolean guiSkipTextTranslucencySort = true;
+	public boolean guiHudLayerReplay = true;
 	public boolean guiHudFrameCache = false; // opt-in
 
 	// --- Particles ---
 	public boolean particleCulling = true;
 	public boolean particleOcclusionCulling = true;
 	public boolean particleLightmapCache = true;
+	/** Snapshots vanilla particles once per tick and draws them GPU-instanced on the frames between ticks. */
+	public boolean particleGpuInstancing = true;
 	public int maxParticlesPerSheet = 16384;
 
 	// --- Memory, Loading & Engine (FerriteCore / Lithium / ScalableLux / Krypton / BadOpt / RRLS) ---
@@ -83,6 +107,7 @@ public final class EphemeraConfig {
 	public boolean engineFastCollisions = true;
 	public boolean engineFastEntityLookup = true;
 	public boolean engineFastPalettedStorage = true;
+	public boolean engineDirectLocalChunkTransfer = true;
 	public boolean engineFastWorldgenNoise = true;
 	public boolean engineFastBiomeLookup = true;
 	public boolean engineWorkerPriorityIsolation = true;

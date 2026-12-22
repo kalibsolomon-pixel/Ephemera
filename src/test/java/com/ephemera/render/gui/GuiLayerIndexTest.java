@@ -1,5 +1,9 @@
 package com.ephemera.render.gui;
 
+import com.ephemera.core.gui.GuiNodeBounds;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.state.gui.ScreenArea;
 import org.junit.jupiter.api.Test;
@@ -53,5 +57,106 @@ final class GuiLayerIndexTest {
 		assertNotSame(hugeGlyphs, index.borrowGlyphList());
 		assertSame(small, index.borrowList());
 		assertSame(smallGlyphs, index.borrowGlyphList());
+	}
+
+	@Test
+	void aggregateAndFourIndexesAgreeWithLinearSearch() {
+		Random random = new Random(98765);
+		var index = new GuiLayerIndex();
+		var union = new GuiNodeBounds();
+		for (int frame = 0; frame < 100; frame++) {
+			var lists = List.of(index.borrowList(), index.borrowList(), index.borrowList(), index.borrowList());
+			for (var list : lists) list.track(union);
+			index.borrowGlyphList().add(ICON);
+			assertTrue(union.excludes(0, 0, 2, 2, null, null, null, null));
+			for (int i = 0; i < 80; i++) {
+				var list = lists.get(random.nextInt(4));
+				if (i % 9 == 0) list.addNoBounds(() -> null);
+				else {
+					var rect = new ScreenRectangle(random.nextInt(80) - 40, random.nextInt(80) - 40,
+						random.nextInt(20) - 5, random.nextInt(20) - 5);
+					list.addWithBounds(() -> rect, rect.left(), rect.top(), rect.right(), rect.bottom());
+				}
+				var q = new ScreenRectangle(random.nextInt(120) - 60, random.nextInt(120) - 60,
+					random.nextInt(20) - 5, random.nextInt(20) - 5);
+				boolean linear = false;
+				boolean indexed = false;
+				boolean skip = union.excludes(q.left(), q.top(), q.right(), q.bottom(),
+					lists.get(0), lists.get(1), lists.get(2), lists.get(3));
+				for (var layer : lists) {
+					if (!skip) indexed |= index.intersects(q, layer);
+					for (var area : layer) {
+						var b = area.bounds();
+						linear |= b != null && b.intersects(q);
+					}
+				}
+				assertEquals(linear, indexed);
+			}
+			index.clear();
+			union.reset();
+		}
+	}
+
+	@Test
+	void touchingEdgesAndExternalListChangesRemainConservative() {
+		var index = new GuiLayerIndex();
+		var list = index.borrowList();
+		var union = new GuiNodeBounds();
+		list.track(union);
+		list.addWithBounds(ICON, 0, 0, 16, 16);
+		assertTrue(union.excludes(16, 0, 20, 8, list, null, null, null));
+		assertTrue(union.excludes(0, 16, 8, 20, list, null, null, null));
+		ScreenArea outside = () -> new ScreenRectangle(32, 32, 8, 8);
+		var other = new ArrayList<ScreenArea>(java.util.Collections.nCopies(10, ICON));
+		assertFalse(union.excludes(32, 32, 33, 33, list, other, null, null));
+		assertFalse(index.intersects(32, 32, 33, 33, other));
+		other.set(4, outside);
+		assertTrue(index.intersects(32, 32, 33, 33, other));
+		list.set(0, outside);
+		assertFalse(union.excludes(32, 32, 33, 33, list, null, null, null));
+		assertTrue(index.intersects(32, 32, 33, 33, list));
+		list.subList(0, 1).set(0, ICON);
+		assertFalse(index.intersects(32, 32, 33, 33, list));
+		assertTrue(index.intersects(1, 1, 2, 2, list));
+	}
+
+	@Test
+	void nodePoolSeparatesRootsAndExactParentsAndCapsRetention() {
+		var hud = new GuiNodePool<Object>();
+		var offscreen = new GuiNodePool<Object>();
+		Object first = new String("root"), second = new String("root");
+		Object child = new Object(), grandchild = new Object();
+		hud.recycle(null, first);
+		hud.recycle(first, child);
+		hud.recycle(child, grandchild);
+		hud.recycle(null, second);
+		assertNull(offscreen.take(null));
+		assertNull(offscreen.take(first));
+		assertSame(first, hud.take(null));
+		assertNull(hud.take(second));
+		assertSame(second, hud.take(null));
+		assertSame(child, hud.take(first));
+		assertSame(grandchild, hud.take(child));
+		assertNull(hud.take(first));
+		for (int i = 0; i < GuiNodePool.LIMIT + 10; i++) hud.recycle(null, new Object());
+		hud.recycle(first, child);
+		assertNull(hud.take(first));
+		for (int i = 0; i < GuiNodePool.LIMIT; i++) assertNotNull(hud.take(null));
+		assertNull(hud.take(null));
+		hud.recycle(first, child);
+		hud.clear();
+		assertNull(hud.take(first));
+	}
+
+	@Test
+	void poolChecksTheRealNodeAndRejectsInjectedFields() throws Exception {
+		assertTrue(GuiNodePool.safeLayout(Class.forName("net.minecraft.client.renderer.state.gui.GuiRenderState$Node")));
+		class Foreign {
+			final Foreign parent = null;
+			Foreign up;
+			List<?> elementStates, itemStates, textStates, picturesInPictureStates, glyphStates;
+			Object modData;
+		}
+		assertFalse(GuiNodePool.safeLayout(Foreign.class));
 	}
 }

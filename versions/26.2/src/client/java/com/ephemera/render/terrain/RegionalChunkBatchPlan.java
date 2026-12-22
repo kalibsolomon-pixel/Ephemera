@@ -330,6 +330,9 @@ public final class RegionalChunkBatchPlan {
 
 	private final Layer[] layers = new Layer[LAYERS.length];
 	private final IndirectBufferRing ring = new IndirectBufferRing();
+	final TranslucentSources translucentSources = new TranslucentSources();
+	private final IndirectBufferRing translucentRing = new IndirectBufferRing();
+	private @Nullable GpuBuffer translucentIndirect;
 	private static final int VERTEX_SLICE_CACHE_SLOTS = 16;
 	/** Per-frame identity ids for heap buffers, used in batch keys. */
 	private GpuBuffer[] bufferIds = new GpuBuffer[16];
@@ -381,6 +384,8 @@ public final class RegionalChunkBatchPlan {
 		owner = null;
 		textureView = null;
 		indirect = null;
+		translucentIndirect = null;
+		translucentSources.clear();
 		ubos = NO_SLICES;
 		maxIndicesRequired = 0;
 		built = false;
@@ -559,13 +564,7 @@ public final class RegionalChunkBatchPlan {
 		return slice;
 	}
 
-	/**
-	 * Forms translucent runs and lays every batch's commands out contiguously, either into
-	 * the direct multi-draw arrays or into the indirect staging buffer (then uploaded).
-	 * Must run before any render pass of the frame opens. {@code glSingleMdi} binds the batch
-	 * block in every terrain pass.
-	 */
-	void finish(GpuTextureView textureView, GpuBufferSlice[] ubos, boolean direct, boolean glSingleMdi) {
+	private void finishOrdered() {
 		Layer translucent = layers[TRANSLUCENT];
 		IndirectCommandList staged = translucent.staged;
 		Batch run = null;
@@ -579,6 +578,54 @@ public final class RegionalChunkBatchPlan {
 			}
 			run.commands.add(staged.indexCount(i), 1, staged.firstIndex(i), staged.baseVertex(i), staged.firstInstance(i));
 		}
+	}
+
+	/** Replay only translucent draws. The original indirect ring remains pinned for all opaque layers. */
+	boolean refreshTranslucent() {
+		TranslucentSources sources = translucentSources;
+		if (!built) return false;
+		if (sources.count == 0) return true;
+		Layer layer = layers[TRANSLUCENT];
+		int oldBatches = layer.batches.size();
+		if (oldBatches == 0) return false;
+		int first = direct ? layer.batches.get(0).firstCommand : 0;
+		layer.clear();
+		int l = TRANSLUCENT;
+		for (int i = 0; i < sources.count; i++) {
+			SectionDrawState state = sources.states[i];
+			if ((state.readyMask & (1 << l)) == 0) return false;
+			if ((state.customIndexMask & (1 << l)) != 0) {
+				addIndexed(l, sources.uniforms[i], state.vertexBuffers[l], state.indexBuffers[l], state.indexTypes[l],
+					state.firstIndices[l], state.indexCounts[l], sources.bases[i], sources.instances[i]);
+			} else {
+				addSequential(l, sources.uniforms[i], state.vertexBuffers[l], sources.bases[i], state.indexCounts[l], sources.instances[i]);
+			}
+		}
+		finishOrdered();
+		int total = first;
+		for (int i = 0; i < layer.batches.size(); i++) {
+			Batch batch = layer.batches.get(i);
+			batch.firstCommand = total;
+			total += batch.commands.size();
+		}
+		if (total - first != sources.count) return false;
+		lastBatches += layer.batches.size() - oldBatches;
+		if (direct) {
+			writeDirect(total, layer, first);
+			return true;
+		}
+		translucentIndirect = writeIndirect(sources.count, translucentRing, layer);
+		return translucentIndirect != null;
+	}
+
+	/**
+	 * Forms translucent runs and lays every batch's commands out contiguously, either into
+	 * the direct multi-draw arrays or into the indirect staging buffer (then uploaded).
+	 * Must run before any render pass of the frame opens. {@code glSingleMdi} binds the batch
+	 * block in every terrain pass.
+	 */
+	void finish(GpuTextureView textureView, GpuBufferSlice[] ubos, boolean direct, boolean glSingleMdi) {
+		finishOrdered();
 
 		int total = 0;
 		int batchCount = 0;
@@ -595,10 +642,10 @@ public final class RegionalChunkBatchPlan {
 		this.direct = direct;
 		this.glSingleMdi = glSingleMdi && !direct;
 		if (direct) {
-			writeDirect(total);
+			writeDirect(total, null, 0);
 			this.indirect = null;
 		} else {
-			this.indirect = writeIndirect(total);
+			this.indirect = writeIndirect(total, ring, null);
 		}
 		this.textureView = textureView;
 		this.ubos = ubos;
@@ -608,13 +655,14 @@ public final class RegionalChunkBatchPlan {
 	}
 
 	/** {@code (firstIndex * indexBytes, indexCount, baseVertex)} per command into the client-memory arrays. */
-	private void writeDirect(int total) {
+	private void writeDirect(int total, Layer only, int first) {
 		ensureDirectCapacity(total);
 		PointerBuffer offsets = directOffsets;
 		IntBuffer counts = directCounts;
 		IntBuffer bases = directBaseVertices;
-		int k = 0;
+		int k = first;
 		for (Layer layer : layers) {
+			if (only != null && only != layer) continue;
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				Batch b = layer.batches.get(i);
 				IndirectCommandList c = b.commands;
@@ -660,7 +708,7 @@ public final class RegionalChunkBatchPlan {
 	 * Every batch's commands straight into the ring's mapped buffer (OpenGL), or into its
 	 * staging buffer followed by one upload.
 	 */
-	private @Nullable GpuBuffer writeIndirect(int total) {
+	private @Nullable GpuBuffer writeIndirect(int total, IndirectBufferRing ring, Layer only) {
 		int bytes = total * IndirectCommandList.BYTES_PER_COMMAND;
 		if (bytes == 0) {
 			return null;
@@ -671,6 +719,7 @@ public final class RegionalChunkBatchPlan {
 				ByteBuffer out = view.data();
 				int p = 0;
 				for (Layer layer : layers) {
+					if (only != null && layer != only) continue;
 					for (int i = 0, n = layer.batches.size(); i < n; i++) {
 						p = layer.batches.get(i).commands.writeTo(out, p);
 					}
@@ -681,6 +730,7 @@ public final class RegionalChunkBatchPlan {
 		ByteBuffer staging = ring.staging(bytes);
 		int p = 0;
 		for (Layer layer : layers) {
+			if (only != null && layer != only) continue;
 			for (int i = 0, n = layer.batches.size(); i < n; i++) {
 				p = layer.batches.get(i).commands.writeTo(staging, p);
 			}
@@ -705,7 +755,7 @@ public final class RegionalChunkBatchPlan {
 
 	/** Whether the plan holds a complete frame that {@link #reuse} could re-arm. */
 	boolean reusable() {
-		return built;
+		return built && (translucentIndirect == null || !translucentIndirect.isClosed());
 	}
 
 	int maxIndicesRequired() {
@@ -744,6 +794,7 @@ public final class RegionalChunkBatchPlan {
 		Arrays.fill(cachedVertexSlices, null);
 		cachedVertexSliceNext = 0;
 		ring.close();
+		translucentRing.close();
 		freeDirect();
 		direct = false;
 		glSingleMdi = false;
@@ -817,6 +868,7 @@ public final class RegionalChunkBatchPlan {
 					meshDescriptorsPushed = true;
 				}
 				Layer layer = layers[chunkLayer.ordinal()];
+				commands = chunkLayer.ordinal() == TRANSLUCENT && translucentIndirect != null ? translucentIndirect : indirect;
 				if (layer.batches.isEmpty()) {
 					continue;
 				}

@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.culling;
 
+import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.render.culling.ShadowPiecesListPool;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,10 +16,12 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 /**
  * Borrows {@link EntityRenderState#shadowPieces} from {@link ShadowPiecesListPool} on the render
  * thread and detaches the field to {@code List.of()} when recycled at frame reset so no stale
- * reference can alias a pooled list.
+ * reference can alias a pooled list. When {@link RenderStatePool} claims the entire state for
+ * reuse, ownership transfers to {@link RenderStatePool} so the backing {@code ArrayList} stays
+ * attached and is cleared in place.
  */
 @Mixin(EntityRenderState.class)
-abstract class EntityRenderStateShadowPoolMixin implements ShadowPiecesListPool.Releasable {
+abstract class EntityRenderStateShadowPoolMixin implements ShadowPiecesListPool.Releasable, RenderStatePool.EntityStatePoolOwnership {
 	@Shadow @Final @Mutable public List<EntityRenderState.ShadowPiece> shadowPieces;
 
 	@Unique private boolean ephemera$shadowListPooled;
@@ -30,6 +33,16 @@ abstract class EntityRenderStateShadowPoolMixin implements ShadowPiecesListPool.
 			return ShadowPiecesListPool.borrow();
 		}
 		return new ArrayList<>();
+	}
+
+	@Override
+	public boolean ephemera$claimForRenderStatePool() {
+		if (!(this.shadowPieces instanceof ArrayList<?>)) {
+			return false;
+		}
+		// Transfer list ownership to the pooled EntityRenderState so ShadowPiecesListPool never detaches it.
+		this.ephemera$shadowListPooled = false;
+		return true;
 	}
 
 	@Override

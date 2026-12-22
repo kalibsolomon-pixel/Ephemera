@@ -64,6 +64,7 @@ public final class VulkanModernCapabilities {
 	private static volatile boolean meshEngineActive;
 	private static volatile PresentMode presentMode = PresentMode.UNKNOWN;
 	private static volatile boolean canSwitchMailbox;
+	private static volatile boolean canSwitchTearFree;
 
 	/** Mode used to create the current swapchain. The compositor can still change scanout. */
 	public enum PresentMode {
@@ -164,6 +165,11 @@ public final class VulkanModernCapabilities {
 	}
 
 	public static void setPresentMode(PresentMode mode, boolean switchable) {
+		setPresentMode(mode, switchable, false);
+	}
+
+	public static void setPresentMode(PresentMode mode, boolean switchable, boolean tearFree) {
+		canSwitchTearFree = tearFree;
 		canSwitchMailbox = switchable;
 		presentMode = mode;
 	}
@@ -172,10 +178,19 @@ public final class VulkanModernCapabilities {
 		return canSwitchMailbox;
 	}
 
-	/** The same latest-ready swapchain can come from either VSync or an Immediate fallback. */
-	public static boolean mailboxChoiceApplies(PresentMode requested, boolean immediate, boolean mailbox, boolean latestReady) {
+	public static boolean canSwitchTearFree() {
+		return canSwitchTearFree;
+	}
+
+	public static boolean useLatestReady(PresentMode requested, boolean mailbox, boolean latestReady,
+			boolean tearFree, boolean benchmark) {
+		return latestReady && (requested == PresentMode.FIFO
+			|| (requested == PresentMode.IMMEDIATE && !mailbox && tearFree && !benchmark));
+	}
+
+	public static boolean mailboxChoiceApplies(PresentMode requested, boolean immediate, boolean mailbox) {
 		return (requested == PresentMode.IMMEDIATE || requested == PresentMode.MAILBOX)
-			&& immediate && (mailbox || latestReady);
+			&& immediate && mailbox;
 	}
 
 	public static void noteCheckpointsBypassed(String extensionName) {

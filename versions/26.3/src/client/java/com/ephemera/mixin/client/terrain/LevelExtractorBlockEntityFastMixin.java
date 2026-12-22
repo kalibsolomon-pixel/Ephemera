@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.terrain;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.visuals.ChunkFadeMath;
 import com.ephemera.render.culling.DormantBlockEntityFilter;
@@ -129,6 +130,17 @@ public abstract class LevelExtractorBlockEntityFastMixin {
 			original.call(camera, partialTick, levelRenderState);
 			return;
 		}
+		// This replacement skips the vanilla body's HEAD/RETURN injections.
+		RenderStatePool.beginBlockEntityExtract();
+		try {
+			ephemera$extractPooledBlockEntities(camera, partialTick, levelRenderState);
+		} finally {
+			RenderStatePool.endBlockEntityExtract();
+		}
+	}
+
+	@Unique
+	private void ephemera$extractPooledBlockEntities(Camera camera, float partialTick, LevelRenderState levelRenderState) {
 		Vec3 camPos = camera.position();
 		double camX = camPos.x();
 		double camY = camPos.y();

@@ -1,6 +1,11 @@
 package com.ephemera.ui;
 
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.backend.VulkanModernCapabilities.PresentMode;
+import com.google.gson.JsonParser;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -8,6 +13,43 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class Wave4UiSettingsStateTest {
+	@Test
+	void tearFreeToggleTracksSurfaceChangesWithoutLosingThePreference() {
+		PresentMode original = VulkanModernCapabilities.presentMode();
+		boolean mailbox = VulkanModernCapabilities.canSwitchMailbox();
+		boolean fallback = VulkanModernCapabilities.canSwitchTearFree();
+		try {
+			var config = new EphemeraConfig();
+			config.backendVulkanTearFreeUncapped = true;
+			var row = SettingsTab.tearFreeFallback(config);
+			VulkanModernCapabilities.setPresentMode(PresentMode.UNKNOWN);
+			assertFalse(row.enabled());
+			VulkanModernCapabilities.setPresentMode(PresentMode.MAILBOX, true, false);
+			assertFalse(row.enabled());
+			VulkanModernCapabilities.setPresentMode(PresentMode.FIFO_LATEST_READY, false, false);
+			assertFalse(row.enabled(), "VSync on");
+			VulkanModernCapabilities.setPresentMode(PresentMode.IMMEDIATE, false, true);
+			assertTrue(row.enabled());
+			VulkanModernCapabilities.setPresentMode(PresentMode.FIFO_LATEST_READY, false, true);
+			assertTrue(row.enabled(), "can switch back to Immediate");
+			assertTrue(config.backendVulkanTearFreeUncapped);
+		} finally {
+			VulkanModernCapabilities.setPresentMode(original, mailbox, fallback);
+		}
+	}
+
+	@Test
+	void presentModeLabelsCoverBothPreferencesAndTheImmediateStatus() throws Exception {
+		try (var stream = getClass().getResourceAsStream("/assets/ephemera/lang/en_us.json")) {
+			assertNotNull(stream);
+			var lang = JsonParser.parseReader(new InputStreamReader(stream, StandardCharsets.UTF_8)).getAsJsonObject();
+			assertTrue(lang.has("ephemera.option.backendVulkanMailboxUncapped"));
+			assertTrue(lang.has("ephemera.option.backendVulkanTearFreeUncapped"));
+			assertTrue(lang.has("ephemera.present.immediate"));
+			assertFalse(lang.has("ephemera.present.latest"));
+		}
+	}
+
 	@Test
 	void everyRestartGatedFieldExistsAndIsDetectedBothWays() {
 		EphemeraConfig startup = new EphemeraConfig();

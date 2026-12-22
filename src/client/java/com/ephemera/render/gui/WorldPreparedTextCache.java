@@ -21,6 +21,7 @@ public final class WorldPreparedTextCache {
 	// Normal text uses bits 0 and 1 for drop shadow and empty glyphs.
 	private static final int OUTLINE = 4;
 
+	private static final long[] FINGERPRINTS = new long[SLOTS];
 	private static final Font[] FONTS = new Font[SLOTS];
 	private static final FormattedCharSequence[] SEQS = new FormattedCharSequence[SLOTS];
 	private static final int[] X_BITS = new int[SLOTS];
@@ -59,6 +60,10 @@ public final class WorldPreparedTextCache {
 		deferred = true;
 	}
 
+	static boolean isDeferred() {
+		return deferred;
+	}
+
 	/** Clears all cached glyph lists on resource reload, font reload, or world switch. */
 	public static void invalidate() {
 		generation++;
@@ -73,7 +78,7 @@ public final class WorldPreparedTextCache {
 			: System.identityHashCode(seq);
 	}
 
-	private static boolean matchesSequence(FormattedCharSequence cached, FormattedCharSequence query) {
+	static boolean matchesSequence(FormattedCharSequence cached, FormattedCharSequence query) {
 		if (cached == query) {
 			return true;
 		}
@@ -84,10 +89,11 @@ public final class WorldPreparedTextCache {
 	}
 
 	private static boolean matchesSlot(
-		int slot, Font font, FormattedCharSequence seq,
+		int slot, long fingerprint, Font font, FormattedCharSequence seq,
 		int xBits, int yBits, int color, int backgroundColor, byte flags
 	) {
-		return ENTRY_GEN[slot] == generation
+		return FINGERPRINTS[slot] == fingerprint
+			&& ENTRY_GEN[slot] == generation
 			&& FONTS[slot] == font
 			&& X_BITS[slot] == xBits
 			&& Y_BITS[slot] == yBits
@@ -119,20 +125,20 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		byte flagsByte = (byte) flags;
-		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
-		int s0 = set << 1;
-		if (matchesSlot(s0, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
-			ENTRY_FRAME[s0] = frameCounter;
-			VICTIM[set] = 1;
-			return PREPARED[s0];
-		}
-		int s1 = s0 + 1;
-		if (matchesSlot(s1, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
-			ENTRY_FRAME[s1] = frameCounter;
-			VICTIM[set] = 0;
-			return PREPARED[s1];
-		}
-		return null;
+		long fingerprint = WorldTextCachePolicy.fingerprint(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
+		int set = (int) fingerprint & WorldTextCachePolicy.SLOT_MASK;
+		int slot = find(set, fingerprint, font, seq, xBits, yBits, color, backgroundColor, flagsByte);
+		if (slot < 0) return null;
+		ENTRY_FRAME[slot] = frameCounter;
+		VICTIM[set] = (byte) ((slot ^ 1) & 1);
+		return PREPARED[slot];
+	}
+
+	private static int find(int set, long fingerprint, Font font, FormattedCharSequence seq,
+			int xBits, int yBits, int color, int backgroundColor, byte flags) {
+		int mru = (set << 1) | ((VICTIM[set] ^ 1) & 1);
+		if (matchesSlot(mru, fingerprint, font, seq, xBits, yBits, color, backgroundColor, flags)) return mru;
+		return matchesSlot(mru ^ 1, fingerprint, font, seq, xBits, yBits, color, backgroundColor, flags) ? mru ^ 1 : -1;
 	}
 
 	public static void store(
@@ -161,23 +167,12 @@ public final class WorldPreparedTextCache {
 		int xBits = Float.floatToRawIntBits(x);
 		int yBits = Float.floatToRawIntBits(y);
 		byte flagsByte = (byte) flags;
-		int set = WorldTextCachePolicy.slotIndex(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
-		int s0 = set << 1;
-		int s1 = s0 + 1;
-		int slot;
-		if (ENTRY_GEN[s0] != generation || !WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[s0])
-				|| matchesSlot(s0, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
-			slot = s0;
-			VICTIM[set] = 1;
-		} else if (ENTRY_GEN[s1] != generation || !WorldTextCachePolicy.isFresh(frameCounter, ENTRY_FRAME[s1])
-				|| matchesSlot(s1, font, seq, xBits, yBits, color, backgroundColor, flagsByte)) {
-			slot = s1;
-			VICTIM[set] = 0;
-		} else {
-			int v = VICTIM[set] & 1;
-			slot = s0 + v;
-			VICTIM[set] = (byte) (v ^ 1);
-		}
+		long fingerprint = WorldTextCachePolicy.fingerprint(sequenceHash(seq), xBits, yBits, color, backgroundColor, flags);
+		int set = (int) fingerprint & WorldTextCachePolicy.SLOT_MASK;
+		int slot = find(set, fingerprint, font, seq, xBits, yBits, color, backgroundColor, flagsByte);
+		if (slot < 0) slot = (set << 1) | (VICTIM[set] & 1);
+		VICTIM[set] = (byte) ((slot ^ 1) & 1);
+		FINGERPRINTS[slot] = fingerprint;
 		FONTS[slot] = font;
 		SEQS[slot] = seq;
 		X_BITS[slot] = xBits;

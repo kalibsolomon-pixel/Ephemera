@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/ui/EphemeraSettingsScreen.java
 +++ client/java/com/ephemera/ui/EphemeraSettingsScreen.java
-@@ -844,7 +844,7 @@
+@@ -848,7 +848,7 @@
  	}
  
  	private void click() {
@@ -9,7 +9,7 @@
  	}
  
  	@Override
-@@ -974,16 +974,18 @@
+@@ -979,16 +979,18 @@
  	}
  
  	@Override
@@ -31,7 +31,7 @@
  		if (VideoPalette.refresh()) {
  			searchBox.setTextColor(colors.text);
  		}
-@@ -1029,7 +1031,7 @@
+@@ -1034,7 +1036,7 @@
  		renderRail(g, mouseX, mouseY, rowTipPending);
  		renderRows(g, mouseX, mouseY);
  		renderToolbar(g, mouseX, mouseY, rowTipPending);

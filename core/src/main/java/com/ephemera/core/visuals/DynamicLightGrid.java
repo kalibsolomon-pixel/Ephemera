@@ -24,6 +24,8 @@ public final class DynamicLightGrid {
 	private final double[] vys;
 	private final double[] vzs;
 	private final float[] levels;
+	/** Highest level each emitter reaches before the next rebuild; fades only rise toward it. */
+	private final float[] peaks;
 	private final double[] reachSqs;
 	private final double[] distSqs;
 	private final int[] next;
@@ -50,6 +52,7 @@ public final class DynamicLightGrid {
 		this.vys = new double[this.capacity];
 		this.vzs = new double[this.capacity];
 		this.levels = new float[this.capacity];
+		this.peaks = new float[this.capacity];
 		this.reachSqs = new double[this.capacity];
 		this.distSqs = new double[this.capacity];
 		this.next = new int[this.capacity];
@@ -81,6 +84,33 @@ public final class DynamicLightGrid {
 		return count;
 	}
 
+	/**
+	 * Conservative test whether any emitter could light a point on the segment {@code a -> b} at
+	 * any partial tick before the grid changes again: each emitter's whole per-tick motion, grown
+	 * by the highest level it reaches, is compared with the segment's bounding box. Never returns
+	 * {@code false} for a point {@link #lightAt} could light. Allocation-free.
+	 */
+	public boolean mayReachSegment(double ax, double ay, double az, double bx, double by, double bz) {
+		int n = count;
+		if (n == 0) {
+			return false;
+		}
+		double sMinX = Math.min(ax, bx), sMaxX = Math.max(ax, bx);
+		double sMinY = Math.min(ay, by), sMaxY = Math.max(ay, by);
+		double sMinZ = Math.min(az, bz), sMaxZ = Math.max(az, bz);
+		for (int e = 0; e < n; e++) {
+			double reach = peaks[e];
+			double x0 = xs[e], x1 = x0 + vxs[e];
+			if (Math.max(x0, x1) + reach <= sMinX || Math.min(x0, x1) - reach >= sMaxX) continue;
+			double y0 = ys[e], y1 = y0 + vys[e];
+			if (Math.max(y0, y1) + reach <= sMinY || Math.min(y0, y1) - reach >= sMaxY) continue;
+			double z0 = zs[e], z1 = z0 + vzs[e];
+			if (Math.max(z0, z1) + reach <= sMinZ || Math.min(z0, z1) - reach >= sMaxZ) continue;
+			return true;
+		}
+		return false;
+	}
+
 	public boolean isEmpty() {
 		return count == 0;
 	}
@@ -104,6 +134,7 @@ public final class DynamicLightGrid {
 		vys[idx] = 0.0;
 		vzs[idx] = 0.0;
 		levels[idx] = clamped;
+		peaks[idx] = clamped;
 		reachSqs[idx] = (double) clamped * clamped;
 		distSqs[idx] = 0.0;
 		expandBounds(x, y, z, 0.0, 0.0, 0.0, clamped);
@@ -151,6 +182,7 @@ public final class DynamicLightGrid {
 		vys[idx] = vy;
 		vzs[idx] = vz;
 		levels[idx] = clamped;
+		peaks[idx] = clamped;
 		reachSqs[idx] = (double) clamped * clamped;
 		distSqs[idx] = distSq;
 		if (replace) {
@@ -181,6 +213,9 @@ public final class DynamicLightGrid {
 			expandBounds(xs[idx], ys[idx], zs[idx], vxs[idx], vys[idx], vzs[idx], level);
 		}
 		levels[idx] = level;
+		if (level > peaks[idx]) {
+			peaks[idx] = level;
+		}
 		reachSqs[idx] = (double) level * level;
 	}
 

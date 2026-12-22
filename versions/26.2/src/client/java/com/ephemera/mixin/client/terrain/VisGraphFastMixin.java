@@ -22,7 +22,14 @@ import org.spongepowered.asm.mixin.Unique;
  * zero {@code Operation} / {@code CallbackInfo} objects per opaque block (up to 4,096 per section).
  */
 @Mixin(VisGraph.class)
-abstract class VisGraphFastMixin {
+abstract class VisGraphFastMixin implements com.ephemera.render.terrain.ReusableVisGraph {
+	@Override
+	public void ephemera$resetGraph() {
+		empty = 4096;
+		bitSet.clear();
+		java.util.Arrays.fill(ephemera$bits, 0L);
+	}
+
 	@Unique private static final ThreadLocal<short[]> EPHEMERA$BFS_QUEUE = ThreadLocal.withInitial(() -> new short[4096]);
 	@Unique private static final int EPHEMERA$WEST_BIT = 1 << Direction.WEST.ordinal();
 	@Unique private static final int EPHEMERA$EAST_BIT = 1 << Direction.EAST.ordinal();

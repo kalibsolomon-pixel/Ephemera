@@ -148,13 +148,21 @@ public final class FastQuadWriter {
 
 		// A model can use the same sprite for every face. All faces in this run
 		// share a visibility timestamp. Always start fresh on the next submission.
+		Vector3fc[] positions = null;
+		if (skipPosCheck && quads instanceof CachedItemQuadList cached) {
+			positions = cached.positions();
+			if (trackSprites && VisibleSpriteTracker.trackingOnRenderThread()) {
+				cached.stampSprites(start, end);
+				trackSprites = false;
+			}
+		}
 		TextureAtlasSprite lastSprite = null;
 		for (int i = start; i < end; i++) {
 			BakedQuad q = array != null ? array[i] : quads.get(i);
 			BakedQuad.MaterialInfo info = q.materialInfo();
 			if (trackSprites && info.sprite() != lastSprite) {
 				lastSprite = info.sprite();
-				VisibleSpriteTracker.markExternal(q);
+				VisibleSpriteTracker.markExternalSpriteRenderThread(lastSprite);
 			}
 			int packedColor = -1;
 			if (info.isTinted()) {
@@ -199,7 +207,11 @@ public final class FastQuadWriter {
 				};
 			}
 
-			Vector3fc p0 = q.position0(), p1 = q.position1(), p2 = q.position2(), p3 = q.position3();
+			int offset = i << 2;
+			Vector3fc p0 = positions == null ? q.position0() : positions[offset];
+			Vector3fc p1 = positions == null ? q.position1() : positions[offset + 1];
+			Vector3fc p2 = positions == null ? q.position2() : positions[offset + 2];
+			Vector3fc p3 = positions == null ? q.position3() : positions[offset + 3];
 			if (identity) {
 				FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
 				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);

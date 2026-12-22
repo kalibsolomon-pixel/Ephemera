@@ -2,12 +2,16 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.core.render.SmallNameSet;
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlRenderPassBridge;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.RenderPassTextureBinding;
 import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
+import com.mojang.blaze3d.opengl.GlCommandEncoder;
+import com.mojang.blaze3d.opengl.GlDevice;
+import com.mojang.blaze3d.opengl.GlRenderPass;
 import com.mojang.blaze3d.opengl.GlRenderPipeline;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.opengl.GlStateManager;
@@ -17,8 +21,10 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Set;
 import org.spongepowered.asm.mixin.Final;
@@ -36,16 +42,22 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(targets = "com.mojang.blaze3d.opengl.GlRenderPass")
-abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlStateCache.RenderPassState, GlRenderPassPool.Releasable {
+abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlStateCache.RenderPassState, GlRenderPassPool.Releasable, GlRenderPassBridge {
 	@Shadow @Final public static boolean VALIDATION;
+	@Shadow @Final private GlCommandEncoder encoder;
+	@Shadow @Final private GlDevice device;
+	@Shadow @Final @Mutable private boolean hasDepthTexture;
 	@Shadow protected GlRenderPipeline pipeline;
 	@Shadow @Final @Mutable protected HashMap<String, GpuBufferSlice> uniforms;
 	@Shadow @Final @Mutable protected HashMap<String, Object> samplers;
 	@Shadow @Final @Mutable protected Set<String> dirtyUniforms;
 	@Shadow @Final @Mutable protected GpuBufferSlice[] vertexBuffers;
-	@Shadow @Final protected int colorAttachmentCount;
+	@Shadow protected boolean vertexBufferDirty;
+	@Shadow protected GpuBuffer indexBuffer;
+	@Shadow protected IndexType indexType;
+	@Shadow @Final @Mutable protected int colorAttachmentCount;
 	@Shadow @Final @Mutable private ScissorState scissorState;
-	@Shadow @Final private ScissorState defaultScissorState;
+	@Shadow @Final @Mutable private ScissorState defaultScissorState;
 	@Shadow public abstract boolean isScissorEnabled();
 	@Shadow public abstract int getScissorX();
 	@Shadow public abstract int getScissorY();
@@ -60,6 +72,8 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private static final ScissorState EPHEMERA_DETACHED_SCISSOR = new ScissorState();
 
 	@Unique private SmallNameSet ephemera$dirtyDynamicUniforms;
+	@Unique private long ephemera$registeredMask;
+	@Unique private ArrayList<String> ephemera$otherNames;
 	@Unique private boolean ephemera$pooledUniforms;
 	@Unique private boolean ephemera$pooledSamplers;
 	@Unique private boolean ephemera$pooledDirty;
@@ -167,6 +181,59 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	}
 
 	@Override
+	public boolean ephemera$tryParkForReuse() {
+		if (!RenderSystem.isOnRenderThread()
+			|| VALIDATION
+			|| !DispatchSettings.glDispatch()
+			|| ephemera$detached
+			|| ((Object) this).getClass() != GlRenderPass.class
+			|| !((Object) this.encoder instanceof GlRenderPassBridge.EncoderPool pool)) {
+			return false;
+		}
+		if (!pool.ephemera$parkRenderPass((GlRenderPass) (Object) this)) {
+			return false;
+		}
+		this.pipeline = null;
+		this.vertexBufferDirty = true;
+		this.indexBuffer = null;
+		this.indexType = IndexType.INT;
+		this.uniforms.clear();
+		this.samplers.clear();
+		this.dirtyUniforms.clear();
+		ephemera$clearRegistered();
+		Arrays.fill(this.vertexBuffers, null);
+		this.scissorState.disable();
+		this.defaultScissorState = EPHEMERA_DETACHED_SCISSOR;
+		if (this.ephemera$dirtyDynamicUniforms != null) {
+			this.ephemera$dirtyDynamicUniforms.clear();
+		}
+		return true;
+	}
+
+	@Override
+	public boolean ephemera$tryReinit(
+		GlCommandEncoder enc,
+		GlDevice dev,
+		boolean depth,
+		int colorCount,
+		ScissorState defaultScissor
+	) {
+		if (enc != this.encoder || dev != this.device || VALIDATION || ephemera$detached
+			|| ((Object) this).getClass() != GlRenderPass.class) {
+			return false;
+		}
+		this.hasDepthTexture = depth;
+		this.colorAttachmentCount = colorCount;
+		this.defaultScissorState = defaultScissor;
+		this.scissorState.setFrom(defaultScissor);
+		this.pipeline = null;
+		this.vertexBufferDirty = true;
+		this.indexBuffer = null;
+		this.indexType = IndexType.INT;
+		return true;
+	}
+
+	@Override
 	public void ephemera$releasePassStorage() {
 		if (!RenderSystem.isOnRenderThread()) {
 			return;
@@ -185,6 +252,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 			ephemera$detached = true;
 			GlRenderPassPool.releaseSamplerMap(released);
 		}
+		ephemera$clearRegistered();
 		if (ephemera$pooledDirty) {
 			ephemera$pooledDirty = false;
 			Set<String> released = dirtyUniforms;
@@ -219,8 +287,9 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	}
 
 	@Override
-	public boolean ephemera$hasDirtyUniforms() {
-		return !dirtyUniforms.isEmpty();
+	public boolean ephemera$hasDirtyUniforms(long uniformBufferMask) {
+		return dirtyUniforms instanceof SmallNameSet dirty
+			? dirty.mayIntersect(uniformBufferMask) : !dirtyUniforms.isEmpty();
 	}
 
 	@Override
@@ -242,15 +311,44 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		method = "setPipeline",
 		at = @At(value = "INVOKE", target = "Ljava/util/HashMap;keySet()Ljava/util/Set;")
 	)
-	private Set<String> ephemera$markDirtyViaForEach(HashMap<String, ?> map) {
-		if (map.isEmpty()) {
-			return Set.of();
-		}
-		if (dirtyUniforms instanceof SmallNameSet fastSet) {
-			map.forEach(fastSet);
+	private Set<String> ephemera$pipelineBindings(HashMap<String, ?> map) {
+		if (dirtyUniforms instanceof SmallNameSet dirty && DispatchSettings.glDispatch()) {
+			// Vanilla visits uniforms then samplers. The registration set covers their union.
+			if (map == uniforms) {
+				dirty.addMask(ephemera$registeredMask);
+				if (ephemera$otherNames != null) GlRenderPassPool.replayOtherNames(dirty, ephemera$otherNames);
+			}
 			return Set.of();
 		}
 		return map.keySet();
+	}
+
+	@Unique
+	private void ephemera$clearRegistered() {
+		ephemera$registeredMask = 0;
+		if (ephemera$otherNames != null) ephemera$otherNames.clear();
+	}
+
+	@Unique
+	private void ephemera$bindingChanged(String name, boolean bound) {
+		if (!(dirtyUniforms instanceof SmallNameSet dirty)) {
+			dirtyUniforms.add(name);
+			return;
+		}
+		long bit = SmallNameSet.bit(name);
+		if (bit != 0) {
+			dirty.addMask(bit);
+			if (bound) ephemera$registeredMask |= bit;
+			else ephemera$registeredMask &= ~bit;
+		} else {
+			dirty.add(name);
+			if (bound) {
+				if (ephemera$otherNames == null) ephemera$otherNames = new ArrayList<>(4);
+				if (!ephemera$otherNames.contains(name)) ephemera$otherNames.add(name);
+			} else if (ephemera$otherNames != null) {
+				ephemera$otherNames.remove(name);
+			}
+		}
 	}
 
 	@Redirect(
@@ -271,16 +369,16 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		ephemera$ensureAttached();
 		if (sampler == null) {
 			samplers.remove(name);
-			dirtyUniforms.add(name);
+			ephemera$bindingChanged(name, uniforms.containsKey(name));
 			return;
 		}
-		if (DispatchSettings.glDispatch()
+		if (!VALIDATION && DispatchSettings.glDispatch()
 				&& samplers.get(name) instanceof RenderPassTextureBinding.OpenGl previous
 				&& previous.ephemera$view() == view && previous.ephemera$sampler() == sampler) {
 			return;
 		}
 		samplers.put(name, GlRenderPassPool.createTextureBinding((GlTextureView) view, (GlSampler) sampler));
-		dirtyUniforms.add(name);
+		ephemera$bindingChanged(name, true);
 	}
 
 	/**
@@ -291,12 +389,12 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Overwrite
 	public void setUniform(String name, GpuBuffer buffer) {
 		ephemera$ensureAttached();
-		if (buffer != null && !ephemera$consumeDynamicUniform(name) && DispatchSettings.glDispatch()
+		if (buffer != null && !ephemera$consumeDynamicUniform(name) && !VALIDATION && DispatchSettings.glDispatch()
 				&& DispatchSettings.sameSlice(uniforms.get(name), buffer, 0L, buffer.size())) {
 			return;
 		}
 		uniforms.put(name, buffer.slice());
-		dirtyUniforms.add(name);
+		ephemera$bindingChanged(name, true);
 	}
 
 	/**
@@ -306,12 +404,12 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Overwrite
 	public void setUniform(String name, GpuBufferSlice slice) {
 		ephemera$ensureAttached();
-		if (!ephemera$consumeDynamicUniform(name) && DispatchSettings.glDispatch()
+		if (!ephemera$consumeDynamicUniform(name) && !VALIDATION && DispatchSettings.glDispatch()
 				&& DispatchSettings.sameSlice(uniforms.get(name), slice)) {
 			return;
 		}
 		uniforms.put(name, slice);
-		dirtyUniforms.add(name);
+		ephemera$bindingChanged(name, true);
 	}
 
 	@Unique

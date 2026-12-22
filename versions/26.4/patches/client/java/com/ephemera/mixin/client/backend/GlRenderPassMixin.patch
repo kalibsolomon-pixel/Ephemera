@@ -1,6 +1,39 @@
 --- client/java/com/ephemera/mixin/client/backend/GlRenderPassMixin.java
 +++ client/java/com/ephemera/mixin/client/backend/GlRenderPassMixin.java
-@@ -47,7 +47,7 @@
+@@ -3,6 +3,7 @@
+ import com.ephemera.render.backend.DispatchSettings;
+ import com.ephemera.render.backend.GlPassReuse;
+ import java.util.Arrays;
++import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+ import org.spongepowered.asm.mixin.Mutable;
+ import com.mojang.renderpearl.util.ScissorState;
+ import com.mojang.renderpearl.api.buffers.GpuBuffer;
+@@ -39,11 +40,13 @@
+ 	@Shadow @Final protected GpuBufferSlice[] vertexBuffers;
+ 	@Shadow protected GpuBufferSlice pushConstants;
+ 	@Shadow protected boolean pushConstantsDirty;
+-	@Shadow @Final @Mutable protected int colorAttachmentCount;
++	@Shadow @Final @Mutable private RenderPassLayout renderPassLayout;
++	@Shadow private int currentSubpass;
+ 
+ 	@Override
+-	public void ephemera$begin(int colors, ScissorState scissor) {
+-		colorAttachmentCount = colors;
++	public void ephemera$begin(ScissorState scissor, RenderPassLayout layout) {
++		renderPassLayout = layout;
++		currentSubpass = 0;
+ 		defaultScissorState = scissor;
+ 		scissorState.setFrom(scissor);
+ 		scissorStateDirty = true;
+@@ -62,6 +65,7 @@
+ 		anyUniformDirty = false;
+ 		pushConstants = null;
+ 		pushConstantsDirty = false;
++		renderPassLayout = null;
+ 	}
+ 
+ 	/**
+@@ -77,7 +81,7 @@
  			return;
  		}
  		if (pipeline == null || pipeline != glPipeline) {

@@ -14,6 +14,10 @@ import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.FluidStateModelSet;
 import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.renderer.chunk.SectionCompiler;
+import net.minecraft.client.renderer.chunk.VisGraph;
+import net.minecraft.client.renderer.chunk.VisibilitySet;
+import com.ephemera.render.terrain.ReusableVisGraph;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.block.RenderShape;
@@ -40,6 +44,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(SectionCompiler.class)
 public abstract class TerrainSectionCompilerMixin {
+	@Redirect(method = "compile", at = @At(value = "NEW", target = "()Lnet/minecraft/client/renderer/chunk/VisGraph;"))
+	private VisGraph ephemera$borrowVisGraph() {
+		VisGraph idle = ReusableVisGraph.IDLE.get();
+		if (idle == null) return new VisGraph();
+		ReusableVisGraph.IDLE.set(null);
+		return idle;
+	}
+
+	@Redirect(method = "compile", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/renderer/chunk/VisGraph;resolve()Lnet/minecraft/client/renderer/chunk/VisibilitySet;"))
+	private VisibilitySet ephemera$releaseVisGraph(VisGraph graph) {
+		VisibilitySet result = graph.resolve();
+		if ((Object) graph instanceof ReusableVisGraph reusable) {
+			reusable.ephemera$resetGraph();
+			ReusableVisGraph.IDLE.set(graph);
+		}
+		return result;
+	}
+
 	@Shadow
 	@Final
 	private BlockStateModelSet blockModelSet;

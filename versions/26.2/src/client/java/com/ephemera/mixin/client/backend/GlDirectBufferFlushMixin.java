@@ -2,10 +2,12 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.render.GlVendor;
+import com.ephemera.render.backend.GlCoherentWrites;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.opengl.DirectStateAccess;
 import com.mojang.blaze3d.opengl.GlBuffer;
+import com.mojang.blaze3d.opengl.GlConst;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
@@ -23,10 +25,9 @@ import org.spongepowered.asm.mixin.Unique;
  * MC 26.2 OpenGL {@code GlBuffer$Direct} allocation-free unmap &amp; read-only flush skip: vanilla's
  * {@code Direct$1.run()} calls {@code flushMappedBufferRange(handle(), slice().offset(),
  * slice().length(), usage())}, allocating two {@code GpuBufferSlice}s per unmap and flushing even
- * on read-only maps. Flushes the full buffer {@code (0L, this.size())} (avoiding AMD OpenGL
- * partial-range flush stalls in {@code glClientWaitSync}/{@code submit()}) only on writable maps
- * while eliminating both {@code GpuBufferSlice} allocations in the unmap callback and preserving
- * one-shot close and {@code unmap()}.
+ * on read-only maps. Write-only persistent buffers use coherent storage by default. Explicit
+ * mappings flush the written range for instance uploads and retain the AMD workaround for
+ * ordinary single-writer maps.
  *
  * <p>Persistently mapped buffers keep their mapping for their whole lifetime, so render-thread maps
  * of block-aligned ranges (the {@code DynamicUniformStorage.writeUniform} pattern) reuse a cached
@@ -36,7 +37,7 @@ import org.spongepowered.asm.mixin.Unique;
  * allocations, and every reused view is reset to position 0, full limit and the mapping's order.
  */
 @Mixin(GlBuffer.Direct.class)
-abstract class GlDirectBufferFlushMixin extends GlBuffer {
+abstract class GlDirectBufferFlushMixin extends GlBuffer implements com.ephemera.render.backend.GlWriteLease {
 	@Unique private static final int EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT = 16;
 	@Unique private static final int EPHEMERA$MAX_CACHED_VIEWS = 2048;
 	@Unique private static int ephemera$amdVendorState; // 0 = unknown, 1 = AMD/ATI, -1 = other
@@ -60,9 +61,72 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 	@Shadow @Final private DirectStateAccess dsa;
 	@Shadow @Final protected int mappingFlags;
 	@Shadow protected ByteBuffer mappedBuffer;
+	@Unique private boolean ephemera$explicitFlush;
+	@Unique private static boolean ephemera$reportMapping = System.getProperty("ephemera.bench.runId") != null;
+
+	@Unique
+	private int ephemera$effectiveFlags() {
+		// If a compatibility override suppressed the storage mixin, mapping must stay explicit.
+		return (GlConst.bufferUsageToGlFlag(this.usage()) & org.lwjgl.opengl.GL44C.GL_MAP_COHERENT_BIT) != 0
+			? GlCoherentWrites.flags(this.mappingFlags) : this.mappingFlags;
+	}
+
 	@Shadow private void unmap() { throw new AssertionError(); }
 
 	// Render-thread-only view cache indexed by offset / length; see class javadoc.
+	@Unique private GpuBufferSlice.MappedView[] ephemera$leases;
+	@Unique private int ephemera$activeLease = -1;
+	@Unique private int ephemera$prefix;
+
+	@Override
+	public GpuBufferSlice.MappedView ephemera$writePrefix(long used, long capacity) {
+		var view = ephemera$tryWrite(0, capacity);
+		if (view != null) ephemera$prefix = (int) used;
+		return view;
+	}
+
+	@Override
+	public GpuBufferSlice.MappedView ephemera$tryWrite(long offset, long length) {
+		if (!this.canPersistentMap || this.mappingRefCount != 1 || this.mappedBuffer == null
+				|| (this.usage() & GpuBuffer.USAGE_MAP_WRITE) == 0 || this.isClosed()
+				|| offset < 0 || length <= 0 || offset > Integer.MAX_VALUE || length > Integer.MAX_VALUE
+				|| offset + length > this.size() || !EphemeraCommon.config().backendGlDispatchCache) return null;
+		int slot = ephemera$acquireViewSlot(offset, length);
+		if (slot < 0) return null;
+		try {
+			if (ephemera$leases == null) {
+				ephemera$leases = new GpuBufferSlice.MappedView[ephemera$cachedViews.length];
+			} else if (slot >= ephemera$leases.length) {
+				ephemera$leases = Arrays.copyOf(ephemera$leases, ephemera$cachedViews.length);
+			}
+			var lease = ephemera$leases[slot];
+			if (lease == null || lease.data() != ephemera$cachedViews[slot]) {
+				lease = new GpuBufferSlice.MappedView(ephemera$cachedSlices[slot], ephemera$cachedViews[slot],
+					this::ephemera$releaseWrite);
+				ephemera$leases[slot] = lease;
+			}
+			ephemera$activeLease = slot;
+			this.mappingRefCount++;
+			return lease;
+		} catch (Throwable failure) {
+			ephemera$busyViews[slot] = false;
+			throw failure;
+		}
+	}
+
+	@Unique
+	private void ephemera$releaseWrite() {
+		int slot = ephemera$activeLease;
+		if (slot < 0) return;
+		ephemera$activeLease = -1;
+		GpuBufferSlice range = ephemera$cachedSlices[slot];
+		int prefix = ephemera$prefix;
+		ephemera$prefix = 0;
+		ephemera$finishView((int) range.offset(), prefix > 0 ? prefix : (int) range.length(), slot,
+			ephemera$explicitFlush,
+			prefix == 0 && this.mappingRefCount == 2 && ephemera$isAmdOpenGl());
+	}
+
 	@Unique private GpuBufferSlice[] ephemera$cachedSlices;
 	@Unique private ByteBuffer[] ephemera$cachedViews;
 	@Unique private boolean[] ephemera$busyViews;
@@ -107,9 +171,16 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 		}
 		if (this.mappedBuffer == null) {
 			GlStateManager.clearGlErrors();
-			this.mappedBuffer = this.dsa.mapBufferRange(this.handle(), 0L, this.size(), this.mappingFlags, this.usage());
+			int flags = ephemera$effectiveFlags();
+			this.mappedBuffer = this.dsa.mapBufferRange(this.handle(), 0L, this.size(), flags, this.usage());
 			if (this.mappedBuffer == null) {
 				throw new IllegalStateException("Failed to map buffer");
+			}
+			ephemera$explicitFlush = (flags & EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT) != 0;
+			if (ephemera$reportMapping && this.canPersistentMap && write && !read) {
+				ephemera$reportMapping = false;
+				org.slf4j.LoggerFactory.getLogger("Ephemera/OpenGL").info("Persistent GL writes coherent={}, explicitFlush={}",
+					(flags & org.lwjgl.opengl.GL44C.GL_MAP_COHERENT_BIT) != 0, ephemera$explicitFlush);
 			}
 		}
 		boolean optimizeFlush = EphemeraCommon.config().backendGlDispatchCache;
@@ -135,9 +206,9 @@ abstract class GlDirectBufferFlushMixin extends GlBuffer {
 		// use full-range flush ONLY on single-caller AMD buffers and exact (offset, length)
 		// flushes everywhere else (NVIDIA/Intel/Mesa or concurrently mapped buffers).
 		int singleCallerRefCount = persistent ? 2 : 1;
-		boolean useFullRange = optimizeFlush && ephemera$isAmdOpenGl() && this.mappingRefCount <= singleCallerRefCount;
+		boolean useFullRange = optimizeFlush && persistent && ephemera$isAmdOpenGl() && this.mappingRefCount <= singleCallerRefCount;
 		long flushLength = useFullRange ? this.size() : length;
-		boolean shouldFlush = (this.mappingFlags & EPHEMERA$GL_MAP_FLUSH_EXPLICIT_BIT) != 0
+		boolean shouldFlush = ephemera$explicitFlush
 			&& (!optimizeFlush || (write && flushLength > 0L));
 		return new GpuBufferSlice.MappedView(
 			slice, data, new RangeUnmap(this, (int) offset, (int) length, slot, shouldFlush, useFullRange)

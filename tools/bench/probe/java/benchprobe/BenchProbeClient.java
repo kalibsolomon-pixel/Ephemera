@@ -83,6 +83,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 		G4_WORLDGEN_SETUP,
 		G4_WORLDGEN_SETTLE,
 		G4_WORLDGEN_MEASURE,
+		SERVER_SETUP,
+		SERVER_SETTLE,
+		SERVER_MEASURE,
 		FINISH,
 		DONE
 	}
@@ -101,11 +104,17 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static boolean measuringFrames = false;
 
 	// Camera motion modes during frame measurement
-	private static int motionMode = 0; // 0=none, 1=sweep, 2=flick, 3=flight, 4=frontier, 5=timed camera pan
+	private static int motionMode = 0; // 0=none, 1=sweep, 2=flick, 3=flight, 4=frontier, 5=timed camera pan, 6=arena sway
 	private static long sweepStartNs = 0L;
 	private static final boolean FLIGHT = "flight".equals(SUITE);
 	private static final boolean COMBAT = "combat".equals(SUITE);
 	private static final boolean STRESS = FLIGHT || COMBAT;
+	/** Multiplayer match: team-colored sidebar, live chat, holograms and armored player models. */
+	private static final boolean MATCH = "server".equals(SUITE);
+	/** Pool, stained glass and flowing water: every translucent terrain path, for compatibility checks. */
+	private static final boolean WATER = "water".equals(SUITE);
+	private static final boolean SERVER = MATCH || WATER;
+	private static final String SERVER_SCENE = WATER ? "water" : "server_match";
 	private static final boolean MOTION = "motion".equals(SUITE) || STRESS;
 	private static final String FIRST_SCENE = STRESS ? SUITE : MOTION ? "camera_pan" : SCENE1_NAME;
 	private static final int POLL_HZ = Integer.getInteger("ephemera.bench.pollHz", 1000);
@@ -165,6 +174,33 @@ public final class BenchProbeClient implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		LOGGER.info("BenchProbe active: label={} backend={} duration={}s jfr={}", LABEL, BACKEND, DURATION_SEC, JFR_ENABLED);
+		hideGlExtensions();
+	}
+
+	/**
+	 * Imitates older GPUs. {@code -Dephemera.bench.glHide=buffer_storage,multi_draw_indirect} clears
+	 * vanilla's {@code GlDevice.USE_GL_ARB_*} switches before the device is created.
+	 */
+	private static void hideGlExtensions() {
+		for (String name : System.getProperty("ephemera.bench.glHide", "").split("[,+]")) {
+			if (name.isBlank()) continue;
+			try {
+				var field = glDeviceClass().getDeclaredField("USE_GL_ARB_" + name);
+				field.setAccessible(true);
+				field.setBoolean(null, false);
+				LOGGER.info("Hiding GL_ARB_{}", name);
+			} catch (ReflectiveOperationException e) {
+				throw new IllegalStateException("Cannot hide GL_ARB_" + name, e);
+			}
+		}
+	}
+
+	private static Class<?> glDeviceClass() throws ClassNotFoundException {
+		try {
+			return Class.forName("com.mojang.blaze3d.opengl.GlDevice");
+		} catch (ClassNotFoundException e) {
+			return Class.forName("com.mojang.renderpearl.backend.opengl.GlDevice"); // 26.3 and later
+		}
 	}
 
 	public static void onRenderFrameStart() {
@@ -173,9 +209,11 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
+		if (MOTION || SERVER) {
+			if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
+		}
 		if (MOTION) {
 			Minecraft mc = Minecraft.getInstance();
-			if (!mc.isWindowActive()) unfocusedFrames++;
 			CAMERA_PAN.renderStarted(currentRenderStartNs);
 			CAMERA_PAN.interpolation(motionTicks, mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
 		}
@@ -246,6 +284,10 @@ public final class BenchProbeClient implements ClientModInitializer {
 						float pitch = (float) (18.0 + Math.cos(t * 1.8) * 8.0);
 						mc.player.setYRot(yaw);
 						mc.player.setXRot(pitch);
+					}
+					case 6 -> {
+						mc.player.setYRot((float) (Math.sin(t * 1.7) * 28.0));
+						mc.player.setXRot((float) (6.0 + Math.sin(t * 2.3) * 5.0));
 					}
 					case 4 -> {
 						// Worldgen frontier exploration sweep
@@ -396,7 +438,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 						send(mc, "sparkc profiler start --thread *");
 						send(mc, "spark profiler start --thread *");
 					}
-					enter("gameplay".equals(SUITE) ? Phase.G1_MOUSE_SETUP : Phase.SCENE1_SETUP, now);
+					enter(SERVER ? Phase.SERVER_SETUP
+						: "gameplay".equals(SUITE) ? Phase.G1_MOUSE_SETUP : Phase.SCENE1_SETUP, now);
 				}
 			}
 			case SCENE1_SETUP -> {
@@ -558,6 +601,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 				enter(Phase.SCENE4_SETTLE, now);
 			}
 			case SCENE4_SETTLE -> {
+				if (phaseTicks == 15) {
+					captureScreenshot(mc, "scene4_gui_pvp_hud");
+				}
 				if (phaseTicks >= 20) {
 					beginMeasure("gui_pvp_hud", now);
 					enter(Phase.SCENE4_MEASURE, now);
@@ -750,6 +796,42 @@ public final class BenchProbeClient implements ClientModInitializer {
 					enter(Phase.FINISH, now);
 				}
 			}
+			case SERVER_SETUP -> {
+				if (phaseTicks == 1) {
+					mc.gui.setScreen(null);
+					mc.options.renderDistance().set(10);
+				} else if (phaseTicks == 6) {
+					if (WATER) setupWater(mc);
+					else setupServer(mc);
+					enter(Phase.SERVER_SETTLE, now);
+				}
+			}
+			case SERVER_SETTLE -> {
+				if (WATER) tickWater(mc);
+				else tickServer(mc);
+				// Real mouse movement before the sway starts would aim the scene somewhere else.
+				mc.player.absSnapTo(0.5, 130.0, 0.5, 0.0f, WATER ? 24.0f : 6.0f);
+				if (phaseTicks == 190) {
+					captureScreenshot(mc, "scene_" + SERVER_SCENE);
+				}
+				// Advancement toasts and their chat lines are gone after ten seconds.
+				if (phaseTicks >= 200) {
+					motionMode = 6;
+					sweepStartNs = now;
+					beginMeasure(SERVER_SCENE, now);
+					enter(Phase.SERVER_MEASURE, now);
+				}
+			}
+			case SERVER_MEASURE -> {
+				if (WATER) tickWater(mc);
+				else tickServer(mc);
+				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
+					motionMode = 0;
+					endMeasure(SERVER_SCENE, now, Map.of("unfocusedFrames", unfocusedFrames));
+					captureScreenshot(mc, "scene_" + SERVER_SCENE + "_end");
+					enter(Phase.FINISH, now);
+				}
+			}
 			case FINISH -> {
 				if (SPARK_ENABLED && FabricLoader.getInstance().isModLoaded("spark")) {
 					if (phaseTicks == 1) {
@@ -776,6 +858,92 @@ public final class BenchProbeClient implements ClientModInitializer {
 				mc.stop();
 			}
 			case DONE -> {}
+		}
+	}
+
+	private static final String[] SIDEBAR = {
+		"Map: |Desert Arena", "Mode: |Sword Duel", " |", "Kills: |12", "Deaths: |3", "Streak: |5",
+		"Rating: |1482", "  |", "Opponent: |Player_Two", "Ping: |24ms", "Hits: |0", "Combo: |0",
+		"   |", "Time: |0:00", "play.example.net|"};
+
+	private static void setupWater(Minecraft mc) {
+		send(mc, "tp @s 0.5 130.0 0.5 0 24");
+		send(mc, "fill -20 123 -4 20 123 30 minecraft:white_concrete");
+		send(mc, "fill -20 124 -4 20 127 30 minecraft:orange_concrete hollow");
+		send(mc, "fill -19 124 -3 19 127 29 minecraft:water");
+		send(mc, "fill -8 127 10 -4 131 10 minecraft:red_stained_glass");
+		send(mc, "fill 4 127 10 8 131 10 minecraft:blue_stained_glass");
+		send(mc, "fill -1 129 1 1 129 1 minecraft:glass");
+		send(mc, "fill -3 128 20 3 134 20 minecraft:sandstone");
+	}
+
+	/** Pours and removes a fall so sections with water keep rebuilding and re-sorting. */
+	private static void tickWater(Minecraft mc) {
+		mc.player.absSnapTo(0.5, 130.0, 0.5, mc.player.getYRot(), mc.player.getXRot());
+		if (phaseTicks % 40 == 0) {
+			send(mc, "setblock 0 134 19 minecraft:" + (phaseTicks % 80 == 0 ? "water" : "air"));
+		}
+	}
+
+	private static void setupServer(Minecraft mc) {
+		send(mc, "kill @e[type=!player]");
+		send(mc, "tp @s 0.5 130.0 0.5 0 6");
+		send(mc, "fill -18 129 -4 18 129 26 minecraft:smooth_sandstone");
+		send(mc, "fill -18 130 26 18 136 26 minecraft:sandstone");
+		String enchant = "components:{\"minecraft:enchantments\":{\"minecraft:protection\":4}}";
+		String armor = "equipment:{"
+			+ "head:{id:\"minecraft:netherite_helmet\"," + enchant + "},"
+			+ "chest:{id:\"minecraft:netherite_chestplate\"," + enchant + "},"
+			+ "legs:{id:\"minecraft:netherite_leggings\"," + enchant + "},"
+			+ "feet:{id:\"minecraft:netherite_boots\"," + enchant + "},"
+			+ "mainhand:{id:\"minecraft:netherite_sword\"," + enchant + "},"
+			+ "offhand:{id:\"minecraft:shield\"," + enchant + "}}";
+		for (int i = 0; i < 12; i++) {
+			send(mc, String.format(java.util.Locale.ROOT,
+				"summon minecraft:mannequin %.1f 130.0 %.1f {Silent:1b,Rotation:[%df,0f],CustomName:{text:\"Player_%d\",color:\"red\"},CustomNameVisible:1b,%s}",
+				-5.5 + (i % 6) * 2.2, 5.0 + (i / 6) * 4.0, 150 + i * 7, i, armor));
+		}
+		for (int i = 0; i < 4; i++) {
+			send(mc, String.format(java.util.Locale.ROOT,
+				"summon minecraft:text_display %.1f 134.0 14.0 {billboard:\"center\",text:{text:\"Leaderboard %d\",color:\"gold\",extra:[{text:\"\\n1. Player_One - 4210\",color:\"yellow\"},{text:\"\\n2. Player_Two - 3987\",color:\"white\"},{text:\"\\n3. Player_Three - 3550\",color:\"gray\"}]}}",
+				-9.0 + i * 6.0, i));
+		}
+		for (String item : new String[] {"armor.head with minecraft:netherite_helmet", "armor.chest with minecraft:netherite_chestplate",
+				"armor.legs with minecraft:netherite_leggings", "armor.feet with minecraft:netherite_boots",
+				"hotbar.0 with minecraft:netherite_sword", "weapon.offhand with minecraft:shield"}) {
+			send(mc, "item replace entity @s " + item + "[minecraft:enchantments={\"minecraft:protection\":4}]");
+		}
+		send(mc, "item replace entity @s hotbar.1 with minecraft:golden_apple 16");
+		send(mc, "item replace entity @s hotbar.2 with minecraft:ender_pearl 16");
+		send(mc, "scoreboard objectives add bench dummy {text:\"DUELS\",color:\"gold\",bold:true}");
+		send(mc, "scoreboard objectives setdisplay sidebar bench");
+		for (int i = 0; i < SIDEBAR.length; i++) {
+			// Servers address each row through a uniquely named fake player and its team.
+			send(mc, "team add bench" + i);
+			send(mc, "team join bench" + i + " row" + i);
+			send(mc, "scoreboard players set row" + i + " bench " + (SIDEBAR.length - i));
+			sidebarRow(mc, i, null);
+		}
+		send(mc, "gamemode survival");
+	}
+
+	private static void sidebarRow(Minecraft mc, int row, String value) {
+		String[] parts = SIDEBAR[row].split("\\|", -1);
+		send(mc, "team modify bench" + row + " prefix {text:\"" + parts[0] + "\",color:\"white\"}");
+		send(mc, "team modify bench" + row + " suffix {text:\"" + (value == null ? parts[1] : value) + "\",color:\"green\"}");
+	}
+
+	private static void tickServer(Minecraft mc) {
+		if (phaseTicks % 20 == 0) {
+			int second = phaseTicks / 20;
+			sidebarRow(mc, 13, String.format(java.util.Locale.ROOT, "%d:%02d", second / 60, second % 60));
+		}
+		if (phaseTicks % 7 == 0) {
+			sidebarRow(mc, 10, Integer.toString(phaseTicks / 7));
+		}
+		if (phaseTicks % 30 == 0) {
+			send(mc, "tellraw @s [{text:\"[VIP] \",color:\"aqua\"},{text:\"Player_" + phaseTicks % 11
+				+ "\",color:\"green\"},{text:\": good game everyone, " + phaseTicks + "\",color:\"white\"}]");
 		}
 	}
 

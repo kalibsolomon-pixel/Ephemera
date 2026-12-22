@@ -123,4 +123,41 @@ final class Wave7ShadowColumnScratchTest {
             assertNull(slot, "a miss must clear the hits it buffered");
         }
     }
+
+    @Test
+    void orderedFootprintSurvivesColumnEvictionButRecomputesPlacementAndOpacity() throws Exception {
+        long epoch = 7309;
+        promoteFootprint(1, 3, 2, 4, epoch);
+        assertMatchesReference(1, 3, 2, 4, epoch);
+        var moved = stateAt(1.875, 64.125, 2.25);
+        var expected = lookupTwiceReference(moved, 0.67f, 1, 3, 2, 4, epoch);
+        java.util.Arrays.fill((Object[]) field("COL_VAL").get(null), null);
+        assertTrue(FastShadowCache.tryEmitCachedColumns(moved, 0.67f, 1, 3, Y0, Y1, 2, 4, SKY, epoch));
+        assertEquals(expected, moved.shadowPieces);
+        moved.shadowPieces.clear();
+        assertFalse(FastShadowCache.tryEmitCachedColumns(moved, 0.67f, 1, 3, Y0, Y1, 2, 4, SKY, epoch + 1));
+        assertFalse(FastShadowCache.tryEmitCachedColumns(moved, 0.67f, 1, 3, Y0, Y1, 2, 4, SKY + 1, epoch));
+        assertFalse(FastShadowCache.tryEmitCachedColumns(moved, 0.67f, 1, 2, Y0, Y1, 2, 4, SKY, epoch));
+        FastShadowCache.invalidate();
+        assertFalse(FastShadowCache.tryEmitCachedColumns(moved, 0.67f, 1, 3, Y0, Y1, 2, 4, SKY, epoch));
+        assertTrue(moved.shadowPieces.isEmpty());
+    }
+
+    @Test
+    void visibilityHintsAreOneShotAndMatchBothIdentities() {
+        Object entity = new Object(), renderer = new Object();
+        var box = new net.minecraft.world.phys.AABB(0, 1, 2, 3, 4, 5);
+        VisibilityBounds.begin(renderer, entity);
+        VisibilityBounds.record(renderer, entity, box);
+        assertSame(box, VisibilityBounds.take(renderer, entity));
+        assertNull(VisibilityBounds.take(renderer, entity));
+        VisibilityBounds.begin(renderer, entity);
+        VisibilityBounds.record(new Object(), entity, box);
+        VisibilityBounds.record(renderer, new Object(), box);
+        assertNull(VisibilityBounds.take(renderer, entity));
+        VisibilityBounds.begin(renderer, entity);
+        VisibilityBounds.record(renderer, entity, box);
+        VisibilityBounds.begin(renderer, entity);
+        assertNull(VisibilityBounds.take(renderer, entity));
+    }
 }

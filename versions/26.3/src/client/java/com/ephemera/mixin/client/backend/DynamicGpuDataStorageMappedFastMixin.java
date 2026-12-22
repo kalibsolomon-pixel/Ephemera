@@ -31,7 +31,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * {@link DynamicGpuDataStorageMapped}, plus a zero-allocation value-snapshotting fast path for
  * {@code DynamicGpuData.Transform} writes:
  * <ul>
- *   <li>Caches immutable per-block {@link GpuBufferSlice} instances across the 3-buffer ring
+ *   <li>Caches immutable per-block {@link GpuBufferSlice} instances across the 3- or 4-buffer ring
  *       (~16 MB / 8s eliminated).</li>
  *   <li>Compares and snapshots {@code Transform} matrices/vectors by value instead of holding
  *       caller references in {@code lastData}, allowing {@code RenderType.prepare()} and
@@ -43,7 +43,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(DynamicGpuDataStorageMapped.class)
 abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStorage.DynamicGpuData>
 		implements DynamicGpuDataTransformFast {
-	@Unique private static final int EPHEMERA$RING_SLOTS = 3;
+	// MappableRingBufferDepthMixin can give the uniform ring a fourth buffer.
+	@Unique private static final int EPHEMERA$RING_SLOTS = 4;
 	@Unique private static final int EPHEMERA$MAX_CACHED_BLOCKS = 1024;
 	@Unique private static final int EPHEMERA$TRANSFORM_BYTES = 156;
 
@@ -141,7 +142,7 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
 			}
 		} else {
-			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
+			try (GpuBufferSlice.MappedView view = com.ephemera.render.backend.GlWriteLease.map(slice, false, true)) {
 				data.write(view.data());
 			}
 		}
@@ -201,7 +202,7 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 				((VulkanPersistentWriteAccess) current).ephemera$releasePersistentWrite();
 			}
 		} else {
-			try (GpuBufferSlice.MappedView view = slice.map(false, true)) {
+			try (GpuBufferSlice.MappedView view = com.ephemera.render.backend.GlWriteLease.map(slice, false, true)) {
 				ephemera$writeTransformBytes(view.data(), modelView, colorModulator, modelOffset, textureMatrix);
 			}
 		}
@@ -226,5 +227,11 @@ abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStor
 		colorModulator.get(base + 128, buf);
 		modelOffset.get(base + 144, buf);
 		buf.position(base + EPHEMERA$TRANSFORM_BYTES);
+	}
+
+	@Redirect(method = "writeData([Lnet/minecraft/client/renderer/DynamicGpuDataStorage$DynamicGpuData;)[Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;map(ZZ)Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice$MappedView;"))
+	private GpuBufferSlice.MappedView ephemera$mapBulkWrite(GpuBufferSlice slice, boolean read, boolean write) {
+		return com.ephemera.render.backend.GlWriteLease.map(slice, read, write);
 	}
 }
