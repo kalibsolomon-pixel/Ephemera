@@ -59,7 +59,7 @@ public final class FastCubeCollision {
 					return Boolean.FALSE;
 				}
 				try {
-					c.getDeclaredMethod("getCollisionShape",
+					c.getDeclaredMethod(GameNames.member("getCollisionShape"),
 						BlockState.class, BlockGetter.class, BlockPos.class, CollisionContext.class);
 					return Boolean.TRUE;
 				} catch (NoSuchMethodException ignored) {

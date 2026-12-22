@@ -5,6 +5,7 @@ import static com.ephemera.ui.VideoPalette.colors;
 import com.ephemera.api.EphemeraApi;
 import com.ephemera.api.EphemeraVisibilityProvider;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.culling.DrawDistancePolicy;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.diagnostics.StutterRecorder;
 import com.ephemera.core.memory.MemoryPressurePolicy;
@@ -23,6 +24,7 @@ import com.ephemera.visuals.VisualsRuntime;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.TextureFilteringMethod;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
@@ -50,37 +52,86 @@ enum SettingsTab {
 		MINECRAFT,
 		EPHEMERA;
 
+		private final String titleKey;
+		private final Component titleComponent;
+
+		Group() {
+			this.titleKey = "ephemera.group." + name().toLowerCase(Locale.ROOT);
+			this.titleComponent = Component.translatable(this.titleKey);
+		}
+
 		String titleKey() {
-			return "ephemera.group." + name().toLowerCase(Locale.ROOT);
+			return titleKey;
+		}
+
+		Component titleComponent() {
+			return titleComponent;
 		}
 	}
 
 	private static final List<Integer> ATLAS_SIZES = List.of(256, 512, 1024, 2048, 4096);
 	private static final List<Integer> PARTICLE_CAPS = List.of(512, 1024, 2048, 4096, 8192, 16384, 32768, 65536);
 	private static final List<Integer> ANISOTROPY = List.of(0, 2, 4, 8, 16);
+	private static final SettingsTab[] ALL_TABS = values();
+	private static Language cachedOnOffLang;
+	private static String cachedOnText;
+	private static String cachedOffText;
+	private static final Function<Boolean, String> ON_OFF_FORMAT = v -> {
+		Language lang = Language.getInstance();
+		if (cachedOnOffLang != lang) {
+			cachedOnOffLang = lang;
+			cachedOnText = Component.translatable("ephemera.ui.on").getString();
+			cachedOffText = Component.translatable("ephemera.ui.off").getString();
+		}
+		return Boolean.TRUE.equals(v) ? cachedOnText : cachedOffText;
+	};
 
 	final String id;
 	final Group group;
+	private final String titleKey;
+	private final String shortKey;
+	private final String subtitleKey;
+	private final Component titleComponent;
+	private final Component shortComponent;
+	private final Component subtitleComponent;
 
 	SettingsTab(String id, Group group) {
 		this.id = id;
 		this.group = group;
+		this.titleKey = "ephemera.tab." + id;
+		this.shortKey = "ephemera.tab." + id + ".short";
+		this.subtitleKey = "ephemera.tab." + id + ".subtitle";
+		this.titleComponent = Component.translatable(this.titleKey);
+		this.shortComponent = Component.translatable(this.shortKey);
+		this.subtitleComponent = Component.translatable(this.subtitleKey);
 	}
 
 	String titleKey() {
-		return "ephemera.tab." + id;
+		return titleKey;
 	}
 
 	String shortKey() {
-		return "ephemera.tab." + id + ".short";
+		return shortKey;
 	}
 
 	String subtitleKey() {
-		return "ephemera.tab." + id + ".subtitle";
+		return subtitleKey;
+	}
+
+	Component titleComponent() {
+		return titleComponent;
+	}
+
+	Component shortComponent() {
+		return shortComponent;
+	}
+
+	Component subtitleComponent() {
+		return subtitleComponent;
 	}
 
 	List<SettingRow> rows(EphemeraConfig c, VanillaVideoOptions vanilla) {
-		List<SettingRow> r = new ArrayList<>();
+		List<SettingRow> r = new ArrayList<>(24);
 		switch (this) {
 			case GENERAL -> vanilla.general(r);
 			case QUALITY -> quality(r, c, vanilla);
@@ -242,7 +293,7 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.gui"));
 		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
 		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort",
-			"guiHudLayerReplay", "guiHudFrameCache");
+			"guiHudLayerReplay", "guiHudRefreshPacing", "guiHudFrameCache");
 		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
 		toggles(r, c, "guiFontAtlasResizing");
 		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
@@ -257,6 +308,20 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.occlusion"));
 		toggles(r, c, "entityOcclusionCulling", "blockEntityOcclusionCulling", "entityRendererDirectCache", "blockEntityRendererDirectCache",
 			"entityGpuInstancing");
+		r.add(new SettingRow.Header("ephemera.section.drawDistances"));
+		toggles(r, c, "drawDistanceLimits");
+		for (String field : List.of("drawDistancePlayers", "drawDistanceNameTags", "drawDistanceMobs", "drawDistanceDetails",
+				"drawDistanceBlockEntities", "drawDistanceSignText", "drawDistanceParticles")) {
+			boolean particles = field.equals("drawDistanceParticles");
+			var row = slider(c, field, DrawDistancePolicy.MIN, DrawDistancePolicy.MAX, 4, v -> text("ephemera.unit.blocks", v.intValue()))
+				.dependsOn(() -> particles && c.drawDistanceLimits ? "particleCulling" : "drawDistanceLimits",
+					() -> c.drawDistanceLimits && (!particles || c.particleCulling));
+			disableIfReplaced(row, switch (field) {
+				case "drawDistanceParticles" -> "QuadParticleCullingMixin";
+				default -> "";
+			});
+			r.add(row);
+		}
 		r.add(new SettingRow.Header("ephemera.section.blocks"));
 		toggles(r, c, "blockStateCulling");
 		r.add(choice(c, "leavesCullingMode", List.of(EphemeraConfig.LeavesCullingMode.values()),
@@ -275,25 +340,31 @@ enum SettingsTab {
 		toggles(r, c, "memoryCompactBlockStates", "memoryFreeSpriteMipmaps", "memoryDeduplicateShapes",
 			"memoryDeduplicateModels", "memoryLeakGuard", "memoryTrimNativeBuffers");
 		r.add(new SettingRow.Header("ephemera.section.loading"));
-		toggles(r, c, "loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
+		toggles(r, c, "loadingParallelStartup", "engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
+			"loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");
 		r.add(new SettingRow.Header("ephemera.section.engine"));
 		toggles(r, c, "engineFastLighting", "engineFastChunkLookup", "engineFastCollisions",
 			"engineFastEntityLookup", "engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
 			"engineWorkerPriorityIsolation", "engineLightmapCaching", "engineSoundListenerThrottle", "engineDebugHudCache",
-			"engineIdleShortCircuits", "networkFlushConsolidation", "networkFastVarInt");
+			"engineIdleShortCircuits", "engineTickSpreading", "networkFlushConsolidation", "networkFastVarInt");
 		r.add(new SettingRow.Header("ephemera.section.compat"));
 		toggles(r, c, "modStandDownEnabled");
 	}
 
 	private static SettingRow.Toggle cameraToggle(EphemeraConfig config, String field, String mixin) {
 		SettingRow.Toggle row = toggle(config, field);
+		disableIfReplaced(row, mixin);
+		return row;
+	}
+
+	/** Greys a row out while another mod does its job. */
+	private static void disableIfReplaced(SettingRow.OptionRow<?> row, String mixin) {
 		String blocker = MixinHealth.stoodDown().get(mixin);
 		if (blocker != null && !blocker.isBlank() && !"config".equals(blocker)) {
 			row.disable(FabricLoader.getInstance().isModLoaded(blocker)
 				? Component.translatable("ephemera.status.visuals.mod", VisualsRuntime.modDisplayName(blocker))
 				: Component.translatable("ephemera.ui.off"));
 		}
-		return row;
 	}
 
 	private static void visuals(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
@@ -485,34 +556,41 @@ enum SettingsTab {
 	 * first within their group. Ties keep the normal page and row order.
 	 */
 	static List<SettingRow> search(String query, EphemeraConfig c, VanillaVideoOptions vanilla, Map<SettingsTab, Integer> matches) {
-		String[] words = query.toLowerCase(Locale.ROOT).trim().split("\\s+");
+		return search(query, tab -> tab.rows(c, vanilla), matches);
+	}
+
+	static List<SettingRow> search(String query, Function<SettingsTab, List<SettingRow>> rowSource, Map<SettingsTab, Integer> matches) {
+		String trimmed = query.trim();
+		if (trimmed.isEmpty()) return List.of();
+		String[] words = trimmed.split("\\s+");
 		List<SettingRow> results = new ArrayList<>();
 		List<SettingRow> indirect = new ArrayList<>();
-		for (SettingsTab tab : values()) {
-			String page = Component.translatable(tab.titleKey()).getString();
+		List<SettingRow> found = new ArrayList<>();
+		for (SettingsTab tab : ALL_TABS) {
+			String page = tab.titleComponent().getString();
 			String section = "";
-			List<SettingRow> found = new ArrayList<>();
+			found.clear();
 			int labels = 0;
-			for (SettingRow row : tab.rows(c, vanilla)) {
+			for (SettingRow row : rowSource.apply(tab)) {
 				if (row instanceof SettingRow.Header header) {
-					section = header.title.getString();
+					section = header.headerText();
 					continue;
 				}
-				Component title = row.title();
-				if (title == null) continue;
-				String label = title.getString();
-				if (matchesAll(words, label)) {
+				String label = row.titleText();
+				if (label == null) continue;
+				if (matchesAllWords(words, label, null, null, null)) {
 					found.add(labels++, row);
 				} else {
 					Component description = row.description();
-					if (matchesAll(words, page, section, label, description == null ? "" : description.getString())) {
+					String descText = description == null ? null : description.getString();
+					if (matchesAllWords(words, page, section, label, descText)) {
 						found.add(row);
 					}
 				}
 			}
 			if (!found.isEmpty()) {
 				List<SettingRow> group = labels > 0 ? results : indirect;
-				group.add(new SettingRow.Header(Component.translatable(tab.titleKey())));
+				group.add(new SettingRow.Header(tab.titleComponent()));
 				group.addAll(found);
 				matches.put(tab, found.size());
 			}
@@ -521,10 +599,13 @@ enum SettingsTab {
 		return results;
 	}
 
-	private static boolean matchesAll(String[] words, String... fields) {
-		String haystack = String.join(" ", fields).toLowerCase(Locale.ROOT);
+	private static boolean matchesAllWords(String[] words, String f0, String f1, String f2, String f3) {
 		for (String word : words) {
-			if (!haystack.contains(word)) {
+			boolean hit = (f0 != null && UiTheme.indexOfIgnoreCase(f0, word, 0) >= 0)
+				|| (f1 != null && UiTheme.indexOfIgnoreCase(f1, word, 0) >= 0)
+				|| (f2 != null && UiTheme.indexOfIgnoreCase(f2, word, 0) >= 0)
+				|| (f3 != null && UiTheme.indexOfIgnoreCase(f3, word, 0) >= 0);
+			if (!hit) {
 				return false;
 			}
 		}
@@ -539,10 +620,16 @@ enum SettingsTab {
 	 */
 	static List<SettingRow> searchFiltered(FilterKind filter, EphemeraConfig c, VanillaVideoOptions vanilla,
 			Map<SettingsTab, Integer> matches, Predicate<String> restartPending, Predicate<String> shaderPending) {
+		return searchFiltered(filter, tab -> tab.rows(c, vanilla), matches, restartPending, shaderPending);
+	}
+
+	static List<SettingRow> searchFiltered(FilterKind filter, Function<SettingsTab, List<SettingRow>> rowSource,
+			Map<SettingsTab, Integer> matches, Predicate<String> restartPending, Predicate<String> shaderPending) {
 		List<SettingRow> results = new ArrayList<>();
-		for (SettingsTab tab : values()) {
-			List<SettingRow> found = new ArrayList<>();
-			for (SettingRow row : tab.rows(c, vanilla)) {
+		List<SettingRow> found = new ArrayList<>();
+		for (SettingsTab tab : ALL_TABS) {
+			found.clear();
+			for (SettingRow row : rowSource.apply(tab)) {
 				if (row instanceof SettingRow.OptionRow<?> option && option.enabled()) {
 					String id = option.binding.id();
 					boolean isRestart = option.gate() == SettingRow.OptionRow.Gate.RESTART && restartPending.test(id);
@@ -558,7 +645,7 @@ enum SettingsTab {
 				}
 			}
 			if (!found.isEmpty()) {
-				results.add(new SettingRow.Header(Component.translatable(tab.titleKey())));
+				results.add(new SettingRow.Header(tab.titleComponent()));
 				results.addAll(found);
 				matches.put(tab, found.size());
 			}
@@ -662,23 +749,31 @@ enum SettingsTab {
 
 	/** One screen visit. Bindings read live values even when navigation rebuilds the rows. */
 	static final class Changes {
-		private record OpeningValue(Binding<?> binding, Object value) {}
-
-		private final List<OpeningValue> opening = new ArrayList<>();
+		private final Binding<?>[] bindings;
+		private final Object[] openingValues;
 		private Integer badge;
 
-		Changes(List<SettingRow> rows) {
-			for (SettingRow row : rows) {
-				if (row instanceof SettingRow.OptionRow<?> option) {
-					opening.add(new OpeningValue(option.binding, option.binding.get()));
+		Changes(List<SettingRow> rows, EphemeraSettingsScreen.UndoState opening) {
+			int n = 0;
+			for (int i = 0, len = rows.size(); i < len; i++) {
+				if (rows.get(i) instanceof SettingRow.OptionRow<?>) n++;
+			}
+			this.bindings = new Binding<?>[n];
+			this.openingValues = new Object[n];
+			int idx = 0;
+			for (int i = 0, len = rows.size(); i < len; i++) {
+				if (rows.get(i) instanceof SettingRow.OptionRow<?> option) {
+					bindings[idx] = option.binding;
+					openingValues[idx] = option.binding.valueIn(opening);
+					idx++;
 				}
 			}
 		}
 
 		void refresh() {
 			int count = 0;
-			for (OpeningValue option : opening) {
-				if (!Objects.equals(option.binding().get(), option.value())) {
+			for (int i = 0; i < bindings.length; i++) {
+				if (!bindings[i].equalsValue(openingValues[i])) {
 					count++;
 				}
 			}
@@ -697,7 +792,7 @@ enum SettingsTab {
 	}
 
 	private static SettingRow.Toggle toggle(EphemeraConfig c, String field) {
-		return new SettingRow.Toggle(new Binding.Config<>(c, field, v -> text(v ? "ephemera.ui.on" : "ephemera.ui.off")));
+		return new SettingRow.Toggle(new Binding.Config<>(c, field, ON_OFF_FORMAT));
 	}
 
 	private static <T> SettingRow.OptionRow<T> choice(EphemeraConfig c, String field, List<T> values, Function<T, String> format) {
@@ -706,8 +801,7 @@ enum SettingsTab {
 
 	private static SettingRow.OptionRow<Number> slider(EphemeraConfig c, String field, double min, double max, double step, Function<Number, String> format) {
 		Binding.Config<Number> binding = new Binding.Config<>(c, field, format);
-		boolean integer = binding.get() instanceof Integer;
-		return new SettingRow.Slider<>(binding, SettingRow.SliderModel.range(min, max, step, integer), false);
+		return new SettingRow.Slider<>(binding, SettingRow.SliderModel.range(min, max, step, binding.isIntField()), false);
 	}
 
 	private static String text(String key, Object... args) {

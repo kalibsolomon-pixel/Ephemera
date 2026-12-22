@@ -31,6 +31,9 @@ uniform sampler2D Sampler1;
 uniform sampler2D Sampler2;
 #endif
 
+// Glint draws over this surface with depth EQUAL, from instanced_glint.vsh.
+invariant gl_Position;
+
 out float sphericalVertexDistance;
 out float cylindricalVertexDistance;
 

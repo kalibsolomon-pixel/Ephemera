@@ -3,9 +3,11 @@ package com.ephemera.platform;
 import com.mojang.blaze3d.vulkan.VulkanBackend;
 import com.mojang.blaze3d.vulkan.init.VulkanFeature;
 import com.mojang.blaze3d.vulkan.init.VulkanPNextStruct;
+import org.lwjgl.vulkan.AMDAntiLag;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
+import org.lwjgl.vulkan.VkPhysicalDeviceAntiLagFeaturesAMD;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
@@ -41,6 +43,14 @@ public final class VulkanFeatureDefs {
 	);
 	public static final VulkanFeature PRESENT_ID = new VulkanFeature(
 		PRESENT_ID_FEATURES, "presentId", VkPhysicalDevicePresentIdFeaturesKHR.PRESENTID
+	);
+
+	private static final VulkanPNextStruct ANTI_LAG_FEATURES = new VulkanPNextStruct(
+		AMDAntiLag.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD,
+		VkPhysicalDeviceAntiLagFeaturesAMD.SIZEOF
+	);
+	public static final VulkanFeature ANTI_LAG = new VulkanFeature(
+		ANTI_LAG_FEATURES, "antiLag", VkPhysicalDeviceAntiLagFeaturesAMD.ANTILAG
 	);
 
 	private VulkanFeatureDefs() {}

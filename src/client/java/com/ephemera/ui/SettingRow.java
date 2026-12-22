@@ -76,7 +76,10 @@ abstract class SettingRow {
 		}
 	}
 
-	private BooleanSupplier enabled = () -> true;
+	private static final BooleanSupplier ALWAYS_TRUE = () -> true;
+	private static final BooleanSupplier ALWAYS_FALSE = () -> false;
+
+	private BooleanSupplier enabled = ALWAYS_TRUE;
 
 	abstract int height();
 
@@ -93,6 +96,9 @@ abstract class SettingRow {
 	}
 
 	void mouseReleased(Host host) {}
+
+	/** The page changed under a drag, so no release will come. Rows outlive the page they are shown on. */
+	void dragCancelled() {}
 
 	boolean activate(Host host) {
 		return nudge(host, 1);
@@ -116,6 +122,12 @@ abstract class SettingRow {
 	/** Title of the tooltip, or null when the row has nothing to describe. */
 	Component title() {
 		return null;
+	}
+
+	/** Cached plain text of {@link #title()} for zero-alloc search and rendering, or null. */
+	String titleText() {
+		Component t = title();
+		return t == null ? null : t.getString();
 	}
 
 	Component description() {
@@ -201,6 +213,11 @@ abstract class SettingRow {
 
 		final Component title;
 		private final boolean labelled;
+		private Language cachedLang;
+		private String cachedTitleText;
+		private Font cachedFont;
+		private int cachedMaxW = -1;
+		private String cachedFitted = "";
 
 		static Header group(String key) {
 			return new Header(Component.translatable(key), false);
@@ -219,6 +236,16 @@ abstract class SettingRow {
 			this.labelled = labelled;
 		}
 
+		String headerText() {
+			Language lang = Language.getInstance();
+			if (cachedLang != lang) {
+				cachedLang = lang;
+				cachedTitleText = title.getString();
+				cachedMaxW = -1;
+			}
+			return cachedTitleText;
+		}
+
 		@Override
 		int height() {
 			return GAP + (labelled ? HEIGHT : 0);
@@ -230,7 +257,14 @@ abstract class SettingRow {
 			Font font = host.font();
 			int lineY = y + GAP;
 			int textY = UiTheme.centerY(font, lineY, HEIGHT) - 1;
-			g.text(font, UiTheme.fit(font, title.getString(), w - 13), x + 11, textY, colors.ink, false);
+			String raw = headerText();
+			int maxW = w - 13;
+			if (font != cachedFont || maxW != cachedMaxW) {
+				cachedFont = font;
+				cachedMaxW = maxW;
+				cachedFitted = UiTheme.fit(font, raw, maxW);
+			}
+			g.text(font, cachedFitted, x + 11, textY, colors.ink, false);
 			g.fill(x + 10, y + GAP + HEIGHT - 1, x + w - 10, y + GAP + HEIGHT, colors.divider);
 		}
 	}
@@ -262,6 +296,8 @@ abstract class SettingRow {
 		private int cachedLabelMaxW = -1;
 		private String cachedLabelRaw;
 		private String cachedLabelFitted = "";
+		private Language cachedDefaultLang;
+		private Component cachedDefaultText;
 
 		OptionRow(Binding<T> binding) {
 			this.binding = binding;
@@ -345,18 +381,28 @@ abstract class SettingRow {
 		}
 
 		@Override
+		String titleText() {
+			return binding.labelText();
+		}
+
+		@Override
 		Component description() {
 			return disabledReason != null ? disabledReason : binding.description();
 		}
 
 		void disable(Component reason) {
 			disabledReason = reason;
-			enabledWhen(() -> false);
+			enabledWhen(ALWAYS_FALSE);
 		}
 
 		@Override
 		Component defaultText() {
-			return Component.translatable("ephemera.ui.default", binding.format(binding.defaultValue()));
+			Language lang = Language.getInstance();
+			if (cachedDefaultLang != lang || cachedDefaultText == null) {
+				cachedDefaultLang = lang;
+				cachedDefaultText = Component.translatable("ephemera.ui.default", binding.format(binding.defaultValue()));
+			}
+			return cachedDefaultText;
 		}
 
 		void set(Host host, T value) {
@@ -395,7 +441,7 @@ abstract class SettingRow {
 			}
 			Font font = host.font();
 			int maxLabelW = Math.max(0, labelRight - labelX);
-			String rawLabel = binding.label().getString();
+			String rawLabel = binding.labelText();
 			String text;
 			if (font == cachedLabelFont && maxLabelW == cachedLabelMaxW && rawLabel.equals(cachedLabelRaw)) {
 				text = cachedLabelFitted;
@@ -621,6 +667,12 @@ abstract class SettingRow {
 		}
 
 		@Override
+		void dragCancelled() {
+			dragging = false;
+			pending = null;
+		}
+
+		@Override
 		void measure(Host host, int w) {
 			Font font = host.font();
 			int label = font.width(binding.label());
@@ -683,7 +735,7 @@ abstract class SettingRow {
 			if (cachedValValid && font == cachedValFont && valueRoom == cachedValRoom && Objects.equals(value, cachedValObj)) {
 				valueText = cachedValText;
 			} else {
-				valueText = UiTheme.fit(font, binding.format(value).getString(), valueRoom);
+				valueText = UiTheme.fit(font, binding.formatText(value), valueRoom);
 				cachedValFont = font;
 				cachedValRoom = valueRoom;
 				cachedValObj = value;
@@ -995,7 +1047,7 @@ abstract class SettingRow {
 			if (cachedCycleValid && Objects.equals(current, cachedCycleVal)) {
 				text = cachedCycleText;
 			} else {
-				text = UiTheme.fit(font, binding.format(current).getString(), cw - VideoLayout.ARROWS);
+				text = UiTheme.fit(font, binding.formatText(current), cw - VideoLayout.ARROWS);
 				cachedCycleVal = current;
 				cachedCycleText = text;
 				cachedCycleValid = true;
@@ -1053,6 +1105,14 @@ abstract class SettingRow {
 		private long feedbackUntilNs;
 		private boolean feedbackActive;
 		private double hoverAnim;
+		private Language cachedLang;
+		private String cachedLabelText;
+		private String cachedFeedbackText;
+		private Font cachedFitFont;
+		private int cachedFitW = -1;
+		private boolean cachedFitFeedback;
+		private String cachedFitted = "";
+		private int cachedFittedW;
 
 		Action(String id, Consumer<Host> action) {
 			this.id = id;
@@ -1099,9 +1159,23 @@ abstract class SettingRow {
 			VideoSurface.draw(g, x, y + 1, w, BOX_H - 2, 7, UiTheme.lerpColor(colors.raised, colors.hover, hoverAnim),
 				pending ? UiTheme.WARN : showingFeedback ? colors.marker : hovered ? colors.secondary : colors.border);
 			Font font = host.font();
-			String raw = showingFeedback ? feedbackLabel.getString() : label.getString();
-			String text = UiTheme.fit(font, raw, w - 12);
-			drawHighlighted(font, g, text, x + (w - font.width(text)) / 2, UiTheme.centerY(font, y, BOX_H),
+			Language lang = Language.getInstance();
+			if (cachedLang != lang) {
+				cachedLang = lang;
+				cachedLabelText = label.getString();
+				cachedFeedbackText = feedbackLabel != null ? feedbackLabel.getString() : "";
+				cachedFitW = -1;
+			}
+			int maxW = w - 12;
+			if (font != cachedFitFont || maxW != cachedFitW || showingFeedback != cachedFitFeedback) {
+				String raw = showingFeedback ? cachedFeedbackText : cachedLabelText;
+				cachedFitFont = font;
+				cachedFitW = maxW;
+				cachedFitFeedback = showingFeedback;
+				cachedFitted = UiTheme.fit(font, raw, maxW);
+				cachedFittedW = font.width(cachedFitted);
+			}
+			drawHighlighted(font, g, cachedFitted, x + (w - cachedFittedW) / 2, UiTheme.centerY(font, y, BOX_H),
 				pending ? UiTheme.WARN : colors.text, showingFeedback ? "" : host.highlight());
 		}
 

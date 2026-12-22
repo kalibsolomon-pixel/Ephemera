@@ -5,6 +5,8 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "engine.DynamicTextureOpacityMixin",
+    "engine.ReloadableTextureOpacityMixin",
     "engine.LocalChunkConsumerMixin",
     "backend.RenderTypeScissorFastMixin",
     "terrain.CountedUniformStorageMixin",
@@ -87,6 +89,7 @@
     "fastwrite.ItemFeatureRendererFastMixin",
     "fastwrite.ItemStackRenderStateLazyLayersMixin",
     "fastwrite.LivingEntityRotationMixin",
+    "fastwrite.ItemInHandRotationMixin",
     "fastwrite.ModelFeatureRendererScopeMixin",
     "fastwrite.ModelFeatureRendererSpriteExpanderMixin",
     "fastwrite.ModelViewUniformMixin",
@@ -97,6 +100,7 @@
     "fastwrite.SheetedDecalFastWriteMixin",
     "fastwrite.SpriteCoordinateExpanderFastWriteMixin",
     "fastwrite.SubmitNodeStorageFastMixin",
+    "model.SubmitModelPartMixin",
     "fastwrite.VertexFormatFastMixin",
     "gui.GuiGraphicsExtractorTooltipMixin",
     "gui.GuiRendererDrawAccessMixin",
@@ -149,6 +153,8 @@
     "visuals.RenderSectionFadeMixin",
     "visuals.ShaderSourceMixin",
     "visuals.TextureAtlasAnisotropyMixin",
+    "engine.DrawRunMixin",
+    "engine.GroupPreparedTypeMixin",
     "engine.RenderTypeFeatureRendererInstancingMixin",
     "fastwrite.QuadParticleFeatureRendererGpuMixin"
   ],

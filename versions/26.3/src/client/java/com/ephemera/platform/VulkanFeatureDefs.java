@@ -3,6 +3,7 @@ package com.ephemera.platform;
 import com.mojang.renderpearl.backend.vulkan.VulkanFeatureSets;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanFeature;
 import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
+import org.lwjgl.vulkan.VkPhysicalDeviceAntiLagFeaturesAMD;
 import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
@@ -31,6 +32,11 @@ public final class VulkanFeatureDefs {
 	private static final VulkanPNextStruct PRESENT_ID_FEATURES = new VulkanPNextStruct(VkPhysicalDevicePresentIdFeaturesKHR.class);
 	public static final VulkanFeature PRESENT_ID = new VulkanFeature(
 		PRESENT_ID_FEATURES, "presentId", VkPhysicalDevicePresentIdFeaturesKHR.PRESENTID
+	);
+
+	private static final VulkanPNextStruct ANTI_LAG_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceAntiLagFeaturesAMD.class);
+	public static final VulkanFeature ANTI_LAG = new VulkanFeature(
+		ANTI_LAG_FEATURES, "antiLag", VkPhysicalDeviceAntiLagFeaturesAMD.ANTILAG
 	);
 
 	private VulkanFeatureDefs() {}

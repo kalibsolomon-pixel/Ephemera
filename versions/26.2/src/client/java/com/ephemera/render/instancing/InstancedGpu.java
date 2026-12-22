@@ -10,6 +10,7 @@ import com.mojang.blaze3d.PrimitiveTopology;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.BindGroupLayout;
+import com.mojang.blaze3d.pipeline.BlendFunction;
 import com.mojang.blaze3d.pipeline.CompiledRenderPipeline;
 import com.mojang.blaze3d.pipeline.DepthStencilState;
 import com.mojang.blaze3d.pipeline.RenderPipeline;
@@ -20,21 +21,27 @@ import com.mojang.blaze3d.systems.GpuDevice;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.systems.ScissorState;
+import com.mojang.blaze3d.textures.FilterMode;
+import com.mojang.blaze3d.textures.GpuSampler;
 import com.mojang.blaze3d.textures.GpuTextureView;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.function.Supplier;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.AbstractTexture;
@@ -62,8 +69,10 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class InstancedGpu {
 	private static final Identifier ENTITY_VERTEX = Identifier.withDefaultNamespace("core/entity");
+	private static final Identifier GLINT_VERTEX = Identifier.withDefaultNamespace("core/glint");
 	private static final Identifier PARTICLE_VERTEX = Identifier.withDefaultNamespace("core/particle");
 	private static final Identifier INSTANCED_ENTITY_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_entity");
+	private static final Identifier INSTANCED_GLINT_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_glint");
 	private static final Identifier INSTANCED_PARTICLE_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_particle");
 	private static final Supplier<String> MODEL_PASS_LABEL = () -> "Ephemera instanced models";
 
@@ -85,6 +94,7 @@ public final class InstancedGpu {
 	static final int MODEL_INFO_BYTES = 16;
 	private static final int PARTICLE_INFO_BYTES = 64;
 	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
+	private static final IdentityHashMap<RenderType, Opacity> OPACITY = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();
@@ -149,6 +159,7 @@ public final class InstancedGpu {
 	/** Resource reload: shaders and render types may have changed. */
 	public static void onResourceReload() {
 		CLASSES.clear();
+		OPACITY.clear();
 		MODEL_PIPELINES.clear();
 		PARTICLE_PIPELINES.clear();
 		ModelInstancing.clearDispatch();
@@ -167,6 +178,7 @@ public final class InstancedGpu {
 	/** World unload (outside any render pass): retire geometry arena and free idle GPU buffers. */
 	public static void onWorldUnload() {
 		ModelInstancing.clearDispatch();
+		OPACITY.clear();
 		ModelGeometryCache.requestClear();
 		if (RenderSystem.isOnRenderThread() && RenderSystem.tryGetDevice() != null) {
 			if (ParticleGpuFrame.gpu != null) {
@@ -184,7 +196,7 @@ public final class InstancedGpu {
 
 	// --- pipelines ------------------------------------------------------------------------------
 
-	/** {@link ModelInstancing#ORDER_SENSITIVE}, {@link ModelInstancing#CPU_ONLY} or {@link ModelInstancing#INSTANCEABLE}. */
+	/** One of the {@link ModelInstancing} classes. {@link ModelInstancing#BLENDED} also needs opaque texels. */
 	public static int classify(RenderType renderType) {
 		Integer cached = CLASSES.get(renderType);
 		if (cached != null) {
@@ -198,7 +210,7 @@ public final class InstancedGpu {
 	/** Dispatch preflight only inspects state. Pipeline derivation belongs to eligible groups. */
 	static boolean isOrderSensitive(RenderType renderType) {
 		Integer kind = CLASSES.get(renderType);
-		return kind != null ? kind == ModelInstancing.ORDER_SENSITIVE
+		return kind != null ? kind != ModelInstancing.INSTANCEABLE && kind != ModelInstancing.CPU_ONLY
 			: isOrderSensitive(renderType, modelPipeline(renderType));
 	}
 
@@ -213,12 +225,81 @@ public final class InstancedGpu {
 
 	private static int computeClass(RenderType renderType) {
 		RenderPipeline pipeline = modelPipeline(renderType);
-		if (isOrderSensitive(renderType, pipeline)) return ModelInstancing.ORDER_SENSITIVE;
+		if (isOrderSensitive(renderType, pipeline)) return blendedClass(renderType, pipeline);
 		if (pipeline == null) return ModelInstancing.CPU_ONLY;
 		if (renderType.format() != DefaultVertexFormat.ENTITY || renderType.primitiveTopology() != PrimitiveTopology.QUADS) {
 			return ModelInstancing.CPU_ONLY;
 		}
 		return instancedModelPipeline(pipeline) != null ? ModelInstancing.INSTANCEABLE : ModelInstancing.CPU_ONLY;
+	}
+
+	private static int blendedClass(RenderType renderType, @Nullable RenderPipeline pipeline) {
+		if (pipeline == null || renderType.isOutline() || renderType.primitiveTopology() != PrimitiveTopology.QUADS
+				|| Arrays.stream(pipeline.getColorTargetStates()).filter(Objects::nonNull).count() != 1L) {
+			return ModelInstancing.ORDER_SENSITIVE;
+		}
+		DepthStencilState depth = pipeline.getDepthStencilState();
+		BlendFunction blend = pipeline.getColorTargetState().blendFunction().orElse(null);
+		if (depth == null || blend == null || depth.depthBiasConstant() != 0f || depth.depthBiasScaleFactor() != 0f) {
+			return ModelInstancing.ORDER_SENSITIVE;
+		}
+		int kind = ModelInstancing.ORDER_SENSITIVE;
+		if (GLINT_VERTEX.equals(pipeline.getVertexShader())) {
+			// Any color works, including another mod's: the glint can only touch the surface under it.
+			if (depth.depthTest() == CompareOp.EQUAL && !depth.writeDepth()
+					&& !renderType.sortOnUpload() && InstancingPolicy.glintShaderVanilla()) {
+				kind = ModelInstancing.GLINT;
+			}
+		} else if (ENTITY_VERTEX.equals(pipeline.getVertexShader()) && ENTITY_VERTEX.equals(pipeline.getFragmentShader())
+				&& renderType.format() == DefaultVertexFormat.ENTITY && blend.equals(BlendFunction.TRANSLUCENT)
+				&& depth.depthTest() == DepthStencilState.DEFAULT.depthTest()
+				&& !pipeline.getShaderDefines().flags().contains("DISSOLVE")) {
+			if (!depth.writeDepth()) {
+				kind = ModelInstancing.PATTERN;
+			} else if (pipeline.getShaderDefines().values().containsKey("ALPHA_CUTOUT")) {
+				kind = ModelInstancing.BLENDED;
+			}
+		}
+		return kind != ModelInstancing.ORDER_SENSITIVE && instancedModelPipeline(pipeline) != null
+			? kind : ModelInstancing.ORDER_SENSITIVE;
+	}
+
+	/** Whether {@link ModelInstancing#GLINT} and {@link ModelInstancing#BLENDED} are drawn here. */
+	static boolean drawsBlendedModels() {
+		return true;
+	}
+
+	/** Texture of a blended render type, looked up once per dispatch because skins load late. */
+	private static final class Opacity {
+		final @Nullable Identifier texture;
+		long stamp = Long.MIN_VALUE;
+		boolean opaque;
+
+		Opacity(@Nullable Identifier texture) {
+			this.texture = texture;
+		}
+	}
+
+	/** True when every texel this type can draw is fully opaque or cut out. */
+	static boolean opaqueTexels(RenderType renderType, long stamp) {
+		Opacity opacity = OPACITY.get(renderType);
+		if (opacity == null) {
+			RenderSetup.TextureBinding binding = renderType.state.textures.get("Sampler0");
+			opacity = new Opacity(binding != null && binding.sampler().get() == null ? binding.location() : null);
+			OPACITY.put(renderType, opacity);
+		}
+		if (opacity.stamp != stamp) {
+			opacity.stamp = stamp;
+			opacity.opaque = opacity.texture != null
+				&& Minecraft.getInstance().getTextureManager().getTexture(opacity.texture) instanceof TextureOpacity texture
+				&& texture.ephemera$opaqueOrClear() && nearest(((AbstractTexture) texture).getSampler());
+		}
+		return opacity.opaque;
+	}
+
+	/** Filtering would blend cut-out edges into partial alpha. */
+	private static boolean nearest(GpuSampler sampler) {
+		return sampler.getMinFilter() == FilterMode.NEAREST && sampler.getMagFilter() == FilterMode.NEAREST;
 	}
 
 	private static boolean orderSensitive(RenderPipeline pipeline) {
@@ -228,6 +309,10 @@ public final class InstancedGpu {
 	}
 
 	static @Nullable RenderPipeline instancedModelPipeline(RenderPipeline base) {
+		if (GLINT_VERTEX.equals(base.getVertexShader())) {
+			return derive(MODEL_PIPELINES, base, GLINT_VERTEX, DefaultVertexFormat.POSITION_TEX, INSTANCED_GLINT_VERTEX,
+				MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_glint");
+		}
 		return derive(MODEL_PIPELINES, base, ENTITY_VERTEX, DefaultVertexFormat.ENTITY, INSTANCED_ENTITY_VERTEX,
 			MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_model");
 	}
@@ -391,7 +476,7 @@ public final class InstancedGpu {
 		return true;
 	}
 
-	/** {@code RenderTypeFeatureRenderer.executeGroup} TAIL: draws this group's instanced batches. */
+	/** {@code RenderTypeFeatureRenderer.executeGroup}: draws this group's instanced batches. */
 	public static void drawModels(ModelInstancing.Cycle cycle, ModelInstancing.Plan plan) {
 		try {
 			if (!uploadModels(cycle)) {

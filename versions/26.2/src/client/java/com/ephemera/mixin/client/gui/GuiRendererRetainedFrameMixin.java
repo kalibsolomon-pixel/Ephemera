@@ -4,6 +4,7 @@ import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.GuiItemBatchAccess;
 import com.ephemera.render.gui.GuiRetainedFrameCache;
 import com.ephemera.render.gui.GuiRetainedFrameInvalidator;
+import com.ephemera.render.gui.HudPacer;
 import com.ephemera.render.gui.StagedVertexBufferRetainAccess;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -70,6 +71,18 @@ abstract class GuiRendererRetainedFrameMixin {
 	private void ephemera$replayOrPrepare(GuiRenderer self, Operation<Void> original) {
 		this.ephemera$hitThisFrame = false;
 		this.ephemera$retainThisFrame = false;
+		if (HudPacer.reusing()) {
+			if (this.ephemera$retained && HudPacer.usable()
+					&& GuiRetainedFrameCache.drawsLive(this.draws, this.vertexBuffer)) {
+				this.ephemera$hitThisFrame = true;
+				return;
+			}
+			HudPacer.extractLate();
+		}
+		if (HudPacer.wantsKeep()) {
+			ephemera$prepareAndKeep(self, original);
+			return;
+		}
 		GuiFeatures features = GuiFeatures.get();
 		boolean enabled = features.hudFrameCache
 			&& features.layerIndexing
@@ -132,6 +145,20 @@ abstract class GuiRendererRetainedFrameMixin {
 		}
 	}
 
+	/** Builds the HUD normally and keeps its vertices until the pacer asks for a new one. */
+	@Unique
+	private void ephemera$prepareAndKeep(GuiRenderer self, Operation<Void> original) {
+		ephemera$flushRetained();
+		HudPacer.kept(false);
+		boolean keep = this.vertexBuffer instanceof StagedVertexBufferRetainAccess
+			&& RenderSystem.isOnRenderThread()
+			&& !SharedConstants.DEBUG_SHUFFLE_UI_RENDERING_ORDER
+			&& this.renderState.panoramaRenderState == null
+			&& this.oversizedItemRenderers.isEmpty();
+		original.call(self);
+		this.ephemera$retainThisFrame = keep && !this.draws.isEmpty() && this.oversizedItemRenderers.isEmpty();
+	}
+
 	@WrapOperation(
 		method = "render",
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/StagedVertexBuffer;upload()V")
@@ -147,6 +174,7 @@ abstract class GuiRendererRetainedFrameMixin {
 				// is cleanly flushed on the next frame, and fence the staging pool right away.
 				this.ephemera$retained = true;
 				access.ephemera$endStagingFrame();
+				HudPacer.kept(true);
 			} else {
 				this.ephemera$retainThisFrame = false;
 				this.ephemera$retainedCache.invalidate();
@@ -217,6 +245,7 @@ abstract class GuiRendererRetainedFrameMixin {
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$flushOnClose(CallbackInfo ci) {
+		HudPacer.forget();
 		this.ephemera$retained = false;
 		this.ephemera$hitThisFrame = false;
 		this.ephemera$retainThisFrame = false;

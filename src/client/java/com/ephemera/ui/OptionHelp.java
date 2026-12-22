@@ -6,6 +6,7 @@ import com.ephemera.visuals.TerrainFilterPreview;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
 /** Optional live diagrams inside delayed row tooltips. Ordinary settings only show text. */
@@ -22,15 +23,19 @@ final class OptionHelp {
 		}
 	}
 
-	private final HitchChart hitchChart = new HitchChart();
-	private final MotionChart motionChart = new MotionChart();
-	private final FrameIntervalPreview intervals = new FrameIntervalPreview();
-	private final MotionStepPreview motion = new MotionStepPreview();
+	private HitchChart hitchChart;
+	private MotionChart motionChart;
+	private FrameIntervalPreview intervals;
+	private MotionStepPreview motion;
 	private CameraRecoveryPreview recovery;
 	private int baseLevel;
 	private int enhancedLevel;
 	private String baseLabel;
 	private String enhancedLabel;
+	private Language cachedLang;
+	private String compareText;
+	private String ephemeraText;
+	private String minecraftText;
 
 	Preview preview(SettingRow row, int displayHz, TerrainFilterPreview terrain) {
 		if (row instanceof SettingRow.Stat stat) {
@@ -58,17 +63,27 @@ final class OptionHelp {
 		int middle = y + preview.height / 2;
 		switch (preview) {
 			case TERRAIN -> drawTerrainComparison(g, font, x, y, w, terrain);
-			case MOTION -> motionChart.draw(g, font, x, y, w, ((SettingRow.Stat) row).motionTimeline(), mouseX, middle);
-			case HITCHES -> hitchChart.draw(g, font, x, y, w, ((SettingRow.Stat) row).timeline(), mouseX, middle);
+			case MOTION -> {
+				if (motionChart == null) motionChart = new MotionChart();
+				motionChart.draw(g, font, x, y, w, ((SettingRow.Stat) row).motionTimeline(), mouseX, middle);
+			}
+			case HITCHES -> {
+				if (hitchChart == null) hitchChart = new HitchChart();
+				hitchChart.draw(g, font, x, y, w, ((SettingRow.Stat) row).timeline(), mouseX, middle);
+			}
 			case RECOVERY -> {
 				if (recovery == null) recovery = new CameraRecoveryPreview();
 				recovery.draw(g, font, x, y, w, mouseX, middle, ((SettingRow.Toggle) row).binding.get());
 			}
 			case STEPS -> {
+				if (motion == null) motion = new MotionStepPreview();
 				var toggle = (SettingRow.Toggle) row;
 				motion.draw(g, font, x, y, w, displayHz, toggle.binding.get(), "framePacerSubMsTimer".equals(toggle.binding.id()));
 			}
-			case INTERVALS -> intervals.draw(g, font, x, y, w, (Integer) ((SettingRow.Slider<?>) row).shown(), displayHz);
+			case INTERVALS -> {
+				if (intervals == null) intervals = new FrameIntervalPreview();
+				intervals.draw(g, font, x, y, w, (Integer) ((SettingRow.Slider<?>) row).shown(), displayHz);
+			}
 			case FOV -> viewAngle(g, x, y, w, preview.height, (Integer) ((SettingRow.Slider<?>) row).shown());
 			case NONE -> {}
 		}
@@ -89,6 +104,14 @@ final class OptionHelp {
 	}
 
 	private void drawTerrainComparison(GuiGraphicsExtractor g, Font font, int x, int y, int w, TerrainFilterPreview terrain) {
+		Language lang = Language.getInstance();
+		if (cachedLang != lang) {
+			cachedLang = lang;
+			compareText = COMPARE.getString();
+			ephemeraText = EPHEMERA.getString();
+			minecraftText = MINECRAFT.getString();
+			baseLevel = -1;
+		}
 		if (enhancedLevel != terrain.enhancedLevel() || baseLevel != terrain.minecraftLevel()) {
 			enhancedLevel = terrain.enhancedLevel();
 			baseLevel = terrain.minecraftLevel();
@@ -96,18 +119,18 @@ final class OptionHelp {
 			baseLabel = baseLevel <= 1 ? Component.translatable("ephemera.filter.standard").getString() : baseLevel + "×";
 		}
 		UiTheme.box(g, x, y, w, 56, colors.raised);
-		g.text(font, UiTheme.fit(font, COMPARE.getString(), w - 16), x + 8, y + 6, colors.ink, false);
-		filterKey(g, font, x + 8, y + 19, w - 16, "F1", EPHEMERA, enhancedLabel, colors.action);
-		filterKey(g, font, x + 8, y + 36, w - 16, "F1+C", MINECRAFT, baseLabel, colors.track);
+		g.text(font, UiTheme.fit(font, compareText, w - 16), x + 8, y + 6, colors.ink, false);
+		filterKey(g, font, x + 8, y + 19, w - 16, "F1", ephemeraText, enhancedLabel, colors.action);
+		filterKey(g, font, x + 8, y + 36, w - 16, "F1+C", minecraftText, baseLabel, colors.track);
 	}
 
 	private static void filterKey(GuiGraphicsExtractor g, Font font, int x, int y, int w,
-			String key, Component name, String level, int color) {
+			String key, String name, String level, int color) {
 		VideoSurface.draw(g, x, y, 30, 14, 4, color, 0);
 		int baseline = UiTheme.centerY(font, y, 14);
 		g.text(font, key, x + (30 - font.width(key)) / 2, baseline, color == colors.action ? colors.onAction : colors.panel, false);
 		int right = x + w - font.width(level);
-		g.text(font, UiTheme.fit(font, name.getString(), right - x - 39), x + 35, baseline, colors.text, false);
+		g.text(font, UiTheme.fit(font, name, right - x - 39), x + 35, baseline, colors.text, false);
 		g.text(font, level, right, baseline, colors.secondary, false);
 	}
 

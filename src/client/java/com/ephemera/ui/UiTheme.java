@@ -143,7 +143,7 @@ final class UiTheme {
 	/** {@link #approach(double, double, double)} with a custom snap distance for 0..1 animation blends. */
 	static double approach(double current, double target, double dtSeconds, double epsilon) {
 		if (current == target) return target;
-		double next = current + (target - current) * (1.0 - Math.exp(-dtSeconds * 18.0));
+		double next = current + (target - current) * (1.0 - Math.exp(-dtSeconds * 54.0));
 		return Math.abs(target - next) < epsilon ? target : next;
 	}
 

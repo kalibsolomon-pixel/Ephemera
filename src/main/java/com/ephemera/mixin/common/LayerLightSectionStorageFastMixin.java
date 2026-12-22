@@ -1,9 +1,11 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.chunk.LightNotifications;
 import com.ephemera.engine.common.FastLightUpdateTarget;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMaps;
 import it.unimi.dsi.fastutil.longs.LongIterator;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.SectionPos;
@@ -17,6 +19,10 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Eliminates FastUtil {@code Long.valueOf} boxing on both {@code toRemove} passes inside
@@ -36,6 +42,9 @@ abstract class LayerLightSectionStorageFastMixin<M extends DataLayerStorageMap<M
 	@Shadow @Final private LongSet toRemove;
 	@Shadow protected volatile boolean hasInconsistencies;
 
+	@Unique private final LongOpenHashSet ephemera$setUp = new LongOpenHashSet();
+
+	@Shadow protected abstract boolean lightOnInSection(long sectionPos);
 	@Shadow protected abstract boolean storingLightForSection(long sectionPos);
 	@Shadow protected abstract void onNodeRemoved(long sectionPos);
 
@@ -108,7 +117,13 @@ abstract class LayerLightSectionStorageFastMixin<M extends DataLayerStorageMap<M
 			this.visibleSectionData = copy;
 			this.changedSections.clear();
 		}
-		if (!this.sectionsAffectedByLightUpdates.isEmpty()) {
+		if (this.ephemera$setUp.isEmpty() && this.sectionsAffectedByLightUpdates.isEmpty()) return;
+		if (this.chunkSource instanceof LightNotifications.Target server) {
+			if (!this.sectionsAffectedByLightUpdates.isEmpty()) this.ephemera$setUp.removeAll(this.sectionsAffectedByLightUpdates);
+			server.ephemera$onLightUpdates(this.layer, this.sectionsAffectedByLightUpdates.toLongArray(),
+				this.ephemera$setUp.toLongArray());
+		} else {
+			this.sectionsAffectedByLightUpdates.addAll(this.ephemera$setUp);
 			LongIterator it = this.sectionsAffectedByLightUpdates.iterator();
 			if (this.chunkSource instanceof FastLightUpdateTarget fast) {
 				while (it.hasNext()) {
@@ -119,7 +134,30 @@ abstract class LayerLightSectionStorageFastMixin<M extends DataLayerStorageMap<M
 					this.chunkSource.onLightUpdate(this.layer, SectionPos.of(it.nextLong()));
 				}
 			}
-			this.sectionsAffectedByLightUpdates.clear();
 		}
+		this.ephemera$setUp.clear();
+		this.ephemera$setUp.trim(512);
+		this.sectionsAffectedByLightUpdates.clear();
+	}
+
+	/**
+	 * Collects them apart from sections whose light changed, see {@link LightNotifications}. A section
+	 * set up in a lit column without light that was read for it is derived from the sections above.
+	 * It exists nowhere on disk, and the next load could not always derive it again, so it counts as
+	 * a change.
+	 */
+	@Inject(method = "markSectionAndNeighborsAsAffected", at = @At("HEAD"), cancellable = true)
+	private void ephemera$markSetUp(long section, CallbackInfo ci) {
+		if (!(this.chunkSource instanceof LightNotifications.Target)) return;
+		if (this.lightOnInSection(section) && !this.queuedSections.containsKey(section)) {
+			this.sectionsAffectedByLightUpdates.add(section);
+		}
+		int x = SectionPos.x(section), y = SectionPos.y(section), z = SectionPos.z(section);
+		for (int dz = -1; dz <= 1; dz++) {
+			for (int dx = -1; dx <= 1; dx++) {
+				for (int dy = -1; dy <= 1; dy++) this.ephemera$setUp.add(SectionPos.asLong(x + dx, y + dy, z + dz));
+			}
+		}
+		ci.cancel();
 	}
 }

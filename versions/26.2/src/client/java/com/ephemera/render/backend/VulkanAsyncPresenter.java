@@ -213,7 +213,7 @@ public final class VulkanAsyncPresenter {
 			MemoryUtil.memPutLong(block + PRESENT_SWAPCHAIN_OFFSET, swapchain);
 			MemoryUtil.memPutInt(block + PRESENT_INDEX_OFFSET, imageIndex);
 			MemoryUtil.memPutLong(block + PRESENT_ID_VALUE_OFFSET, presentId);
-			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
+			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L && VulkanNativeLowLatency.chainsPresentIds() ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
 			VulkanNativeLowLatency.markPresent(presentId, true);
 			int result = KHRSwapchain.nvkQueuePresentKHR(queue, block);
 			VulkanNativeLowLatency.markPresent(presentId, false);

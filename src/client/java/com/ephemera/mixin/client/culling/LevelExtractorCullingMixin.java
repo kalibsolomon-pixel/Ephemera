@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.culling.DrawDistanceLimits;
 import com.ephemera.render.culling.EntityExtractPassCache;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.culling.RenderStatePool;
@@ -54,6 +55,8 @@ public abstract class LevelExtractorCullingMixin {
             }
         }
         EntityOcclusionManager.beginFrame(camera, heldTick);
+        var at = camera.position();
+        DrawDistanceLimits.beginFrame(EphemeraCommon.config(), at.x, at.y, at.z);
     }
     @Inject(method = "extract", at = @At("RETURN"))
     private void ephemera$end(CallbackInfo ci) {

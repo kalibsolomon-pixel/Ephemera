@@ -25,9 +25,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Which model trees may be instanced, mutation detection, and the geometry cache's reload lifecycle. */
 final class ModelInstancingEligibilityTest {
 	private static ModelFeatureRenderer.Submit<Object> submit(ModelPart root, RenderType type, boolean decal) {
+		return submit(root, type, decal, -1);
+	}
+
+	private static ModelFeatureRenderer.Submit<Object> submit(ModelPart root, RenderType type, boolean decal, int tint) {
 		var model = new Model<Object>(root, RenderTypes::entitySolid) {};
 		var pose = new com.mojang.blaze3d.vertex.PoseStack().last();
-		return new ModelFeatureRenderer.Submit<>(type, pose, model, null, 0, 0, -1, null, decal ? pose : null);
+		return new ModelFeatureRenderer.Submit<>(type, pose, model, null, 0, 0, tint, null, decal ? pose : null);
 	}
 
 	@Test
@@ -46,6 +50,31 @@ final class ModelInstancingEligibilityTest {
 		assertFalse(ModelInstancing.excludedByOverlay(mob));
 		ModelInstancing.scanDispatch(List.of(body), true);
 		assertFalse(ModelInstancing.excludedByOverlay(shield));
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void classifiedLayersAreStillPairedInLaterDispatches() throws ReflectiveOperationException {
+		org.junit.jupiter.api.Assumptions.assumeTrue(InstancedGpu.drawsBlendedModels());
+		var field = InstancedGpu.class.getDeclaredField("CLASSES");
+		field.setAccessible(true);
+		var classes = (Map<RenderType, Integer>) field.get(null);
+		RenderType solid = RenderTypes.entitySolid(Identifier.withDefaultNamespace("test"));
+		RenderType layer = RenderTypes.entityTranslucent(Identifier.withDefaultNamespace("test"));
+		try {
+			for (int kind : new int[] {ModelInstancing.GLINT, ModelInstancing.BLENDED, ModelInstancing.ORDER_SENSITIVE}) {
+				classes.put(layer, kind);
+				ModelPart root = leaf();
+				var body = submit(root, solid, false);
+				for (int dispatch = 0; dispatch < 3; dispatch++) {
+					// A see-through layer or a custom model class stays on the CPU and takes the body along.
+					ModelInstancing.scanDispatch(List.of(body, submit(root, layer, false, 0x80FFFFFF)), true);
+					assertTrue(ModelInstancing.excludedByOverlay(root), "kind " + kind + ", dispatch " + dispatch);
+				}
+			}
+		} finally {
+			InstancedGpu.onResourceReload();
+		}
 	}
 
 	@Test
@@ -195,5 +224,35 @@ final class ModelInstancingEligibilityTest {
 		assertNull(ModelGeometryCache.geometry(empty));
 		assertNull(ModelGeometryCache.geometry(empty));
 		assertEquals(1, ModelGeometryCache.size());
+	}
+
+	/** Glint only shows where depth is EQUAL, so both shaders must place vertices identically. */
+	@Test
+	void glintAndEntityShadersShareThePositionMath() throws Exception {
+		org.junit.jupiter.api.Assumptions.assumeTrue(InstancedGpu.drawsBlendedModels());
+		String entity = shader("instanced_entity.vsh"), glint = shader("instanced_glint.vsh");
+		for (String line : new String[] {
+				"int part = base + 2 + PartFace.x * 4;",
+				"vec4 row0 = uintBitsToFloat(texelFetch(EphemeraInstances, part));",
+				"vec4 row1 = uintBitsToFloat(texelFetch(EphemeraInstances, part + 1));",
+				"vec4 row2 = uintBitsToFloat(texelFetch(EphemeraInstances, part + 2));",
+				"vec4 local = vec4(Position, 1.0);",
+				"vec3 pos = vec3(dot(row0, local), dot(row1, local), dot(row2, local));",
+				"gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);",
+				"invariant gl_Position;"}) {
+			assertTrue(entity.contains(line), "entity: " + line);
+			assertTrue(glint.contains(line), "glint: " + line);
+		}
+		assertEquals(baseLine(entity), baseLine(glint));
+	}
+
+	private static String baseLine(String shader) {
+		return shader.lines().filter(l -> l.contains("int base =")).findFirst().orElseThrow().strip();
+	}
+
+	private static String shader(String name) throws java.io.IOException {
+		try (var in = InstancedGpu.class.getResourceAsStream("/assets/ephemera/shaders/core/" + name)) {
+			return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+		}
 	}
 }

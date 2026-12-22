@@ -18,3 +18,12 @@ accessible	class	net/minecraft/client/renderer/chunk/SectionCopy
 accessible	class	net/minecraft/client/OptionInstance$SliderableValueSet
 accessible	class	net/minecraft/client/OptionInstance$CycleableValueSet
 accessible	class	net/minecraft/client/OptionInstance$IntRangeBase
+accessible	class	net/minecraft/server/level/ServerChunkCache$MainThreadExecutor
+accessible	field	net/minecraft/client/renderer/rendertype/RenderType	state	Lnet/minecraft/client/renderer/rendertype/RenderSetup;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textures	Ljava/util/Map;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textureTransform	Lnet/minecraft/client/renderer/rendertype/TextureTransform;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	outputTarget	Lnet/minecraft/client/renderer/rendertype/OutputTarget;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	layeringTransform	Lnet/minecraft/client/renderer/rendertype/LayeringTransform;
+accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBinding
+accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	translucentModelSubmits	Ljava/util/List;
+accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	opaqueModelSubmits	Ljava/util/Map;

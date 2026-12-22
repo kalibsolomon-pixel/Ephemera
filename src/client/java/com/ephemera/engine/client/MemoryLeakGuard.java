@@ -16,6 +16,7 @@ import com.ephemera.render.gui.GuiBlitCache;
 import com.ephemera.render.gui.GuiItemStateCache;
 import com.ephemera.render.gui.GuiTooltipCache;
 import com.ephemera.render.gui.HudLayerReplay;
+import com.ephemera.render.gui.HudPacer;
 import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.render.instancing.InstancingPolicy;
 import com.ephemera.render.instancing.ModelGeometryCache;
@@ -91,6 +92,7 @@ public final class MemoryLeakGuard {
 		GuiBlitCache.clearAll();
 		GuiTooltipCache.clear();
 		HudLayerReplay.clearAll();
+		HudPacer.forget();
 		ReusableSubListView.clearRing();
 		DynamicLightTracker.clear();
 		HeldWorldLightTracker.clear();

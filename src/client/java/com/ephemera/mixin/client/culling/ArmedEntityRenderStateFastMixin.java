@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.render.culling.ArmedHandItemAccess;
+import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.render.culling.SharedEmptyItemRenderState;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.renderer.entity.state.ArmedEntityRenderState;
@@ -137,5 +138,13 @@ abstract class ArmedEntityRenderStateFastMixin implements ArmedHandItemAccess {
 			}
 		}
 		resolver.updateForLiving(target, stack, displayContext, entity);
+	}
+
+	@Redirect(
+		method = "extractArmedEntityRenderState",
+		at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;copy()Lnet/minecraft/world/item/ItemStack;")
+	)
+	private static ItemStack ephemera$shareHandStack(ItemStack stack) {
+		return RenderStatePool.stackForState(stack);
 	}
 }

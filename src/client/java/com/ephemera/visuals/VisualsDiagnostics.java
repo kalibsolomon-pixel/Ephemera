@@ -15,11 +15,12 @@ import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.culling.EphemeraVisibilityService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import net.minecraft.client.Minecraft;
+import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
 
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
-import java.util.Locale;
+import java.util.Optional;
 import java.util.function.ToIntFunction;
 
 /** Gameplay-only statistics. Extra probes are enabled only by the recorder or HUD. */
@@ -36,10 +37,18 @@ public final class VisualsDiagnostics {
 	private static final InputTiming TIMING = new InputTiming();
 	private static InputTiming.Snapshot inputTiming;
 	private static String inputJitter;
+	private static int lastJitterCenti = Integer.MIN_VALUE;
 	private static final MotionTiming MOTION = new MotionTiming();
 	private static double motionStepMs = Double.NaN;
 	private static final FrameHitches HITCHES = new FrameHitches();
 	private static FrameHitches.Snapshot hitchSnapshot;
+	private static Language lastHitchLang;
+	private static int lastHitchCount = Integer.MIN_VALUE;
+	private static int lastHitchWorstTenths = Integer.MIN_VALUE;
+	private static int lastHitchGc = Integer.MIN_VALUE;
+	private static String cachedHitchText;
+	private static final StringBuilder FORMAT_SB = new StringBuilder(32);
+	private static final FrameText EMPTY_FRAME_TEXT = new FrameText("...", "...", "...", "...", "...");
 	private static final long SNAPSHOT_INTERVAL_NS = 250_000_000L;
 
 	private static volatile int viewers;
@@ -183,6 +192,9 @@ public final class VisualsDiagnostics {
 		HITCHES.reset();
 		hitchSnapshot = null;
 		inputJitter = null;
+		lastJitterCenti = Integer.MIN_VALUE;
+		lastHitchCount = Integer.MIN_VALUE;
+		cachedHitchText = null;
 		cacheInitialized = false;
 	}
 
@@ -230,7 +242,16 @@ public final class VisualsDiagnostics {
 			if (viewers > 0) METRICS.copyRecentMs(snapshotFrames, cached.samples());
 			double jitter = INPUT.p99Ms();
 			inputTiming = TIMING.snapshot();
-			inputJitter = Double.isFinite(jitter) ? String.format(Locale.ROOT, "%.2f ms", jitter) : null;
+			if (Double.isFinite(jitter)) {
+				int centis = (int) Math.round(jitter * 100.0);
+				if (centis != lastJitterCenti || inputJitter == null) {
+					lastJitterCenti = centis;
+					inputJitter = formatFixed2Ms(centis);
+				}
+			} else {
+				inputJitter = null;
+				lastJitterCenti = Integer.MIN_VALUE;
+			}
 			cachedText = null;
 			cachedAtNs = now;
 			cacheInitialized = true;
@@ -267,12 +288,30 @@ public final class VisualsDiagnostics {
 
 	public static String hitchText() {
 		var stats = gameplayHitches();
-		if (stats == null) return Component.translatable("ephemera.stat.inputJitter.idle").getString();
+		Language lang = Language.getInstance();
+		if (stats == null) {
+			if (lastHitchLang != lang || lastHitchCount != -1 || cachedHitchText == null) {
+				lastHitchLang = lang;
+				lastHitchCount = -1;
+				cachedHitchText = Component.translatable("ephemera.stat.inputJitter.idle").getString();
+			}
+			return cachedHitchText;
+		}
 		if (stats.count() == 0) return "0";
-		String peak = String.format(Locale.ROOT, "%.1f", stats.worstMs());
-		return stats.withGc() < 0
+		int worstTenths = (int) Math.round(stats.worstMs() * 10.0);
+		if (lastHitchLang == lang && stats.count() == lastHitchCount
+				&& worstTenths == lastHitchWorstTenths && stats.withGc() == lastHitchGc && cachedHitchText != null) {
+			return cachedHitchText;
+		}
+		lastHitchLang = lang;
+		lastHitchCount = stats.count();
+		lastHitchWorstTenths = worstTenths;
+		lastHitchGc = stats.withGc();
+		String peak = formatFixed1(worstTenths);
+		cachedHitchText = stats.withGc() < 0
 			? Component.translatable("ephemera.stat.hitches.value", stats.count(), peak).getString()
 			: Component.translatable("ephemera.stat.hitches.gc", stats.count(), peak, stats.withGc()).getString();
+		return cachedHitchText;
 	}
 
 	public record FrameText(String fps, String median, String onePercentLow, String pointOnePercentLow, String p99) {}
@@ -280,28 +319,60 @@ public final class VisualsDiagnostics {
 	public static FrameText frameText() {
 		FrameMetrics.Snapshot s = snapshot();
 		if (cachedText == null) {
-			cachedText = s.samples() == 0 ? new FrameText("...", "...", "...", "...", "...")
-				: new FrameText(String.format(Locale.ROOT, "%.0f avg", s.avgFps()),
-					String.format(Locale.ROOT, "%.2f ms", s.medianMs()),
-					String.format(Locale.ROOT, "%.0f fps", s.onePercentLowFps()),
-					s.hasPointOnePercentLow() ? String.format(Locale.ROOT, "%.0f fps", s.pointOnePercentLowFps()) : "...",
-					String.format(Locale.ROOT, "%.2f ms", s.p99Ms()));
+			cachedText = s.samples() == 0 ? EMPTY_FRAME_TEXT
+				: new FrameText(
+					formatIntSuffix((int) Math.round(s.avgFps()), " avg"),
+					formatFixed2Ms((int) Math.round(s.medianMs() * 100.0)),
+					formatIntSuffix((int) Math.round(s.onePercentLowFps()), " fps"),
+					s.hasPointOnePercentLow() ? formatIntSuffix((int) Math.round(s.pointOnePercentLowFps()), " fps") : "...",
+					formatFixed2Ms((int) Math.round(s.p99Ms() * 100.0)));
 		}
 		return cachedText;
+	}
+
+	private static String formatIntSuffix(int value, String suffix) {
+		FORMAT_SB.setLength(0);
+		FORMAT_SB.append(value).append(suffix);
+		return FORMAT_SB.toString();
+	}
+
+	private static String formatFixed1(int tenths) {
+		FORMAT_SB.setLength(0);
+		if (tenths < 0) {
+			FORMAT_SB.append('-');
+			tenths = -tenths;
+		}
+		FORMAT_SB.append(tenths / 10).append('.').append(tenths % 10);
+		return FORMAT_SB.toString();
+	}
+
+	private static String formatFixed2Ms(int centis) {
+		FORMAT_SB.setLength(0);
+		if (centis < 0) {
+			FORMAT_SB.append('-');
+			centis = -centis;
+		}
+		int frac = centis % 100;
+		FORMAT_SB.append(centis / 100).append('.');
+		if (frac < 10) FORMAT_SB.append('0');
+		FORMAT_SB.append(frac).append(" ms");
+		return FORMAT_SB.toString();
 	}
 
 	public static String backendName() {
 		if (backend == null) {
 			backend = RenderPlatform.deviceBackendName();
 			if (backend == null) {
-				return EphemeraApi.get().map(s -> s.capabilities().graphicsBackend()).orElse("UNKNOWN");
+				Optional<EphemeraApi.Service> api = EphemeraApi.get();
+				return api.isPresent() ? api.get().capabilities().graphicsBackend() : "UNKNOWN";
 			}
 		}
 		return RenderPlatform.decorateBackendName(backend);
 	}
 
 	public static EphemeraVisibilityProvider visibility() {
-		return EphemeraApi.get().map(EphemeraApi.Service::visibility).orElse(null);
+		Optional<EphemeraApi.Service> api = EphemeraApi.get();
+		return api.isPresent() ? api.get().visibility() : null;
 	}
 
 	/**

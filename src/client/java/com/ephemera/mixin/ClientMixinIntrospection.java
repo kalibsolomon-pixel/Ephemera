@@ -1,5 +1,6 @@
 package com.ephemera.mixin;
 
+import com.ephemera.engine.common.GameNames;
 import java.lang.reflect.Method;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.gen.Invoker;
@@ -39,6 +40,22 @@ public final class ClientMixinIntrospection {
 		return target == null || (POLICIES.get(target) & FOREIGN_GEOMETRY) != 0;
 	}
 
+	/** For block models, which Fabric's own renderer always extends: only other mods' hooks count. */
+	public static boolean hasHooksBesidesFabric(Class<?> target) {
+		try {
+			for (Method method : target.getDeclaredMethods()) {
+				MixinMerged merged = method.getAnnotation(MixinMerged.class);
+				if (merged != null && !merged.mixin().startsWith("com.ephemera.")
+						&& !merged.mixin().startsWith("net.fabricmc.fabric.") && !isAllowedAccessorMethod(method, true)) {
+					return true;
+				}
+			}
+			return false;
+		} catch (Throwable failure) {
+			return true;
+		}
+	}
+
 	private static final int FOREIGN_STATE = 1;
 	private static final int FOREIGN_HOOKS = 2;
 	private static final int FOREIGN_GEOMETRY = 4;
@@ -49,7 +66,7 @@ public final class ClientMixinIntrospection {
 		protected Integer computeValue(Class<?> target) {
 			int flags = 0;
 			try {
-				String name = target.getName();
+				String name = GameNames.readableClass(target.getName());
 				for (Method method : target.getDeclaredMethods()) {
 					MixinMerged merged = method.getAnnotation(MixinMerged.class);
 					if (merged == null) continue;
@@ -200,6 +217,18 @@ public final class ClientMixinIntrospection {
 				&& "com.aurora.client.mixin.TextureManagerAnimationMixin".equals(mixinName)) {
 			// Only hooks tick() to count animation steps; never touches getTexture / register / release / close.
 			return "aurora$countAnimationStep".equals(methodName) || methodName.endsWith("$aurora$countAnimationStep");
+		}
+		if ("net.minecraft.client.renderer.entity.player.AvatarRenderer".equals(targetName)) {
+			// Name decoration, motion sampling and the classic sneak offset fill in or read a render
+			// state while it is extracted or drawn. None keeps it, and none touches light.
+			String hook = methodName.startsWith("handler$") ? methodName.substring(Math.max(0, methodName.indexOf("aurora$"))) : methodName;
+			return switch (mixinName) {
+				case "com.aurora.client.mixin.PlayerEntityRendererMixin" ->
+					"aurora$decorateNameTag".equals(hook) || "aurora$decorate".equals(hook) || "aurora$pingComponent".equals(hook);
+				case "com.aurora.client.mixin.AvatarMotionMixin" -> "aurora$extractMotion".equals(hook);
+				case "com.aurora.client.mixin.ClassicSneakPoseMixin" -> "aurora$classicSneak".equals(hook);
+				default -> false;
+			};
 		}
 		if ("net.minecraft.client.renderer.entity.LivingEntityRenderer".equals(targetName)) {
 			// None of these hooks run during setupRotations() or retain its yaw Quaternionf.

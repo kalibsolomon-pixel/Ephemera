@@ -6,6 +6,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.RandomAccess;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
+import org.joml.Vector3fc;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Immutable array-backed {@link BakedQuad} list shared directly across frames by
@@ -17,8 +19,15 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 	public final BakedQuad[] array;
 	public final boolean hasTranslucency;
 	public final boolean allPositionsNonNull;
+	/** The real normals of quads that do not face their direction, null for the others. Null if there are none. */
+	final @Nullable Vector3fc @Nullable [] slanted;
 
 	public CachedItemQuadList(BakedQuad[] array, boolean hasTranslucency, boolean allPositionsNonNull) {
+		this(array, hasTranslucency, allPositionsNonNull, null);
+	}
+
+	public CachedItemQuadList(BakedQuad[] array, boolean hasTranslucency, boolean allPositionsNonNull, @Nullable Vector3fc @Nullable [] slanted) {
+		this.slanted = slanted;
 		this.array = array;
 		this.hasTranslucency = hasTranslucency;
 		this.allPositionsNonNull = allPositionsNonNull;

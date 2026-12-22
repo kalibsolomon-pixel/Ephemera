@@ -1,5 +1,6 @@
 package com.ephemera.core.config;
 
+import com.ephemera.core.culling.DrawDistancePolicy;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import org.slf4j.Logger;
@@ -130,6 +131,13 @@ public final class ConfigStore {
 		if (c.diagnosticsHudCorner == null) c.diagnosticsHudCorner = EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT;
 		if (c.diagnosticsHudScale == null) c.diagnosticsHudScale = EphemeraConfig.DiagnosticsHudScale.AUTO;
 		c.leavesCullingDepth = Math.max(1, Math.min(4, c.leavesCullingDepth));
+		c.drawDistancePlayers = DrawDistancePolicy.clamp(c.drawDistancePlayers);
+		c.drawDistanceMobs = DrawDistancePolicy.clamp(c.drawDistanceMobs);
+		c.drawDistanceDetails = DrawDistancePolicy.clamp(c.drawDistanceDetails);
+		c.drawDistanceBlockEntities = DrawDistancePolicy.clamp(c.drawDistanceBlockEntities);
+		c.drawDistanceSignText = DrawDistancePolicy.clamp(c.drawDistanceSignText);
+		c.drawDistanceNameTags = DrawDistancePolicy.clamp(c.drawDistanceNameTags);
+		c.drawDistanceParticles = DrawDistancePolicy.clamp(c.drawDistanceParticles);
 		c.chunkBuilderThreads = Math.max(0, Math.min(32, c.chunkBuilderThreads));
 		c.maxSectionUploadsPerFrameMs = Math.max(1, Math.min(32, c.maxSectionUploadsPerFrameMs));
 		c.guiFontAtlasSize = Math.max(256, Math.min(4096, c.guiFontAtlasSize));

@@ -18,7 +18,7 @@
  	private GpuTextureView[] elemTex0 = new GpuTextureView[64];
  	private GpuTextureView[] elemTex1 = new GpuTextureView[64];
  	private GpuTextureView[] elemTex2 = new GpuTextureView[64];
-@@ -609,7 +609,7 @@
+@@ -595,7 +595,7 @@
  		int idx = elemCount;
  		ensureElemCap(idx + 1);
  		int off = idx * 25;

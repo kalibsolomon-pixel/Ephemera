@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/render/fastwrite/FastQuadWriter.java
 +++ client/java/com/ephemera/render/fastwrite/FastQuadWriter.java
-@@ -369,7 +369,7 @@
+@@ -374,7 +374,7 @@
  			FastVertexBuffer.finish(builder, address - stride, count * 4);
  			return true;
  		}
@@ -9,7 +9,7 @@
  		int baseLight = instance.getLightCoords(0);
  		int packedBaseLight = FastVertexBuffer.packUv(baseLight);
  		int packedOverlay = FastVertexBuffer.packUv(instance.overlayCoords());
-@@ -469,10 +469,11 @@
+@@ -474,10 +474,11 @@
  		return true;
  	}
  
@@ -22,7 +22,7 @@
  		} else {
  			FastVertexBuffer.attributesEntity(address, packedColor, UVPair.unpackU(uv), UVPair.unpackV(uv), packedOverlay, packedLight, normal);
  		}
-@@ -481,7 +482,7 @@
+@@ -486,7 +487,7 @@
  	private static void writePosTex(long address, float x, float y, float z, long uv) {
  		FastVertexBuffer.position(address, x, y, z);
  		if (FastVertexBuffer.LITTLE_ENDIAN) {
@@ -31,7 +31,7 @@
  		} else {
  			org.lwjgl.system.MemoryUtil.memPutFloat(address + 12, UVPair.unpackU(uv));
  			org.lwjgl.system.MemoryUtil.memPutFloat(address + 16, UVPair.unpackV(uv));
-@@ -818,14 +819,14 @@
+@@ -823,14 +824,14 @@
  			}
  			if (isEntity) {
  				int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);
@@ -49,7 +49,7 @@
  				int packedLight = hasLight ? FastVertexBuffer.packUv(
  					emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission)) : 0;
  				FastVertexBuffer.attributes(address, layout, packedColor, u, v, packedLight, packedOverlay, normal);
-@@ -911,7 +912,7 @@
+@@ -916,7 +917,7 @@
  	private static void writeEntityAttrs(long address, long uv, QuadInstance instance, int i,
  			int emission, int packedOverlay, int normal) {
  		int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);
@@ -58,7 +58,7 @@
  			UVPair.unpackU(uv), UVPair.unpackV(uv), packedOverlay, FastVertexBuffer.packUv(rawLight), normal);
  	}
  
-@@ -919,7 +920,7 @@
+@@ -924,7 +925,7 @@
  			int emission, float x, float y, float z) {
  		FastVertexBuffer.position(address, pos.x() + x, pos.y() + y, pos.z() + z);
  		int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);

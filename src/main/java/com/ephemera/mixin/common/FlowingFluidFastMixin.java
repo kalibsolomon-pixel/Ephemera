@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.engine.common.GameNames;
 import com.ephemera.engine.common.LevelAccess;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.FastChunkLookup;
@@ -106,7 +107,7 @@ abstract class FlowingFluidFastMixin {
 		try {
 			return MethodHandles.publicLookup().findVirtual(
 				BlockBehaviour.BlockStateBase.class,
-				"blocksMotion",
+				GameNames.member("blocksMotion"),
 				MethodType.methodType(boolean.class)
 			);
 		} catch (Throwable ignored) {

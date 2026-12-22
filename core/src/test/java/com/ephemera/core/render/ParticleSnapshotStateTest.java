@@ -25,6 +25,15 @@ final class ParticleSnapshotStateTest {
 	}
 
 	@Test
+	void aSpreadTickBuildsAtOnce() {
+		ParticleSnapshotState state = new ParticleSnapshotState();
+		assertEquals(Mode.BUILD, state.begin(1L, 1L, 0L, true, true));
+		state.built(1L, 1L, 0L);
+		assertEquals(Mode.REUSE, state.begin(1L, 1L, MS, true, true));
+		assertEquals(Mode.CPU, state.begin(2L, 1L, 2 * MS, true, false), "the next tick kept its particles");
+	}
+
+	@Test
 	void lightOrWorldInvalidationRebuildsWithinTheSameTick() {
 		ParticleSnapshotState state = new ParticleSnapshotState();
 		state.begin(4L, 7L, 0L, true);

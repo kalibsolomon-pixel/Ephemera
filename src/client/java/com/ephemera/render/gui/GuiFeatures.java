@@ -23,6 +23,7 @@ public final class GuiFeatures {
 	public final boolean skipTextSortWork;
 	public final boolean hudLayerReplay;
 	public final boolean hudFrameCache;
+	public final boolean hudRefreshPacing;
 	public final boolean itemStateCache;
 	public final boolean unfocusedFpsLimit;
 	public final int unfocusedFps;
@@ -39,6 +40,7 @@ public final class GuiFeatures {
 		skipTextSortWork = cfg.guiSkipTextTranslucencySort;
 		hudLayerReplay = cfg.guiHudLayerReplay;
 		hudFrameCache = cfg.guiHudFrameCache;
+		hudRefreshPacing = cfg.guiHudRefreshPacing;
 		itemStateCache = cfg.guiAnimatedItemBaking || cfg.guiHudFrameCache;
 		unfocusedFpsLimit = cfg.unfocusedFpsLimitEnabled;
 		unfocusedFps = Math.clamp(cfg.unfocusedFpsLimit, 1, 260);

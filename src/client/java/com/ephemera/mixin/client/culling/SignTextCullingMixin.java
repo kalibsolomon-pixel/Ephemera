@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.culling;
 
 import com.ephemera.render.culling.BlockStateCullingManager;
+import com.ephemera.render.instancing.StillModels;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.blockentity.AbstractSignRenderer;
@@ -15,6 +16,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class SignTextCullingMixin {
     @Inject(method = "submitSignText", at = @At("HEAD"), cancellable = true)
     private void ephemera$text(SignRenderState state, PoseStack pose, SubmitNodeCollector collector, SignText text, CallbackInfo ci) {
-        if (BlockStateCullingManager.textFacingAway(pose.last().pose())) ci.cancel();
+        if (!StillModels.recording() && BlockStateCullingManager.textFacingAway(pose.last().pose())) ci.cancel();
     }
 }

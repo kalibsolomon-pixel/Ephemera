@@ -124,6 +124,11 @@ public final class RenderPlatform {
 		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
 	}
 
+	/** Instead of the above when the frame is capped. */
+	public static void skipVulkanLowLatencyPreFrame() {
+		VulkanLowLatencyRuntime.skipPreFrame();
+	}
+
 	/** True when driver-native NVIDIA Reflex ({@code VK_NV_low_latency2}) paces frames instead of Ephemera's emulation. */
 	public static boolean isVulkanNativeLowLatencyActive() {
 		return VulkanLowLatencyRuntime.nativeActive();

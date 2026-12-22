@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.engine;
 
+import com.ephemera.render.engine.DrawRun;
 import com.ephemera.render.instancing.InstancedGpu;
 import com.ephemera.render.instancing.ModelInstancing;
 import java.util.List;
@@ -14,24 +15,36 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Draws a group's GPU-instanced model batches after its CPU draws (26.2 signature), and fences
- * the cycle's instance upload when execution finishes.
+ * Draws a group's GPU-instanced model batches (26.2 signature): before the CPU draws of a strictly
+ * ordered group, after them otherwise. Fences the cycle's instance upload when execution finishes.
  */
 @Mixin(RenderTypeFeatureRenderer.class)
 abstract class RenderTypeFeatureRendererInstancingMixin {
 	@Unique private static final boolean EPHEMERA$DRAW_HOOK = ModelInstancing.markDrawHookPresent();
 	@Shadow @Final private List<RenderTypeFeatureRenderer.Group> groups;
 
-	@Inject(method = "executeGroup", at = @At("TAIL"))
-	private void ephemera$drawInstancedModels(FeatureFrameContext context, int groupIndex, List<?> submits,
+	@Inject(method = "executeGroup", at = @At("HEAD"))
+	private void ephemera$drawInstancedModelsFirst(FeatureFrameContext context, int groupIndex, List<?> submits,
 			boolean strictlyOrdered, CallbackInfo ci) {
+		ephemera$drawInstancedModels(groupIndex, true);
+	}
+
+	@Inject(method = "executeGroup", at = @At("TAIL"))
+	private void ephemera$drawInstancedModelsLast(FeatureFrameContext context, int groupIndex, List<?> submits,
+			boolean strictlyOrdered, CallbackInfo ci) {
+		ephemera$drawInstancedModels(groupIndex, false);
+	}
+
+	@Unique
+	private void ephemera$drawInstancedModels(int groupIndex, boolean first) {
+		DrawRun.end();
 		if (!((Object) this instanceof ModelInstancing.CycleHolder cycles)) {
 			return;
 		}
 		Object group = this.groups.get(groupIndex);
 		if (group instanceof ModelInstancing.PlanHolder holder) {
 			ModelInstancing.Plan plan = holder.ephemera$instancingPlan();
-			if (!plan.isEmpty()) {
+			if (!plan.isEmpty() && plan.drawsFirst() == first) {
 				InstancedGpu.drawModels(cycles.ephemera$instancingCycle(), plan);
 			}
 		}

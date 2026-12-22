@@ -79,11 +79,18 @@ final class FrameRateLimitBinding extends Binding<Integer> {
 
 	@Override
 	Integer get() {
-		int vanilla = options.framerateLimit().get();
-		if (vanilla < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF) {
-			return vanilla;
-		}
-		return FrameRateLimitPolicy.sanitizeExtended(EphemeraCommon.config().extendedFpsLimit);
+		return limit(options.framerateLimit().get(), EphemeraCommon.config());
+	}
+
+	@Override
+	Integer valueIn(EphemeraSettingsScreen.UndoState state) {
+		return limit(state.valueOf(options.framerateLimit()), state.cfg());
+	}
+
+	/** Vanilla holds the cap up to its own unlimited stop; Ephemera's field takes over above it. */
+	private static int limit(int vanilla, EphemeraConfig cfg) {
+		return vanilla < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF ? vanilla
+			: FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit);
 	}
 
 	@Override

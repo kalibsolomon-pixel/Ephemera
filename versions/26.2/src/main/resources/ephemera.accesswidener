@@ -29,3 +29,8 @@ accessible	class	com/mojang/blaze3d/opengl/GlDevice
 accessible	class	com/mojang/blaze3d/opengl/GlRenderPass
 accessible	class	net/minecraft/client/renderer/state/gui/GuiRenderState$Node
 accessible	method	net/minecraft/client/renderer/state/gui/GuiRenderState$Node	<init>	(Lnet/minecraft/client/renderer/state/gui/GuiRenderState$Node;)V
+accessible	field	net/minecraft/client/renderer/rendertype/RenderType	state	Lnet/minecraft/client/renderer/rendertype/RenderSetup;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textures	Ljava/util/Map;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textureTransform	Lnet/minecraft/client/renderer/rendertype/TextureTransform;
+accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBinding
+accessible	class	net/minecraft/server/level/ServerChunkCache$MainThreadExecutor

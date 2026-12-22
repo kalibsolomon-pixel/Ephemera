@@ -1,5 +1,6 @@
 package com.ephemera.render.instancing;
 
+import com.ephemera.engine.common.GameNames;
 import com.ephemera.core.render.InstanceRecordLayout;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.model.geom.ModelPart;
@@ -31,7 +32,7 @@ public final class ModelPoseCapture {
 	static {
 		try {
 			TRUSTED = MethodHandles.privateLookupIn(PoseStack.Pose.class, MethodHandles.lookup())
-				.findVarHandle(PoseStack.Pose.class, "trustedNormals", boolean.class);
+				.findVarHandle(PoseStack.Pose.class, GameNames.member("trustedNormals"), boolean.class);
 		} catch (ReflectiveOperationException e) {
 			throw new ExceptionInInitializerError(e);
 		}
@@ -44,15 +45,7 @@ public final class ModelPoseCapture {
 	 */
 	public static void write(ModelGeometry geometry, PoseStack.Pose submitPose, long address,
 			int color, int light, int overlay, float[] uv) {
-		MemoryUtil.memPutInt(address, color);
-		MemoryUtil.memPutInt(address + 4, light);
-		MemoryUtil.memPutInt(address + 8, overlay);
-		MemoryUtil.memPutInt(address + 12, 0);
-		MemoryUtil.memPutFloat(address + 16, uv[0]);
-		MemoryUtil.memPutFloat(address + 20, uv[1]);
-		MemoryUtil.memPutFloat(address + 24, uv[2]);
-		MemoryUtil.memPutFloat(address + 28, uv[3]);
-
+		writeHeader(address, color, light, overlay, uv);
 		float[] m = stack;
 		seed(m, submitPose);
 		int hiddenUntil = -1;
@@ -73,6 +66,22 @@ public final class ModelPoseCapture {
 				else writePart(address, slot, m, d);
 			}
 		}
+	}
+
+	/** Everything but the poses of the parts. */
+	static void writeHeader(long address, int color, int light, int overlay, float[] uv) {
+		MemoryUtil.memPutInt(address, color);
+		MemoryUtil.memPutInt(address + 4, light);
+		MemoryUtil.memPutInt(address + 8, overlay);
+		MemoryUtil.memPutInt(address + 12, 0);
+		writeUv(address, uv);
+	}
+
+	static void writeUv(long address, float[] uv) {
+		MemoryUtil.memPutFloat(address + 16, uv[0]);
+		MemoryUtil.memPutFloat(address + 20, uv[1]);
+		MemoryUtil.memPutFloat(address + 24, uv[2]);
+		MemoryUtil.memPutFloat(address + 28, uv[3]);
 	}
 
 	private static void seed(float[] m, PoseStack.Pose submit) {
