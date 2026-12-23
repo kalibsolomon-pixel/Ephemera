@@ -72,6 +72,27 @@ class SetupToolTest {
 	}
 
 	@Test
+	void onlyAnnouncesAStepThatItTakes() {
+		EphemeraConfig config = new EphemeraConfig();
+		config.maxParticlesPerSheet = 65536;
+		List<SettingRow> settings = List.of(new SettingRow.Choice<>(new Binding.Config<Integer>(config, "maxParticlesPerSheet", String::valueOf), List.of(4096, 65536)),
+			toggle(config, "visualDynamicLights"));
+		assertFalse(balancedText(config, settings).contains("setup.slow"), "the setup itself comes first");
+		new SetupTool(config, () -> settings, PC, 20, 60).apply(Goal.BALANCED, new Host());
+		assertTrue(balancedText(config, settings).contains("setup.slow"));
+		new SetupTool(config, () -> settings, PC, 20, 60).apply(Goal.BALANCED, new Host());
+		String last = balancedText(config, settings);
+		assertTrue(last.contains("setup.lightest") && !last.contains("setup.slow"), last);
+	}
+
+	/** The tooltip of Balanced on a PC that is too slow. Texts show as their keys here. */
+	private static String balancedText(EphemeraConfig config, List<SettingRow> settings) {
+		List<SettingRow> rows = new ArrayList<>();
+		new SetupTool(config, () -> settings, PC, 20, 60).addRows(rows);
+		return rows.stream().filter(SettingRow.Action.class::isInstance).toList().get(Goal.BALANCED.ordinal()).description().toString();
+	}
+
+	@Test
 	void searchDoesNotFindTheListedChanges() {
 		var action = new SettingRow.Action("setup.balanced", (row, host) -> {}).describedBy(() -> Component.literal("Render Distance"));
 		assertEquals("Render Distance", action.description().getString());

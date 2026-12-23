@@ -78,7 +78,11 @@ final class SetupTool {
 	}
 
 	SetupRules.Plan plan(Goal goal) {
-		return SetupRules.plan(goal, pc, values(), goal.name().equals(config.setupGoal) ? config.setupLighter : 0, SetupRules.tooSlow(fps, wantedFps));
+		return SetupRules.plan(goal, pc, values(), lighter(goal), SetupRules.tooSlow(fps, wantedFps));
+	}
+
+	private int lighter(Goal goal) {
+		return goal.name().equals(config.setupGoal) ? config.setupLighter : 0;
 	}
 
 	/** One edit, so one Undo brings everything back. False when there was nothing to change. */
@@ -107,13 +111,14 @@ final class SetupTool {
 	private Component describe(Goal goal) {
 		long now = System.nanoTime();
 		if (shown != null && shownGoal == goal && now - shownAt < KEEP_NS) return shown;
-		Map<String, Object> changes = plan(goal).changes();
+		SetupRules.Plan plan = plan(goal);
+		Map<String, Object> changes = plan.changes();
 		MutableComponent text = Component.translatable("ephemera.tooltip.setup." + goal.name().toLowerCase(Locale.ROOT)).append("\n\n");
-		if (goal != Goal.REPAIR && SetupRules.tooSlow(fps, wantedFps)) {
+		if (plan.lighter() > lighter(goal)) {
 			text.append(Component.translatable("ephemera.setup.slow", fps, wantedFps)).append("\n");
 		}
 		if (changes.isEmpty()) {
-			text.append(Component.translatable("ephemera.setup.fits"));
+			text.append(Component.translatable(goal != Goal.REPAIR && SetupRules.tooSlow(fps, wantedFps) ? "ephemera.setup.lightest" : "ephemera.setup.fits"));
 		} else {
 			int left = LISTED;
 			for (Map.Entry<String, Object> change : changes.entrySet()) {
