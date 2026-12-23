@@ -128,6 +128,10 @@ enum SettingsTab {
 					"engineFastWorldgenNoise", "engineFastBiomeLookup", "engineWorkerPriorityIsolation", "networkFastVarInt");
 				r.add(new SettingRow.Header("ephemera.section.memory"));
 				toggles(r, c, "memoryCompactBlockStates", "memoryDeduplicateShapes");
+				if (JavaSettingsHint.canCopy()) {
+					r.add(new SettingRow.Action("copyJavaSettings", host -> JavaSettingsHint.copy())
+						.withFeedback("ephemera.action.copyJavaSettings.copied", 2000L));
+				}
 				r.add(new SettingRow.Header("ephemera.section.loading"));
 				toggles(r, c, "loadingParallelStartup", "engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
 					"loadingSkipTitleFade", "loadingSkipLevelLoadDelay");

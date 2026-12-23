@@ -192,6 +192,8 @@ public final class EphemeraConfig {
 	public DiagnosticsHudCorner diagnosticsHudCorner = DiagnosticsHudCorner.TOP_LEFT;
 	public DiagnosticsHudScale diagnosticsHudScale = DiagnosticsHudScale.AUTO;
 	public boolean modStandDownEnabled = true;
+	/** The one-time hint about smoother Java arguments has been shown. */
+	public boolean javaSettingsHintShown = false;
 
 	public enum LeavesCullingMode {
 		OFF,

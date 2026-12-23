@@ -8,6 +8,8 @@ import json
 import sys
 from pathlib import Path
 
+from compare_versions import collector
+
 SCENES = ["terrain_vista_rd20", "dense_world_crowd", "chunk_rebuild_burst", "gui_pvp_hud"]
 
 
@@ -29,6 +31,10 @@ def print_table(results: dict[tuple[str, str], dict], backend: str) -> None:
     if not targets:
         return
     print(f"\n================ {backend} BENCHMARK COMPARISON ================")
+    used = {t: collector(results[(t, backend)]) for t in targets}
+    if len(set(used.values())) > 1:
+        print("WARNING: different garbage collectors, so 1% lows are not comparable: "
+              + ", ".join(f"{t}={gc}" for t, gc in used.items()))
     for sc in SCENES:
         print(f"\n--- {sc} ---")
         print(f"  {'Target':16s} | {'Avg FPS':>8s} | {'Med ms':>7s} | {'p99 ms':>7s} | {'1% Low':>7s} | {'Alloc MB/s':>10s} | {'Heap MB':>7s} | {'vs Sodium':>9s}")

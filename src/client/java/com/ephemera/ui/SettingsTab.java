@@ -339,6 +339,10 @@ enum SettingsTab {
 		r.add(new SettingRow.Header("ephemera.section.memory"));
 		toggles(r, c, "memoryCompactBlockStates", "memoryFreeSpriteMipmaps", "memoryDeduplicateShapes",
 			"memoryDeduplicateModels", "memoryLeakGuard", "memoryTrimNativeBuffers");
+		if (JavaSettingsHint.canCopy()) {
+			r.add(new SettingRow.Action("copyJavaSettings", host -> JavaSettingsHint.copy())
+				.withFeedback("ephemera.action.copyJavaSettings.copied", 2000L));
+		}
 		r.add(new SettingRow.Header("ephemera.section.loading"));
 		toggles(r, c, "loadingParallelStartup", "engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
 			"loadingNonBlockingReload", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingFastIpPing");

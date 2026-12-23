@@ -226,6 +226,7 @@
     "ui.OptionsStartupAccessor",
     "ui.OptionsSubScreenAccessor",
     "ui.StutterCaptureMixin",
+    "ui.TitleJavaHintMixin",
     "ui.TooltipAccessor",
     "ui.VideoSettingsScreenMixin",
     "visuals.BlockEntityLightMixin",
