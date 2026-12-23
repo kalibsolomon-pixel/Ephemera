@@ -19,6 +19,22 @@ public final class JavaSettingsHint {
 	private JavaSettingsHint() {}
 
 	/** Whether the player should copy other Java arguments. Aurora Launcher picks them itself in Performance mode. */
+	static boolean available() {
+		return ARGUMENTS != null;
+	}
+
+	static void review(SettingRow.Host host) {
+		var rows = new java.util.ArrayList<SettingRow>();
+		rows.add(new SettingRow.Note(Component.translatable(AURORA_LAUNCHER
+			? "ephemera.javaHint.message.aurora" : "ephemera.javaHint.message")));
+		if (canCopy()) {
+			rows.add(new SettingRow.Note(Component.literal(ARGUMENTS)));
+			rows.add(new SettingRow.Action("copyJavaSettings", h -> copy())
+				.withFeedback("ephemera.action.copyJavaSettings.copied", 2000L));
+		}
+		host.details(rows);
+	}
+
 	static boolean canCopy() {
 		return ARGUMENTS != null && !AURORA_LAUNCHER;
 	}

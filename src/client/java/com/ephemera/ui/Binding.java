@@ -274,7 +274,7 @@ abstract class Binding<T> {
 		Vanilla(OptionInstance<T> option) {
 			this.option = option;
 			this.access = (OptionInstanceAccessor<T>) (Object) option;
-			this.id = option.toString();
+			this.id = label().getContents() instanceof TranslatableContents caption ? caption.getKey() : option.toString();
 		}
 
 		@Override

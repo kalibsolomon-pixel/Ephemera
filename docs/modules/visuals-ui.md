@@ -127,19 +127,21 @@ GLSL-to-SPIR-V path. Verified by compiling every patched vanilla fog-using fragm
 
 `com.ephemera.ui.EphemeraSettingsScreen` replaces vanilla Video Settings, the way Sodium does: `GuiVideoSettingsMixin`
 swaps it in wherever a plain `VideoSettingsScreen` would open (Options menu, pause menu, other mods). The layout follows
-Reese's Sodium Options: a frame at most 16:9 wide, centered, with a search bar on top, a rail of pages grouped under
-Minecraft and Ephemera headers (name and version) on the left, flush 18px option rows on translucent black, and a
-toolbar underneath. The pages:
+Reese's Sodium Options, with search above the page list, grouped settings and a toolbar below.
 
-- **Minecraft**: General (render, simulation, and entity distance, fullscreen mode, resolution, graphics API, frame
-  rate, GUI scale, brightness, menu blur, HUD preferences) and Quality (preset, chunk updates and fade, biome blend,
-  lighting, clouds, weather, particles, shadows, leaves, transparency, mipmaps, filtering). Every vanilla Video Settings
-  option is here (`VanillaVideoOptions`), including the screen-local Fullscreen Resolution option.
-- **Ephemera**: Frame Pacing (pacer, Vulkan Reflex / Mailbox, borderless flip, Windows low-latency runtime, raw mouse,
-  capture, background FPS), Rendering (backend dispatch, terrain engine, chunk building), Culling (occlusion, block,
-  face, particles), Visuals, Interface (GUI, HUD, text, font atlas, glint), Engine & Memory, Diagnostics. Each
-  `EphemeraConfig` field shown appears in exactly one page, bound by field name (`ephemera.option.<field>` label,
-  optional `ephemera.tooltip.<field>`).
+- **General** keeps distance, brightness, GUI scale, fullscreen, resolution, VSync, Max Framerate,
+  indicators and the graphics API where supported. **Quality** covers world detail, entity distance,
+  shadows, chunk fades and texture filtering. Links from other pages focus the original controls.
+- **Auto Setup** offers Maximum FPS, Balanced and Best Quality. Review shows every proposed value.
+  Driver and renderer overrides are protected unless the player explicitly restores them.
+  Fixes and lighter follow-up suggestions always open a review. A setup is one Undo step.
+- **FPS & Input** groups frame limits, pacing, recording and mouse input. **Visibility** groups
+  draw distances and culling. **Visuals** holds the graphics preset, camera and supported effects.
+  **Interface** covers menu blur, HUD, items and text. **Terrain** groups chunk building and drawing.
+  **Engine & Memory** covers compatibility, Java advice and engine options. **Diagnostics** opens
+  on gameplay readings and links to recording, HUD settings, feature status and sharing.
+- Each setting has one editable home. Advanced sections expand in place. Search and Reset Page
+  include collapsed rows. Unsupported controls are omitted on older versions.
 
 Rows edit a `Binding` (an `EphemeraConfig` field or a vanilla `OptionInstance`), so the controls are shared. Anything
 sliderable gets a slider, including options vanilla only cycles (GUI Scale commits on release because it resizes the
@@ -184,7 +186,7 @@ selected frame budget with the time between refreshes. Both are targets, indepen
 For a cap such as 237 FPS, Ephemera saves the exact value in its own config and
 leaves Minecraft's native slider at Unlimited. A finite cap selected on the vanilla screen takes precedence.
 
-**Frame Pacing → High-Precision Motion Timer** smooths small changes to the frame schedule when
+**FPS & Input → High-Precision Motion Timer** smooths small changes to the frame schedule when
 Low-Latency Pacing is active, Vulkan uses FIFO Latest Ready, VSync is on and the cap matches a display
 running at 120 Hz or above. A late frame can otherwise make the next walking step too large. The game
 clock can trail the presentation target by up to one third of a frame or 1.5 ms, whichever is smaller.
@@ -226,7 +228,7 @@ covers 200 ms. Cyan bars show the longest frame without a reported collection, a
 the longest frame with one. Both can appear side by side. Hover over a column for the total number
 of long frames, peak duration and collection count. The live frame graph continues to sample menus.
 
-**Frame Pacing → Pre-Tick Input Poll** is off by default. With Low-Latency Pacing enabled,
+**FPS & Input → Pre-Tick Input Poll** is off by default. With Low-Latency Pacing enabled,
 it checks the normal event queue once more if at least 0.5 ms elapsed between the previous
 poll and the start of a single game tick. This can pick up keys pressed during packet and
 task processing. Clicks can also take effect a tick earlier, before the camera turns.
@@ -234,7 +236,7 @@ The extra poll skips menus, unfocused gameplay, capture and frames with multiple
 It never waits for a device to send a report. The usual post-tick mouse check still runs
 on its original schedule, even when the extra poll ran just before a short tick.
 
-Enable **Diagnostics HUD Overlay** or **Stutter Recorder** and play with the mouse grabbed
+Enable **Diagnostics HUD Overlay** or **Keep last 30 seconds** and play with the mouse grabbed
 to collect the following readings in **Diagnostics**. Each p95 covers up to 600 recent
 samples. Counts accumulate until sampling stops or the level changes.
 
@@ -249,7 +251,7 @@ samples. Counts accumulate until sampling stops or the level changes.
 
 These measurements exclude device and display delays. Copy Diagnostics includes both readings.
 
-**Frame Pacing → Vulkan Present Mode** reports the mode used to create the current Vulkan swapchain.
+**FPS & Input → Vulkan Present Mode** reports the mode used to create the current Vulkan swapchain.
 It updates after a successful mode change. Windows and driver settings can affect how frames actually
 reach the display. With FIFO Latest Ready on Minecraft 26.2, **Low-Latency Pacing** reads buffered
 Windows mouse motion after the wait for a swapchain image and before the camera update. This applies
@@ -268,7 +270,7 @@ If simulation then finishes early, the game can sleep for the spare time before 
 mouse movement. This keeps the usual input timing without extending the spin limit.
 This adjustment requires the sub-millisecond timer and precise waits. Capture skips it.
 
-On Windows, **Frame Pacing → Mouse Input → Smooth Mouse Motion** is off by default.
+On Windows, **FPS & Input → Mouse Input → Smooth Mouse Motion** is off by default.
 Minecraft 26.2 requires Raw Input in Minecraft and Windows Off-Thread Raw Mouse in Ephemera.
 Minecraft 26.3 and later use SDL's own input reader. At 240 FPS a 1 kHz mouse
 usually sends four reports per frame and sometimes five. During a steady turn, smoothing divides that
@@ -293,21 +295,20 @@ movement and leaves the FPS cap and display timing unchanged.
 - **Fullscreen Mode** (Windowed / Borderless / Exclusive) maps onto vanilla Fullscreen + Exclusive Fullscreen. Borderless is
   native on 26.3; on 26.2 `WindowBorderlessMixin` supplies it (undecorated window at the monitor's desktop mode, one pixel
   taller so drivers do not promote it to exclusive). F11 uses the same mode.
-- Changes apply live; **Done** / Esc saves (Ephemera config, `options.txt`, fullscreen video mode, texture reload when
-  mipmaps or filtering changed). **Undo** restores what the screen opened with. **Reset Page** (two-click) restores the
-  current page's defaults.
-- **Changed only** (Ctrl+M outside the search box) shows options with non-default values or pending restarts
-  and shader reloads. Press it again to return to the previous page. The shortcut also works when the window
-  is too short for the button.
-- Outside search and filters, the number beside each page counts settings that differ from when you opened
-  Video Settings. Restoring a setting to its opening value removes it from the count. Zero counts stay hidden,
-  and each visit starts fresh.
-- **Search** (click the bar or Ctrl+F) matches every word against option names, descriptions, sections, and page names
-  across all pages. The sidebar counts matches on each page. Click a matching page to jump to its results,
-  then again to open it. Esc clears the search.
-- Tab / Shift+Tab switch pages; wheel, the draggable scrollbar, Up/Down, PgUp/PgDn, Home/End scroll; Left/Right adjust
-  the hovered option. Hovering a rail page shows what it covers.
-- "Vanilla screen..." at the left of the toolbar opens the original Video Settings.
+- **Done** or closing the screen with Esc saves the Ephemera config, Minecraft options and display mode.
+  Some changes require a restart or reload. **Undo** (Ctrl+Z) and **Redo** (Ctrl+Y) work across pages.
+  Focus or hover over Undo or Redo to see the first affected setting and the remaining count.
+  **Reset Page** lists proposed defaults and skipped options before confirmation.
+  **More → Applies on close** lists pending fullscreen resolution and texture changes.
+  Select an entry to return to the setting. When shaders need reloading, **More** also offers a reload.
+- **More → Edited this visit** (`:edited`) shows the same edits counted beside page names.
+  Restoring the opening value removes an edit. **Non-default and pending** (`:modified` or Ctrl+M)
+  also finds settings saved on previous visits. Use `:restart` or `:shaders` for pending changes.
+- **Ctrl+F** searches names, choice values, aliases, help and section names. Disabled settings
+  remain searchable. Choose a matching page to jump to its results and again to open the page.
+- Tab and Shift+Tab move focus. Use the arrows within a group and Ctrl+Page Up or Down to change pages.
+  Press **F2** on a setting or right-click its label for help, reset and available input methods.
+  **More** also gives access to reduced motion and the original Minecraft video screen.
 - Hold **F1** in a world to hide Video Settings and its background blur. On wider screens
   you can also hold **Hold to Preview** with the mouse or focus it and hold Enter.
   Release to return to the same page. The preview keeps the game's pause state and shows
@@ -318,10 +319,14 @@ movement and leaves the FPS cap and display timing unchanged.
 - The Diagnostics page uses the last 30 seconds of active gameplay (up to 262,144 frames).
   Menus, pauses and focus changes freeze the readings. The HUD uses at most the latest 4,096
   frames to bound sorting time while playing. The 0.1% low appears after 1,000 frames.
-- Enable **Stutter Recorder** under **Video Settings > Diagnostics**. Press **Ctrl+Shift+F8**
-  during play to pin the five longest frames from the last 30 seconds. Hover over **Long Frame Details**
-  to inspect the recording or use **Copy Diagnostics Report**. Press the shortcut again to replace the
-  pinned recording. Disabling the recorder or leaving the level clears it. All data stays in memory.
+- **Ctrl+Shift+F8** starts or saves a text log of up to ten minutes of active gameplay.
+  **Open Recordings Folder** shows the saved files. Check hardware, settings, mod and pack names
+  before sharing. **Review and copy diagnostics** previews the separate clipboard report.
+- Enable **Diagnostics → Keep last 30 seconds** and use **Ctrl+Shift+F7** during play to pin the
+  five longest recent frames in memory. **Review or copy longest frames** shows the capture.
+  Pin again to replace it. Turning off recent history or leaving the level clears the capture.
+  **Recording shortcuts** lets you assign each action a separate Ctrl+Shift function key or turn
+  its shortcut off. The on-screen actions remain available.
 - A long frame exceeds 1.5 periods at the slower of the display refresh rate and the active cap.
   The recorder falls back to 60 Hz if neither is known. It reports GC overlap, packet handling,
   terrain work, swapchain image acquisition, render-thread pipeline compilation and the time

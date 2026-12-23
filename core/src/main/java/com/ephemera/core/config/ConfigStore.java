@@ -128,6 +128,9 @@ public final class ConfigStore {
 		if (c.captureOptimizationMode == null) c.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.AUTO;
 		if (c.captureFpsCapMode == null) c.captureFpsCapMode = EphemeraConfig.CaptureFpsCapMode.OFF;
 		if (c.backendVulkanLowLatency == null) c.backendVulkanLowLatency = EphemeraConfig.VulkanLowLatencyMode.REFLEX;
+		if (c.performanceLogKey < 0 || c.performanceLogKey > 12) c.performanceLogKey = 8;
+		if (c.pinStutterKey < 0 || c.pinStutterKey > 12) c.pinStutterKey = 7;
+		if (c.performanceLogKey == c.pinStutterKey) c.pinStutterKey = 0;
 		if (c.diagnosticsHudCorner == null) c.diagnosticsHudCorner = EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT;
 		if (c.diagnosticsHudScale == null) c.diagnosticsHudScale = EphemeraConfig.DiagnosticsHudScale.AUTO;
 		if (c.setupGoal == null) c.setupGoal = "";

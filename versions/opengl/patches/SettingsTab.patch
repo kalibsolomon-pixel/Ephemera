@@ -21,7 +21,7 @@
 -import net.minecraft.client.TextureFilteringMethod;
  import net.minecraft.locale.Language;
  import net.minecraft.network.chat.Component;
-@@ -71,7 +65,5 @@
+@@ -72,7 +66,5 @@
  	}
  
 -	private static final List<Integer> ATLAS_SIZES = List.of(256, 512, 1024, 2048, 4096);
@@ -29,7 +29,7 @@
 -	private static final List<Integer> ANISOTROPY = List.of(0, 2, 4, 8, 16);
  	private static final SettingsTab[] ALL_TABS = values();
  	private static Language cachedOnOffLang;
-@@ -150,40 +142,4 @@
+@@ -158,40 +150,4 @@
  	private static void quality(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
  		vanilla.quality(r);
 -		toggles(r, c, "visualCrispMipmaps");
@@ -70,7 +70,7 @@
 -		return null;
  	}
  
-@@ -199,18 +155,4 @@
+@@ -234,18 +190,4 @@
  		r.add(slider(c, "framePacerSpinTailMicros", 100, 3000, 50, v -> text("ephemera.unit.microseconds", v.intValue()))
  			.dependsOn("framePacerEnabled", () -> c.framePacerEnabled));
 -		r.add(new SettingRow.Header("ephemera.section.vulkanPresent"));
@@ -89,34 +89,32 @@
 -		}
  		r.add(new SettingRow.Header("ephemera.section.windowsInput"));
  		r.add(toggle(c, "borderlessFlipOptimization").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
-@@ -235,7 +177,4 @@
- 
- 	private static void rendering(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
--		r.add(new SettingRow.Header("ephemera.section.backend"));
--		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
--			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
- 		r.add(new SettingRow.Header("ephemera.section.terrainEngine"));
+@@ -258,35 +200,12 @@
  		toggles(r, c, "terrainEngineEnabled");
-@@ -243,29 +182,9 @@
- 		r.add(toggle(c, "terrainDirectionalFaceCulling").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
- 		toggles(r, c, "terrainBitmaskMeshing");
--		r.add(toggle(c, "terrainFogOcclusion").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
--		r.add(toggle(c, "terrainAsyncGraphUpdates").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
  		r.add(toggle(c, "terrainAnimateOnlyVisibleTextures").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
- 		toggles(r, c, "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend");
- 		r.add(toggle(c, "terrainFastFrustumAndGrid").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
--		r.add(toggle(c, "terrainVulkanMeshShaders").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
--		r.add(toggle(c, "terrainVulkanGpuCulling").dependsOn(
--			() -> !c.terrainEngineEnabled ? "terrainEngineEnabled" : "terrainVulkanMeshShaders",
--			() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
- 		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
- 		vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
+-		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
+-		vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
 -		r.add(slider(c, "chunkBuilderThreads", 0, 32, 1, v -> switch (v.intValue()) {
 -			case 0 -> text("ephemera.ui.auto");
 -			case 1 -> text("ephemera.unit.thread", v.intValue());
 -			default -> text("ephemera.unit.threads", v.intValue());
 -		}));
 -		r.add(slider(c, "maxSectionUploadsPerFrameMs", 1, 32, 1, v -> text("ephemera.unit.milliseconds", v.intValue())));
+ 		r.add(SettingRow.Header.advanced("ephemera.section.terrainDrawing"));
+ 		r.add(toggle(c, "terrainMultiDraw").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+ 		r.add(toggle(c, "terrainDirectionalFaceCulling").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+ 		toggles(r, c, "terrainBitmaskMeshing");
+-		r.add(toggle(c, "terrainFogOcclusion").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+-		r.add(toggle(c, "terrainAsyncGraphUpdates").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+ 		toggles(r, c, "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend");
+ 		r.add(toggle(c, "terrainFastFrustumAndGrid").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+-		r.add(toggle(c, "terrainVulkanMeshShaders").dependsOn("terrainEngineEnabled", () -> c.terrainEngineEnabled));
+-		r.add(toggle(c, "terrainVulkanGpuCulling").dependsOn(
+-			() -> !c.terrainEngineEnabled ? "terrainEngineEnabled" : "terrainVulkanMeshShaders",
+-			() -> c.terrainEngineEnabled && c.terrainVulkanMeshShaders));
+-		r.add(SettingRow.Header.advanced("ephemera.section.backend"));
+-		toggles(r, c, "backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
+-			"backendVulkanBufferViewCache", "backendVulkanModernGpu");
 -	}
 -
 -	static SettingRow tearFreeFallback(EphemeraConfig config) {
@@ -125,33 +123,41 @@
 -
 -	private static String presentModeKey() {
 -		return "ephemera.present." + VulkanModernCapabilities.presentMode().name().toLowerCase(Locale.ROOT);
++		r.add(new SettingRow.Header("ephemera.section.chunkBuilding"));
++		vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
  	}
  
-@@ -294,12 +213,7 @@
- 		r.add(new SettingRow.Header("ephemera.section.gui"));
+@@ -317,17 +236,9 @@
  		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
--		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort",
--			"guiHudLayerReplay", "guiHudRefreshPacing", "guiHudFrameCache");
--		r.add(new SettingRow.Header("ephemera.section.fontAtlas"));
--		toggles(r, c, "guiFontAtlasResizing");
--		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
--			.dependsOn("guiFontAtlasResizing", () -> c.guiFontAtlasResizing));
+ 		r.add(new SettingRow.Action("jumpHud", h -> h.jump(DIAGNOSTICS, "ephemera.section.overlay")));
+-		toggles(r, c, "guiHudRefreshPacing", "guiHudLayerReplay");
 +		toggles(r, c, "guiHudRefreshPacing");
  		r.add(new SettingRow.Header("ephemera.section.items"));
 -		toggles(r, c, "guiAnimatedItemBaking", "guiGlintRateLimit");
 +		toggles(r, c, "guiGlintRateLimit");
  		r.add(slider(c, "guiGlintFps", 10, 240, 5, v -> text("ephemera.unit.fps", v.intValue()))
  			.dependsOn("guiGlintRateLimit", () -> c.guiGlintRateLimit));
-@@ -333,5 +247,5 @@
+-		r.add(SettingRow.Header.advanced("ephemera.section.textLayers"));
+-		toggles(r, c, "guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations", "guiSkipTextTranslucencySort");
+-		r.add(SettingRow.Header.advanced("ephemera.section.fontAtlas"));
+-		toggles(r, c, "guiFontAtlasResizing");
+-		r.add(choice(c, "guiFontAtlasSize", ATLAS_SIZES, v -> text("ephemera.unit.pixels", v))
+-			.dependsOn("guiFontAtlasResizing", () -> c.guiFontAtlasResizing));
+-		r.add(SettingRow.Header.advanced("ephemera.section.experimental"));
+-		toggles(r, c, "guiHudFrameCache");
+ 	}
+ 
+@@ -364,5 +275,5 @@
  		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
  		r.add(new SettingRow.Header("ephemera.section.particles"));
 -		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache", "particleGpuInstancing");
 +		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache");
  		r.add(choice(c, "maxParticlesPerSheet", PARTICLE_CAPS, v -> String.format(Locale.ROOT, "%,d", v)));
  	}
-@@ -382,63 +296,4 @@
+@@ -422,61 +333,4 @@
+ 		r.add(cameraToggle(c, "visualSmoothEyeHeight", "CameraSmoothEyeHeightMixin"));
  		r.add(cameraToggle(c, "visualSmoothThirdPersonCamera", "CameraSmoothZoomMixin"));
- 
+-
 -		if (VisualsRuntime.externalShadersActive()) {
 -			r.add(new SettingRow.Stat("ephemera.stat.builtInVisuals",
 -				() -> text("ephemera.status.visuals.shaderPack"), () -> UiTheme.WARN));
@@ -161,7 +167,6 @@
 -		r.add(slider(c, "visualDitherStrength", 0.0, 2.0, 0.05, v -> String.format(Locale.ROOT, "x%.2f", v))
 -			.dependsOn("visualGradientDithering", () -> c.visualGradientDithering));
 -		toggles(r, c, "visualAtmosphericHorizon", "visualUnderwaterClarity");
--		r.add(new SettingRow.Action("reloadShaders", SettingRow.Host::reloadShaders));
 -		r.add(new SettingRow.Header("ephemera.section.lighting"));
 -		StandDownPolicy.Reason dynBlocker = VisualsRuntime.dynamicLightsBlocker();
 -		SettingRow.Toggle dynToggle = toggle(c, "visualDynamicLights");
@@ -172,8 +177,7 @@
 -			Component reason = standDownComponent(dynBlocker);
 -			// Keep toggle interactive if currently On so the player can still switch it Off;
 -			// lock once Off so a blocked feature cannot be switched On.
--			dynToggle.enabledWhen(() -> c.visualDynamicLights);
--			dynToggle.disable(reason);
+-			dynToggle.allowSwitchOff(reason);
 -			dynInterval.disable(reason);
 -		}
 -		r.add(dynToggle);
@@ -188,8 +192,7 @@
 -			.dependsOn("visualHeldWorldLight", () -> heldBlocker == null && c.visualHeldWorldLight);
 -		if (heldBlocker != null) {
 -			Component reason = standDownComponent(heldBlocker);
--			heldToggle.enabledWhen(() -> c.visualHeldWorldLight);
--			heldToggle.disable(reason);
+-			heldToggle.allowSwitchOff(reason);
 -			heldRadius.disable(reason);
 -			heldStrength.disable(reason);
 -		}
@@ -201,26 +204,26 @@
 -			.dependsOn("visualEnhancedAmbientOcclusion", () -> c.visualEnhancedAmbientOcclusion));
 -		SettingRow.Toggle smoothEntityToggle = toggle(c, "visualSmoothEntityLighting");
 -		if (dynBlocker != null) {
--			smoothEntityToggle.enabledWhen(() -> c.visualSmoothEntityLighting);
--			smoothEntityToggle.disable(standDownComponent(dynBlocker));
+-			smoothEntityToggle.allowSwitchOff(standDownComponent(dynBlocker));
 -		}
 -		r.add(smoothEntityToggle);
 -		toggles(r, c, "visualSmoothLightmap");
 -		r.add(new SettingRow.Header("ephemera.section.terrainVisuals"));
+-		r.add(new SettingRow.Action("jumpFade", host -> host.jump(QUALITY, "options.chunkFade")));
 -		toggles(r, c, "visualSmoothChunkFade");
 -		r.add(slider(c, "visualChunkFadeDurationSeconds", 0.0, 2.0, 0.05,
 -			v -> text("ephemera.unit.seconds", String.format(Locale.ROOT, "%.2f", v)))
 -			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
  	}
  
-@@ -520,6 +375,4 @@
- 		}).withTimeline(VisualsDiagnostics::gameplayTimeline));
+@@ -587,6 +441,4 @@
+ 		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> colors.text));
 -		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 -			() -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.capture", CaptureOptimizationService::statusLabel,
  			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : colors.secondary));
-@@ -553,10 +406,4 @@
+@@ -621,10 +473,4 @@
  			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
  			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : colors.secondary));
 -		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", SettingsTab::dynamicLightsStatus,
@@ -229,9 +232,9 @@
 -		r.add(new SettingRow.Stat("ephemera.stat.heldWorldLight", SettingsTab::heldWorldLightStatus,
 -			() -> VisualsRuntime.heldWorldLightStandDown() != null ? UiTheme.WARN
 -				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : colors.secondary)));
- 		r.add(new SettingRow.Action("copyReport", SettingRow.Host::copyDiagnosticsReport)
- 			.withFeedback("ephemera.action.copyReport.copied", 2000L));
-@@ -727,8 +574,8 @@
+ 		r.add(new SettingRow.Action("healthDetails", h -> {
+ 			List<SettingRow> report = new ArrayList<>();
+@@ -828,8 +674,8 @@
  			ft.fps(), ft.median(), ft.onePercentLow(), ft.pointOnePercentLow(), ft.p99(),
  			EphemeraPacerRuntime.statusLine(),
 -			RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
@@ -242,7 +245,7 @@
 +			text("ephemera.ui.off"), text("ephemera.ui.off")
  		) + String.format(Locale.ROOT, "\nGameplay window %.1f s (%d frames)",
  			snapshot.samples() * snapshot.meanMs() / 1000, snapshot.samples())
-@@ -829,33 +676,4 @@
+@@ -930,33 +776,4 @@
  	}
  
 -	private static Component standDownComponent(StandDownPolicy.Reason reason) {

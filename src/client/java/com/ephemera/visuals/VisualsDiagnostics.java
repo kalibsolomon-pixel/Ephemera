@@ -97,8 +97,15 @@ public final class VisualsDiagnostics {
 	}
 
 	public static boolean pinCapture() {
-		if (recorder == null || !playing) return false;
-		pinned = recorder.capture();
+		return playing && pinRecent();
+	}
+
+	/** Explicit menu action on the frozen gameplay window. */
+	public static boolean pinRecent() {
+		if (recorder == null) return false;
+		var recent = recorder.capture();
+		if (recent.worst().isEmpty()) return false;
+		pinned = recent;
 		return true;
 	}
 

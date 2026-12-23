@@ -37,8 +37,17 @@ abstract class SettingRow {
 		Font font();
 
 		default int displayHz() { return 0; }
+		default boolean appliesOnClose(Binding<?> binding) { return false; }
 
 		void reloadShaders();
+
+		default void details(List<SettingRow> rows) {}
+		default void back() {}
+		default void jump(SettingsTab tab, String field) {}
+		default void fold(Header header) {}
+		default void previewHud() {}
+		default void resetDistances() {}
+		default void confirmClear(Runnable action) { action.run(); }
 
 		/** Copies a plain-text diagnostics summary to the system clipboard. */
 		default void copyDiagnosticsReport() {}
@@ -140,6 +149,8 @@ abstract class SettingRow {
 		return null;
 	}
 
+	Component narration() { return title(); }
+
 	/** What a search looks through besides the title. */
 	Component searchText() {
 		return description();
@@ -219,7 +230,56 @@ abstract class SettingRow {
 	// --- section header ---
 
 	/** Section headings use a colored title so the margin stays clear for modified settings. */
+	/** Wrapped, selectable help in the scrolling list. Long previews never cover adjacent actions. */
+	static final class Note extends SettingRow {
+		private final Component text;
+		private List<net.minecraft.util.FormattedCharSequence> lines = List.of();
+		private int lineHeight;
+
+		Note(Component text) { this.text = text; }
+
+		@Override void measure(Host host, int width) {
+			lineHeight = host.font().lineHeight + 2;
+			lines = host.font().split(text, Math.max(1, width - 22));
+		}
+
+		@Override int height() { return lines.size() * lineHeight + 10; }
+		@Override Component title() { return text; }
+		@Override boolean hasTooltip() { return false; }
+		@Override boolean focusable() { return true; }
+
+		@Override void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mx, int my, boolean hovered) {
+			for (var line : lines) {
+				g.text(host.font(), line, x + 11, y + 5, colors.secondary, false);
+				y += lineHeight;
+			}
+		}
+	}
+
 	static final class Header extends SettingRow {
+		private boolean foldable;
+		boolean collapsed;
+
+		static Header advanced(String key) {
+			Header header = new Header(key);
+			header.foldable = true;
+			header.collapsed = true;
+			return header;
+		}
+
+		@Override boolean interactive() { return foldable; }
+		@Override boolean activate(Host host) {
+			if (!foldable) return false;
+			collapsed = !collapsed;
+			cachedMaxW = -1;
+			host.fold(this);
+			return true;
+		}
+
+		@Override boolean mouseClicked(Host host, int x, int y, int w, double mx, double my, int button) {
+			return button == InputConstants.MOUSE_BUTTON_LEFT && my >= y + GAP && activate(host);
+		}
+
 		static final int GAP = 10;
 
 		final Component title;
@@ -245,6 +305,10 @@ abstract class SettingRow {
 		private Header(Component title, boolean labelled) {
 			this.title = title;
 			this.labelled = labelled;
+		}
+
+		@Override Component narration() {
+			return !foldable ? title : Component.translatable(collapsed ? "ephemera.ui.expand" : "ephemera.ui.collapse", title);
 		}
 
 		String headerText() {
@@ -273,7 +337,7 @@ abstract class SettingRow {
 			if (font != cachedFont || maxW != cachedMaxW) {
 				cachedFont = font;
 				cachedMaxW = maxW;
-				cachedFitted = UiTheme.fit(font, raw, maxW);
+				cachedFitted = UiTheme.fit(font, foldable ? (collapsed ? "+  " : "−  ") + raw : raw, maxW);
 			}
 			g.text(font, cachedFitted, x + 11, textY, colors.ink, false);
 			g.fill(x + 10, y + GAP + HEIGHT - 1, x + w - 10, y + GAP + HEIGHT, colors.divider);
@@ -317,7 +381,7 @@ abstract class SettingRow {
 
 		/** Whether {@code fieldId} needs a restart, a shader reload, or neither, to apply. */
 		static Gate gateFor(String fieldId) {
-			if (EphemeraSettingsScreen.RestartGate.requiresRestart(fieldId)) {
+			if ("options.graphicsApi".equals(fieldId) || EphemeraSettingsScreen.RestartGate.requiresRestart(fieldId)) {
 				return Gate.RESTART;
 			}
 			return SHADER_FIELDS.contains(fieldId) ? Gate.SHADER : Gate.NONE;
@@ -406,6 +470,36 @@ abstract class SettingRow {
 			return disabledReason != null ? disabledReason : binding.description();
 		}
 
+		String parentId() {
+			return parentFieldId == null ? null : parentFieldId.get();
+		}
+
+		@Override Component searchText() {
+			Component help = binding.description();
+			String key = "ephemera.search." + binding.id();
+			return Language.getInstance().has(key)
+				? Component.translatable(key).append(" ").append(help == null ? Component.literal("") : help)
+				: help;
+		}
+
+		@Override Component narration() {
+			var result = Component.literal(titleText() + ", " + binding.formatText(binding.get()));
+			if (!enabled()) {
+				String reason = requiresNote();
+				result.append(", ").append(reason != null ? reason : disabledReason != null
+					? disabledReason.getString() : Component.translatable("ephemera.status.unavailable").getString());
+			}
+			return result;
+		}
+
+		/** Page reset already showed these exact values and any history warning. */
+		void resetReviewed(Host host) {
+			if (binding.modified()) {
+				binding.set(binding.defaultValue());
+				host.changed(binding);
+			}
+		}
+
 		void disable(Component reason) {
 			disabledReason = reason;
 			enabledWhen(ALWAYS_FALSE);
@@ -456,6 +550,14 @@ abstract class SettingRow {
 				g.fill(x + 7, y, x + 8, y + height() - 1, colors.divider);
 			}
 			Font font = host.font();
+			if ((pendingGate || host.appliesOnClose(binding)) && labelRight - labelX > 66) {
+				String badge = Component.translatable(!pendingGate ? "ephemera.ui.onClose" : gate == Gate.RESTART ? "ephemera.ui.restartShort" : "ephemera.ui.reloadShort").getString();
+				int width = font.width(badge);
+				if (width + 40 < labelRight - labelX) {
+					g.text(font, badge, labelRight - width, UiTheme.centerY(font, y, BOX_H), UiTheme.WARN, false);
+					labelRight -= width + 5;
+				}
+			}
 			int maxLabelW = Math.max(0, labelRight - labelX);
 			String rawLabel = binding.labelText();
 			String text;
@@ -491,6 +593,21 @@ abstract class SettingRow {
 
 		/** Knob position, 0 = off to 1 = on, eased per frame. */
 		private double knobAnim;
+
+		@Override void set(Host host, Boolean value) {
+			if (!value && binding.get() && binding.id().equals("stutterRecorder")
+					&& com.ephemera.visuals.VisualsDiagnostics.pinned()) {
+				host.confirmClear(() -> super.set(host, false));
+			} else {
+				super.set(host, value);
+			}
+		}
+
+		/** A replacement mod owns this feature. Keep the saved on switch usable until turned off. */
+		void allowSwitchOff(Component reason) {
+			disable(reason);
+			enabledWhen(binding::get);
+		}
 
 		Toggle(Binding<Boolean> binding) {
 			super(binding);
@@ -657,6 +774,24 @@ abstract class SettingRow {
 		}
 
 		private final SliderModel<T> model;
+
+		/** Only raw numeric config values and the frame limit have unambiguous input units. */
+		void addEntry(List<SettingRow> rows) {
+			if (!(binding instanceof Binding.Config<?> || binding instanceof FrameRateLimitBinding)) return;
+			boolean fps = binding instanceof FrameRateLimitBinding;
+			double lo = fps ? 10 : ((Number) model.fromFraction(0)).doubleValue();
+			double hi = fps ? 1000 : ((Number) model.fromFraction(1)).doubleValue();
+			int scale = "visualHeldWorldLightStrength".equals(binding.id()) ? 100 : 1;
+			rows.add(new Note(Component.translatable(scale == 100 ? "ephemera.note.percent" : "ephemera.note.number",
+				(float) (lo * scale), (float) (hi * scale))));
+			rows.add(new NumberEntry(number -> {
+				number /= scale;
+				if (number < lo || number > hi || fps && number != Math.rint(number)) return null;
+				@SuppressWarnings("unchecked")
+				T next = fps ? (T) Integer.valueOf((int) number) : model.fromFraction((number - lo) / (hi - lo));
+				return host -> { host.back(); set(host, next); };
+			}));
+		}
 		private final boolean deferred;
 		private boolean dragging;
 		private T pending;
@@ -924,6 +1059,16 @@ abstract class SettingRow {
 	 * lists cycle: the left arrow steps back, the rest of the control (or a right click) forward.
 	 */
 	static final class Choice<T> extends OptionRow<T> {
+		void addChoices(List<SettingRow> rows) {
+			for (T value : values.get()) {
+				Component label = binding.format(value);
+				rows.add(new Action("choose", host -> {
+					host.back();
+					if (enabled() && values.get().contains(value)) set(host, value);
+				}).labelledBy(() -> label));
+			}
+		}
+
 		/** Width of the left-arrow hit region of a cycling control. */
 		static final int ARROW_HIT = 18;
 
@@ -942,6 +1087,13 @@ abstract class SettingRow {
 		Choice(Binding<T> binding, Supplier<List<T>> values) {
 			super(binding);
 			this.values = values;
+		}
+
+		@Override Component searchText() {
+			Component words = super.searchText();
+			var result = Component.literal(words == null ? "" : words.getString());
+			for (T value : values.get()) result.append(" ").append(binding.format(value));
+			return result;
 		}
 
 		Choice(Binding<T> binding, List<T> values) {
@@ -1111,12 +1263,73 @@ abstract class SettingRow {
 
 	// --- non-option rows ---
 
+	static final class NumberEntry extends SettingRow {
+		private final java.util.function.DoubleFunction<Consumer<Host>> parse;
+		private String input = "";
+		private boolean invalid;
+
+		NumberEntry(java.util.function.DoubleFunction<Consumer<Host>> parse) { this.parse = parse; }
+		@Override boolean interactive() { return true; }
+		@Override int height() { return HEIGHT; }
+		@Override boolean hasTooltip() { return false; }
+		@Override Component title() { return Component.translatable(invalid ? "ephemera.ui.invalidNumber" : "ephemera.ui.enterNumber", input + "_"); }
+		boolean type(int key) {
+			if (input.length() >= 9 || !(key >= '0' && key <= '9' || key == '.' && !input.contains("."))) return false;
+			invalid = false;
+			input += (char) key;
+			return true;
+		}
+		void erase() { invalid = false; if (!input.isEmpty()) input = input.substring(0, input.length() - 1); }
+		@Override boolean activate(Host host) {
+			if (input.isEmpty() || input.equals(".")) return true;
+			var edit = parse.apply(Double.parseDouble(input));
+			if (edit != null) edit.accept(host);
+			else invalid = true;
+			return true;
+		}
+		@Override boolean mouseClicked(Host host, int x, int y, int w, double mx, double my, int button) {
+			return button == InputConstants.MOUSE_BUTTON_LEFT;
+		}
+		@Override void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mx, int my, boolean hovered) {
+			VideoSurface.draw(g, x + 4, y + 2, w - 8, BOX_H - 4, 5, colors.sunken, hovered ? colors.marker : colors.border);
+			VideoFont.centered(g, host.font(), title(), x, y, w, BOX_H, colors.ink);
+		}
+	}
+
 	static final class Action extends SettingRow {
 		private final String id;
 		private final Component label;
 		private final Component description;
 		private final BiConsumer<Action, Host> action;
 		private Supplier<Component> liveDescription;
+		private Supplier<Component> liveLabel;
+		private long labelRefresh;
+		private Consumer<Host> review;
+		private static final Component REVIEW = Component.translatable("ephemera.ui.review");
+
+		@Override boolean hasTooltip() {
+			return review == null && !feedbackActive && (description != null || liveDescription != null);
+		}
+
+		Action reviewWith(Consumer<Host> open) {
+			review = open;
+			return this;
+		}
+
+		boolean review(Host host) {
+			if (review == null) return false;
+			review.accept(host);
+			return true;
+		}
+
+		private int reviewWidth(Font font, int w) {
+			return review == null ? 0 : Math.min(w / 3, font.width(REVIEW) + 20);
+		}
+
+		Action labelledBy(Supplier<Component> supplier) {
+			liveLabel = supplier;
+			return this;
+		}
 		private Component feedbackLabel;
 		private long feedbackDurationNs;
 		private long feedbackUntilNs;
@@ -1175,7 +1388,7 @@ abstract class SettingRow {
 
 		@Override
 		Component title() {
-			return label;
+			return liveLabel == null ? label : liveLabel.get();
 		}
 
 		@Override
@@ -1190,23 +1403,35 @@ abstract class SettingRow {
 
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
+			int reviewW = reviewWidth(host.font(), w);
+			if (reviewW > 0) {
+				int rx = x + w - reviewW;
+				VideoSurface.draw(g, rx, y + 2, reviewW - 4, BOX_H - 4, 6, colors.sunken,
+					hovered && mouseX >= rx ? colors.marker : colors.border);
+				VideoFont.centered(g, host.font(), UiTheme.fit(host.font(), REVIEW.getString(), reviewW - 8),
+					rx, y, reviewW - 4, BOX_H, colors.ink);
+				w -= reviewW;
+				hovered &= mouseX < rx;
+			}
 			boolean pending = "reloadShaders".equals(id) && host.shadersDirty();
 			boolean showingFeedback = feedbackActive && feedbackLabel != null && System.nanoTime() - feedbackUntilNs < 0L;
 			if (!showingFeedback) {
 				feedbackActive = false;
 			}
 			hoverAnim = UiTheme.approach(hoverAnim, hovered ? 1.0 : 0.0, host.frameDtSeconds(), 0.005);
-			VideoSurface.draw(g, x, y + 1, w, BOX_H - 2, 7, UiTheme.lerpColor(colors.raised, colors.hover, hoverAnim),
+			VideoSurface.draw(g, x + 4, y + 2, w - 8, BOX_H - 4, 7, UiTheme.lerpColor(colors.raised, colors.hover, hoverAnim),
 				pending ? UiTheme.WARN : showingFeedback ? colors.marker : hovered ? colors.secondary : colors.border);
 			Font font = host.font();
 			Language lang = Language.getInstance();
-			if (cachedLang != lang) {
+			long now = System.nanoTime();
+			if (cachedLang != lang || liveLabel != null && now >= labelRefresh) {
+				labelRefresh = now + 100_000_000L;
 				cachedLang = lang;
-				cachedLabelText = label.getString();
+				cachedLabelText = title().getString();
 				cachedFeedbackText = feedbackLabel != null ? feedbackLabel.getString() : "";
 				cachedFitW = -1;
 			}
-			int maxW = w - 12;
+			int maxW = w - 22;
 			if (font != cachedFitFont || maxW != cachedFitW || showingFeedback != cachedFitFeedback) {
 				String raw = showingFeedback ? cachedFeedbackText : cachedLabelText;
 				cachedFitFont = font;
@@ -1221,7 +1446,9 @@ abstract class SettingRow {
 
 		@Override
 		boolean mouseClicked(Host host, int x, int y, int w, double mouseX, double mouseY, int button) {
-			return button == InputConstants.MOUSE_BUTTON_LEFT && activate(host);
+			if (button != InputConstants.MOUSE_BUTTON_LEFT) return false;
+			if (review != null && mouseX >= x + w - reviewWidth(host.font(), w)) return review(host);
+			return activate(host);
 		}
 
 		@Override
@@ -1295,6 +1522,9 @@ abstract class SettingRow {
 			return HEIGHT;
 		}
 
+		@Override String titleText() { return label.getString(); }
+		@Override Component searchText() { return null; }
+
 		private Component activeHint() {
 			return refreshedAtNs == 0 && hint != null ? hint.get() : cachedHint;
 		}
@@ -1355,7 +1585,7 @@ abstract class SettingRow {
 			}
 			if (valueChanged || w != cachedWidth || font != cachedFont) {
 				cachedLabelText = label.getString();
-				int avail = w - 6 - 4 - 12;
+				int avail = w - 11 - 8 - 10;
 				int labelW = font.width(cachedLabelText);
 				cachedShownLabel = UiTheme.fit(font, cachedLabelText, labelRoom(labelW, font.width(fullValue), avail));
 				cachedShownValue = UiTheme.fit(font, fullValue, avail - font.width(cachedShownLabel));
@@ -1366,8 +1596,8 @@ abstract class SettingRow {
 			}
 			boolean interactiveTip = truncated || activeHint() != null;
 			if (hovered && interactiveTip) VideoSurface.draw(g, x, y, w, HEIGHT, 7, colors.card, 0);
-			g.text(font, cachedShownLabel, x + 6, ty, colors.secondary, false);
-			g.text(font, cachedShownValue, x + w - 4 - cachedShownValueW, ty, cachedColor, false);
+			g.text(font, cachedShownLabel, x + 11, ty, colors.secondary, false);
+			g.text(font, cachedShownValue, x + w - 8 - cachedShownValueW, ty, cachedColor, false);
 		}
 	}
 
@@ -1474,8 +1704,9 @@ abstract class SettingRow {
 		@Override
 		void render(Host host, GuiGraphicsExtractor g, int x, int y, int w, int mouseX, int mouseY, boolean hovered) {
 			Font font = host.font();
-			UiTheme.box(g, x, y, w, GRAPH_H, colors.raised);
-			g.fill(x, y + GRAPH_H - 1, x + w, y + GRAPH_H, colors.divider);
+			x += 5;
+			w -= 10;
+			VideoSurface.draw(g, x, y, w, GRAPH_H, 5, colors.raised, colors.divider);
 
 			int labelW = font.width("120") + 6;
 			int gx = x + 6;

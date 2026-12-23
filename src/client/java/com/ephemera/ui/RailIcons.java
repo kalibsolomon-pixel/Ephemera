@@ -15,6 +15,7 @@ final class RailIcons {
 	static {
 		for (SettingsTab tab : SettingsTab.values()) {
 			TABS[tab.ordinal()] = icon(switch (tab) {
+				case SETUP -> "\ue152";     // tune setup
 				case GENERAL -> "\ue429";     // tune
 				case QUALITY -> "\ue3f4";     // image
 				case PACING -> "\ue9e4";      // speed

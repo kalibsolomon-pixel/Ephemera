@@ -12,5 +12,5 @@
   "ephemera.tab.interface.subtitle": "Menu blur, HUD updates and enchanted item shimmer",
   "ephemera.tooltip.framePacerLowLatency": "Waits before reading input when Ephemera controls the FPS limit.",
   "ephemera.tooltip.framePacerSubMsTimer": "Keeps movement even between game ticks by timing frames more precisely.",
-  "ephemera.stat.mouseAge.hint": "Time since Ephemera received the latest mouse movement. Enable the Diagnostics HUD Overlay or Stutter Recorder and move the mouse. Late reads picked up new motion on %s of %s movement frames. Excludes device and display delay."
+  "ephemera.stat.mouseAge.hint": "Time since Ephemera received the latest mouse movement. Enable the Diagnostics HUD Overlay or Keep last 30 seconds and move the mouse. Late reads picked up new motion on %s of %s movement frames. Excludes device and display delay."
 }

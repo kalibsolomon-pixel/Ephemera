@@ -31,6 +31,13 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	private static final SystemToast.SystemToastId TOAST = new SystemToast.SystemToastId(8000L);
 	private static final long LONGEST_NS = 600_000_000_000L;
 	private static PerformanceRecorder active;
+	private static Component lastResult;
+
+	public static String status() {
+		if (active == null) return lastResult == null ? Component.translatable("ephemera.recording.off").getString() : lastResult.getString();
+		int seconds = (int) active.recorder.seconds();
+		return String.format(java.util.Locale.ROOT, "%d:%02d / 10:00", seconds / 60, seconds % 60);
+	}
 
 	private final Minecraft minecraft = Minecraft.getInstance();
 	private final FrameRecorder recorder = new FrameRecorder();
@@ -57,6 +64,7 @@ public final class PerformanceRecorder implements ProfilerFiller {
 			stop(false);
 			return;
 		}
+		lastResult = null;
 		active = new PerformanceRecorder();
 		active.toast("ephemera.recording.started", Component.translatable("ephemera.recording.started.hint"));
 	}
@@ -95,15 +103,20 @@ public final class PerformanceRecorder implements ProfilerFiller {
 		done.pc.finish();
 		done.gpu.close();
 		if (done.recorder.frames() == 0) {
+			lastResult = Component.translatable("ephemera.recording.empty");
 			if (!quitting) done.toast("ephemera.recording.empty", Component.translatable("ephemera.recording.empty.hint"));
 			return;
 		}
+		lastResult = Component.translatable("ephemera.recording.saving");
 		String about = done.about();
 		if (quitting) done.save(about);
 		else Thread.ofPlatform().name("Ephemera recording").daemon().start(() -> {
 			Path file = done.save(about);
-			done.minecraft.execute(() -> done.toast(file == null ? "ephemera.recording.failed" : "ephemera.recording.saved",
-				file == null ? Component.translatable("ephemera.recording.failed.hint") : Component.literal(file.getFileName().toString())));
+			done.minecraft.execute(() -> {
+				lastResult = file == null ? Component.translatable("ephemera.recording.failed.hint") : Component.literal(file.getFileName().toString());
+				done.toast(file == null ? "ephemera.recording.failed" : "ephemera.recording.saved",
+				lastResult);
+			});
 		});
 	}
 

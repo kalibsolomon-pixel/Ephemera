@@ -17,6 +17,9 @@ class SetupToolTest {
 	private static final class Host implements SettingRow.Host {
 		final List<String> changed = new ArrayList<>();
 		int edits;
+		List<SettingRow> details = List.of();
+
+		@Override public void details(List<SettingRow> rows) { details = rows; }
 
 		@Override public Font font() { return null; }
 		@Override public void reloadShaders() {}
@@ -97,5 +100,105 @@ class SetupToolTest {
 		var action = new SettingRow.Action("setup.balanced", (row, host) -> {}).describedBy(() -> Component.literal("Render Distance"));
 		assertEquals("Render Distance", action.description().getString());
 		assertTrue(action.searchText() == null || !action.searchText().getString().contains("Render Distance"));
+	}
+
+	@Test
+	void preservesDriverWorkaroundsUntilExplicitRestoreAndReviewsEverything() {
+		EphemeraConfig config = new EphemeraConfig();
+		List<SettingRow> settings = new ArrayList<>();
+		for (String field : List.of("terrainEngineEnabled", "terrainMultiDraw", "engineFastLighting",
+				"engineFastChunkLookup", "engineFastCollisions", "engineFastEntityLookup", "memoryCompactBlockStates",
+				"memoryDeduplicateModels", "memoryDeduplicateShapes", "engineFastBiomeLookup")) {
+			var option = toggle(config, field);
+			option.binding.set(false);
+			settings.add(option);
+		}
+		SetupTool tool = new SetupTool(config, () -> settings, PC, 0, 60);
+		Host host = new Host();
+		var actions = new ArrayList<SettingRow>();
+		tool.addRows(actions);
+		var repair = actions.stream().filter(SettingRow.Action.class::isInstance).toList().get(Goal.REPAIR.ordinal());
+		int count = tool.plan(Goal.REPAIR).changes().size();
+		assertTrue(count > 6);
+		repair.activate(host);
+		assertEquals(0, host.edits);
+		assertEquals(count + 1, host.details.stream().filter(SettingRow.Note.class::isInstance).count());
+		assertTrue(tool.apply(Goal.BALANCED, host));
+		assertTrue(config.engineFastLighting);
+		assertFalse(config.terrainEngineEnabled);
+		assertFalse(config.terrainMultiDraw);
+		assertEquals(1, host.edits);
+		repair.activate(host);
+		host.details.getLast().activate(host);
+		assertTrue(config.terrainEngineEnabled);
+		assertEquals(2, host.edits);
+		assertEquals("BALANCED", config.setupGoal);
+	}
+
+	@Test
+	void noLighterStepForANewGoal() {
+		EphemeraConfig config = new EphemeraConfig();
+		config.maxParticlesPerSheet = 4096;
+		config.visualDynamicLights = true;
+		var tool = new SetupTool(config, () -> List.of(toggle(config, "visualDynamicLights")), PC, 15, 60);
+		assertEquals(0, tool.plan(Goal.BALANCED).lighter());
+	}
+
+	@Test
+	void choicesAndDisabledEditsRemainDiscoverable() {
+		EphemeraConfig config = new EphemeraConfig();
+		config.maxParticlesPerSheet = 512;
+		var choice = new SettingRow.Choice<>(new Binding.Config<Integer>(config, "maxParticlesPerSheet", String::valueOf),
+			List.of(512, 4096));
+		choice.disable(Component.literal("Unavailable"));
+		var counts = new java.util.EnumMap<SettingsTab, Integer>(SettingsTab.class);
+		java.util.function.Function<SettingsTab, List<SettingRow>> rows = tab -> tab == SettingsTab.CULLING
+			? List.of(SettingRow.Header.advanced("test"), choice) : List.of();
+		assertTrue(SettingsTab.search("4096", rows, counts).contains(choice));
+		assertTrue(SettingsTab.searchFiltered(SettingsTab.FilterKind.MODIFIED, rows, counts, s -> false, s -> false).contains(choice));
+		assertEquals(1, counts.get(SettingsTab.CULLING));
+	}
+
+	@Test
+	void blockedLightingCanBeSwitchedOffOnce() {
+		var config = new EphemeraConfig();
+		config.visualHeldWorldLight = true;
+		var option = toggle(config, "visualHeldWorldLight");
+		var reason = Component.literal("Another mod handles lighting");
+		option.allowSwitchOff(reason);
+		assertTrue(option.enabled());
+		assertEquals(reason, option.description());
+		option.activate(new Host());
+		assertFalse(config.visualHeldWorldLight);
+		assertFalse(option.enabled());
+		assertFalse(option.settable());
+	}
+
+	@Test
+	void shortcutResetReclaimsItsDefaultKey() {
+		var config = new EphemeraConfig();
+		config.performanceLogKey = 7;
+		SettingsTab.resolveShortcutReset(config, "pinStutterKey");
+		assertEquals(0, config.performanceLogKey);
+		assertEquals(7, config.pinStutterKey);
+		config.pinStutterKey = config.performanceLogKey = 8;
+		SettingsTab.resolveShortcutReset(config, "performanceLogKey");
+		assertEquals(8, config.performanceLogKey);
+		assertEquals(0, config.pinStutterKey);
+	}
+
+	@Test
+	void logAndPinBindingsStaySeparate() {
+		EphemeraConfig config = new EphemeraConfig();
+		assertEquals(8, config.performanceLogKey);
+		assertEquals(7, config.pinStutterKey);
+		config.pinStutterKey = 8;
+		com.ephemera.core.config.ConfigStore.sanitize(config);
+		assertEquals(0, config.pinStutterKey);
+		config.performanceLogKey = -1;
+		config.pinStutterKey = 50;
+		com.ephemera.core.config.ConfigStore.sanitize(config);
+		assertEquals(8, config.performanceLogKey);
+		assertEquals(7, config.pinStutterKey);
 	}
 }
