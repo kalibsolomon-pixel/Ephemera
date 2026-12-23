@@ -40,9 +40,9 @@ public final class PipelineAccess {
 		return pipeline.getDepthStencilState() != null && pipeline.getDepthStencilState().depthTest() == CompareOp.LESS_THAN_OR_EQUAL;
 	}
 
-	public static RenderPipeline derive(RenderPipeline base, Identifier location, Identifier vertexShader, ShaderDefines defines,
+	public static RenderPipeline derive(RenderPipeline base, Identifier location, Identifier vertexShader, Identifier fragmentShader, ShaderDefines defines,
 			List<RenderPipeline.UniformDescription> uniforms, VertexFormat format) {
-		return new RenderPipeline(location, vertexShader, base.getFragmentShader(), defines, base.getSamplers(), uniforms,
+		return new RenderPipeline(location, vertexShader, fragmentShader, defines, base.getSamplers(), uniforms,
 			base.getColorTargetState(), base.getDepthStencilState(), base.getPolygonMode(), base.isCull(), format,
 			base.getVertexFormatMode(), base.getSortKey()) {};
 	}

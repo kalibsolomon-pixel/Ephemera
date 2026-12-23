@@ -350,7 +350,7 @@ public final class InstancedModels {
 		Identifier location = Identifier.fromNamespaceAndPath("ephemera",
 			"instanced/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
 		RenderPipeline pipeline = PipelineAccess.derive(base, location, glint ? INSTANCED_GLINT : INSTANCED_ENTITY,
-			defines.build(), uniforms, GEOMETRY);
+			base.getFragmentShader(), defines.build(), uniforms, GEOMETRY);
 		if (RenderSystem.getDevice().precompilePipeline(pipeline).isValid()) return pipeline;
 		LOGGER.warn("No instanced variant of {}; it keeps the CPU path", base.getLocation());
 		return null;

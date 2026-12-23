@@ -29,3 +29,4 @@ accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBin
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	translucentModelSubmits	Ljava/util/List;
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	solidModelSubmits	Ljava/util/Map;
 accessible	class	com/mojang/blaze3d/opengl/GlCommandEncoder
+accessible	field	com/mojang/blaze3d/opengl/GlBuffer	handle	I

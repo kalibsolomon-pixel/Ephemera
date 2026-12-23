@@ -27,3 +27,4 @@ accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	layeringTr
 accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBinding
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	translucentModelSubmits	Ljava/util/List;
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	opaqueModelSubmits	Ljava/util/Map;
+accessible	field	com/mojang/blaze3d/opengl/GlBuffer	handle	I
