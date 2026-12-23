@@ -122,6 +122,31 @@ class FrameCapTest(unittest.TestCase):
                 self.assertEqual(separate, json.loads(path.read_text())["extendedFpsLimit"])
 
 
+class GarbageCollectorTest(unittest.TestCase):
+    def test_runs_use_zgc_unless_asked_and_never_two_collectors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", LOCALAPPDATA=tmp, APPDATA=tmp):
+            import run_bench
+            zgc = run_bench.jvm_arguments("zgc", "-Dephemera.bench.pollHz=125")
+            self.assertTrue(zgc.startswith("-XX:+UseZGC "))
+            self.assertTrue(zgc.endswith(" -Dephemera.bench.pollHz=125"))
+            self.assertEqual("-XX:+UseG1GC", run_bench.jvm_arguments("g1"))
+            for extra in ("-XX:+UseG1GC", "-Xmn1G -XX:+UseZGC", "-XX:+UseParallelGC"):
+                with self.assertRaisesRegex(ValueError, "--gc"):
+                    run_bench.jvm_arguments("zgc", extra)
+
+    def test_versions_measured_with_different_collectors_are_not_compared(self) -> None:
+        scenes = {"terrain_vista": {"avgFps": 500, "onePercentLowFps": 400}}
+        g1, zgc = ["G1 Young Generation", "G1 Old Generation"], ["ZGC Minor Cycles", "ZGC Minor Pauses"]
+        for old, new, expected in ((zgc, zgc, 0), (g1, zgc, 2), (None, zgc, 2), (None, None, 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp) / "vk-rep1"
+                run.mkdir()
+                for name, gc in (("bench-ephemera-vulkan.json", old), ("bench-ephemera-mc26.3-vulkan.json", new)):
+                    data = {"scenes": scenes} | ({"garbageCollectors": gc} if gc else {})
+                    (run / name).write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(expected, compare_versions.main([tmp, "--backends", "vulkan"]), (old, new))
+
+
 class CompareVersionsTest(unittest.TestCase):
     def test_empty_directory_exits_with_missing_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

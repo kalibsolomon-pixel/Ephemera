@@ -264,8 +264,24 @@ def prepare_run_dir(run_dir: Path, mod_patterns: list[str], backend: str, render
     (run_dir / "options.txt").write_text("\n".join(opts) + "\n", encoding="utf-8")
 
 
-def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0, disable_flip: bool = False, overrides: dict | None = None) -> dict | None:
+GC_ARGS = {
+    # The defaults of Minecraft's own launcher since 26.2.
+    "zgc": "-XX:+UseZGC -XX:+UseCompactObjectHeaders -XX:+AlwaysPreTouch -XX:+UseStringDeduplication -Xms2G",
+    # What Java picks by itself, and what every run used before --gc existed.
+    "g1": "-XX:+UseG1GC",
+}
+
+
+def jvm_arguments(gc: str, extra_jvm: str = "") -> str:
+    """Arguments for the chosen garbage collector. Java refuses to start with two of them."""
+    if re.search(r"-XX:[+-]Use\w*GC\b", extra_jvm):
+        raise ValueError("--extra-jvm picks a garbage collector; use --gc instead")
+    return f"{GC_ARGS[gc]} {extra_jvm}".strip()
+
+
+def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bool, extra_jvm: str = "", render_distance: int = 20, suite: str = "default", spark: bool = False, minecraft: str | None = None, fps_cap: int = 0, vsync: bool = False, borderless: bool = False, presentmon: str = "", clock_offset_ms: int = 0, disable_flip: bool = False, overrides: dict | None = None, gc: str = "zgc") -> dict | None:
     spec = MOD_SETS[target]
+    jvm_args = jvm_arguments(gc, extra_jvm)
     if disable_flip and (not borderless or spec["disable_ephemera"] or os.name != "nt"):
         raise ValueError("--no-borderless-flip requires --borderless and Ephemera on Windows")
     if fps_cap != 0 and not 10 <= fps_cap <= (259 if spec["disable_ephemera"] else 1000):
@@ -310,10 +326,9 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         f"-Pephemera.benchRunId={run_id}",
         "-I", str(REPO / "tools" / "bench" / "bench.init.gradle"),
     ]
-    if extra_jvm:
-        cmd.append(f"-Pephemera.extraJvmArgs={extra_jvm}")
+    cmd.append(f"-Pephemera.extraJvmArgs={jvm_args}")
     gradle_log = out_dir / f"gradle-{label}-{backend.lower()}.log"
-    print(f"\n=== BENCHMARK: {label} [{backend}] (suite={suite}, spark={spark}, cap={fps_cap}, vsync={vsync}) ===", flush=True)
+    print(f"\n=== BENCHMARK: {label} [{backend}] (suite={suite}, gc={gc}, spark={spark}, cap={fps_cap}, vsync={vsync}) ===", flush=True)
     pm_proc: subprocess.Popen | None = None
     flush_trace = os.name == "nt" and fps_cap == 0
     with open(gradle_log, "w", encoding="utf-8") as lf:
@@ -510,6 +525,9 @@ def main() -> None:
                     help="Ephemera setting for this run, e.g. guiHudLayerReplay=false (repeatable)")
     ap.add_argument("--spark", action="store_true")
     ap.add_argument("--extra-jvm", default="")
+    ap.add_argument("--gc", default="zgc", choices=sorted(GC_ARGS),
+                    help="garbage collector for every target (default zgc, as in Minecraft's launcher; "
+                         "g1 matches reports made before this option)")
     ap.add_argument("--render-distance", type=int, default=20)
     ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
@@ -542,6 +560,11 @@ def main() -> None:
             ap.error("--refresh-hz needs --suite motion, flight or combat and a frequency from 1 to 2000")
         args.extra_jvm = f"{args.extra_jvm} -Dephemera.bench.refreshHz={args.refresh_hz}".strip()
 
+    try:
+        jvm_arguments(args.gc, args.extra_jvm)
+    except ValueError as exc:
+        ap.error(str(exc))
+
     out_dir = Path(args.out).resolve()
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     backends = [b.strip().upper() for b in args.backends.split(",") if b.strip()]
@@ -560,7 +583,7 @@ def main() -> None:
                     args.render_distance, args.suite, args.spark, minecraft,
                     fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
                     clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
-                    overrides=overrides,
+                    overrides=overrides, gc=args.gc,
                 )
                 if res:
                     errors = validation_errors(res, args.require_display_timing)

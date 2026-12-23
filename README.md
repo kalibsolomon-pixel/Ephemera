@@ -255,6 +255,8 @@ python tools/bench/run_bench.py --targets vanilla,sodium,ephemera --backends VUL
 python tools/bench/run_bench.py --targets vanilla,sodium,ephemera --backends VULKAN,OPENGL --suite default --render-distance 32 --duration 3 --no-jfr
 ```
 
+Every target runs on ZGC with the Java settings of Minecraft's own launcher. Pass `--gc g1` to measure with Java's default collector, which all reports before this option used.
+
 ---
 
 ## License

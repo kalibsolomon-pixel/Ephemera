@@ -7,7 +7,7 @@ mean(26.3) >= mean(26.2) * (1 - margin).
 Exits:
   0: all requested backends, repeats, and scenes present and passing
   1: complete matrix with one or more metric regressions
-  2: missing required inputs (backends, repeats, or scenes)
+  2: missing required inputs (backends, repeats, or scenes), or runs with different garbage collectors
 """
 import argparse
 import json
@@ -20,6 +20,19 @@ BACKEND_TAGS = {
     "opengl": "gl",
     "vulkan": "vk",
 }
+
+
+def collector(data: dict) -> str:
+    """The garbage collector a result was measured with. It changes 1% lows, so never mix them."""
+    names = data.get("garbageCollectors")
+    if not names:
+        return "not recorded"
+    return names[0].split()[0]
+
+
+def collectors(root: Path, tag: str, backend: str) -> set[str]:
+    return {collector(json.loads(f.read_text(encoding="utf-8")))
+            for f in root.glob(f"{tag}-rep*/bench-*-{backend}.json")}
 
 
 def load(root: Path, pattern: str) -> list[dict]:
@@ -75,6 +88,13 @@ def compare_dir(
         v263 = load(root, f"{tag}-rep*/bench-vanilla-mc26.3-{backend}.json")
         if len(e262) < min_repeats or len(e263) < min_repeats:
             msg = f"{backend}: insufficient runs (26.2={len(e262)}, 26.3={len(e263)}, required>={min_repeats})"
+            print(f"## {msg}")
+            missing_issues.append(msg)
+            continue
+
+        used = collectors(root, tag, backend)
+        if len(used) > 1:
+            msg = f"{backend}: runs used different garbage collectors ({', '.join(sorted(used))})"
             print(f"## {msg}")
             missing_issues.append(msg)
             continue

@@ -1308,6 +1308,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 			root.put("borderless", BORDERLESS_ENABLED);
 			root.put("probeStartEpochMs", PROBE_INIT_EPOCH_MS);
 			root.put("loadMillis", LoadTimes.report());
+			root.put("garbageCollectors", java.lang.management.ManagementFactory.getGarbageCollectorMXBeans().stream()
+				.map(java.lang.management.MemoryManagerMXBean::getName).toList());
 			try {
 				root.put("deviceInfo", String.valueOf(RenderSystem.getDevice().getDeviceInfo()));
 			} catch (Throwable ignored) {}

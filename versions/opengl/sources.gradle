@@ -16,7 +16,7 @@ def shared = [
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
 		'engine/common/PacketUtf8'],
 	client: ['mixin/*', 'startup/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
-		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp',
+		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint',
 		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph',
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
