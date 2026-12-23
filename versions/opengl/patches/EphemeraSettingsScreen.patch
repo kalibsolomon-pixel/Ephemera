@@ -149,12 +149,11 @@
 -	}
  
  	/**
-@@ -2053,5 +1973,7 @@
+@@ -2053,5 +1973,4 @@
  	public static final class RestartGate {
  		public static final Set<String> RESTART_REQUIRED_FIELDS = Set.of(
 -			"terrainEngineEnabled", "terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
 +			"terrainEngineEnabled", "terrainFastFrustumAndGrid", "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend",
 +			"terrainBitmaskMeshing", "engineFastEntityLookup", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay",
-+			"terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
- 			"backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
- 			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "guiHudFrameCache",
+-			"backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
+-			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "guiHudFrameCache",

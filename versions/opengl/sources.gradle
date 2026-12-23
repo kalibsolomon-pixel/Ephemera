@@ -91,6 +91,17 @@ shared.each { name, paths ->
 						extra ? null : line
 					}
 				}
+				// Only these UI hooks predate extraction. Weather and entity renderers
+				// already use extractRenderState on 1.21.11.
+				filesMatching(['**/ToastIdleMixin.java', '**/LoadingFadeMixin.java', '**/DebugEntryMixin.java']) {
+					filter { String line -> line.replace('"extractRenderState"', '"render"') }
+				}
+				filesMatching('**/QuadCollectionDedupMixin.java') {
+					filter { String line ->
+						line.replace('resources.model.geometry.BakedQuad', 'renderer.block.model.BakedQuad')
+							.replace('resources.model.geometry.QuadCollection', 'resources.model.QuadCollection')
+					}
+				}
 				// Its LWJGL returns the last Windows error another way.
 				filesMatching('com/ephemera/platform/Win32*.java') {
 					filter { String line ->
@@ -101,8 +112,6 @@ shared.each { name, paths ->
 				filter { String line ->
 					line.replace('ChunkPos.pack(', 'ChunkPos.asLong(')
 						.replace('method = "alignWithEntity"', 'method = "setup"')
-						// Weather already collects its columns under the newer name.
-						.replaceAll(/"extractRenderState"(?!, at = @At\(value = "INVOKE", target = "Ljava\/util\/List;)/, '"render"')
 						.replace('renderer/state/level/CameraRenderState;', 'renderer/state/CameraRenderState;')
 						.replace('net.minecraft.client.renderer.state.gui.', 'net.minecraft.client.gui.render.state.')
 						.replace('getLightDampening()', 'getLightBlock()')
@@ -152,6 +161,10 @@ shared.each { name, paths ->
 						.replace('Component.translatable(', 'VideoResources.tr(')
 						.replace('Language.getInstance().has(', 'VideoResources.has(')
 					if (remapped) {
+						// LightTexture has no separate lightmap render state to cache on 1.21.11.
+						if (source.name in ['SettingsTab.java', 'EphemeraSettingsScreen.java']) {
+							text = text.replace('"engineLightmapCaching", ', '')
+						}
 						text = text.replace('GuiGraphicsExtractor', 'GuiGraphics')
 							.replace('extractRenderState(', 'render(')
 							.replace('extractBackground(', 'renderBackground(')

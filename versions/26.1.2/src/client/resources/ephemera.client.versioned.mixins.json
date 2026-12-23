@@ -6,10 +6,8 @@
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
     "engine.CameraFluidFastMixin",
-    "engine.DebugEntryMixin",
     "engine.FeatureRenderDispatcherModelsMixin",
     "engine.LightmapMixin",
-    "engine.QuadCollectionDedupMixin",
     "fastwrite.ItemQuadMixin",
     "fastwrite.ItemQuadRunMixin",
     "fastwrite.ItemTransformRotationMixin",

@@ -1,6 +1,7 @@
 package com.ephemera.render.culling;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.engine.common.GameNames;
 import com.ephemera.core.culling.DirectMappedSweepCache;
 import com.ephemera.core.culling.OpaqueLayerSweep;
 import com.ephemera.core.culling.CullingBounds;
@@ -86,8 +87,10 @@ public final class EntityOcclusionManager {
     };
     private static final ClassValue<Boolean> STANDARD_SHADOW = new ClassValue<>() {
         @Override protected Boolean computeValue(Class<?> type) {
+            // Overrides with a more specific state also have a bridge for EntityRenderer's method.
+            String shadowRadius = GameNames.member("getShadowRadius");
             for (Class<?> c = type; c != null && c != MobRenderer.class && c != EntityRenderer.class; c = c.getSuperclass()) {
-                for (var method : c.getDeclaredMethods()) if (method.getName().equals("getShadowRadius")) return false;
+                for (var method : c.getDeclaredMethods()) if (method.getName().equals(shadowRadius)) return false;
             }
             return true;
         }

@@ -19,6 +19,7 @@ public final class GameNames {
 		Map.entry("makeBoundingBox", "method_65341"),
 		Map.entry("getCollisionShape", "method_9549"),
 		Map.entry("blocksMotion", "method_51366"),
+		Map.entry("getShadowRadius", "method_55831"),
 		Map.entry("cubes", "field_3663"),
 		Map.entry("children", "field_3661"),
 		Map.entry("trustedNormals", "field_48930"));
