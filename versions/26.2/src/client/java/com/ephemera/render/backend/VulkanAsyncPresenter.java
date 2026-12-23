@@ -603,7 +603,7 @@ public final class VulkanAsyncPresenter {
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		boolean need = mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX
 			|| mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
-		if (need && VulkanNativeLowLatency.available()) {
+		if (need && (VulkanNativeLowLatency.available() || VulkanAntiLag.available())) {
 			need = false;
 		}
 		recordSubmitArrivals = need;

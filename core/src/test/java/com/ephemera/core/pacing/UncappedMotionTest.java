@@ -30,6 +30,46 @@ final class UncappedMotionTest {
 	}
 
 	@Test
+	void recoveryGrowsContinuouslyAcrossTheOldOneAndAHalfRefreshCutoff() {
+		for (int hz : new int[]{144, 240, 360}) {
+			long period = 1_000_000_000L / hz;
+			long previousLag = 0;
+			for (long tail = period / 2; tail < 2 * period; tail += 10_000) {
+				var motion = new UncappedMotion();
+				long t = 1_000_000_000L;
+				motion.sample(t, t, .1f, 0, hz);
+				motion.beforePresent(t + 440_000);
+				t += 500_000;
+				motion.sample(t, t, .2f, 0, hz);
+				motion.beforePresent(t + tail);
+				t += tail + 50_000;
+				long lag = -motion.sample(t, t, .5f, 0, hz);
+				assertTrue(lag >= previousLag && lag - previousLag <= 10_000);
+				assertTrue(lag <= (tail + 50_000) / 2 && lag <= period);
+				if (tail >= period) assertTrue(lag >= period / 3);
+				previousLag = lag;
+			}
+		}
+	}
+
+	@Test
+	void aSmallerSecondStallDoesNotReleaseAllOutstandingLag() {
+		var motion = new UncappedMotion();
+		long t = 1_000_000_000L;
+		motion.sample(t, t, .1f, 0, 240);
+		motion.beforePresent(t + 400_000);
+		t += 500_000;
+		motion.sample(t, t, .11f, 0, 240);
+		assertTrue(motion.beforePresent(t + 9_000_000));
+		t += 9_100_000;
+		long previous = motion.sample(t, t, .292f, 0, 240);
+		assertTrue(motion.beforePresent(t + 4_600_000));
+		t += 4_800_000;
+		long next = motion.sample(t, t, .388f, 0, 240);
+		assertEquals(1_600_000, next - previous);
+	}
+
+	@Test
 	void lateRenderDoesNotPutTheEntireMissingStepOnTheNextShortFrame() {
 		var motion = new UncappedMotion();
 		long t = 1_000_000_000L;

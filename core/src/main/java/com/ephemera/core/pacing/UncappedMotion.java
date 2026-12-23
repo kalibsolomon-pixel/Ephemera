@@ -8,11 +8,11 @@ package com.ephemera.core.pacing;
 public final class UncappedMotion {
 	private static final long TICK_NS = 50_000_000L;
 	private long sampleNs, poseNs, typicalTailNs, periodNs, lagNs;
-	private boolean late;
+	private long recoveryNs;
 
 	public void reset() {
 		sampleNs = poseNs = typicalTailNs = periodNs = lagNs = 0;
-		late = false;
+		recoveryNs = 0;
 	}
 
 	/** Called only for normal-speed, foreground, free-running frames. */
@@ -27,13 +27,11 @@ public final class UncappedMotion {
 		periodNs = period;
 		sampleNs = nowNs;
 		poseNs = gameNs + offsetNs;
-		if (late) {
-			// Leave at least half of the catch-up step on this frame. Bound
-			// the total displacement to one refresh even after multiple stalls.
-			lagNs = Math.min(period, step / 2);
-			late = false;
-		} else if (lagNs > 0) {
-			lagNs = Math.max(0, lagNs - step / 3);
+		if (recoveryNs > 0 || lagNs > 0) {
+			// Repay previous lag gradually even if a second, smaller stall arrives.
+			// Never withhold more than half of the new camera step.
+			lagNs = Math.max(lagNs - step / 3, Math.min(recoveryNs, step / 2));
+			recoveryNs = 0;
 		}
 		if (lagNs == 0) return offsetNs;
 		// Stay inside the current tick and settle before the next pose pair.
@@ -50,9 +48,12 @@ public final class UncappedMotion {
 			return false;
 		}
 		sampleNs = 0;
-		late = typicalTailNs > 0 && typicalTailNs < periodNs
-			&& tail > periodNs * 3 / 2 && tail > typicalTailNs * 3;
+		// Ease into recovery only for an unusually long render. At 240 Hz the
+		// old 6.25 ms cutoff could shift the next camera step by over 3 ms.
+		long threshold = Math.max(periodNs / 2, typicalTailNs * 3);
+		recoveryNs = typicalTailNs > 0 && typicalTailNs < periodNs
+			? Math.clamp(tail - threshold, 0L, periodNs) : 0L;
 		typicalTailNs = typicalTailNs == 0 ? tail : typicalTailNs + (tail - typicalTailNs) / 8;
-		return late;
+		return recoveryNs > 0;
 	}
 }

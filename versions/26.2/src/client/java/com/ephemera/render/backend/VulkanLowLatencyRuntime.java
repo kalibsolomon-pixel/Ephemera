@@ -3,6 +3,7 @@ package com.ephemera.render.backend;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.pacing.VulkanReflexController;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 
 /**
  * Render-thread coordinator for Vulkan low-latency queue control: driver-native NVIDIA Reflex
@@ -60,6 +61,12 @@ public final class VulkanLowLatencyRuntime {
 	/** True when the driver paces frames itself, which stays safe under VSync, VRR, and FPS caps. */
 	public static boolean nativeActive() {
 		return VulkanNativeLowLatency.available();
+	}
+
+	/** True when the driver times the current frame. Radeon Anti-Lag leaves capped frames to the frame pacer. */
+	public static boolean driverPacesFrame() {
+		return VulkanNativeLowLatency.available()
+			|| VulkanAntiLag.available() && EphemeraPacerRuntime.isUncappedThroughputFrame();
 	}
 
 	/** In place of {@link #awaitPreFrame} for capped frames. */

@@ -16,6 +16,7 @@ import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.platform.Win32RasterClock;
 import com.ephemera.render.engine.ReusableListIterators;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
@@ -85,7 +86,8 @@ public final class EphemeraPacerRuntime {
 	private static int vanillaExtendedFallbackTarget;
 	private static long frameWorkStartNs;
 	private static long runPollInputNs;
-	private static boolean stage1Slept;
+	private static long stage1PollNs;
+	private static boolean nativeReflexPacedFrame;
 	private static boolean frameWorkEnded;
 	private static boolean frameHadGameTick;
 	private static boolean uncappedTickSampling;
@@ -98,6 +100,8 @@ public final class EphemeraPacerRuntime {
 	private static float renderOffsetTicks;
 	private static long timeToNextTickNs = Long.MAX_VALUE;
 	private static boolean vsyncBypassLogged;
+	private static int rasterFrames;
+	private static boolean refreshLockLogged;
 	private static long prePresentWallNs;
 	private static int lastRefreshHz = FALLBACK_REFRESH_RATE;
 	private static boolean lastFrameSoftwarePaced;
@@ -253,7 +257,7 @@ public final class EphemeraPacerRuntime {
 	/** Only foreground, uncapped gameplay may move Latest Ready acquisition off-thread. */
 	public static int latestReadyOverlapRefreshHz() {
 		if (!uncappedTickSampling || !RenderPlatform.isVulkanFifoLatestReadyActive()
-				|| RenderPlatform.isVulkanNativeLowLatencyActive()
+				|| nativeReflexPacedFrame
 				|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA
 				|| !canSampleInGame(Minecraft.getInstance())) return 0;
 		return lastRefreshHz;
@@ -266,6 +270,8 @@ public final class EphemeraPacerRuntime {
 
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
+		PACER.refreshLock().reset();
+		refreshLockLogged = false;
 		UNCAPPED_MOTION.reset();
 		VSYNC_MONITOR.reset();
 		VSYNC_QUANTIZER.reset();
@@ -316,6 +322,7 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
+		nativeReflexPacedFrame = false;
 		preInputAcquireWaitNs = 0L;
 		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
 				&& LatestReadyOverlap.canWaitBeforeInput(mc.isWindowActive(), RenderPlatform.isWindowMinimized(mc))) {
@@ -325,7 +332,9 @@ public final class EphemeraPacerRuntime {
 		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
 		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
-			RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
+			// A capable swapchain still needs the OFF transition sent to the driver.
+			// Only a successful Reflex wait owns timing for the rest of this frame.
+			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
 			return;
 		} else if (!isCappedOrVsyncFrame(mc)) {
@@ -353,8 +362,7 @@ public final class EphemeraPacerRuntime {
 		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
 		if (defer && Win32BufferedRawMouse.isActive()) Win32BufferedRawMouse.markDeferred();
-		if (defer && frameHadGameTick && pacedInput
-				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
+		if (defer && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
 		}
 		return defer;
@@ -433,7 +441,7 @@ public final class EphemeraPacerRuntime {
 		postPresentTarget = 0;
 		vanillaExtendedFallbackTarget = 0;
 		prePresentWallNs = 0L;
-		stage1Slept = false;
+		stage1PollNs = 0L;
 		frameHadGameTick = false;
 		uncappedTickSampling = false;
 		frameUncappedThroughput = false;
@@ -481,7 +489,8 @@ public final class EphemeraPacerRuntime {
 		if (vsync && !fifoLatestReady) {
 			vsyncMonitorActive = true;
 			boolean wasBypassed = VSYNC_MONITOR.isBypassed();
-			bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced);
+			int foregroundCap = cfg.framePacerEnabled && windowActive && !windowMinimized ? activeLimit : 0;
+			bypassed = VSYNC_MONITOR.observeVsyncFrame(now, refresh, lastFrameSoftwarePaced, foregroundCap);
 			if (bypassed && !wasBypassed && !vsyncBypassLogged) {
 				vsyncBypassLogged = true;
 				LOGGER.info("Hardware VSync appears bypassed by driver/WSI (presenting above {} Hz with VSync On); engaging Ephemera software frame pacer", refresh);
@@ -576,28 +585,39 @@ public final class EphemeraPacerRuntime {
 			// Only two-stage frames feed present-anchored cadence timestamps.
 			BUDGET.clearCadence();
 		}
+		long stage1WaitNs = 0L;
 		if (twoStage) {
 			long nsUntilTick = nsUntilNextGameTick(mc);
 			boolean subMsStable = cfg.framePacerSubMsTimer && mc.getDeltaTracker() instanceof SubMsDeltaTrackerBridge;
-			long beforeStage1 = now;
 			// Leave native low-latency scheduling in charge of its own input deadline.
 			boolean smoothRecovery = VsyncEffectivenessMonitor.shouldSmoothRecovery(
-				vsync, activeFifoLatestReady, target, refresh, windowActive, windowMinimized)
-				&& (activeFifoLatestReady || !RenderPlatform.isVulkanNativeLowLatencyActive());
-			PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
+				vsync && !bypassed, activeFifoLatestReady, target, refresh, windowActive, windowMinimized)
+				&& (activeFifoLatestReady || !nativeReflexPacedFrame);
+			// NVIDIA Reflex chooses its own distance to the refresh.
+			int divisor = vsync && activeFifoLatestReady && smoothRecovery && subMsStable && !captureActive
+				&& cfg.framePacerLowLatency && !nativeReflexPacedFrame
+				? VsyncEffectivenessMonitor.refreshesPerFrame(target, refresh) : 0;
+			if (divisor > 0) {
+				PACER.refreshLock().observeGpu(RenderPlatform.vulkanEstimatedGpuBusyNs());
+				if ((rasterFrames++ & 3) == 0) Win32RasterClock.sample(PACER.refreshLock(), refresh);
+			}
+			PACER.followRefresh(divisor);
+			stage1WaitNs = PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
 				subMsStable, smoothRecovery);
 			now = System.nanoTime();
-			stage1Slept = (now - beforeStage1) > 50_000L;
+			if (PACER.isOnRefreshGrid() && !refreshLockLogged) {
+				refreshLockLogged = true;
+				LOGGER.info("Frames follow the display refresh: {}", String.format(java.util.Locale.ROOT, "measured at %.3f Hz, presenting %.2f ms ahead",
+					1e9 / PACER.refreshLock().periodNs(), PACER.refreshLock().leadNs() / 1e6));
+			}
 			prePresentTarget = target;
 			prePresentSpinTailMicros = spinTailMicros;
 			prePresentCapture = captureActive;
 			lastFrameSoftwarePaced = true;
 		} else if (target > 0 && cfg.framePacerLowLatency) {
 			// Fallback if pre-present hook stood down: pure frame-head low-latency pacing.
-			long beforeStage1 = now;
-			PACER.paceFrameHead(target, true, spinTailMicros, captureActive);
+			stage1WaitNs = PACER.paceFrameHead(target, true, spinTailMicros, captureActive);
 			now = System.nanoTime();
-			stage1Slept = (now - beforeStage1) > 50_000L;
 			lastFrameSoftwarePaced = true;
 		} else {
 			PACER.paceFrameHead(0, false, spinTailMicros, captureActive);
@@ -606,11 +626,13 @@ public final class EphemeraPacerRuntime {
 				lastFrameSoftwarePaced = true;
 			}
 		}
-		if (stage1Slept) {
+		if (stage1WaitNs > 50_000L) {
 			// Re-poll OS input events after Stage 1 sleep so mouse/keyboard movement that arrived
 			// while waiting applies to this frame instead of being delayed by a full frame period.
+			long beforePoll = now;
 			RenderPlatform.pollInputEvents(mc);
 			now = System.nanoTime();
+			if (twoStage) stage1PollNs = now - beforePoll;
 		}
 		beginCpuWorkAfterLowLatencySync(now);
 		long latchedPresent = PACER.latchedTargetPresentNs();
@@ -778,8 +800,7 @@ public final class EphemeraPacerRuntime {
 
 	/** Keep FIFO latest-ready submissions steady without starving heavy GPU frames or GUI blur passes. */
 	public static void onPreSubmit() {
-		if (prePresentTarget > 0 && RenderPlatform.isVulkanFifoLatestReadyActive()
-				&& !RenderPlatform.isVulkanNativeLowLatencyActive()) {
+		if (prePresentTarget > 0 && RenderPlatform.isVulkanFifoLatestReadyActive() && !nativeReflexPacedFrame) {
 			Minecraft mc = Minecraft.getInstance();
 			if (mc != null && mc.gui.screen() != null && mc.options != null
 					&& mc.options.getMenuBackgroundBlurriness() > 0) {
@@ -943,7 +964,9 @@ public final class EphemeraPacerRuntime {
 			if (start > 0L) {
 				long workNs = now - start - excludedWaitNs;
 				if (workNs > 0L) {
-					PACER.observeCpuWork(workNs, frameHadGameTick);
+					// The pre-render wake must cover the extra poll. Keep tick and
+					// streaming budgets anchored to the time the poll finished.
+					PACER.observeCpuWork(workNs + stage1PollNs, frameHadGameTick);
 				}
 			}
 		}
@@ -1098,7 +1121,7 @@ public final class EphemeraPacerRuntime {
 		FrameBudgetPacer.PacerOwner owner = BUDGET.owner();
 		int fps = BUDGET.effectiveTargetFps();
 		String target = fps > 0 ? (fps + " fps") : "Uncapped";
-		return owner.name() + " · " + target
+		return owner.name() + " · " + target + (PACER.isOnRefreshGrid() ? " · refresh lock" : "")
 			+ " · jitter " + String.format(java.util.Locale.ROOT, "%.2f ms", BUDGET.jitterMs())
 			+ " · OS wake +" + PACER.adaptiveOvershootMicros() + " us";
 	}

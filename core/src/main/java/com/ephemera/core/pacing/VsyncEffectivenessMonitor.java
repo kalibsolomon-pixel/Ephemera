@@ -23,12 +23,14 @@ package com.ephemera.core.pacing;
 public final class VsyncEffectivenessMonitor {
 	/** Consecutive frames faster than 70% of display period (~1.43x refresh) required to trip. */
 	static final int FAST_STREAK_TRIGGER = 24;
+	private static final int ABOVE_CAP_TRIGGER = 8;
 	/** Consecutive blocking presents (>= 45% of display period) required to resume trusting VSync. */
 	static final int RESYNC_STREAK_TRIGGER = 8;
 	/** A present() blocking at least this long is synchronizing to VBlank, whatever the reported refresh. */
 	static final long VBLANK_BLOCK_EVIDENCE_NS = 1_500_000L;
 	private boolean bypassed;
 	private int fastStreak;
+	private int aboveCapStreak;
 	private int blockingStreak;
 	private long lastFrameNs;
 	private int lastRefreshHz;
@@ -36,6 +38,7 @@ public final class VsyncEffectivenessMonitor {
 	public void reset() {
 		bypassed = false;
 		fastStreak = 0;
+		aboveCapStreak = 0;
 		blockingStreak = 0;
 		lastFrameNs = 0L;
 		lastRefreshHz = 0;
@@ -50,6 +53,12 @@ public final class VsyncEffectivenessMonitor {
 	 * @return {@code true} if hardware VSync appears bypassed and software pacing should take over
 	 */
 	public boolean observeVsyncFrame(long nowNs, int refreshHz, boolean softwarePaced) {
+		return observeVsyncFrame(nowNs, refreshHz, softwarePaced, 0);
+	}
+
+	/** A matching explicit cap lets us enforce the player's limit as soon as the
+	 * initial swapchain burst is over, even if the reported monitor is wrong. */
+	public boolean observeVsyncFrame(long nowNs, int refreshHz, boolean softwarePaced, int explicitFps) {
 		if (refreshHz <= 0) {
 			return bypassed;
 		}
@@ -64,6 +73,7 @@ public final class VsyncEffectivenessMonitor {
 			return true;
 		}
 		if (softwarePaced) {
+			aboveCapStreak = 0;
 			lastFrameNs = nowNs;
 			return bypassed;
 		}
@@ -77,11 +87,12 @@ public final class VsyncEffectivenessMonitor {
 			return bypassed;
 		}
 		long refreshPeriodNs = 1_000_000_000L / refreshHz;
+		aboveCapStreak = explicitFps == refreshHz && dtNs < refreshPeriodNs / 2 ? aboveCapStreak + 1 : 0;
 		long fastThresholdNs = (refreshPeriodNs * 70L) / 100L;
 		long syncedThresholdNs = (refreshPeriodNs * 82L) / 100L;
 		if (dtNs < fastThresholdNs) {
 			fastStreak++;
-			if (fastStreak >= FAST_STREAK_TRIGGER) {
+			if (fastStreak >= FAST_STREAK_TRIGGER || aboveCapStreak >= ABOVE_CAP_TRIGGER) {
 				bypassed = true;
 			}
 		} else if (dtNs >= syncedThresholdNs) {
@@ -104,6 +115,7 @@ public final class VsyncEffectivenessMonitor {
 			observePresentBlockWhileBypassed(presentBlockNs, refreshHz);
 		} else if (presentBlockNs >= VBLANK_BLOCK_EVIDENCE_NS) {
 			fastStreak = 0;
+			aboveCapStreak = 0;
 		}
 	}
 
@@ -123,6 +135,7 @@ public final class VsyncEffectivenessMonitor {
 			if (blockingStreak >= RESYNC_STREAK_TRIGGER) {
 				bypassed = false;
 				fastStreak = 0;
+				aboveCapStreak = 0;
 				blockingStreak = 0;
 				lastFrameNs = 0L;
 			}
@@ -163,6 +176,16 @@ public final class VsyncEffectivenessMonitor {
 											  int refreshHz, boolean windowActive, boolean windowMinimized) {
 		return (!vsync || activeFifoLatestReady) && targetFps > 0 && targetFps <= refreshHz
 			&& windowActive && !windowMinimized;
+	}
+
+	/**
+	 * How many refreshes each capped frame should stay up, or 0 if the cap does not divide the
+	 * refresh rate. A cap just below refresh is a deliberate choice on variable refresh displays.
+	 */
+	public static int refreshesPerFrame(int targetFps, int refreshHz) {
+		if (targetFps <= 0 || refreshHz <= 0) return 0;
+		int count = refreshHz / targetFps;
+		return count >= 1 && count <= 4 && count * targetFps == refreshHz ? count : 0;
 	}
 
 	/**
