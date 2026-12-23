@@ -10,7 +10,7 @@ import org.lwjgl.opengl.GL33C;
 import org.lwjgl.system.MemoryUtil;
 
 /**
- * Writes into vertex memory the graphics card may be drawing from. Drivers from before OpenGL 4.4 can
+ * Writes into vertex memory the graphics card may be drawing from. Drivers from before OpenGL 4.5 can
  * stop the whole frame for such a write, or copy the entire buffer. There the data goes through a second
  * buffer that is only ever appended to, and the card copies it over in its own time. Render thread only.
  */
@@ -30,11 +30,12 @@ final class VertexStream {
 		}
 	}
 
+	/** Told apart by direct state access: Intel's last driver for the HD 4000 already has buffer storage. */
 	private static boolean needed() {
 		Boolean result = needed;
 		if (result == null) {
 			String forced = System.getProperty("ephemera.terrain.stream");
-			needed = result = forced != null ? Boolean.parseBoolean(forced) : !GL.getCapabilities().GL_ARB_buffer_storage;
+			needed = result = forced != null ? Boolean.parseBoolean(forced) : !GL.getCapabilities().GL_ARB_direct_state_access;
 		}
 		return result;
 	}
