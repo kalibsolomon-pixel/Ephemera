@@ -3,6 +3,7 @@ package com.ephemera.render.instancing;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.render.InstanceRecordLayout;
 import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.terrain.VisibleSpriteTracker;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
 import com.mojang.blaze3d.pipeline.BlendFunction;
@@ -350,7 +351,7 @@ public final class InstancedModels {
 		Identifier location = Identifier.fromNamespaceAndPath("ephemera",
 			"instanced/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
 		RenderPipeline pipeline = PipelineAccess.derive(base, location, glint ? INSTANCED_GLINT : INSTANCED_ENTITY,
-			defines.build(), uniforms, GEOMETRY);
+			base.getFragmentShader(), defines.build(), uniforms, GEOMETRY);
 		if (RenderSystem.getDevice().precompilePipeline(pipeline).isValid()) return pipeline;
 		LOGGER.warn("No instanced variant of {}; it keeps the CPU path", base.getLocation());
 		return null;
@@ -403,6 +404,7 @@ public final class InstancedModels {
 		ModelGeometry geometry = ModelGeometryCache.geometry(model.root());
 		if (geometry == null) return false;
 		TextureAtlasSprite sprite = submit.sprite();
+		VisibleSpriteTracker.drawn(sprite);
 		UV[0] = sprite == null ? 0f : sprite.getU0();
 		UV[1] = sprite == null ? 1f : sprite.getU1() - sprite.getU0();
 		UV[2] = sprite == null ? 0f : sprite.getV0();

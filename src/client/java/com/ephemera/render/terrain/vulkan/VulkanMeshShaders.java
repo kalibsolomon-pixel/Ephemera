@@ -1071,6 +1071,7 @@ final class VulkanMeshShaders {
 			    texelOffset = (texelOffset - 0.5) * pixelSize / width + 0.5;
 			    texelOffset = clamp(texelOffset, 0.0, 1.0);
 			    uv = (texelCenter + texelOffset) * pixelSize;
+			""" + ShaderSourcePatcher.PLAIN_SAMPLE + """
 			    return textureGrad(source, uv, du, dv);
 			}
 

@@ -7,11 +7,38 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class OpenGlVideoSettingsTest {
+	@Test
+	void engineTogglesFollowTheHooksPackagedForThisVersion() {
+		var fields = new HashSet<String>();
+		for (var row : SettingsTab.ENGINE.rows(new EphemeraConfig(), null)) {
+			if (row instanceof SettingRow.OptionRow<?> option) assertTrue(fields.add(option.binding.id()));
+		}
+		boolean lightmap = getClass().getResource("/com/ephemera/mixin/client/engine/LightmapMixin.class") != null;
+		assertEquals(lightmap, fields.contains("engineLightmapCaching"));
+		assertEquals(lightmap, RestartGate.RESTART_REQUIRED_FIELDS.contains("engineLightmapCaching"));
+		for (String field : List.of("engineDebugHudCache", "engineSoundListenerThrottle", "memoryDeduplicateModels")) {
+			assertTrue(fields.contains(field), field);
+			assertTrue(RestartGate.RESTART_REQUIRED_FIELDS.contains(field), field);
+		}
+	}
+
+	@Test
+	void cullingPageIncludesDistancesAndParticleLimits() {
+		var fields = new HashSet<String>();
+		for (var row : SettingsTab.CULLING.rows(new EphemeraConfig(), null)) {
+			if (row instanceof SettingRow.OptionRow<?> option) assertTrue(fields.add(option.binding.id()));
+		}
+		for (String field : List.of("entityOcclusionCulling", "blockEntityOcclusionCulling", "drawDistanceLimits",
+				"drawDistancePlayers", "drawDistanceSignText", "drawDistanceParticles", "particleOcclusionCulling",
+				"maxParticlesPerSheet")) assertTrue(fields.contains(field), field);
+	}
+
 	@Test
 	void savingAndReopeningKeepsChangesPendingUntilRestart(@TempDir Path dir) {
 		var store = new ConfigStore(dir.resolve("ephemera.json"));

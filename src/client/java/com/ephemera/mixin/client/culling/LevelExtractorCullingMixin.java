@@ -5,6 +5,9 @@ import com.ephemera.render.culling.DrawDistanceLimits;
 import com.ephemera.render.culling.EntityExtractPassCache;
 import com.ephemera.render.culling.EntityOcclusionManager;
 import com.ephemera.render.culling.RenderStatePool;
+import com.ephemera.visuals.DynamicLightTracker;
+import com.ephemera.visuals.HeldWorldLightTracker;
+import com.ephemera.visuals.VisualsRuntime;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -54,8 +57,12 @@ public abstract class LevelExtractorCullingMixin {
                 heldTick = tracker.getGameTimeDeltaPartialTick(true);
             }
         }
-        EntityOcclusionManager.beginFrame(camera, heldTick);
+        EntityOcclusionManager.beginFrame(camera, camera.getCullFrustum());
         var at = camera.position();
+        long now = EntityOcclusionManager.frameTimeNs();
+        VisualsRuntime.tickFrame(now);
+        HeldWorldLightTracker.sampleForFrame(at, heldTick, EntityOcclusionManager.currentFrameId());
+        DynamicLightTracker.tickFrame(net.minecraft.client.Minecraft.getInstance().level, now);
         DrawDistanceLimits.beginFrame(EphemeraCommon.config(), at.x, at.y, at.z);
     }
     @Inject(method = "extract", at = @At("RETURN"))

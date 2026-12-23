@@ -152,6 +152,8 @@ public final class EphemeraConfig {
 
 	// --- Display, Borderless Fullscreen & Streaming / Recording ---
 	public boolean borderlessFlipOptimization = true;
+	/** Fullscreen without exclusive mode, for versions where Minecraft has no option for it. */
+	public boolean borderlessFullscreen = false;
 	public boolean windowsLowLatencyRuntime = true;
 	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
 	public boolean windowsBufferedRawMouseInput = true;
@@ -187,6 +189,9 @@ public final class EphemeraConfig {
 	public boolean diagnosticsHudOverlay = false;
 	/** Opt-in detailed frame timings. Stored in memory only. */
 	public boolean stutterRecorder = false;
+	/** Ctrl+Shift+Fn shortcuts. Zero leaves the command available only in Diagnostics. */
+	public int performanceLogKey = 8;
+	public int pinStutterKey = 7;
 	/** Live color-coded frametime sparkline under the diagnostics HUD text. */
 	public boolean diagnosticsHudGraph = true;
 	public DiagnosticsHudCorner diagnosticsHudCorner = DiagnosticsHudCorner.TOP_LEFT;
@@ -194,6 +199,9 @@ public final class EphemeraConfig {
 	public boolean modStandDownEnabled = true;
 	/** The one-time hint about smoother Java arguments has been shown. */
 	public boolean javaSettingsHintShown = false;
+	/** The automatic setup used last, a {@code SetupRules.Goal}, and how many steps lighter it became. */
+	public String setupGoal = "";
+	public int setupLighter = 0;
 
 	public enum LeavesCullingMode {
 		OFF,

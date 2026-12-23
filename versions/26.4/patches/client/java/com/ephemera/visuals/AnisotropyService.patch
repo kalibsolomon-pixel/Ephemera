@@ -1,14 +1,16 @@
 --- client/java/com/ephemera/visuals/AnisotropyService.java
 +++ client/java/com/ephemera/visuals/AnisotropyService.java
-@@ -1,7 +1,6 @@
+@@ -1,9 +1,8 @@
  package com.ephemera.visuals;
  
  import com.ephemera.EphemeraClient;
+ import com.ephemera.core.render.GlVendor;
+ import com.ephemera.core.visuals.ShaderSourcePatcher;
 -import com.ephemera.mixin.client.visuals.AbstractTextureAccessor;
  import com.mojang.renderpearl.backend.opengl.GlSampler;
  import com.mojang.renderpearl.api.device.GpuDevice;
  import com.mojang.blaze3d.systems.RenderSystem;
-@@ -9,7 +8,7 @@
+@@ -11,7 +10,7 @@
  import com.mojang.renderpearl.api.textures.FilterMode;
  import com.mojang.renderpearl.api.textures.GpuSampler;
  import net.minecraft.client.Minecraft;
@@ -17,7 +19,7 @@
  import net.minecraft.client.renderer.texture.TextureAtlas;
  
  import java.lang.invoke.MethodHandle;
-@@ -169,13 +168,13 @@
+@@ -186,13 +185,13 @@
  		if (mc == null || mc.getTextureManager() == null) {
  			return;
  		}
@@ -38,7 +40,7 @@
  		}
  	}
  
-@@ -201,9 +200,9 @@
+@@ -218,9 +217,9 @@
  		try {
  			Minecraft mc = Minecraft.getInstance();
  			if (mc != null && mc.getTextureManager() != null) {

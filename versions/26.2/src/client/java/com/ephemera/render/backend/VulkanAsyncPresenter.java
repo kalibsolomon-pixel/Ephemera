@@ -2,9 +2,12 @@ package com.ephemera.render.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.diagnostics.FrameRecorder;
 import com.ephemera.core.render.SwapchainAcquireQueue;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.ephemera.visuals.PerformanceRecorder;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -661,6 +664,8 @@ public final class VulkanAsyncPresenter {
 		if (!DEFER_WAKEUP) {
 			renderWaiter = Thread.currentThread();
 		}
+		boolean recorded = PerformanceRecorder.recording() && RenderSystem.isOnRenderThread();
+		if (recorded) PerformanceRecorder.enter(FrameRecorder.WAIT);
 		try {
 			long start = System.nanoTime();
 			long spinBudget;
@@ -702,6 +707,7 @@ public final class VulkanAsyncPresenter {
 				longWaitStreak = nextLongWaitStreak(longWaitStreak, waited);
 			}
 		} finally {
+			if (recorded) PerformanceRecorder.exit();
 			if (!DEFER_WAKEUP || park) {
 				renderWaiter = null;
 			}

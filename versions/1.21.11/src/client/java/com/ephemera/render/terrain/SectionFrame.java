@@ -27,7 +27,6 @@ public final class SectionFrame {
 	private static final ArrayList<BiConsumer<GpuBufferSlice[], RenderPass.UniformUploader>> UPLOADERS = new ArrayList<>();
 	private static final ArrayList<DynamicUniforms.ChunkSectionInfo> INFOS = new ArrayList<>();
 	private static @Nullable ChunkSectionsToRender current;
-	private static @Nullable GpuBufferSlice whole;
 
 	private SectionFrame() {}
 
@@ -40,8 +39,8 @@ public final class SectionFrame {
 		// The uniforms are written before this returns, so all of them can share it.
 		Matrix4f view = new Matrix4f(modelView);
 		INFOS.clear();
-		INFOS.add(new DynamicUniforms.ChunkSectionInfo(view, 0, 0, 0, 1f, width, height));
-		ArenaTerrain.begin();
+		ArenaTerrain.begin(INFOS, view, width, height);
+		ArenaTerrain.enabled();
 		for (int i = 0, size = visible.size(); i < size; i++) {
 			RenderSection section = visible.get(i);
 			SectionMesh mesh = section.getSectionMesh();
@@ -54,13 +53,12 @@ public final class SectionFrame {
 				}
 			}
 			float visibility = ArenaTerrain.visibility(section.getVisibility(now));
-			int info = -1;
 			if (solid != null || cutout != null) {
-				if (visibility < 1f) info = info(section, view, visibility, width, height);
-				if (solid != null) ArenaTerrain.add(solid, false, info);
-				if (cutout != null) ArenaTerrain.add(cutout, true, info);
+				if (solid != null) ArenaTerrain.add(solid, false, visibility);
+				if (cutout != null) ArenaTerrain.add(cutout, true, visibility);
 				if (!((ArenaSectionMesh) mesh).ephemera$hasOwnBuffers()) continue;
 			}
+			int info = -1;
 			for (ChunkSectionLayer layer : LAYERS) {
 				SectionBuffers buffers = mesh.getBuffers(layer);
 				if (buffers == null) continue;
@@ -71,9 +69,9 @@ public final class SectionFrame {
 					ownIndices ? buffers.getIndexType() : null, 0, buffers.getIndexCount(), uploader(info)));
 			}
 		}
+		ArenaTerrain.end();
 		GpuBufferSlice[] infos = RenderSystem.getDynamicUniforms().writeChunkSections(INFOS.toArray(DynamicUniforms.ChunkSectionInfo[]::new));
 		INFOS.clear();
-		whole = infos[0];
 		return current = new ChunkSectionsToRender(atlas, draws, maxIndices, infos);
 	}
 
@@ -93,8 +91,8 @@ public final class SectionFrame {
 
 	/** Draws the arena part of the opaque layers. True when that was all of them. */
 	public static boolean drawOpaque(ChunkSectionsToRender sections, GpuSampler sampler) {
-		if (sections != current || whole == null) return false;
-		ArenaTerrain.draw(sections.textureView(), sampler, sections.chunkSectionInfos(), whole);
+		if (sections != current) return false;
+		ArenaTerrain.draw(sections.textureView(), sampler, sections.chunkSectionInfos());
 		return sections.drawsPerLayer().get(ChunkSectionLayer.SOLID).isEmpty()
 			&& sections.drawsPerLayer().get(ChunkSectionLayer.CUTOUT).isEmpty();
 	}

@@ -1,13 +1,16 @@
 {
   "ephemera.section.entities": "Entities",
   "ephemera.tab.general.subtitle": "View distance, brightness, display and frame rate",
-  "ephemera.tab.quality.subtitle": "World detail, textures, effects and camera",
   "ephemera.tab.rendering.subtitle": "Chunk visibility, translucent sorting and biome colors",
   "ephemera.tab.engine.subtitle": "Lighting, world generation, memory, networking and loading",
-  "ephemera.tab.diagnostics.subtitle": "Frame times while this menu is open and mixin health",
-  "ephemera.tooltip.copyReport": "Copies your game version, Ephemera version, graphics backend, menu frame times and mixin health.",
   "ephemera.option.terrainFastFrustumAndGrid": "Fast Frustum Checks",
   "ephemera.tooltip.terrainFastFrustumAndGrid": "Speeds up checks for objects inside the camera view.",
   "ephemera.option.terrainBitmaskMeshing": "Fast Chunk Visibility",
-  "ephemera.tooltip.terrainBitmaskMeshing": "Uses compact masks to track which sides of a chunk section are visible."
+  "ephemera.tooltip.terrainBitmaskMeshing": "Uses compact masks to track which sides of a chunk section are visible.",
+  "ephemera.tab.pacing.subtitle": "Frame delivery, borderless fullscreen, input and capture",
+  "ephemera.tab.visuals.subtitle": "Graphics preset, field of view and camera smoothing",
+  "ephemera.tab.interface.subtitle": "Menu blur, HUD updates and enchanted item shimmer",
+  "ephemera.tooltip.framePacerLowLatency": "Waits before reading input when Ephemera controls the FPS limit.",
+  "ephemera.tooltip.framePacerSubMsTimer": "Keeps movement even between game ticks by timing frames more precisely.",
+  "ephemera.stat.mouseAge.hint": "Time since Ephemera received the latest mouse movement. Enable the Diagnostics HUD Overlay or Keep last 30 seconds and move the mouse. Late reads picked up new motion on %s of %s movement frames. Excludes device and display delay."
 }

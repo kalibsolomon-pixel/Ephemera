@@ -14,22 +14,42 @@ def shared = [
 		'engine/common/EntityClassIndex', 'engine/common/GameNames', 'engine/common/FastChunkLookup', 'engine/common/FastCubeCollision',
 		'engine/common/FastEntitySectionQuery', 'engine/common/SectionHintAccess',
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
-		'engine/common/PacketUtf8'],
-	client: ['mixin/*', 'startup/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
-		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint',
-		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph',
+		'engine/common/PacketUtf8', 'engine/common/LightPacketOwnership', 'engine/common/GizmosTemporaryCollectionPool',
+		'engine/worldgen/DensityScratchStack'],
+	client: ['mixin/*', 'startup/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
+		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess',
+		'render/pacing/SubMsDeltaTrackerBridge', 'render/gui/GuiFeatures', 'render/gui/UnfocusedFpsController', 'render/gui/GuiRetainedFrameInvalidator',
+		'engine/client/TickSpreader', 'engine/client/ReleasableSprite', 'engine/client/ModelInterning', 'engine/client/LightmapInputs',
+		'engine/client/DebugEntryText', 'render/model/SinglePartModel', 'render/backend/FrameGraphPool',
+		'render/culling/EntityOcclusionManager', 'render/culling/BlockStateCullingManager', 'render/culling/DrawDistanceLimits',
+		'render/culling/VisibilityBounds', 'render/culling/DormantBlockEntityFilter', 'render/culling/DisplayTextBounds',
+		'render/culling/SectionBlockCache', 'render/culling/ParticleOcclusionCacheAccess', 'render/culling/EntitySweepMemo', 'render/culling/EntityVisibilityCache',
+		'render/culling/EntityOcclusionClassFlags', 'render/culling/EphemeraVisibilityService', 'render/culling/FastShadowCache',
+		'ui/SettingsTab', 'ui/FullscreenModeBinding', 'ui/DiagnosticsHud', 'ui/Binding', 'ui/EphemeraSettingsScreen',
+		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint', 'ui/SetupTool',
+		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph', 'render/terrain/VertexStream',
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
 		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
-		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
+		'render/terrain/AnimatedSpriteHandle', 'render/terrain/AnimationStateHandle', 'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/InstanceStaging'],
-	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
+	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]
+// 1.21.11 has neither the split light map nor the material record these helpers are for.
+def excluded = ['platform/VulkanFeatureDefs', 'platform/ModelSubmitUv'] +
+	(remapped ? ['engine/client/LightmapInputs', 'engine/client/ModelInterning'] : [])
 def expectedMixins = [main: [], client: []]
+// Where these two versions keep the screen, the overlay, the HUD text and the camera.
+def olderNames = { String text ->
+	text = text.replace('.gui.screen()', '.screen').replace('.gui.overlay()', '.getOverlay()')
+		.replace('.gui.hud.setOverlayMessage(', '.gui.setOverlayMessage(').replace('gameRenderer.mainCamera()', 'gameRenderer.getMainCamera()')
+		.replace('mc.gui.hud.isHidden()', 'mc.options.hideGui')
+	remapped ? text.replaceAll(/(minecraft\.)?options\.exclusiveFullscreen\(\)/, 'com.ephemera.platform.FullscreenOption.exclusive()') : text
+}
 shared.each { name, paths ->
 	def resources = [overlay, base].collect { new File(it, "${name}/resources") }
 	def includes = paths.collect { "com/ephemera/${it}.java".toString() }
@@ -52,6 +72,7 @@ shared.each { name, paths ->
 		}
 		from(["src/${name}/java", "versions/26.2/src/${name}/java"]) {
 			include includes
+			exclude excluded.collect { "com/ephemera/${it}.java".toString() }
 			filesMatching('**/GuiVideoSettingsMixin.java') {
 				filter { String line -> line.replace('net.minecraft.client.gui.Gui;', 'net.minecraft.client.Minecraft;')
 					.replace('@Mixin(Gui.class)', '@Mixin(Minecraft.class)') }
@@ -70,14 +91,50 @@ shared.each { name, paths ->
 						extra ? null : line
 					}
 				}
+				// Only these UI hooks predate extraction. Weather and entity renderers
+				// already use extractRenderState on 1.21.11.
+				filesMatching(['**/ToastIdleMixin.java', '**/LoadingFadeMixin.java', '**/DebugEntryMixin.java']) {
+					filter { String line -> line.replace('"extractRenderState"', '"render"') }
+				}
+				filesMatching('**/QuadCollectionDedupMixin.java') {
+					filter { String line ->
+						line.replace('resources.model.geometry.BakedQuad', 'renderer.block.model.BakedQuad')
+							.replace('resources.model.geometry.QuadCollection', 'resources.model.QuadCollection')
+					}
+				}
+				// Its LWJGL returns the last Windows error another way.
+				filesMatching('com/ephemera/platform/Win32*.java') {
+					filter { String line ->
+						line.replaceAll(/User32\.(\w+)\(null(, )?/, 'User32.$1(')
+							.replace('null, 0, "STATIC"', '0, "STATIC"').replace('null, hwnd, 0L, ', 'hwnd, 0L, ')
+					}
+				}
 				filter { String line ->
 					line.replace('ChunkPos.pack(', 'ChunkPos.asLong(')
-						.replace('"extractRenderState"', '"render"')
+						.replace('method = "alignWithEntity"', 'method = "setup"')
 						.replace('renderer/state/level/CameraRenderState;', 'renderer/state/CameraRenderState;')
 						.replace('net.minecraft.client.renderer.state.gui.', 'net.minecraft.client.gui.render.state.')
 						.replace('getLightDampening()', 'getLightBlock()')
+						.replace('net.minecraft.client.renderer.block.BlockAndTintGetter', 'net.minecraft.world.level.BlockAndTintGetter')
+						.replace('net/minecraft/client/renderer/block/BlockAndTintGetter', 'net/minecraft/world/level/BlockAndTintGetter')
+						.replace('net.minecraft.client.renderer.state.level.', 'net.minecraft.client.renderer.state.')
+						.replace('net.minecraft.client.FramerateLimiter;', 'com.mojang.blaze3d.systems.RenderSystem;')
+						.replace('FramerateLimiter.', 'RenderSystem.')
+						.replace('net.minecraft.client.renderer.Lightmap;', 'net.minecraft.client.renderer.LightTexture;')
+						.replace('Lightmap.getBrightness(', 'LightTexture.getBrightness(')
+						.replace('DeltaTracker$Timer;advanceGameTime(J)I', 'DeltaTracker$Timer;advanceTime(JZ)I')
+						// The render clock runs before the game clock here, so its delay cannot be measured.
+						.replace('boolean realtime = wallAligned', 'boolean realtime = false && wallAligned')
+						.replaceAll(/\b((?:packet\.)?pos(?:\(\))?)\.([xz])\(\)(?!, pos\.y)(?<!pos\.y\(\), pos\.z\(\))/, '$1.$2')
+						.replaceAll(/\b(from|to|t0|t1)\.translation\(\)/, '$1.getTranslation()')
+						.replaceAll(/\b(from|to|t0|t1)\.scale\(\)/, '$1.getScale()')
+						.replace('RandomSource.createThreadLocalInstance()', 'RandomSource.createNewThreadLocalInstance()')
 						.replace('pos.x() == chunkX && pos.z() == chunkZ', 'pos.x == chunkX && pos.z == chunkZ')
 				}
+			}
+			eachFile { file ->
+				// Pages are renamed after they are patched.
+				if (!file.path.startsWith('com/ephemera/ui/')) file.filter(olderNames)
 			}
 			filter { String line ->
 				line.replace('Matrix4f createMatrix()', 'Matrix4f getMatrix()')
@@ -98,12 +155,16 @@ shared.each { name, paths ->
 				// Both games use Minecraft.setScreen. 1.21.11 predates the GUI extraction names.
 				target.eachFileMatch(~/.*\.java/) { source ->
 					if (source.name == 'VideoResources.java') return
-					def text = source.getText('UTF-8')
+					def text = olderNames(source.getText('UTF-8'))
 						.replace('minecraft.gui.setScreen(', 'minecraft.setScreen(')
 						.replace('minecraft.levelExtractor.', 'minecraft.levelRenderer.')
 						.replace('Component.translatable(', 'VideoResources.tr(')
 						.replace('Language.getInstance().has(', 'VideoResources.has(')
 					if (remapped) {
+						// LightTexture has no separate lightmap render state to cache on 1.21.11.
+						if (source.name in ['SettingsTab.java', 'EphemeraSettingsScreen.java']) {
+							text = text.replace('"engineLightmapCaching", ', '')
+						}
 						text = text.replace('GuiGraphicsExtractor', 'GuiGraphics')
 							.replace('extractRenderState(', 'render(')
 							.replace('extractBackground(', 'renderBackground(')

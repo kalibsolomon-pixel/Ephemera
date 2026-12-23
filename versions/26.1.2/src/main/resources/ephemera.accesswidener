@@ -18,7 +18,6 @@ accessible	class	net/minecraft/client/renderer/chunk/SectionCopy
 accessible	class	net/minecraft/client/OptionInstance$SliderableValueSet
 accessible	class	net/minecraft/client/OptionInstance$CycleableValueSet
 accessible	class	net/minecraft/client/OptionInstance$IntRangeBase
-accessible	field	net/minecraft/client/Options	initialExclusiveFullscreen	Z
 accessible	class	net/minecraft/server/level/ServerChunkCache$MainThreadExecutor
 accessible	field	net/minecraft/client/renderer/rendertype/RenderType	state	Lnet/minecraft/client/renderer/rendertype/RenderSetup;
 accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textures	Ljava/util/Map;
@@ -29,3 +28,7 @@ accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBin
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	translucentModelSubmits	Ljava/util/List;
 accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Storage	solidModelSubmits	Ljava/util/Map;
 accessible	class	com/mojang/blaze3d/opengl/GlCommandEncoder
+accessible	field	com/mojang/blaze3d/opengl/GlBuffer	handle	I
+accessible	method	net/minecraft/world/entity/Display$TextDisplay	getFlags	()B
+accessible	class	net/minecraft/world/level/levelgen/DensityFunctions$TwoArgumentSimpleFunction
+accessible	class	com/mojang/blaze3d/framegraph/FrameGraphBuilder$Handle

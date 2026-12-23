@@ -19,6 +19,10 @@ class TerrainSamplingTest {
 		assertNotSame(source, patched);
 		assertTrue(patched.contains("clamp(texelScreenSize, pixelSize * 0.00001, pixelSize)"));
 		assertTrue(patched.contains("return textureGrad(source, uv, du, dv);"));
+		// The include cannot count on the uniform being declared; the expanded shader can.
+		assertTrue(patched.contains("#ifdef MINECRAFT_GLOBALS_GLSL\n    if (UseRgss == " + ShaderSourcePatcher.PLAIN_FILTERING + ")"));
+		String expanded = "layout(std140) uniform Globals {\n    int UseRgss;\n};\n" + source;
+		assertFalse(ShaderSourcePatcher.patchTerrainSampling(expanded).contains("#ifdef MINECRAFT_GLOBALS_GLSL\n    if"));
 		assertSame(patched, ShaderSourcePatcher.patchTerrainSampling(patched));
 		String custom = source.replace("uvTexelCoords - texelCenter", "customOffset(uv)");
 		assertSame(custom, ShaderSourcePatcher.patchTerrainSampling(custom));

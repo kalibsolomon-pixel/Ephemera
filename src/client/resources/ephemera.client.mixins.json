@@ -226,6 +226,7 @@
     "ui.OptionsStartupAccessor",
     "ui.OptionsSubScreenAccessor",
     "ui.StutterCaptureMixin",
+    "engine.PerformanceRecorderMixin",
     "ui.TitleJavaHintMixin",
     "ui.TooltipAccessor",
     "ui.VideoSettingsScreenMixin",

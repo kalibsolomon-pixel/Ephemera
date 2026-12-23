@@ -12,7 +12,6 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.GenericMessageScreen;
@@ -23,7 +22,6 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.network.PacketProcessor;
 import org.jspecify.annotations.Nullable;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -42,7 +40,6 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(Minecraft.class)
 abstract class MinecraftTaskPacingMixin {
 	@Shadow public @Nullable ClientLevel level;
-	@Shadow @Final public Gui gui;
 	@Shadow private volatile boolean pause;
 	@Shadow private @Nullable CompletableFuture<Void> pendingReload;
 
@@ -72,16 +69,17 @@ abstract class MinecraftTaskPacingMixin {
 
 	@Unique
 	private boolean ephemera$canBudgetClientQueue() {
+		Minecraft mc = (Minecraft) (Object) this;
 		if (!EphemeraCommon.config().framePacerEnabled
 			|| this.level == null
 			|| this.pause
 			|| this.pendingReload != null
-			|| this.gui == null
-			|| this.gui.overlay() != null
+			|| mc.gui == null
+			|| mc.gui.overlay() != null
 			|| ((BlockableEventLoopInvoker) (Object) this).ephemera$shouldRunAllTasks()) {
 			return false;
 		}
-		Screen screen = this.gui.screen();
+		Screen screen = mc.gui.screen();
 		if (screen == null) {
 			return true;
 		}

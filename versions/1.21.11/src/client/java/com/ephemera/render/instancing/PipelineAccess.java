@@ -40,9 +40,9 @@ public final class PipelineAccess {
 		return pipeline.getDepthTestFunction() == DepthTestFunction.LEQUAL_DEPTH_TEST;
 	}
 
-	public static RenderPipeline derive(RenderPipeline base, Identifier location, Identifier vertexShader, ShaderDefines defines,
+	public static RenderPipeline derive(RenderPipeline base, Identifier location, Identifier vertexShader, Identifier fragmentShader, ShaderDefines defines,
 			List<RenderPipeline.UniformDescription> uniforms, VertexFormat format) {
-		return new RenderPipeline(location, vertexShader, base.getFragmentShader(), defines, base.getSamplers(), uniforms,
+		return new RenderPipeline(location, vertexShader, fragmentShader, defines, base.getSamplers(), uniforms,
 			base.getBlendFunction(), base.getDepthTestFunction(), base.getPolygonMode(), base.isCull(), base.isWriteColor(),
 			base.isWriteAlpha(), base.isWriteDepth(), base.getColorLogic(), format, base.getVertexFormatMode(),
 			base.getDepthBiasScaleFactor(), base.getDepthBiasConstant(), base.getSortKey()) {};

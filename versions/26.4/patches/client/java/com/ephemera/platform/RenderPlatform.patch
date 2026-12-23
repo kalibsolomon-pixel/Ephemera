@@ -1,14 +1,16 @@
 --- client/java/com/ephemera/platform/RenderPlatform.java
 +++ client/java/com/ephemera/platform/RenderPlatform.java
-@@ -7,7 +7,6 @@
+@@ -7,9 +7,8 @@
  import com.ephemera.mixin.client.engine.SdlMouseMotionInvoker;
  import com.ephemera.render.backend.RenderThreadTextureBindings;
  import com.ephemera.render.backend.VulkanAsyncPresenter;
 -import com.ephemera.render.backend.VulkanDescriptorPlan;
  import com.ephemera.render.backend.VulkanLowLatencyRuntime;
  import com.ephemera.render.backend.VulkanModernCapabilities;
+ import com.ephemera.render.culling.FastShadowCache;
+ import com.ephemera.render.fastwrite.FastCuboidWriter;
  import com.ephemera.render.fastwrite.FastGlyphWriter;
-@@ -62,10 +61,10 @@
+@@ -67,10 +66,10 @@
  	/** Use the atlas's existing views and restrict Vulkan's attachment clears to the updated slots. */
  	public static boolean clearItemRow(GpuTextureView color, GpuTextureView depth, int x, int y, int width, int height) {
  		if (!(color instanceof VulkanGpuTextureView) || !(depth instanceof VulkanGpuTextureView)) return false;
@@ -23,7 +25,7 @@
  		RenderSystem.getDevice().createCommandEncoder().createRenderPass(pass).close();
  		return true;
  	}
-@@ -82,9 +81,6 @@
+@@ -87,9 +86,6 @@
  	public static void onResourceReloadComplete() {
  		TextureSetupCache.clear();
  		RenderThreadTextureBindings.INSTANCE.clear();
@@ -33,7 +35,7 @@
  		AnisotropyService.clearCache();
  		ShaderPatchService.clearTextCache();
  		VulkanMeshTerrainEngine.get().prewarm();
-@@ -286,7 +282,7 @@
+@@ -291,7 +287,7 @@
  
  	/** Standard (non-multidraw) terrain pipeline for {@code layer}. */
  	public static RenderPipeline terrainPipeline(ChunkSectionLayer layer) {

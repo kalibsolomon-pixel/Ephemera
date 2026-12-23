@@ -6,6 +6,7 @@
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
     "engine.FeatureRenderDispatcherModelsMixin",
+    "engine.RecorderSwapMixin",
     "fastwrite.ItemQuadMixin",
     "fastwrite.ItemQuadRunMixin",
     "fastwrite.VertexRunPairMixin",
@@ -13,6 +14,9 @@
     "gui.CameraRotationUseMixin",
     "gui.GameRendererHudPaceMixin",
     "gui.GameRendererProjectionUseMixin",
+    "gui.GuiItemPaceMixin",
+    "gui.GuiItemPositionMixin",
+    "gui.GuiSpriteUseMixin",
     "terrain.ArenaLevelRendererMixin",
     "terrain.ArenaSectionMeshMixin",
     "terrain.FrustumFastMixin",

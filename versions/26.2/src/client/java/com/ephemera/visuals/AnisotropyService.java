@@ -1,6 +1,8 @@
 package com.ephemera.visuals;
 
 import com.ephemera.EphemeraClient;
+import com.ephemera.core.render.GlVendor;
+import com.ephemera.core.visuals.ShaderSourcePatcher;
 import com.ephemera.mixin.client.visuals.AbstractTextureAccessor;
 import com.mojang.blaze3d.opengl.GlSampler;
 import com.mojang.blaze3d.systems.GpuDevice;
@@ -51,6 +53,8 @@ public final class AnisotropyService {
 	/** Last sampler assigned to the block atlas by vanilla (or another mod), restored when AF is off. */
 	private static GpuSampler vanillaSampler;
 	private static boolean failureLogged;
+	/** The live terrain sampler has no anisotropy, on graphics that are slow with gradients. */
+	private static boolean plainTerrain;
 	/** Pending terrain-sampler rebuild requested by {@link #refreshBlockAtlas()}. */
 	private static boolean terrainSamplerReset;
 
@@ -135,6 +139,19 @@ public final class AnisotropyService {
 		} catch (RuntimeException e) {
 			return vanillaAnisotropy;
 		}
+	}
+
+	/** The terrain sampler was made with this level. */
+	public static void terrainSamplerCreated(int level) {
+		GpuDevice device = RenderSystem.tryGetDevice();
+		String forced = System.getProperty("ephemera.terrain.integrated");
+		plainTerrain = level <= 1 && (forced != null ? Boolean.parseBoolean(forced) : device != null
+			&& GlVendor.isIntelIntegrated(device.getDeviceInfo().name(), device.getDeviceInfo().vendorName()));
+	}
+
+	/** What to write for {@code UseRgss}, see {@link ShaderSourcePatcher#PLAIN_SAMPLE}. */
+	public static int filterMode(int useRgss) {
+		return useRgss == 0 && plainTerrain ? ShaderSourcePatcher.PLAIN_FILTERING : useRgss;
 	}
 
 	static int effectiveLevel(int existing, int requested, int limit) {
