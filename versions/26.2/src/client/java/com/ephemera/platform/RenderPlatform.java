@@ -296,4 +296,9 @@ public final class RenderPlatform {
 	public static boolean packedGlobalsUbo() {
 		return false;
 	}
+
+	/** Shows a folder in the file manager. */
+	public static void openFolder(java.nio.file.Path folder) {
+		net.minecraft.util.Util.getPlatform().openPath(folder);
+	}
 }

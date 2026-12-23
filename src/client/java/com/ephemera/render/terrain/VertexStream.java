@@ -1,8 +1,5 @@
 package com.ephemera.render.terrain;
 
-import com.mojang.blaze3d.buffers.GpuBuffer;
-import com.mojang.blaze3d.opengl.GlBuffer;
-import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.opengl.GL;
@@ -14,7 +11,7 @@ import org.lwjgl.system.MemoryUtil;
  * stop the whole frame for such a write, or copy the entire buffer. There the data goes through a second
  * buffer that is only ever appended to, and the card copies it over in its own time. Render thread only.
  */
-final class VertexStream {
+public final class VertexStream {
 	private static final int SIZE = 4 << 20;
 
 	private static @Nullable Boolean needed;
@@ -24,10 +21,9 @@ final class VertexStream {
 
 	private VertexStream() {}
 
-	static void write(GpuBuffer target, long offset, ByteBuffer data) {
-		if (!needed() || !append(((GlBuffer) target).handle, offset, data)) {
-			RenderSystem.getDevice().createCommandEncoder().writeToBuffer(target.slice(offset, data.remaining()), data);
-		}
+	/** Writes to the OpenGL buffer {@code target}. False when the game's own way is fine, or the only one. */
+	public static boolean write(int target, long offset, ByteBuffer data) {
+		return needed() && append(target, offset, data);
 	}
 
 	/** Told apart by direct state access: Intel's last driver for the HD 4000 already has buffer storage. */

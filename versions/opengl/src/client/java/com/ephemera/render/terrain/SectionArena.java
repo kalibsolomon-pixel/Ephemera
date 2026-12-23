@@ -3,6 +3,7 @@ package com.ephemera.render.terrain;
 import com.ephemera.core.terrain.QuadBuckets;
 import com.ephemera.core.terrain.SectionVertexBaker;
 import com.mojang.blaze3d.buffers.GpuBuffer;
+import com.mojang.blaze3d.opengl.GlBuffer;
 import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -126,7 +127,10 @@ public final class SectionArena {
 		arena.used += pages;
 		arena.cursor = page + pages;
 		MOVER.bake(data, vertexCount, stride, sectionX - arena.originX << 4, sectionY - arena.originY << 4, sectionZ - arena.originZ << 4, false);
-		VertexStream.write(arena.vertices, (long) page * PAGE_VERTICES * stride, data);
+		long offset = (long) page * PAGE_VERTICES * stride;
+		if (!VertexStream.write(((GlBuffer) arena.vertices).handle, offset, data)) {
+			RenderSystem.getDevice().createCommandEncoder().writeToBuffer(arena.vertices.slice(offset, data.remaining()), data);
+		}
 		return new Slot(arena, page, pages, indexCount, sectionX << 4, sectionY << 4, sectionZ << 4,
 			faces != null && faces.quadCount() * 6 == indexCount ? faces : null);
 	}

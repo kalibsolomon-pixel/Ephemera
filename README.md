@@ -23,7 +23,7 @@
 
 On **Minecraft 1.21.11 and 26.1.2**, Ephemera keeps the vanilla OpenGL renderer and speeds up chunk visibility, biome colors, translucent sorting, GUI drawing, lighting, world generation, memory use and networking. Open **Options &rarr; Video Settings** for Ephemera's custom screen. Search across pages, undo changes, or choose **Vanilla screen** to use Minecraft's controls. **Done** or **Esc** saves your changes. Ephemera optimizations take effect after restarting Minecraft. The custom terrain renderer, Vulkan, frame pacing and world visuals described below require Minecraft 26.2 or later.
 
-Older PCs get extra help on these two versions. Terrain takes less work to draw with every texture filtering setting, most of all with the **Fancy** preset. With graphics built into the processor, such as Intel HD Graphics 4000 or Radeon Vega, Ephemera also skips block faces that look away from you. On graphics drivers older than OpenGL 4.5, new chunks are sent in a way that avoids waiting for the graphics chip.
+Older PCs get extra help on every version. With graphics built into the processor, such as Intel HD Graphics 4000 or Radeon Vega, Ephemera also skips block faces that look away from you. On Intel's built-in graphics, terrain textures take less work to read when Anisotropic Filtering is off. On graphics drivers older than OpenGL 4.5, new chunks are sent in a way that avoids waiting for the graphics chip. Textures out of sight stand still, and moving item icons are redrawn less often. If the game runs badly, press **Ctrl+Shift+F8** to record what slows it down, and again to save a text file you can share.
 
 ## Why Ephemera?
 

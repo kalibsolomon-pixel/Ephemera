@@ -47,6 +47,9 @@ final class GlVendorTest {
 				"AMD Radeon R9 380 Series", "AMD Radeon HD 7700 Series", "AMD Radeon RX 6800 (radeonsi, navi21, LLVM 15.0.7)"}) {
 			assertFalse(GlVendor.isIntegrated(name, "ATI Technologies Inc."), name);
 		}
+		assertTrue(GlVendor.isIntelIntegrated("Intel(R) HD Graphics 4000", "Intel"));
+		assertFalse(GlVendor.isIntelIntegrated("Intel(R) Arc(TM) A770 Graphics", "Intel"));
+		assertFalse(GlVendor.isIntelIntegrated("AMD Radeon 780M Graphics", "ATI Technologies Inc."));
 		assertFalse(GlVendor.isIntegrated("Intel(R) Arc(TM) A770 Graphics", "Intel"));
 		assertFalse(GlVendor.isIntegrated("Intel(R) Arc(TM) B580 Graphics", "Intel"));
 		assertFalse(GlVendor.isIntegrated("Quadro RTX 4000/PCIe/SSE2", "NVIDIA Corporation"));

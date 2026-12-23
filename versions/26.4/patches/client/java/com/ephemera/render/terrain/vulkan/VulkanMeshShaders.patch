@@ -49,7 +49,7 @@
  
  			float linear_fog_value(float vertexDistance, float fogStart, float fogEnd) {
  			    if (vertexDistance <= fogStart) {
-@@ -1116,13 +1131,20 @@
+@@ -1117,13 +1132,20 @@
  			    vec2 texCoord0 = texAndLight.xy;
  			    vec4 texel = UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0 / vec2(TextureSize)) : sampleNearest(Sampler0, texCoord0, 1.0 / vec2(TextureSize));
  			    vec4 color = texel * vertexColor * textureLod(Sampler2, texAndLight.zw, 0.0);

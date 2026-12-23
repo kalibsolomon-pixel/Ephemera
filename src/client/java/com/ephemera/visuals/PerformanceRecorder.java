@@ -22,8 +22,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.profiling.InactiveProfiler;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.util.profiling.metrics.MetricCategory;
-import org.lwjgl.opengl.GL;
-import org.lwjgl.opengl.GL11C;
 
 /**
  * Records what each frame spends its time on while the player plays, and writes it to a text file they can
@@ -67,6 +65,11 @@ public final class PerformanceRecorder implements ProfilerFiller {
 		return FabricLoader.getInstance().getGameDir().resolve("ephemera-recordings");
 	}
 
+	public static void openFolder() {
+		folder().toFile().mkdirs();
+		RecorderGame.open(folder());
+	}
+
 	/** At the start of every frame: the profiler for it. */
 	public static ProfilerFiller decorate(ProfilerFiller profiler) {
 		PerformanceRecorder recording = active;
@@ -105,8 +108,8 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	}
 
 	private boolean begin() {
-		boolean playing = minecraft.level != null && minecraft.player != null && minecraft.screen == null
-			&& minecraft.getOverlay() == null && minecraft.isWindowActive() && !minecraft.isPaused();
+		boolean playing = minecraft.level != null && minecraft.player != null && !RecorderGame.menuOpen(minecraft)
+			&& minecraft.isWindowActive() && !minecraft.isPaused();
 		long now = System.nanoTime();
 		if (recorder.frame(now, playing, PcMonitor.collections())) recorder.second(world() + pc.latest());
 		depth = 0;
@@ -120,9 +123,8 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	}
 
 	private String world() {
-		var renderer = minecraft.levelRenderer;
-		var builder = renderer.getSectionRenderDispatcher();
-		return String.format(java.util.Locale.ROOT, "%6d %8d %7d %7d", renderer.countRenderedSections(), minecraft.level.getEntityCount(),
+		var builder = RecorderGame.chunkBuilder(minecraft);
+		return String.format(java.util.Locale.ROOT, "%6d %8d %7d %7d", RecorderGame.chunks(minecraft), minecraft.level.getEntityCount(),
 			builder == null ? 0 : builder.getCompileQueueSize(), builder == null ? 0 : builder.getFreeBufferCount());
 	}
 
@@ -130,7 +132,7 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	public void push(String name) {
 		if (done) return;
 		// The picture is complete once it is handed over.
-		if (!closing && (name.equals("updateDisplay") || name.equals("swapBuffers"))) {
+		if (!closing && GpuClock.HANDED_OVER.contains(name)) {
 			closing = true;
 			gpu.end();
 		}
@@ -184,19 +186,17 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	}
 
 	private void toast(String title, Component text) {
-		SystemToast.add(minecraft.getToastManager(), TOAST, Component.translatable(title), text);
+		SystemToast.add(RecorderGame.toasts(minecraft), TOAST, Component.translatable(title), text);
 	}
 
 	/** The PC, the mods and the settings. Render thread. */
 	private String about() {
 		StringBuilder out = new StringBuilder("Ephemera performance recording. It holds no player names, chat, servers or positions.\n\n");
 		var loader = FabricLoader.getInstance();
-		var caps = GL.getCapabilities();
 		Runtime java = Runtime.getRuntime();
-		out.append("Graphics: ").append(GL11C.glGetString(GL11C.GL_RENDERER)).append(" | ").append(GL11C.glGetString(GL11C.GL_VERSION))
-			.append(" | buffer storage ").append(caps.GL_ARB_buffer_storage).append(", direct access ").append(caps.GL_ARB_direct_state_access).append('\n');
+		out.append("Graphics: ").append(RecorderGame.graphics()).append('\n');
 		out.append("Screen: ").append(minecraft.getWindow().getWidth()).append('x').append(minecraft.getWindow().getHeight()).append(" at ")
-			.append(minecraft.getWindow().getRefreshRate()).append(" Hz\n");
+			.append(RecorderGame.refreshRate(minecraft)).append(" Hz\n");
 		out.append("PC: ").append(java.availableProcessors()).append(" processor threads, ").append(pc.memory()).append(" MB memory, ")
 			.append(System.getProperty("os.name")).append(", power plan ").append(PcMonitor.powerPlan()).append('\n');
 		out.append("Java ").append(System.getProperty("java.version")).append(", up to ").append(java.maxMemory() >> 20).append(" MB, ")

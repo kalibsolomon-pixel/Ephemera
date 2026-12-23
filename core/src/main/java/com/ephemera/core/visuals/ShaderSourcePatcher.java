@@ -296,13 +296,32 @@ public final class ShaderSourcePatcher {
 		if (!body.contains("vec2 uvTexelCoords = uv / pixelSize;")
 			|| !body.contains("vec2 texelCenter = round(uvTexelCoords) - 0.5f;")
 			|| !body.contains("vec2 texelOffset = uvTexelCoords - texelCenter;")
-			|| !body.contains("return textureGrad(source, uv, du, dv);") || count(body, offset) != 1) {
+			|| count(body, GRADIENT_SAMPLE) != 1 || count(body, offset) != 1) {
 			return source;
 		}
-		int at = open + body.indexOf(offset);
-		return patchRgss(source.substring(0, at) + offset.replace("texelScreenSize",
-			"clamp(texelScreenSize, pixelSize * 0.00001, pixelSize)") + source.substring(at + offset.length()));
+		String patched = body.replace(offset, offset.replace("texelScreenSize", "clamp(texelScreenSize, pixelSize * 0.00001, pixelSize)"))
+			.replace(GRADIENT_SAMPLE, source.contains(FILTER_UNIFORM) ? PLAIN_SAMPLE + GRADIENT_SAMPLE
+				// The 26.3 include does not declare the uniform itself.
+				: "#ifdef MINECRAFT_GLOBALS_GLSL\n" + PLAIN_SAMPLE + "#endif\n" + GRADIENT_SAMPLE);
+		return patchRgss(source.substring(0, open) + patched + source.substring(close));
 	}
+
+	/** Value of {@code UseRgss} for {@link #PLAIN_SAMPLE}. The game only tests for 1. */
+	public static final int PLAIN_FILTERING = 2;
+	private static final String FILTER_UNIFORM = "int UseRgss;";
+	private static final String GRADIENT_SAMPLE = "    return textureGrad(source, uv, du, dv);";
+	/**
+	 * Without anisotropy the gradients only pick a mip level. Intel's integrated graphics take several steps to
+	 * read a texture with gradients, so the level is worked out here for them. Modern cards are up to 5% faster
+	 * with the gradients (measured on an RX 9070 XT), and the test itself costs them nothing.
+	 */
+	public static final String PLAIN_SAMPLE = """
+		    if (UseRgss == 2) {
+		        vec2 texelDx = du / pixelSize;
+		        vec2 texelDy = dv / pixelSize;
+		        return textureLod(source, uv, 0.5 * log2(max(dot(texelDx, texelDx), dot(texelDy, texelDy))));
+		    }
+		""";
 
 	// Compare both axes in texels. A square footprint on a 2048 x 1024 atlas otherwise
 	// enters RGSS a full level early on V. The geometric mean of derivative lengths in

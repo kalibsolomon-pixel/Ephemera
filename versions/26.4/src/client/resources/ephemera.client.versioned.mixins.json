@@ -134,6 +134,7 @@
     "terrain.TerrainTextureAtlasMixin",
     "terrain.TerrainUberGpuBufferHeapAccessor",
     "terrain.TerrainUberGpuBufferMixin",
+    "terrain.StagingBufferStreamMixin",
     "terrain.SectionTaskStateMixin",
     "terrain.VisGraphFastMixin",
     "ui.WindowBorderlessFlipMixin",

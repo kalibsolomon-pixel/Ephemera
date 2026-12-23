@@ -74,6 +74,26 @@ class FrameRecorderTest {
 	}
 
 	@Test
+	void countsEachWaitOnceAndAsWhatItIs() {
+		FrameRecorder r = new FrameRecorder();
+		r.frame(time, true, 0);
+		for (int i = 0; i < 20; i++) {
+			r.enter("tick", time);
+			r.exit(time += 8 * MS);
+			r.enter("swapBuffers", time);
+			r.enter(FrameRecorder.LIMITER, time);
+			r.exit(time += MS / 2);
+			r.enter(FrameRecorder.WAIT, time);
+			r.exit(time += 3 * MS / 2);
+			r.exit(time);
+			r.frame(time, true, 0);
+		}
+		assertEquals("the processor", r.limit(false), "15% of waiting, not 30%");
+		r.gpu(9 * MS, -1);
+		assertEquals("the graphics card", r.limit(false), "Vulkan does not tell how late it was");
+	}
+
+	@Test
 	void survivesTooManyAndUnbalancedSections() {
 		FrameRecorder r = new FrameRecorder();
 		r.frame(time, true, 0);

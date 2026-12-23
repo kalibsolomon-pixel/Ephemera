@@ -13,8 +13,12 @@ import java.util.Locale;
 public final class FrameRecorder {
 	private static final int SECTIONS = 512, DEPTH = 64, WORST = 12, BINS = 2000;
 	private static final long SECOND = 1_000_000_000L, LONGEST = 5 * SECOND;
-	/** Sections in which the processor waits, by name. */
-	private static final List<String> LIMITER = List.of("frameLimiter"), SWAP = List.of("swapBuffers");
+	/** Section for a wait that keeps to the FPS limit. */
+	public static final String LIMITER = "frameLimiter";
+	/** Section for a wait on the graphics card or the screen. */
+	public static final String WAIT = "waitForPicture";
+	/** Sections in which the processor waits for the card or the screen, by name. */
+	private static final List<String> SWAP = List.of(WAIT, "swapBuffers", "update window", "submit", "present");
 
 	private final String[] names = new String[SECTIONS];
 	private final int[] parent = new int[SECTIONS], child = new int[SECTIONS], sibling = new int[SECTIONS];
@@ -30,7 +34,7 @@ public final class FrameRecorder {
 	private int frames, slow, withCollection;
 	private double usual;
 	private long rowTime, rowWorst, gpuBusy, gpuLate, allGpuBusy, allGpuLate;
-	private int rowFrames, rowSlow, gpuFrames, allGpuFrames;
+	private int rowFrames, rowSlow, gpuFrames, allGpuFrames, lateFrames, allLateFrames;
 
 	private record Row(float at, int frames, float seconds, float worstMs, int slow, float gpuMs, float lateMs, float[] sections, String extra) {}
 	private record Frame(float at, long ns, boolean collected, long[] sections) {}
@@ -96,20 +100,23 @@ public final class FrameRecorder {
 		float[] parts = new float[sections];
 		for (int i = 0; i < sections; i++) parts[i] = second[i] / 1e6f / rowFrames;
 		rows.add(new Row(total / 1e9f, rowFrames, rowTime / 1e9f, rowWorst / 1e6f, rowSlow,
-			gpuFrames == 0 ? -1 : gpuBusy / 1e6f / gpuFrames, gpuFrames == 0 ? -1 : gpuLate / 1e6f / gpuFrames, parts, extra));
+			gpuFrames == 0 ? -1 : gpuBusy / 1e6f / gpuFrames, lateFrames == 0 ? -1 : gpuLate / 1e6f / lateFrames, parts, extra));
 		Arrays.fill(second, 0, sections, 0L);
 		rowTime = rowWorst = gpuBusy = gpuLate = 0L;
-		rowFrames = rowSlow = gpuFrames = 0;
+		rowFrames = rowSlow = gpuFrames = lateFrames = 0;
 	}
 
-	/** How long the graphics card took for one frame, and how long after the processor it was done. */
+	/** How long the graphics card took for one frame, and how long after the processor it was done, or -1. */
 	public void gpu(long busyNs, long lateNs) {
 		gpuBusy += busyNs;
-		gpuLate += lateNs;
 		gpuFrames++;
 		allGpuBusy += busyNs;
-		allGpuLate += lateNs;
 		allGpuFrames++;
+		if (lateNs < 0L) return;
+		gpuLate += lateNs;
+		lateFrames++;
+		allGpuLate += lateNs;
+		allLateFrames++;
 	}
 
 	public void enter(String name, long time) {
@@ -160,9 +167,16 @@ public final class FrameRecorder {
 		return (bin + 1) / 10.0;
 	}
 
-	private long time(List<String> wanted, long[] from) {
+	/** Time spent waiting for the FPS limit, or for the graphics card and the screen. A wait inside another counts as what it is. */
+	private long waited(boolean limiter) {
 		long sum = 0L;
-		for (int i = 1; i < sections; i++) if (wanted.contains(names[i])) sum += from[i];
+		for (int i = 1; i < sections; i++) {
+			long own = all[i];
+			for (int c = child[i]; c >= 0; c = sibling[c]) own -= all[c];
+			int in = i;
+			while (in > 0 && !names[in].equals(LIMITER) && !SWAP.contains(names[in])) in = parent[in];
+			if (in > 0 && names[in].equals(LIMITER) == limiter) sum += own;
+		}
 		return sum;
 	}
 
@@ -171,10 +185,10 @@ public final class FrameRecorder {
 	 * picture only takes long while the graphics card or its driver is behind.
 	 */
 	String limit(boolean vsync) {
-		double limiter = time(LIMITER, all) / (double) total, swap = time(SWAP, all) / (double) total;
+		double limiter = waited(true) / (double) total, swap = waited(false) / (double) total;
 		double busy = allGpuFrames == 0 ? -1 : allGpuBusy / (double) allGpuFrames / (total / (double) frames);
 		if (limiter > 0.08) return "the FPS limit";
-		if (busy > 0.85 && (swap > 0.08 || allGpuLate / (double) allGpuFrames > 2e6)) return "the graphics card";
+		if (busy > 0.85 && (swap > 0.08 || allLateFrames > 0 && allGpuLate / (double) allLateFrames > 2e6)) return "the graphics card";
 		if (swap > 0.2 && !vsync) return "the graphics card or its driver";
 		if (swap > 0.2) return busy < 0 ? "the graphics card or VSync" : "VSync, or waiting for the screen";
 		return "the processor";
@@ -192,8 +206,8 @@ public final class FrameRecorder {
 		line(out, "Pacing: %.2f ms difference from one frame to the next on average", jumps / 1e6 / Math.max(1, frames - 1));
 		line(out, "Slow frames (half as long again as usual): %d, one every %.1f s. Frames with a Java memory cleanup: %d", slow,
 			slow == 0 ? 0 : total / 1e9 / slow, withCollection);
-		if (allGpuFrames > 0) line(out, "Graphics card: %.1f ms per frame, done %.1f ms after the processor (%d frames sampled)",
-			allGpuBusy / 1e6 / allGpuFrames, allGpuLate / 1e6 / allGpuFrames, allGpuFrames);
+		if (allGpuFrames > 0) line(out, "Graphics card: %.1f ms per frame%s (%d frames sampled)", allGpuBusy / 1e6 / allGpuFrames,
+			allLateFrames == 0 ? "" : String.format(Locale.ROOT, ", done %.1f ms after the processor", allGpuLate / 1e6 / allLateFrames), allGpuFrames);
 		else line(out, "Graphics card: could not be timed");
 		line(out, "Held back mostly by: %s", limit(vsync));
 

@@ -18,6 +18,9 @@ final class GpuClock {
 	static final java.util.Set<String> SECTIONS = java.util.Set.of("sky", "terrain", "renderFeatures", "renderSolidFeatures", "renderTranslucentFeatures", "submitEntities", "submitBlockEntities",
 		"translucent", "string", "clouds", "weather", "particles", "hand", "screenEffects", "blur", "guiRendering", "gui", "blit", "present");
 
+	/** Marked right before the frame is given to the driver. */
+	static final java.util.Set<String> HANDED_OVER = java.util.Set.of("updateDisplay", "swapBuffers");
+
 	private final int[][] queries = new int[SLOTS][NOTES];
 	private final String[][] labels = new String[SLOTS][NOTES];
 	private final int[] notes = new int[SLOTS];

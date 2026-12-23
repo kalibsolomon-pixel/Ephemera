@@ -59,6 +59,8 @@ public abstract class LevelRendererAnisotropyMixin implements TerrainFilterPrevi
 	private int ephemera$terrainAnisotropy(int vanillaAnisotropy) {
 		int enhanced = AnisotropyService.terrainAnisotropy(vanillaAnisotropy,
 			optionsRenderState.textureFiltering == TextureFilteringMethod.RGSS);
-		return ephemera$filter.select(vanillaAnisotropy, enhanced);
+		int level = ephemera$filter.select(vanillaAnisotropy, enhanced);
+		AnisotropyService.terrainSamplerCreated(level);
+		return level;
 	}
 }

@@ -21,8 +21,12 @@ public final class GlVendor {
 	/** Graphics that share the processor's memory, by the names of Intel and AMD. False when in doubt. */
 	public static boolean isIntegrated(String renderer, String vendor) {
 		if (renderer == null || vendor == null) return false;
-		if (vendor.toLowerCase(Locale.ROOT).contains("intel")) return !INTEL_CARD.matcher(renderer).find();
+		if (isIntelIntegrated(renderer, vendor)) return true;
 		return isAmdOrAtiVendor(vendor) && AMD_INTEGRATED.matcher(renderer).find();
+	}
+
+	public static boolean isIntelIntegrated(String renderer, String vendor) {
+		return renderer != null && vendor != null && vendor.toLowerCase(Locale.ROOT).contains("intel") && !INTEL_CARD.matcher(renderer).find();
 	}
 
 	public static boolean isAmdOrAtiVendor(String vendor) {

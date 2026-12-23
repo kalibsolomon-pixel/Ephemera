@@ -17,7 +17,7 @@ abstract class PerformanceRecorderMixin {
 		return PerformanceRecorder.decorate(profiler);
 	}
 
-	@Inject(method = "destroy", at = @At("HEAD"))
+	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$saveRecording(CallbackInfo ci) {
 		PerformanceRecorder.stop(true);
 	}

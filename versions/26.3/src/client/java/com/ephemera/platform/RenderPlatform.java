@@ -293,4 +293,9 @@ public final class RenderPlatform {
 	public static boolean packedGlobalsUbo() {
 		return true;
 	}
+
+	/** Shows a folder in the file manager. */
+	public static void openFolder(java.nio.file.Path folder) {
+		com.mojang.blaze3d.Blaze3D.openPath(folder);
+	}
 }

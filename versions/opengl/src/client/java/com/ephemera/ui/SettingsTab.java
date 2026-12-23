@@ -9,7 +9,6 @@ import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.Minecraft;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
-import net.minecraft.util.Util;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -160,10 +159,7 @@ enum SettingsTab {
 					if (Minecraft.getInstance().level == null && !PerformanceRecorder.recording()) row.flash(Component.translatable("ephemera.recording.world"), 3000L);
 					else PerformanceRecorder.toggle();
 				}));
-				r.add(new SettingRow.Action("openRecordings", host -> {
-					PerformanceRecorder.folder().toFile().mkdirs();
-					Util.getPlatform().openPath(PerformanceRecorder.folder());
-				}));
+				r.add(new SettingRow.Action("openRecordings", host -> PerformanceRecorder.openFolder()));
 				r.add(new SettingRow.Header("ephemera.tab.diagnostics"));
 				r.add(SettingRow.frametimeGraph());
 				r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));

@@ -19,6 +19,7 @@ import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.AnisotropyService;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
+import com.ephemera.visuals.PerformanceRecorder;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
 import net.fabricmc.loader.api.FabricLoader;
@@ -449,6 +450,14 @@ enum SettingsTab {
 			}
 			return pages;
 		});
+		r.add(new SettingRow.Header("ephemera.section.recording"));
+		r.add(new SettingRow.Stat("ephemera.stat.recorder", () -> text(PerformanceRecorder.recording()
+			? "ephemera.recording.on" : "ephemera.recording.off"), () -> PerformanceRecorder.recording() ? UiTheme.GOOD : colors.text));
+		r.add(new SettingRow.Action("record", (row, host) -> {
+			if (Minecraft.getInstance().level == null && !PerformanceRecorder.recording()) row.flash(Component.translatable("ephemera.recording.world"), 3000L);
+			else PerformanceRecorder.toggle();
+		}));
+		r.add(new SettingRow.Action("openRecordings", host -> PerformanceRecorder.openFolder()));
 		r.add(new SettingRow.Header("ephemera.section.live"));
 		r.add(SettingRow.frametimeGraph());
 		toggles(r, c, "stutterRecorder");

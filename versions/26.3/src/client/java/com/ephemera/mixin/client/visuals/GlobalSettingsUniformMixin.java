@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.visuals;
 
+import com.ephemera.visuals.AnisotropyService;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -45,6 +46,19 @@ public abstract class GlobalSettingsUniformMixin {
 	)
 	private int ephemera$expandGlobalsBuilder(int vanillaSize) {
 		return ((vanillaSize + 15) & ~15) + 32;
+	}
+
+	/** Tells the terrain shader when its sampler has no anisotropy. */
+	@ModifyArg(
+		method = "update",
+		at = @At(
+			value = "INVOKE",
+			target = "Lcom/mojang/blaze3d/buffers/Std140Builder;putInt(I)Lcom/mojang/blaze3d/buffers/Std140Builder;",
+			ordinal = 1
+		)
+	)
+	private int ephemera$plainFiltering(int useRgss) {
+		return AnisotropyService.filterMode(useRgss);
 	}
 
 	@WrapOperation(

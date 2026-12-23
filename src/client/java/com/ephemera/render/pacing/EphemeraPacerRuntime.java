@@ -2,6 +2,7 @@ package com.ephemera.render.pacing;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.diagnostics.FrameRecorder;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.CapturePacingPolicy;
 import com.ephemera.core.pacing.EphemeraFramePacer;
@@ -22,6 +23,7 @@ import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.WorldPreparedTextCache;
+import com.ephemera.visuals.PerformanceRecorder;
 import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.FramerateLimiter;
 import net.minecraft.client.Minecraft;
@@ -334,7 +336,9 @@ public final class EphemeraPacerRuntime {
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			// A capable swapchain still needs the OFF transition sent to the driver.
 			// Only a successful Reflex wait owns timing for the rest of this frame.
+			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
+			PerformanceRecorder.exit();
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
 			return;
 		} else if (!isCappedOrVsyncFrame(mc)) {
@@ -343,7 +347,9 @@ public final class EphemeraPacerRuntime {
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
+			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
+			PerformanceRecorder.exit();
 		} else {
 			RenderPlatform.skipVulkanLowLatencyPreFrame();
 		}
@@ -363,7 +369,9 @@ public final class EphemeraPacerRuntime {
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
 		if (defer && Win32BufferedRawMouse.isActive()) Win32BufferedRawMouse.markDeferred();
 		if (defer && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
+			PerformanceRecorder.exit();
 		}
 		return defer;
 	}
@@ -602,8 +610,10 @@ public final class EphemeraPacerRuntime {
 				if ((rasterFrames++ & 3) == 0) Win32RasterClock.sample(PACER.refreshLock(), refresh);
 			}
 			PACER.followRefresh(divisor);
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			stage1WaitNs = PACER.paceTwoStageHead(target, cfg.framePacerLowLatency, nsUntilTick, spinTailMicros, captureActive,
 				subMsStable, smoothRecovery);
+			PerformanceRecorder.exit();
 			now = System.nanoTime();
 			if (PACER.isOnRefreshGrid() && !refreshLockLogged) {
 				refreshLockLogged = true;
@@ -616,7 +626,9 @@ public final class EphemeraPacerRuntime {
 			lastFrameSoftwarePaced = true;
 		} else if (target > 0 && cfg.framePacerLowLatency) {
 			// Fallback if pre-present hook stood down: pure frame-head low-latency pacing.
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			stage1WaitNs = PACER.paceFrameHead(target, true, spinTailMicros, captureActive);
+			PerformanceRecorder.exit();
 			now = System.nanoTime();
 			lastFrameSoftwarePaced = true;
 		} else {
@@ -808,7 +820,9 @@ public final class EphemeraPacerRuntime {
 			}
 			long gpuBusyNs = RenderPlatform.vulkanEstimatedGpuBusyNs();
 			long requiredLeadNs = gpuBusyNs > 0L ? gpuBusyNs + 200_000L : 0L;
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			preSubmitWaitNs += PACER.paceVulkanSubmit(prePresentSpinTailMicros, prePresentCapture, requiredLeadNs);
+			PerformanceRecorder.exit();
 		}
 	}
 
@@ -823,7 +837,9 @@ public final class EphemeraPacerRuntime {
 		int target = prePresentTarget;
 		prePresentTarget = 0;
 		if (target > 0 && EphemeraCommon.config().framePacerEnabled) {
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			PACER.paceTwoStagePrePresent(target, prePresentSpinTailMicros, prePresentCapture, lastRefreshHz);
+			PerformanceRecorder.exit();
 			postPresentTarget = target;
 			long afterPaceNs = System.nanoTime();
 			prePresentWallNs = afterPaceNs;
@@ -878,7 +894,9 @@ public final class EphemeraPacerRuntime {
 		prePresentTarget = 0;
 		if (preTarget > 0 && EphemeraCommon.config().framePacerEnabled) {
 			// Surface was not acquired this frame (e.g., minimized/occluded); still honor cadence.
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			PACER.paceTwoStagePrePresent(preTarget, prePresentSpinTailMicros, prePresentCapture, lastRefreshHz);
+			PerformanceRecorder.exit();
 			now = System.nanoTime();
 		}
 		if (!diagnosticsSampledThisFrame) {
@@ -896,7 +914,9 @@ public final class EphemeraPacerRuntime {
 				EphemeraCommon.config().framePacerSpinTailMicros,
 				captureActive,
 				Win32DisplayRuntime.isHighResTimerActive());
+			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			PACER.pacePostSwap(target, spinTailMicros, captureActive);
+			PerformanceRecorder.exit();
 		}
 
 		int fallback = vanillaExtendedFallbackTarget;

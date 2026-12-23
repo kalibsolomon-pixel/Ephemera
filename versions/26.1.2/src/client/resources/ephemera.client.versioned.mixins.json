@@ -12,6 +12,8 @@
     "fastwrite.VertexRunQuadMixin",
     "gui.CameraProjectionUseMixin",
     "gui.GameRendererHudPaceMixin",
+    "gui.GuiItemPaceMixin",
+    "gui.GuiItemPositionMixin",
     "gui.GuiSpriteUseMixin",
     "terrain.ArenaLevelRendererMixin",
     "terrain.ArenaMeshOrderMixin",
