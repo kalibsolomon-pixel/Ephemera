@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-/** Later versions mark these two waits themselves. */
+/** Later versions mark this wait themselves. */
 @Mixin(RenderSystem.class)
 abstract class RecorderSwapMixin {
 	@Inject(method = "flipFrame", at = @At("HEAD"))
@@ -17,16 +17,6 @@ abstract class RecorderSwapMixin {
 
 	@Inject(method = "flipFrame", at = @At("RETURN"))
 	private static void ephemera$swapped(CallbackInfo ci) {
-		PerformanceRecorder.exit();
-	}
-
-	@Inject(method = "limitDisplayFPS", at = @At("HEAD"))
-	private static void ephemera$limit(CallbackInfo ci) {
-		PerformanceRecorder.enter("frameLimiter");
-	}
-
-	@Inject(method = "limitDisplayFPS", at = @At("RETURN"))
-	private static void ephemera$limited(CallbackInfo ci) {
 		PerformanceRecorder.exit();
 	}
 }

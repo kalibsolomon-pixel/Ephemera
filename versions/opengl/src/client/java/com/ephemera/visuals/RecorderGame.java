@@ -1,5 +1,6 @@
 package com.ephemera.visuals;
 
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.toasts.ToastManager;
@@ -29,7 +30,7 @@ final class RecorderGame {
 	}
 
 	static int refreshRate(Minecraft minecraft) {
-		return minecraft.getWindow().getRefreshRate();
+		return EphemeraPacerRuntime.detectedRefreshRate(minecraft);
 	}
 
 	static void open(Path folder) {

@@ -8,9 +8,14 @@ import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.culling.FastShadowCache;
+import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
+import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
+import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.TextureSetupCache;
+import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.render.instancing.InstancedGpu;
 import com.ephemera.render.terrain.ChunkRenderBatcher;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
@@ -300,5 +305,23 @@ public final class RenderPlatform {
 	/** Shows a folder in the file manager. */
 	public static void openFolder(java.nio.file.Path folder) {
 		net.minecraft.util.Util.getPlatform().openPath(folder);
+	}
+
+	/** The per-frame caches of this version's renderer. */
+	public static void onFrameHead() {
+		GuiItemBakingManager.beginFrame();
+		WorldPreparedTextCache.beginFrame();
+		FastCuboidWriter.beginFrame();
+		FrameSubmitMatrixPool.resetFrame();
+	}
+
+	public static void onRenderFrameEnd() {
+		FrameSubmitMatrixPool.resetFrame();
+	}
+
+	/** Another world, or none. */
+	public static void onLevelReset() {
+		FastShadowCache.invalidate();
+		WorldPreparedTextCache.invalidate();
 	}
 }

@@ -11,7 +11,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
-import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -25,7 +24,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(Camera.class)
 public abstract class CameraSmoothZoomMixin {
-	@Shadow @Final private Minecraft minecraft;
 	@Shadow private Level level;
 	@Shadow private Entity entity;
 	@Shadow private Vec3 position;
@@ -42,7 +40,7 @@ public abstract class CameraSmoothZoomMixin {
 	@Unique private double ephemera$lastZ;
 
 	@Inject(method = "alignWithEntity", at = @At("RETURN"))
-	private void ephemera$resetWhenFirstPerson(float partialTick, CallbackInfo ci) {
+	private void ephemera$resetWhenFirstPerson(CallbackInfo ci) {
 		if (!this.detached) {
 			this.ephemera$smoothedZoom = -1.0f;
 		}
@@ -65,7 +63,8 @@ public abstract class CameraSmoothZoomMixin {
 			return clipped;
 		}
 		long nowNs = EphemeraPacerRuntime.visualClockNs(System.nanoTime());
-		CameraType camType = this.minecraft != null ? this.minecraft.options.getCameraType() : null;
+		Minecraft minecraft = Minecraft.getInstance();
+		CameraType camType = minecraft.options.getCameraType();
 		int entityId = this.entity != null ? this.entity.getId() : Integer.MIN_VALUE;
 		int levelId = System.identityHashCode(this.level);
 		Vec3 pos = this.position;
@@ -92,7 +91,7 @@ public abstract class CameraSmoothZoomMixin {
 			result = clipped;
 		} else {
 			long elapsedNs = nowNs - this.ephemera$lastZoomNs;
-			boolean paused = this.minecraft != null && this.minecraft.isPaused();
+			boolean paused = minecraft.isPaused();
 			float dtSec = !paused && elapsedNs > 0L ? elapsedNs * 1.0e-9f : 0.0f;
 			result = CameraZoomSmoothing.step(this.ephemera$smoothedZoom, clipped, dtSec);
 		}

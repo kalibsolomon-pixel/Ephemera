@@ -1,80 +1,21 @@
 --- VanillaVideoOptions.java
 +++ VanillaVideoOptions.java
-@@ -2,5 +2,4 @@
- 
- import com.ephemera.EphemeraClient;
--import com.ephemera.platform.FullscreenWindow;
- import com.mojang.blaze3d.platform.MacosUtil;
- import com.mojang.blaze3d.platform.Monitor;
-@@ -53,11 +52,8 @@
- 		r.add(SettingRow.Header.group("ephemera.section.window"));
- 		add(r, options.guiScale());
--		r.add(new SettingRow.Choice<>(new FullscreenModeBinding(minecraft), FullscreenModeBinding.MODES));
-+		VideoWindow.addMode(this, r);
- 		SettingRow resolution = row(fullscreenResolution);
- 		if (resolution != null) {
--			// The video mode is only used by exclusive fullscreen; borderless and windowed keep
--			// the desktop mode. Both gates are required: exclusiveFullscreen alone stays true when
--			// the mode was left Exclusive → Windowed.
--			resolution.enabledWhen(() -> options.fullscreen().get() && options.exclusiveFullscreen().get());
-+			resolution.enabledWhen(() -> VideoWindow.usesExclusiveMode(options));
- 			r.add(resolution);
- 		}
-@@ -66,16 +62,16 @@
- 		}
- 		add(r, options.enableVsync());
--		r.add(FrameRateLimitBinding.row(options));
-+		add(r, options.framerateLimit());
-+		add(r, options.inactivityFpsLimit());
- 
- 		r.add(SettingRow.Header.group("ephemera.section.interface"));
+@@ -71,7 +71,4 @@
  		add(r, options.attackIndicator());
  		add(r, options.showAutosaveIndicator());
 -
 -		r.add(SettingRow.Header.group("options.graphicsApi"));
 -		add(r, options.preferredGraphicsBackend());
-+		add(r, options.menuBackgroundBlurriness());
  	}
  
- 	void quality(List<SettingRow> r) {
- 		r.add(SettingRow.Header.group("ephemera.section.preset"));
-+		add(r, options.graphicsPreset());
- 		add(r, options.improvedTransparency());
- 
-@@ -117,5 +113,5 @@
+@@ -117,5 +114,5 @@
  		List<OptionInstance<?>> all = new ArrayList<>(List.of(
  			options.graphicsPreset(),
 -			options.fullscreen(), options.exclusiveFullscreen(), fullscreenResolution, options.preferredGraphicsBackend(),
-+			options.fullscreen(), fullscreenResolution,
++			options.fullscreen(), options.exclusiveFullscreen(), fullscreenResolution,
  			options.framerateLimit(), options.enableVsync(), options.inactivityFpsLimit(),
  			options.guiScale(), options.gamma(), options.menuBackgroundBlurriness(), options.attackIndicator(),
-@@ -130,4 +126,5 @@
- 			all.add(macMenuVisibility);
- 		}
-+		VideoWindow.addSnapshot(options, all);
- 		return all;
- 	}
-@@ -170,6 +167,4 @@
- 	@SuppressWarnings({"unchecked", "rawtypes"})
- 	void restore(Map<OptionInstance<?>, Object> target) {
--		boolean wasFullscreen = options.fullscreen().get();
--		boolean wasExclusive = options.exclusiveFullscreen().get();
- 		for (Map.Entry<OptionInstance<?>, Object> e : target.entrySet()) {
- 			OptionInstance option = e.getKey();
-@@ -177,12 +172,4 @@
- 				new Binding.Vanilla<>(option).set(e.getValue());
- 			}
--		}
--		// On 26.2, exclusiveFullscreen has a no-op listener and fullscreen only toggles the native
--		// window when its boolean changes; reapply once if fullscreen stayed true across a mode flip.
--		if (wasFullscreen
--			&& options.fullscreen().get()
--			&& wasExclusive != options.exclusiveFullscreen().get()
--			&& (Object) minecraft.getWindow() instanceof FullscreenWindow window) {
--			window.ephemera$reapplyFullscreen();
- 		}
- 	}
-@@ -251,6 +238,6 @@
+@@ -251,6 +248,6 @@
  	private static OptionInstance<Integer> createFullscreenResolution(Window window) {
  		Monitor monitor = window.findBestMonitor();
 -		int modes = monitor == null ? 0 : monitor.modeCount();
@@ -83,14 +24,14 @@
 +		int current = monitor == null ? -1 : window.getPreferredFullscreenVideoMode().map(monitor::getVideoModeIndex).orElse(-1);
  		boolean[] live = {false};
  		OptionInstance<Integer> option = new OptionInstance<>(
-@@ -264,5 +251,5 @@
+@@ -264,5 +261,5 @@
  					return Options.genericValueLabel(caption, Component.translatable("options.fullscreen.current"));
  				}
 -				VideoMode mode = monitor.mode(index);
 +				VideoMode mode = monitor.getMode(index);
  				return Options.genericValueLabel(caption, Component.translatable("options.fullscreen.entry",
  					mode.getWidth(), mode.getHeight(), refreshRate(mode.getRefreshRate()),
-@@ -273,5 +260,5 @@
+@@ -273,5 +270,5 @@
  			index -> {
  				if (live[0] && monitor != null) {
 -					window.setPreferredFullscreenVideoMode(index == -1 ? Optional.empty() : Optional.of(monitor.mode(index)));

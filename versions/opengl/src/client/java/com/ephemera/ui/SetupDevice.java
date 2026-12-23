@@ -1,6 +1,7 @@
 package com.ephemera.ui;
 
 import com.ephemera.core.tuning.PcProfile;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 
@@ -15,6 +16,6 @@ final class SetupDevice {
 	}
 
 	static int refreshRate() {
-		return Minecraft.getInstance().getWindow().getRefreshRate();
+		return EphemeraPacerRuntime.detectedRefreshRate(Minecraft.getInstance());
 	}
 }

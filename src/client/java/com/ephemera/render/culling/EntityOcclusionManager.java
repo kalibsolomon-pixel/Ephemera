@@ -1,16 +1,12 @@
 package com.ephemera.render.culling;
 
 import com.ephemera.EphemeraCommon;
-import com.ephemera.visuals.DynamicLightTracker;
-import com.ephemera.visuals.HeldWorldLightTracker;
-import com.ephemera.visuals.VisualsRuntime;
 import com.ephemera.core.culling.DirectMappedSweepCache;
 import com.ephemera.core.culling.OpaqueLayerSweep;
 import com.ephemera.core.culling.CullingBounds;
 import com.ephemera.core.culling.ParticleCellOcclusion;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.platform.RenderPlatform;
-import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.mixin.client.culling.LeashDataAccessor;
 import com.ephemera.mixin.client.particle.FrustumAccessor;
 import com.mojang.math.Transformation;
@@ -147,11 +143,7 @@ public final class EntityOcclusionManager {
         return false;
     }
 
-    public static void beginFrame(Camera camera) {
-        beginFrame(camera, 1.0f);
-    }
-
-    public static void beginFrame(Camera camera, float partialTick) {
+    public static void beginFrame(Camera camera, Frustum cullFrustum) {
         Minecraft minecraft = Minecraft.getInstance();
         ClientLevel current = minecraft.level;
         if (level != current) reset(current);
@@ -170,12 +162,9 @@ public final class EntityOcclusionManager {
             belowNameObjective = null;
         }
         renderThread = Thread.currentThread();
-        frustum = camera.getCullFrustum();
+        frustum = cullFrustum;
         frameActive = true; cameraValid = current != null;
         frame++; extractFrameId++; now = System.nanoTime();
-        VisualsRuntime.tickFrame(now);
-        HeldWorldLightTracker.sampleForFrame(pos, partialTick, extractFrameId);
-        DynamicLightTracker.tickFrame(current, now);
         occludedEntities = occludedBlockEntities = frameSweepTests = 0;
         SECTIONS.releaseSections();
     }
@@ -253,8 +242,7 @@ public final class EntityOcclusionManager {
         lastBlockInvalidatedFrame = -1L; lastTerrainBumpFrame = -1L;
         lastInvSx = lastInvSy = lastInvSz = Integer.MIN_VALUE;
         terrainChanged(); ENTITIES.clear(); BLOCK_ENTITIES.clear(); BOX_QUERIES.clear();
-        FastShadowCache.invalidate();
-        WorldPreparedTextCache.invalidate();
+        RenderPlatform.onLevelReset();
         LEASH_HOLDERS.clear(); PACKET_HOLDERS.clear();
         lastVanillaBeRendererClass = null; lastVanillaBeClass = null;
         occludedEntities = occludedBlockEntities = visibleSections = 0;

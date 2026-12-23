@@ -19,10 +19,6 @@ import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.platform.Win32RasterClock;
 import com.ephemera.render.engine.ReusableListIterators;
-import com.ephemera.render.fastwrite.FastCuboidWriter;
-import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
-import com.ephemera.render.gui.GuiItemBakingManager;
-import com.ephemera.render.gui.WorldPreparedTextCache;
 import com.ephemera.visuals.PerformanceRecorder;
 import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.FramerateLimiter;
@@ -431,10 +427,7 @@ public final class EphemeraPacerRuntime {
 	 * Called at {@code Minecraft.runTick} HEAD before input and render work.
 	 */
 	public static void onFrameHead(Minecraft mc) {
-		GuiItemBakingManager.beginFrame();
-		WorldPreparedTextCache.beginFrame();
-		FastCuboidWriter.beginFrame();
-		FrameSubmitMatrixPool.resetFrame();
+		RenderPlatform.onFrameHead();
 		ReusableListIterators.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
 		long now = System.nanoTime();
@@ -885,7 +878,7 @@ public final class EphemeraPacerRuntime {
 
 	/** Called at {@code Minecraft.renderFrame} RETURN to measure pure CPU frame work and run any deferred cap. */
 	public static void onRenderFrameEnd() {
-		FrameSubmitMatrixPool.resetFrame();
+		RenderPlatform.onRenderFrameEnd();
 		long now = System.nanoTime();
 		finishCpuWork(now);
 		externalBeforeWaitActive = false;

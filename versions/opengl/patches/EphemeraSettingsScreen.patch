@@ -1,86 +1,37 @@
 --- EphemeraSettingsScreen.java
 +++ EphemeraSettingsScreen.java
-@@ -8,16 +8,7 @@
+@@ -8,8 +8,6 @@
  import com.ephemera.core.config.EphemeraConfig;
  import com.ephemera.core.diagnostics.MixinHealth;
 -import com.ephemera.mixin.client.ui.OptionsStartupAccessor;
--import com.ephemera.platform.BorderlessFlipWindow;
--import com.ephemera.platform.RenderPlatform;
+ import com.ephemera.platform.BorderlessFlipWindow;
+ import com.ephemera.platform.RenderPlatform;
 -import com.ephemera.render.backend.VulkanModernCapabilities;
--import com.ephemera.render.pacing.EphemeraPacerRuntime;
--import com.ephemera.platform.Win32BufferedRawMouse;
--import com.ephemera.platform.Win32DisplayRuntime;
--import com.ephemera.render.gui.GuiFeatures;
--import com.ephemera.render.pacing.CaptureOptimizationService;
- import com.ephemera.visuals.TerrainFilterPreview;
- import com.ephemera.visuals.VisualsDiagnostics;
--import com.ephemera.visuals.VisualsRuntime;
-+import com.ephemera.visuals.IrisCompatService;
- import com.google.common.collect.ImmutableList;
- import com.mojang.blaze3d.platform.InputConstants;
-@@ -61,18 +52,8 @@
- /**
-- * Left-aligned video settings with delayed option tooltips. Changes apply live and Done or Esc saves them.
-+ * Left-aligned video settings with delayed option tooltips. Done or Esc saves the staged Ephemera options for the next launch.
-  */
- public final class EphemeraSettingsScreen extends Screen implements SettingRow.Host {
- 	private static final SettingsTab[] TABS = SettingsTab.values();
- 	private static final SettingsTab.Group[] GROUPS = SettingsTab.Group.values();
--	private static final Set<String> DISPLAY_RUNTIME_FIELDS = Set.of(
--		"borderlessFlipOptimization", "windowsLowLatencyRuntime", "windowsBufferedRawMouseInput",
--		"captureOptimizationMode");
--	private static final Set<String> GUI_FEATURE_FIELDS = Set.of(
--		"guiLayerIndexing", "guiFastLtrText", "guiMergeTextDecorations",
--		"guiFontAtlasResizing", "guiFontAtlasSize", "guiAnimatedItemBaking",
--		"guiGlintRateLimit", "guiGlintFps", "guiSkipTextTranslucencySort",
--		"guiHudLayerReplay", "guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
+ import com.ephemera.render.pacing.EphemeraPacerRuntime;
+ import com.ephemera.platform.Win32BufferedRawMouse;
+@@ -73,6 +71,4 @@
+ 		"guiGlintRateLimit", "guiGlintFps", "guiSkipTextTranslucencySort",
+ 		"guiHudLayerReplay", "guiHudFrameCache", "unfocusedFpsLimitEnabled", "unfocusedFpsLimit");
 -	private static final String[] HUD_CACHE_CONFLICT_MODS = {
 -		"immediatelyfast", "modernui", "gnetum", "exordium", "vulkanmod"};
  	private static final String VERSION = modVersion(EphemeraCommon.MOD_ID);
  	private static final String VERSION_TAG = VERSION.isEmpty() ? "" : "v" + VERSION;
-@@ -106,5 +87,5 @@
+@@ -106,5 +102,5 @@
  	static final String RESTART_QUERY = ":restart";
  	static final String SHADERS_QUERY = ":shaders";
 -	static final List<String> FILTER_TOKENS = List.of(MODIFIED_QUERY, RESTART_QUERY, SHADERS_QUERY);
 +	static final List<String> FILTER_TOKENS = List.of(MODIFIED_QUERY, RESTART_QUERY);
  	private static final int MAX_UNDO_STEPS = 64;
  	private static final MutableComponent SEARCH_LABEL = Component.translatable("ephemera.ui.search");
-@@ -127,4 +108,5 @@
- 	private final Screen parent;
--	private final EphemeraConfig cfg = EphemeraCommon.config();
-+	private final ConfigStore store = new ConfigStore(FabricLoader.getInstance().getConfigDir().resolve("ephemera.json"));
-+	private final EphemeraConfig cfg = store.load();
- 	private final EphemeraConfig openingConfig = copyOf(cfg);
- 	private final VanillaVideoOptions vanilla;
-@@ -156,6 +138,4 @@
+@@ -156,6 +152,4 @@
  	private boolean resetArmed;
  	private boolean shadersDirty;
 -	private boolean lastAppliedTearFree = cfg.backendVulkanTearFreeUncapped;
 -	private boolean lastAppliedMailbox = cfg.backendVulkanMailboxUncapped;
  	private boolean dirty;
  	private boolean watching;
-@@ -260,5 +240,5 @@
- 		super(Minecraft.getInstance(), VideoFont.create(Minecraft.getInstance().font), Component.translatable("ephemera.settings.title"));
- 		this.parent = parent;
--		RestartGate.capture(cfg);
-+		RestartGate.capture(EphemeraCommon.config());
- 		if (appliedShaders == null) {
- 			appliedShaders = ShaderSettings.from(cfg);
-@@ -271,7 +251,4 @@
- 			gpuWarnings.dismissWarning();
- 		}
--		// The Window Mode pill compares against the mode the screen opened with, not the factory
--		// default, so fullscreen players are not permanently "modified".
--		FullscreenModeBinding.captureOpeningMode(minecraft);
- 		this.rows = tabRowsFor(tab);
- 		this.lastCommittedState = captureState();
-@@ -516,14 +493,6 @@
- 	public void onClose() {
- 		ConfigStore.sanitize(cfg);
--		GuiFeatures.init();
--		EphemeraCommon.saveConfig();
--		RenderPlatform.refreshBlockAtlasAnisotropy();
-+		store.save(cfg);
+@@ -520,11 +514,5 @@
+ 		RenderPlatform.refreshBlockAtlasAnisotropy();
  		vanilla.apply();
 -		boolean shouldReload = shouldReloadOnClose(
 -			appliedShaders, ShaderSettings.from(cfg), meshShadersActive(),
@@ -90,17 +41,14 @@
 -			reloadShaders();
 -		}
  	}
-@@ -639,9 +608,4 @@
- 	private void afterBulkChange() {
- 		ConfigStore.sanitize(cfg);
--		GuiFeatures.init();
--		VisualsRuntime.invalidate();
+ 
+@@ -641,5 +629,4 @@
+ 		GuiFeatures.init();
+ 		VisualsRuntime.invalidate();
 -		shadersDirty = shaderReloadPending();
--		RenderPlatform.refreshBlockAtlasAnisotropy();
--		applyDisplayRuntime();
- 		recomputeDirty();
- 		refreshCachedGates();
-@@ -719,31 +683,7 @@
+ 		RenderPlatform.refreshBlockAtlasAnisotropy();
+ 		applyDisplayRuntime();
+@@ -719,32 +706,9 @@
  	}
  
 -	private boolean meshShadersActive() {
@@ -111,7 +59,7 @@
 -		}
 -	}
 -
--	/** Recomputes restart-gate, shader-gate, and mesh-shader caches outside the per-frame render loop. */
+ 	/** Recomputes restart-gate, shader-gate, and mesh-shader caches outside the per-frame render loop. */
  	private void refreshCachedGates() {
 -		String override = SettingsTab.terrainFilterOverride(vanilla);
 -		terrainFilterNotice = override != null && cfg.visualCrispMipmaps && cfg.visualAnisotropicLevel > 1
@@ -132,37 +80,21 @@
 -		}
 -		restartRequiredCached = !pendingRestartFields.isEmpty() || videoRestartRequired();
 +		pendingRestartFields.addAll(RestartGate.changedSinceStartup(cfg));
-+		restartRequiredCached = !pendingRestartFields.isEmpty() || VideoWindow.restartRequired(vanilla.options);
++		restartRequiredCached = !pendingRestartFields.isEmpty();
  	}
-@@ -758,7 +698,3 @@
- 			changes.refresh();
- 		}
--	}
--
+ 
+@@ -760,8 +724,4 @@
+ 	}
+ 
 -	private boolean shaderReloadPending() {
 -		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
- 	}
-@@ -776,4 +712,4 @@
- 	@Override
- 	public void copyDiagnosticsReport() {
--		minecraft.keyboardHandler.setClipboard(SettingsTab.buildDiagnosticsReport(cfg));
-+		minecraft.keyboardHandler.setClipboard(VisualsDiagnostics.report(VERSION, MC_VERSION));
- 	}
-@@ -807,24 +743,3 @@
- 	public String highlight() {
- 		return query;
 -	}
 -
--	/** Applies the display and capture options live; borderless and surface mode only re-apply on change. */
--	private void applyDisplayRuntime() {
--		Win32DisplayRuntime.applyRuntimeSettings();
--		Win32BufferedRawMouse.applySettingsLive(minecraft);
--		CaptureOptimizationService.refreshNow();
--		if (Win32DisplayRuntime.isBorderlessActive()
--			&& Win32DisplayRuntime.isExactBorderlessActive() != cfg.borderlessFlipOptimization
--			&& (Object) minecraft.getWindow() instanceof BorderlessFlipWindow window) {
--			window.ephemera$reapplyBorderlessFlip();
--		}
+ 	@Override
+ 	public void reloadShaders() {
+@@ -819,13 +779,4 @@
+ 			window.ephemera$reapplyBorderlessFlip();
+ 		}
 -		if (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped || lastAppliedTearFree != cfg.backendVulkanTearFreeUncapped) {
 -			boolean rebuild = (lastAppliedMailbox != cfg.backendVulkanMailboxUncapped && VulkanModernCapabilities.canSwitchMailbox())
 -				|| (lastAppliedTearFree != cfg.backendVulkanTearFreeUncapped && VulkanModernCapabilities.canSwitchTearFree());
@@ -173,62 +105,18 @@
 -			}
 -		}
  	}
-@@ -967,20 +882,4 @@
- 			return;
+ 
+@@ -973,6 +924,5 @@
  		}
--		String field = binding.id();
--		VisualsRuntime.invalidate();
--		if (GUI_FEATURE_FIELDS.contains(field)) {
--			GuiFeatures.init();
--		}
  		refreshCachedGates();
 -		if (DISPLAY_RUNTIME_FIELDS.contains(field) || field.equals("backendVulkanMailboxUncapped")
 -				|| field.equals("backendVulkanTearFreeUncapped")) {
--			applyDisplayRuntime();
--		}
--		if (field.equals("visualCrispMipmaps") || field.equals("visualAnisotropicLevel")) {
--			try {
--				RenderPlatform.refreshBlockAtlasAnisotropy();
--			} catch (RuntimeException e) {
--				EphemeraClient.LOGGER.warn("Could not refresh anisotropic filtering: {}", e.toString());
--			}
--		}
++		if (DISPLAY_RUNTIME_FIELDS.contains(field)) {
+ 			applyDisplayRuntime();
+ 		}
+@@ -2016,34 +1966,4 @@
  	}
-@@ -1077,4 +976,5 @@
- 	@Override
- 	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
-+		VisualsDiagnostics.onFrame();
- 		if (VideoPalette.refresh()) {
- 			searchBox.setTextColor(colors.text);
-@@ -1182,8 +1082,8 @@
- 		}
  
--		int hz = EphemeraPacerRuntime.detectedRefreshRate(minecraft);
-+		int hz = minecraft.getWindow().getRefreshRate();
- 		if (displayLabel == null || displayHz != hz) {
- 			displayHz = hz;
--			String api = RenderPlatform.deviceBackendName();
-+			String api = VisualsDiagnostics.backendName();
- 			displayLabel = hz > 0 && api != null ? api + " · " + hz + " Hz" : VisualsDiagnostics.backendName();
- 		}
-@@ -1199,5 +1099,5 @@
- 		// Live health dot: red while a mixin failed, amber under external shader packs, else green.
- 		int dotColor = MixinHealth.hasAnyFailure() ? UiTheme.BAD
--			: VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.GOOD;
-+			: IrisCompatService.INSTANCE.isExternalShaderPackActive() ? UiTheme.WARN : UiTheme.GOOD;
- 		int dotY = titleY + (TOP_ROW_H - dot) / 2;
- 		VideoSurface.draw(g, startX, dotY, dot, dot, 2, dotColor, 0);
-@@ -1995,4 +1895,4 @@
- 
--	private static final Component STATUS_RESTART = Component.translatable("options.restartRequired");
-+	private static final Component STATUS_RESTART = Component.translatable("ephemera.ui.gate.restart");
- 	private static final Component STATUS_SHADER = Component.translatable("ephemera.ui.shaderReload");
- 	private static final Component STATUS_UNSAVED = Component.translatable("ephemera.ui.unsaved");
-@@ -2014,35 +1914,4 @@
- 	private boolean restartRequired() {
- 		return restartRequiredCached;
--	}
--
 -	/**
 -	 * Vanilla treats any exclusive-fullscreen change as restart-required, but Ephemera's window
 -	 * modes apply it live (FullscreenModeBinding plus the borderless flip window), so the pinned
@@ -258,47 +146,15 @@
 -			}
 -		}
 -		return false;
- 	}
+-	}
  
-@@ -2053,15 +1922,10 @@
+ 	/**
+@@ -2053,5 +1973,7 @@
  	public static final class RestartGate {
  		public static final Set<String> RESTART_REQUIRED_FIELDS = Set.of(
 -			"terrainEngineEnabled", "terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
--			"backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
--			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "guiHudFrameCache",
--			"memoryCompactBlockStates", "memoryFreeSpriteMipmaps", "memoryDeduplicateShapes",
--			"memoryDeduplicateModels", "memoryTrimNativeBuffers", "loadingNonBlockingReload",
--			"engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
--			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
--			"engineLightmapCaching", "engineIdleShortCircuits", "guiHudRefreshPacing", "loadingParallelStartup",
--			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
--			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",
--			"modStandDownEnabled");
-+			"terrainFastFrustumAndGrid", "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend",
-+			"terrainBitmaskMeshing", "memoryCompactBlockStates", "memoryDeduplicateShapes",
-+			"engineFastChunkLookup", "engineFastLighting", "engineFastEntityLookup",
-+			"engineFastWorldgenNoise", "engineFastBiomeLookup", "engineWorkerPriorityIsolation",
-+			"guiHudRefreshPacing", "networkFastVarInt", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay", "loadingParallelStartup",
-+			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves");
- 		private static final Field[] FIELDS = resolve();
- 		private static EphemeraConfig startupConfig;
-@@ -2083,19 +1947,3 @@
- 		public static synchronized List<String> changedSinceStartup(EphemeraConfig cfg) {
- 			return startupConfig == null ? List.of() : changed(startupConfig, cfg);
--		}
--
--		/**
--		 * Single source of truth for whether {@code cfg} needs a restart over startup: any
--		 * restart-gated field changed, except the HUD cache when another mod blocks it (it never
--		 * applies anyway), plus the HUD cache turned on while its mixin stood down for config
--		 * reasons at startup. {@code hudCacheStandDown} is the GuiRendererRetainedFrameMixin
--		 * stand-down reason, or null when it applied.
--		 */
--		public static synchronized boolean required(EphemeraConfig cfg, String hudCacheStandDown, boolean hudCacheBlockedByMod) {
--			for (String field : changedSinceStartup(cfg)) {
--				if (!field.equals("guiHudFrameCache") || !hudCacheBlockedByMod) {
--					return true;
--				}
--			}
--			return cfg.guiHudFrameCache && "config".equals(hudCacheStandDown) && !hudCacheBlockedByMod;
- 		}
++			"terrainEngineEnabled", "terrainFastFrustumAndGrid", "terrainFastTranslucentSort", "terrainPrefixSumBiomeBlend",
++			"terrainBitmaskMeshing", "engineFastEntityLookup", "loadingSkipTitleFade", "loadingSkipLevelLoadDelay",
++			"terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
+ 			"backendGlDispatchCache", "backendGlNoErrorContext", "backendVulkanDispatchCache",
+ 			"backendVulkanBufferViewCache", "backendVulkanModernGpu", "guiHudFrameCache",

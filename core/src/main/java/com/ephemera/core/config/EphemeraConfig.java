@@ -152,6 +152,8 @@ public final class EphemeraConfig {
 
 	// --- Display, Borderless Fullscreen & Streaming / Recording ---
 	public boolean borderlessFlipOptimization = true;
+	/** Fullscreen without exclusive mode, for versions where Minecraft has no option for it. */
+	public boolean borderlessFullscreen = false;
 	public boolean windowsLowLatencyRuntime = true;
 	/** Dedicated Win32 off-thread GetRawInputBuffer mouse polling while grabbed (stands down for Ixeris). */
 	public boolean windowsBufferedRawMouseInput = true;
