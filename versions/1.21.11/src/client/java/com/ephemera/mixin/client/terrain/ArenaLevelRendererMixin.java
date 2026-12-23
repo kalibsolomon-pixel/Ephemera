@@ -22,7 +22,7 @@ abstract class ArenaLevelRendererMixin {
 
 	@Inject(method = "prepareChunkRenders", at = @At("HEAD"), cancellable = true)
 	private void ephemera$prepare(Matrix4fc modelView, double x, double y, double z, CallbackInfoReturnable<ChunkSectionsToRender> cir) {
-		cir.setReturnValue(SectionFrame.prepare(this.visibleSections, modelView, x, y, z,
+		cir.setReturnValue(SectionFrame.prepare(this.visibleSections, modelView,
 			this.minecraft.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView()));
 	}
 }

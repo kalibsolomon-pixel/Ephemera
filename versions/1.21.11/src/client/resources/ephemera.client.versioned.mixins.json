@@ -16,7 +16,6 @@
     "terrain.ArenaLevelRendererMixin",
     "terrain.ArenaSectionMeshMixin",
     "terrain.FrustumFastMixin",
-    "terrain.IvyBridgeBuffersMixin",
     "terrain.VisGraphFastMixin",
     "ui.VideoSettingsScreenMixin"
   ],

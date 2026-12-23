@@ -1,5 +1,6 @@
 package com.ephemera.render.terrain;
 
+import com.ephemera.core.terrain.QuadBuckets;
 import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.nio.ByteBuffer;
@@ -56,7 +57,8 @@ public final class ArenaUploads {
 		ArenaUploads ephemera$uploads();
 	}
 
-	private record Upload(Target target, CompiledSectionMesh mesh, ChunkSectionLayer layer, long address, int bytes) {}
+	private record Upload(Target target, CompiledSectionMesh mesh, ChunkSectionLayer layer, long address, int bytes,
+			@Nullable QuadBuckets faces) {}
 
 	/** About what the game holds back at most. Builders wait beyond it. */
 	private static final long MAX_WAITING = 64L << 20;
@@ -83,9 +85,10 @@ public final class ArenaUploads {
 		}
 		long address = MemoryUtil.nmemAllocChecked(bytes);
 		MemoryUtil.memCopy(MemoryUtil.memAddress(vertices), address, bytes);
+		QuadBuckets faces = FaceGroups.sort(layer, layer.vertexFormat(), MemoryUtil.memByteBuffer(address, bytes));
 		synchronized (this) {
 			if (!closed) {
-				waiting.add(new Upload(target, mesh, layer, address, bytes));
+				waiting.add(new Upload(target, mesh, layer, address, bytes, faces));
 				return true;
 			}
 		}
@@ -113,7 +116,7 @@ public final class ArenaUploads {
 				int stride = upload.layer.vertexFormat().getVertexSize();
 				long node = arenaMesh.ephemera$node();
 				SectionArena.Slot slot = SectionArena.store(MemoryUtil.memByteBuffer(upload.address, upload.bytes), stride,
-					upload.bytes / stride / 4 * 6, SectionPos.x(node), SectionPos.y(node), SectionPos.z(node));
+					upload.bytes / stride / 4 * 6, SectionPos.x(node), SectionPos.y(node), SectionPos.z(node), upload.faces);
 				if (slot != null) {
 					arenaMesh.ephemera$store(upload.layer, slot);
 					synchronized (this) {

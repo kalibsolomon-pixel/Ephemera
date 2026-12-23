@@ -100,7 +100,6 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			registerYield(m, "sodium", "iris", "oculus", "vulkanmod", "canvas", "nvidium", "distanthorizons");
 		}
 		registerYield("CameraCullFrustumReuseMixin", "sodium", "iris", "oculus", "vulkanmod");
-		registerYield("IvyBridgeBuffersMixin", "sodium", "embeddium", "iris", "oculus", "vulkanmod", "canvas", "nvidium", "distanthorizons");
 
 		// Blaze3D backend dispatch & fast native vertex writers
 		registerYield("BaseGpuBufferSliceMixin", "vulkanmod");
