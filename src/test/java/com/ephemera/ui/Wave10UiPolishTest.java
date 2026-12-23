@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -296,5 +297,9 @@ final class Wave10UiPolishTest {
 		assertFalse(lang.containsKey("ephemera.ui.reloadShaders"), "ephemera.ui.reloadShaders is unreferenced");
 		assertNotNull(lang.get("ephemera.action.reloadShaders"));
 		assertNotNull(lang.get("ephemera.tooltip.reloadShaders"));
+		for (String key : List.of("javaHint.title", "javaHint.message", "javaHint.message.aurora", "javaHint.copy",
+				"javaHint.later", "action.copyJavaSettings", "action.copyJavaSettings.copied", "tooltip.copyJavaSettings")) {
+			assertNotNull(lang.get("ephemera." + key), "missing label for " + key);
+		}
 	}
 }

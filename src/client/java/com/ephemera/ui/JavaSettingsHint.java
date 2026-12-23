@@ -3,6 +3,7 @@ package com.ephemera.ui;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.diagnostics.JavaSettingsAdvice;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.AlertScreen;
 import net.minecraft.client.gui.screens.ConfirmScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
@@ -12,12 +13,14 @@ import org.lwjgl.system.windows.WindowsLibrary;
 /** Offers smoother Java arguments: once over the title screen, then from Engine settings. */
 public final class JavaSettingsHint {
 	private static final String ARGUMENTS = findArguments();
+	private static final boolean AURORA_LAUNCHER =
+		"AuroraLauncher".equals(System.getProperty("minecraft.launcher.brand"));
 
 	private JavaSettingsHint() {}
 
-	/** Whether this game would run smoother with other Java arguments. */
-	static boolean available() {
-		return ARGUMENTS != null;
+	/** Whether the player should copy other Java arguments. Aurora Launcher picks them itself in Performance mode. */
+	static boolean canCopy() {
+		return ARGUMENTS != null && !AURORA_LAUNCHER;
 	}
 
 	static void copy() {
@@ -27,12 +30,17 @@ public final class JavaSettingsHint {
 
 	/** Shows the hint over the title screen the first time it applies, and never again. */
 	public static void showOnce(Screen title) {
-		if (!available() || EphemeraCommon.config().javaSettingsHintShown) {
+		if (ARGUMENTS == null || EphemeraCommon.config().javaSettingsHintShown) {
 			return;
 		}
 		EphemeraCommon.config().javaSettingsHintShown = true;
 		EphemeraCommon.saveConfig();
 		Minecraft minecraft = Minecraft.getInstance();
+		if (AURORA_LAUNCHER) {
+			minecraft.gui.setScreen(new AlertScreen(() -> minecraft.gui.setScreen(title),
+				Component.translatable("ephemera.javaHint.title"), Component.translatable("ephemera.javaHint.message.aurora")));
+			return;
+		}
 		minecraft.gui.setScreen(new ConfirmScreen(accepted -> {
 			if (accepted) {
 				copy();

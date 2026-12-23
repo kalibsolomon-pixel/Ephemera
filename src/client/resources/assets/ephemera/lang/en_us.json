@@ -231,6 +231,7 @@
   "ephemera.tooltip.copyJavaSettings": "Your current Java settings can cause small freezes. Copy these, add them to the end of the Java arguments for this profile in your launcher, then restart the game.",
   "ephemera.javaHint.title": "Your Java settings can cause small freezes",
   "ephemera.javaHint.message": "Every so often, Java stops the game for a moment to clean up memory. Ephemera can copy settings that avoid this. In your launcher, add them to the end of the Java arguments for this profile, then restart the game.\n\nYou can also find them later in Video Settings, under Engine & Memory.",
+  "ephemera.javaHint.message.aurora": "Every so often, Java stops the game for a moment to clean up memory. Aurora Launcher can avoid this for you. Open this instance's settings in the launcher, set Performance mode to Performance, then restart the game.",
   "ephemera.javaHint.copy": "Copy Settings",
   "ephemera.javaHint.later": "Not Now",
   "ephemera.tooltip.reloadShaders": "Reloads resource packs so the patched core shaders are rebuilt with your current fog, dithering, held light, and horizon settings.",
