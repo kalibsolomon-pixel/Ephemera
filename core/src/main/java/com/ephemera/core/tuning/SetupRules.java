@@ -83,7 +83,7 @@ public final class SetupRules {
 		r.put("maxSectionUploadsPerFrameMs", range(1, 8));
 		switch (goal) {
 			case REPAIR -> repair(r, slow);
-			case MAX_FPS -> maxFps(r, tier, slow);
+			case MAX_FPS -> maxFps(r, tier, slow, pc.hz());
 			case BALANCED -> balanced(r, tier, slow);
 			case QUALITY -> quality(r, tier, slow);
 		}
@@ -107,7 +107,7 @@ public final class SetupRules {
 		r.put("visualHeldWorldLight", one(false));
 	}
 
-	private static void maxFps(Map<String, Rule> r, Tier tier, boolean slow) {
+	private static void maxFps(Map<String, Rule> r, Tier tier, boolean slow, int hz) {
 		r.put("options.renderDistance", range(2, pick(tier, 5, 8, 10, 12)));
 		r.put("options.simulationDistance", range(2, pick(tier, 5, 5, 8, 8)));
 		r.put("options.entityDistanceScaling", range(0, tier == Tier.MINIMAL ? 0.5 : slow ? 0.75 : 1));
@@ -124,9 +124,11 @@ public final class SetupRules {
 		r.put("options.accessibility.menu_background_blurriness", range(0, 0));
 		if (slow) r.put("options.ao", one(false));
 		r.put("options.vsync", one(false));
+		// Frames the screen cannot show only heat up a weak PC, which then slows down.
+		int limit = slow && hz > 0 ? Math.clamp((hz + 9) / 10 * 10, 60, 250) : 0;
 		// Minecraft's slider ends in "Unlimited" at 260. Ephemera's own limit uses 0 for it.
-		r.put("options.framerateLimit", range(260, 260));
-		r.put("extendedFpsLimit", range(0, 0));
+		r.put("options.framerateLimit", limit == 0 ? range(260, 260) : range(limit, limit));
+		r.put("extendedFpsLimit", range(limit, limit));
 		r.put("backendVulkanLowLatency", one("REFLEX", "OFF"));
 		r.put("engineParallelChunkLoading", one(false));
 		r.put("drawDistanceLimits", one(true));

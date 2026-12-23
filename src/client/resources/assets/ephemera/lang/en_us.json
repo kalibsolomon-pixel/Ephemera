@@ -85,7 +85,7 @@
   "ephemera.action.setup.balanced": "Set Up for Balanced Play",
   "ephemera.action.setup.quality": "Set Up for Best Quality",
   "ephemera.action.setup.repair": "Fix Settings for This PC",
-  "ephemera.tooltip.setup.max_fps": "Gives up looks for the highest frame rate, with VSync and the FPS limit off. Suits PvP and older PCs.",
+  "ephemera.tooltip.setup.max_fps": "Gives up looks for the highest frame rate, with VSync off. Weak PCs get an FPS limit that fits the screen, so they stay cooler. Suits PvP and older PCs.",
   "ephemera.tooltip.setup.balanced": "Keeps the game smooth with a good view distance, as far as this PC allows.",
   "ephemera.tooltip.setup.quality": "Turns on Ephemera's visual improvements and the best picture this PC should handle.",
   "ephemera.tooltip.setup.repair": "Only corrects settings that do not suit this PC, and turns Ephemera's optimizations back on. Your other choices stay as they are.",

@@ -11,7 +11,7 @@ final class SetupDevice {
 	static PcProfile profile() {
 		var device = RenderSystem.tryGetDevice();
 		return PcProfile.of(device == null ? null : device.getRenderer(), device == null ? null : device.getVendor(),
-			Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() >> 20);
+			Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() >> 20, refreshRate());
 	}
 
 	static int refreshRate() {

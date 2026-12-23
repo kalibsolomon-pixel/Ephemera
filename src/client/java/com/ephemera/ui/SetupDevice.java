@@ -13,7 +13,7 @@ final class SetupDevice {
 		var device = RenderSystem.tryGetDevice();
 		var info = device == null ? null : device.getDeviceInfo();
 		return PcProfile.of(info == null ? null : info.name(), info == null ? null : info.vendorName(),
-			Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() >> 20);
+			Runtime.getRuntime().availableProcessors(), Runtime.getRuntime().maxMemory() >> 20, refreshRate());
 	}
 
 	static int refreshRate() {
