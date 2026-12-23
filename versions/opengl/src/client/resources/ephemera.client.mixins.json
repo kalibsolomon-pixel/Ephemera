@@ -28,6 +28,7 @@
     "engine.MinecraftMemoryGuardMixin",
     "engine.MobClientTickFastMixin",
     "engine.NumericAddressMixin",
+    "engine.PerformanceRecorderMixin",
     "engine.ReloadWaitMixin",
     "engine.ReloadableTextureOpacityMixin",
     "engine.ResolvedServerAddressFastMixin",
@@ -72,6 +73,7 @@
     "ui.GuiVideoSettingsMixin",
     "ui.OptionInstanceAccessor",
     "ui.OptionsSubScreenAccessor",
+    "ui.RecorderKeyMixin",
     "ui.TitleJavaHintMixin",
     "ui.TooltipAccessor"
   ],

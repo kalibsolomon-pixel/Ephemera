@@ -4,9 +4,12 @@ import static com.ephemera.ui.VideoPalette.colors;
 
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
+import com.ephemera.visuals.PerformanceRecorder;
 import com.ephemera.visuals.VisualsDiagnostics;
+import net.minecraft.client.Minecraft;
 import net.minecraft.locale.Language;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.Util;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -144,6 +147,17 @@ enum SettingsTab {
 					}
 					return pages;
 				});
+				r.add(new SettingRow.Header("ephemera.section.recording"));
+				r.add(new SettingRow.Stat("ephemera.stat.recorder", () -> text(PerformanceRecorder.recording()
+					? "ephemera.recording.on" : "ephemera.recording.off"), () -> PerformanceRecorder.recording() ? UiTheme.GOOD : colors.text));
+				r.add(new SettingRow.Action("record", (row, host) -> {
+					if (Minecraft.getInstance().level == null && !PerformanceRecorder.recording()) row.flash(Component.translatable("ephemera.recording.world"), 3000L);
+					else PerformanceRecorder.toggle();
+				}));
+				r.add(new SettingRow.Action("openRecordings", host -> {
+					PerformanceRecorder.folder().toFile().mkdirs();
+					Util.getPlatform().openPath(PerformanceRecorder.folder());
+				}));
 				r.add(new SettingRow.Header("ephemera.tab.diagnostics"));
 				r.add(SettingRow.frametimeGraph());
 				r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));

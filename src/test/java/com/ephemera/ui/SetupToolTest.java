@@ -12,7 +12,7 @@ import net.minecraft.network.chat.Component;
 import org.junit.jupiter.api.Test;
 
 class SetupToolTest {
-	private static final PcProfile PC = PcProfile.of("Intel(R) HD Graphics 4000", "Intel", 4, 4096);
+	private static final PcProfile PC = PcProfile.of("Intel(R) HD Graphics 4000", "Intel", 4, 4096, 60);
 
 	private static final class Host implements SettingRow.Host {
 		final List<String> changed = new ArrayList<>();

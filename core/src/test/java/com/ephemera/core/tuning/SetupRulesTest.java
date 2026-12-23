@@ -14,8 +14,8 @@ class SetupRulesTest {
 	private enum Filter { NONE, RGSS, ANISOTROPIC }
 	private enum Particles { ALL, DECREASED, MINIMAL }
 
-	private static final PcProfile LAPTOP = PcProfile.of("Intel(R) HD Graphics 4000", "Intel", 4, 2048);
-	private static final PcProfile DESKTOP = PcProfile.of("NVIDIA GeForce RTX 3060/PCIe/SSE2", "NVIDIA Corporation", 16, 6144);
+	private static final PcProfile LAPTOP = PcProfile.of("Intel(R) HD Graphics 4000", "Intel", 4, 2048, 60);
+	private static final PcProfile DESKTOP = PcProfile.of("NVIDIA GeForce RTX 3060/PCIe/SSE2", "NVIDIA Corporation", 16, 6144, 60);
 
 	private static Map<String, Object> settings() {
 		Map<String, Object> v = new LinkedHashMap<>();
@@ -43,11 +43,11 @@ class SetupRulesTest {
 	void pcsAreSortedByTheirParts() {
 		assertEquals(Tier.BASIC, LAPTOP.tier());
 		assertEquals(Tier.STRONG, DESKTOP.tier());
-		assertEquals(Tier.BASIC, PcProfile.of("AMD Radeon(TM) Vega 8 Graphics", "ATI Technologies Inc.", 8, 4096).tier());
-		assertEquals(Tier.STANDARD, PcProfile.of("AMD Radeon 780M Graphics", "ATI Technologies Inc.", 16, 4096).tier());
-		assertEquals(Tier.STANDARD, PcProfile.of("AMD Radeon RX 580", "ATI Technologies Inc.", 8, 4096).tier());
-		assertEquals(Tier.BASIC, PcProfile.of("llvmpipe (LLVM 17)", "Mesa", 8, 4096).tier());
-		assertEquals(Tier.STRONG, PcProfile.of(null, null, 16, 4096).tier());
+		assertEquals(Tier.BASIC, PcProfile.of("AMD Radeon(TM) Vega 8 Graphics", "ATI Technologies Inc.", 8, 4096, 60).tier());
+		assertEquals(Tier.STANDARD, PcProfile.of("AMD Radeon 780M Graphics", "ATI Technologies Inc.", 16, 4096, 60).tier());
+		assertEquals(Tier.STANDARD, PcProfile.of("AMD Radeon RX 580", "ATI Technologies Inc.", 8, 4096, 60).tier());
+		assertEquals(Tier.BASIC, PcProfile.of("llvmpipe (LLVM 17)", "Mesa", 8, 4096, 60).tier());
+		assertEquals(Tier.STRONG, PcProfile.of(null, null, 16, 4096, 60).tier());
 	}
 
 	@Test
@@ -59,7 +59,8 @@ class SetupRulesTest {
 		assertEquals(Particles.MINIMAL, v.get("options.particles"));
 		assertEquals(Filter.NONE, v.get("options.textureFiltering"));
 		assertEquals(false, v.get("options.vsync"));
-		assertEquals(260, v.get("options.framerateLimit"));
+		assertEquals(60, v.get("options.framerateLimit"), "more than the screen shows only makes heat");
+		assertEquals(260, apply(Goal.MAX_FPS, DESKTOP, settings(), false).get("options.framerateLimit"));
 		assertEquals(90, v.get("options.fov"));
 		assertEquals(true, v.get("engineFastLighting"));
 		assertEquals(0, v.get("chunkBuilderThreads"));
@@ -115,7 +116,7 @@ class SetupRulesTest {
 		assertFalse(SetupRules.plan(Goal.QUALITY, DESKTOP, fast, 0, false).changes().isEmpty());
 		assertFalse(SetupRules.plan(Goal.MAX_FPS, DESKTOP, pretty, 0, false).changes().isEmpty());
 		assertEquals(20, pretty.get("options.renderDistance"));
-		PcProfile tight = PcProfile.of("NVIDIA GeForce GTX 1650", "NVIDIA Corporation", 8, 2048);
+		PcProfile tight = PcProfile.of("NVIDIA GeForce GTX 1650", "NVIDIA Corporation", 8, 2048, 60);
 		Map<String, Object> far = settings();
 		far.put("options.renderDistance", 32);
 		assertEquals(16, apply(Goal.QUALITY, tight, far, false).get("options.renderDistance"), "little memory");

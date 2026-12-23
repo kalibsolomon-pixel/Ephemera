@@ -6,6 +6,7 @@
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
     "engine.FeatureRenderDispatcherModelsMixin",
+    "engine.RecorderSwapMixin",
     "fastwrite.ItemQuadMixin",
     "fastwrite.ItemQuadRunMixin",
     "fastwrite.VertexRunPairMixin",
