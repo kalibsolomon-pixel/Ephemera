@@ -141,7 +141,7 @@ enum SettingsTab {
 			case VISUALS -> visuals(r, c, vanilla);
 			case INTERFACE -> gui(r, c, vanilla);
 			case ENGINE -> engine(r, c);
-			case DIAGNOSTICS -> diagnostics(r, c);
+			case DIAGNOSTICS -> diagnostics(r, c, vanilla);
 		}
 		return r;
 	}
@@ -441,7 +441,14 @@ enum SettingsTab {
 			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
 	}
 
-	private static void diagnostics(List<SettingRow> r, EphemeraConfig c) {
+	private static void diagnostics(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {
+		SetupTool.add(r, c, () -> {
+			List<SettingRow> pages = new ArrayList<>();
+			for (SettingsTab tab : ALL_TABS) {
+				if (tab != DIAGNOSTICS) pages.addAll(tab.rows(c, vanilla));
+			}
+			return pages;
+		});
 		r.add(new SettingRow.Header("ephemera.section.live"));
 		r.add(SettingRow.frametimeGraph());
 		toggles(r, c, "stutterRecorder");
@@ -585,7 +592,7 @@ enum SettingsTab {
 				if (matchesAllWords(words, label, null, null, null)) {
 					found.add(labels++, row);
 				} else {
-					Component description = row.description();
+					Component description = row.searchText();
 					String descText = description == null ? null : description.getString();
 					if (matchesAllWords(words, page, section, label, descText)) {
 						found.add(row);

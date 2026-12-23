@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -44,6 +45,11 @@ abstract class SettingRow {
 
 		/** The user changed {@code binding}'s value. */
 		void changed(Binding<?> binding);
+
+		/** Runs an edit of several settings as one step for Undo. */
+		default void bulkEdit(Runnable edit) {
+			edit.run();
+		}
 
 		/** Current search query; matching words in row labels are tinted. Empty when not searching. */
 		default String highlight() {
@@ -132,6 +138,11 @@ abstract class SettingRow {
 
 	Component description() {
 		return null;
+	}
+
+	/** What a search looks through besides the title. */
+	Component searchText() {
+		return description();
 	}
 
 	/** "Default: ..." text for the tooltip, or null. */
@@ -358,6 +369,11 @@ abstract class SettingRow {
 			this.parentFieldId = fieldId;
 			enabledWhen(condition);
 			return this;
+		}
+
+		/** Whether a value set now counts, at the latest once the option it depends on is on. */
+		boolean settable() {
+			return enabled() || disabledReason == null && parentFieldId != null;
 		}
 
 		/** "Requires: <Parent>" tooltip note when disabled solely because a parent option is off. */
@@ -1099,7 +1115,8 @@ abstract class SettingRow {
 		private final String id;
 		private final Component label;
 		private final Component description;
-		private final Consumer<Host> action;
+		private final BiConsumer<Action, Host> action;
+		private Supplier<Component> liveDescription;
 		private Component feedbackLabel;
 		private long feedbackDurationNs;
 		private long feedbackUntilNs;
@@ -1115,6 +1132,10 @@ abstract class SettingRow {
 		private int cachedFittedW;
 
 		Action(String id, Consumer<Host> action) {
+			this(id, (row, host) -> action.accept(host));
+		}
+
+		Action(String id, BiConsumer<Action, Host> action) {
 			this.id = id;
 			this.label = Component.translatable("ephemera.action." + id);
 			String tooltip = "ephemera.tooltip." + id;
@@ -1126,6 +1147,20 @@ abstract class SettingRow {
 			this.feedbackLabel = Component.translatable(feedbackKey);
 			this.feedbackDurationNs = durationMs * 1_000_000L;
 			return this;
+		}
+
+		/** Replaces the tooltip with one that is made when it shows. Search keeps the fixed text. */
+		Action describedBy(Supplier<Component> description) {
+			this.liveDescription = description;
+			return this;
+		}
+
+		/** Shows {@code message} in place of the label for a moment. */
+		void flash(Component message, long durationMs) {
+			feedbackLabel = message;
+			cachedLang = null;
+			feedbackUntilNs = System.nanoTime() + durationMs * 1_000_000L;
+			feedbackActive = true;
 		}
 
 		@Override
@@ -1145,6 +1180,11 @@ abstract class SettingRow {
 
 		@Override
 		Component description() {
+			return liveDescription != null ? liveDescription.get() : description;
+		}
+
+		@Override
+		Component searchText() {
 			return description;
 		}
 
@@ -1186,7 +1226,7 @@ abstract class SettingRow {
 
 		@Override
 		boolean activate(Host host) {
-			action.accept(host);
+			action.accept(this, host);
 			if (feedbackLabel != null && feedbackDurationNs > 0L) {
 				feedbackUntilNs = System.nanoTime() + feedbackDurationNs;
 				feedbackActive = true;

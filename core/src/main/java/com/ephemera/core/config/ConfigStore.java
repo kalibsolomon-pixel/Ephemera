@@ -130,6 +130,8 @@ public final class ConfigStore {
 		if (c.backendVulkanLowLatency == null) c.backendVulkanLowLatency = EphemeraConfig.VulkanLowLatencyMode.REFLEX;
 		if (c.diagnosticsHudCorner == null) c.diagnosticsHudCorner = EphemeraConfig.DiagnosticsHudCorner.TOP_LEFT;
 		if (c.diagnosticsHudScale == null) c.diagnosticsHudScale = EphemeraConfig.DiagnosticsHudScale.AUTO;
+		if (c.setupGoal == null) c.setupGoal = "";
+		c.setupLighter = Math.max(0, Math.min(3, c.setupLighter));
 		c.leavesCullingDepth = Math.max(1, Math.min(4, c.leavesCullingDepth));
 		c.drawDistancePlayers = DrawDistancePolicy.clamp(c.drawDistancePlayers);
 		c.drawDistanceMobs = DrawDistancePolicy.clamp(c.drawDistanceMobs);

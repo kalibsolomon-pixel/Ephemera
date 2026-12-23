@@ -137,6 +137,13 @@ enum SettingsTab {
 					"loadingSkipTitleFade", "loadingSkipLevelLoadDelay");
 			}
 			case DIAGNOSTICS -> {
+				SetupTool.add(r, c, () -> {
+					List<SettingRow> pages = new ArrayList<>();
+					for (SettingsTab tab : ALL_TABS) {
+						if (tab != DIAGNOSTICS) pages.addAll(tab.rows(c, vanilla));
+					}
+					return pages;
+				});
 				r.add(new SettingRow.Header("ephemera.tab.diagnostics"));
 				r.add(SettingRow.frametimeGraph());
 				r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
@@ -181,7 +188,7 @@ enum SettingsTab {
 				if (matchesAllWords(words, label, null, null, null)) {
 					found.add(labels++, row);
 				} else {
-					Component description = row.description();
+					Component description = row.searchText();
 					String descText = description == null ? null : description.getString();
 					if (matchesAllWords(words, page, section, label, descText)) {
 						found.add(row);

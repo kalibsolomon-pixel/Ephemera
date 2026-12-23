@@ -537,14 +537,21 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			return;
 		}
 		resetArmed = false;
-		UndoState before = captureState();
-		bulk = true;
-		try {
+		bulkEdit(() -> {
 			for (SettingRow row : rows) {
 				if (row instanceof SettingRow.OptionRow<?> option) {
 					option.reset(this);
 				}
 			}
+		});
+	}
+
+	@Override
+	public void bulkEdit(Runnable edit) {
+		UndoState before = captureState();
+		bulk = true;
+		try {
+			edit.run();
 		} finally {
 			bulk = false;
 		}

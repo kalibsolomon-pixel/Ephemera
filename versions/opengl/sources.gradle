@@ -16,7 +16,7 @@ def shared = [
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
 		'engine/common/PacketUtf8'],
 	client: ['mixin/*', 'startup/*', 'visuals/TerrainFilterPreview', 'ui/Binding', 'ui/EphemeraSettingsScreen',
-		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint',
+		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint', 'ui/SetupTool',
 		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph',
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
@@ -25,7 +25,7 @@ def shared = [
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/InstanceStaging'],
-	test: ['ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
+	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]

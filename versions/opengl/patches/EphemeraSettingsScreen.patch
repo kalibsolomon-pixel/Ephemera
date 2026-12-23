@@ -90,7 +90,7 @@
 -			reloadShaders();
 -		}
  	}
-@@ -632,9 +601,4 @@
+@@ -639,9 +608,4 @@
  	private void afterBulkChange() {
  		ConfigStore.sanitize(cfg);
 -		GuiFeatures.init();
@@ -100,7 +100,7 @@
 -		applyDisplayRuntime();
  		recomputeDirty();
  		refreshCachedGates();
-@@ -712,31 +676,7 @@
+@@ -719,31 +683,7 @@
  	}
  
 -	private boolean meshShadersActive() {
@@ -134,7 +134,7 @@
 +		pendingRestartFields.addAll(RestartGate.changedSinceStartup(cfg));
 +		restartRequiredCached = !pendingRestartFields.isEmpty() || VideoWindow.restartRequired(vanilla.options);
  	}
-@@ -751,7 +691,3 @@
+@@ -758,7 +698,3 @@
  			changes.refresh();
  		}
 -	}
@@ -142,13 +142,13 @@
 -	private boolean shaderReloadPending() {
 -		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
  	}
-@@ -769,4 +705,4 @@
+@@ -776,4 +712,4 @@
  	@Override
  	public void copyDiagnosticsReport() {
 -		minecraft.keyboardHandler.setClipboard(SettingsTab.buildDiagnosticsReport(cfg));
 +		minecraft.keyboardHandler.setClipboard(VisualsDiagnostics.report(VERSION, MC_VERSION));
  	}
-@@ -800,24 +736,3 @@
+@@ -807,24 +743,3 @@
  	public String highlight() {
  		return query;
 -	}
@@ -173,7 +173,7 @@
 -			}
 -		}
  	}
-@@ -960,20 +875,4 @@
+@@ -967,20 +882,4 @@
  			return;
  		}
 -		String field = binding.id();
@@ -194,13 +194,13 @@
 -			}
 -		}
  	}
-@@ -1070,4 +969,5 @@
+@@ -1077,4 +976,5 @@
  	@Override
  	public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float partialTick) {
 +		VisualsDiagnostics.onFrame();
  		if (VideoPalette.refresh()) {
  			searchBox.setTextColor(colors.text);
-@@ -1175,8 +1075,8 @@
+@@ -1182,8 +1082,8 @@
  		}
  
 -		int hz = EphemeraPacerRuntime.detectedRefreshRate(minecraft);
@@ -211,20 +211,20 @@
 +			String api = VisualsDiagnostics.backendName();
  			displayLabel = hz > 0 && api != null ? api + " · " + hz + " Hz" : VisualsDiagnostics.backendName();
  		}
-@@ -1192,5 +1092,5 @@
+@@ -1199,5 +1099,5 @@
  		// Live health dot: red while a mixin failed, amber under external shader packs, else green.
  		int dotColor = MixinHealth.hasAnyFailure() ? UiTheme.BAD
 -			: VisualsRuntime.externalShadersActive() ? UiTheme.WARN : UiTheme.GOOD;
 +			: IrisCompatService.INSTANCE.isExternalShaderPackActive() ? UiTheme.WARN : UiTheme.GOOD;
  		int dotY = titleY + (TOP_ROW_H - dot) / 2;
  		VideoSurface.draw(g, startX, dotY, dot, dot, 2, dotColor, 0);
-@@ -1988,4 +1888,4 @@
+@@ -1995,4 +1895,4 @@
  
 -	private static final Component STATUS_RESTART = Component.translatable("options.restartRequired");
 +	private static final Component STATUS_RESTART = Component.translatable("ephemera.ui.gate.restart");
  	private static final Component STATUS_SHADER = Component.translatable("ephemera.ui.shaderReload");
  	private static final Component STATUS_UNSAVED = Component.translatable("ephemera.ui.unsaved");
-@@ -2007,35 +1907,4 @@
+@@ -2014,35 +1914,4 @@
  	private boolean restartRequired() {
  		return restartRequiredCached;
 -	}
@@ -260,7 +260,7 @@
 -		return false;
  	}
  
-@@ -2046,15 +1915,10 @@
+@@ -2053,15 +1922,10 @@
  	public static final class RestartGate {
  		public static final Set<String> RESTART_REQUIRED_FIELDS = Set.of(
 -			"terrainEngineEnabled", "terrainVulkanMeshShaders", "terrainAsyncGraphUpdates",
@@ -282,7 +282,7 @@
 +			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves");
  		private static final Field[] FIELDS = resolve();
  		private static EphemeraConfig startupConfig;
-@@ -2076,19 +1940,3 @@
+@@ -2083,19 +1947,3 @@
  		public static synchronized List<String> changedSinceStartup(EphemeraConfig cfg) {
  			return startupConfig == null ? List.of() : changed(startupConfig, cfg);
 -		}
