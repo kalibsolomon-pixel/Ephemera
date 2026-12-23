@@ -118,12 +118,18 @@ enum SettingsTab {
 				r.add(new SettingRow.Header("ephemera.section.chunks"));
 				toggles(r, c, "terrainFastFrustumAndGrid", "terrainFastTranslucentSort",
 					"terrainPrefixSumBiomeBlend", "terrainBitmaskMeshing");
-				toggles(r, c, "terrainMultiDraw");
+				toggles(r, c, "terrainMultiDraw", "terrainAnimateOnlyVisibleTextures");
 				vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
 				r.add(new SettingRow.Header("ephemera.section.entities"));
 				toggles(r, c, "entityGpuInstancing");
 				r.add(new SettingRow.Header("ephemera.section.gui"));
 				toggles(r, c, "guiHudRefreshPacing");
+				if (MixinHealth.isApplied("GuiItemPaceMixin")) {
+					toggles(r, c, "guiGlintRateLimit");
+					Binding.Config<Number> glint = new Binding.Config<>(c, "guiGlintFps", v -> text("ephemera.unit.fps", v.intValue()));
+					r.add(new SettingRow.Slider<>(glint, SettingRow.SliderModel.range(10, 240, 5, glint.isIntField()), false)
+						.dependsOn("guiGlintRateLimit", () -> c.guiGlintRateLimit));
+				}
 			}
 			case ENGINE -> {
 				r.add(new SettingRow.Header("ephemera.section.engine"));

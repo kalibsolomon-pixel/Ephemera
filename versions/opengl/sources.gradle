@@ -21,7 +21,7 @@ def shared = [
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
 		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
-		'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
+		'render/terrain/AnimatedSpriteHandle', 'render/terrain/AnimationStateHandle', 'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/InstanceStaging'],
