@@ -621,8 +621,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			return;
 		}
 		if (EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.REFLEX
-			|| VulkanNativeLowLatency.available()) {
-			// Only the emulated Reflex reads these timestamps; the native driver path times frames itself.
+			|| VulkanLowLatencyRuntime.driverPacesFrame()) {
+			// Only the emulated Reflex and capped frames read these timestamps. Drivers time frames themselves.
 			return;
 		}
 		if (cmd == null) {
@@ -842,33 +842,31 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		// sub-millisecond waits spin cleanly with zero OS oversleep and instant GPU-done early exit.
 		long overshootNs = Math.max(250_000L, EphemeraPacerRuntime.pacer().adaptiveOvershootMicros() * 1_000L);
 		long parkFloorNs = Math.max(1_200_000L, overshootNs + 600_000L);
+		boolean completed = false;
 		if (waitNs > parkFloorNs) {
 			long parkReqNs = waitNs - overshootNs - 350_000L;
 			long parkStartNs = System.nanoTime();
 			Win32DisplayRuntime.parkNanos(parkReqNs);
 			EphemeraPacerRuntime.pacer().observeParkOvershoot(parkReqNs, System.nanoTime() - parkStartNs);
-			if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
-				return true;
-			}
+			completed = ephemera$isSubmitCompleteNonBlocking(lastSubmit);
 		}
 		long lastPollNs = System.nanoTime();
 		int spins = 0;
-		while (true) {
+		while (!completed) {
 			long cur = System.nanoTime();
 			if (cur >= deadline) {
 				break;
 			}
 			if (cur - lastPollNs >= 25_000L) {
 				lastPollNs = cur;
-				if (ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
-					break;
-				}
+				completed = ephemera$isSubmitCompleteNonBlocking(lastSubmit);
 			}
 			Thread.onSpinWait();
 			if ((++spins & 7) == 0) {
 				Thread.onSpinWait();
 			}
 		}
+		if (completed) ctrl.observeGpuCompletion();
 		if (VulkanDiagTracker.ENABLED) {
 			VulkanDiagTracker.recordReflexWait(System.nanoTime() - now);
 		}

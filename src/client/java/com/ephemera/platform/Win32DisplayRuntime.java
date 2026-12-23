@@ -1,6 +1,7 @@
 package com.ephemera.platform;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.pacing.EphemeraFramePacer;
 import net.minecraft.util.Util;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
@@ -15,7 +16,6 @@ import java.nio.LongBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -604,13 +604,13 @@ public final class Win32DisplayRuntime {
 			// caller's deadline and a racing shutdown drains quickly. The pacer re-parks
 			// (bounded retries) and spins to the exact deadline, so the early wake is
 			// corrected without any nanoTime() on the hot success path.
-			LockSupport.parkNanos(Math.min(nanos, 1_000_000L));
+			EphemeraFramePacer.parkKeepingInterrupt(Math.min(nanos, 1_000_000L));
 			return;
 		}
 		// Timer never initialized (pre-1803 Windows / runtime off): keep the full-length
 		// vanilla-style park — LockSupport's tick overshoot here is what the high-resolution
 		// timer path exists to avoid, but capping would wake the frame pacer early every frame.
-		LockSupport.parkNanos(nanos);
+		EphemeraFramePacer.parkKeepingInterrupt(nanos);
 	}
 
 	private static synchronized void shutdownCleanup() {

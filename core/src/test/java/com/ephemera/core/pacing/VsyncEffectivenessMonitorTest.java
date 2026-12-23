@@ -6,6 +6,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class VsyncEffectivenessMonitorTest {
 	@Test
+	void onlyCapsThatDivideTheRefreshRateFollowIt() {
+		assertEquals(1, VsyncEffectivenessMonitor.refreshesPerFrame(240, 240));
+		assertEquals(2, VsyncEffectivenessMonitor.refreshesPerFrame(120, 240));
+		assertEquals(4, VsyncEffectivenessMonitor.refreshesPerFrame(60, 240));
+		for (int cap : new int[]{0, 30, 100, 141, 200, 237, 239, 241, 260}) {
+			assertEquals(0, VsyncEffectivenessMonitor.refreshesPerFrame(cap, 240), cap + " FPS");
+		}
+	}
+
+	@Test
 	void reflexCanControlFreeRunningLatestReadyOnlyAfterAsyncHandoff() {
 		assertTrue(VsyncEffectivenessMonitor.presentationPacesInput(false, false, true, false));
 		assertFalse(VsyncEffectivenessMonitor.presentationPacesInput(false, false, true, true));
@@ -45,6 +55,24 @@ final class VsyncEffectivenessMonitorTest {
 		assertFalse(VsyncEffectivenessMonitor.defersToVsync(false, false, false, 0));
 		assertFalse(VsyncEffectivenessMonitor.defersToVsync(false, true, false, 0));
 		assertFalse(VsyncEffectivenessMonitor.capsToRefresh(false, false, false, 0));
+	}
+
+	@Test
+	void explicit240CapRecoversFromDriverBypassAfterTheQueueBurst() {
+		for (int cap : new int[]{0, 240, 360}) {
+			var monitor = new VsyncEffectivenessMonitor();
+			long now = 1_000_000_000;
+			monitor.observeVsyncFrame(now, 240, false, cap);
+			for (int i = 0; i < 4; i++) {
+				assertFalse(monitor.observeVsyncFrame(now += 500_000, 240, false, cap));
+			}
+			monitor.observePresentBlock(2_000_000, 240);
+			// OpenGL intervals from a 240 Hz borderless camera pan.
+			for (int us : new int[]{944, 1375, 1598, 578, 875, 862, 1345}) {
+				assertFalse(monitor.observeVsyncFrame(now += us * 1000L, 240, false, cap));
+			}
+			assertEquals(cap == 240, monitor.observeVsyncFrame(now + 555_000, 240, false, cap));
+		}
 	}
 
 	@Test

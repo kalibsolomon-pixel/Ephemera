@@ -8,6 +8,35 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanReflexControllerTest {
 	@Test
+	void completedSubmitStaysRetiredWhenWorkerConfirmsAPause() {
+		var ctrl = new VulkanReflexController();
+		long t = 1_000_000_000L;
+		ctrl.observeHardwareGpuSample(1_000_000, 0, false, t);
+		ctrl.observeSubmitArrival(1, t, false, t - 350_000, false, 0, false);
+		t += 100_000_000;
+		ctrl.observeSubmitArrival(2, t, true, t - 300_000, false, 0, false);
+		ctrl.observeGpuCompletion();
+		ctrl.observeSubmitArrival(2, t + 50_000, false, t - 300_000, false, 0, false);
+		t += 750_000;
+		ctrl.observeSubmitArrival(3, t, false, t - 350_000, false, 0, false);
+		assertEquals(600_000, ctrl.computePreInputWaitNs(t, false, false));
+	}
+
+	@Test
+	void lateArrivalTimestampCannotResurrectCompletedGpuWork() {
+		var ctrl = new VulkanReflexController();
+		long enqueue = 1_000_000_000L;
+		ctrl.observeHardwareGpuSample(1_000_000, 0, false, enqueue);
+		ctrl.observeSubmitArrival(1, enqueue, true, enqueue - 300_000, false, 0, false);
+		assertEquals(0, ctrl.computePreInputWaitNs(enqueue + 400_000, false, true));
+		ctrl.observeSubmitArrival(1, enqueue + 50_000, false, enqueue - 300_000, false, 0, false);
+		assertEquals(0, ctrl.computePreInputWaitNs(enqueue + 410_000, false, false));
+		long next = enqueue + 750_000;
+		ctrl.observeSubmitArrival(2, next, false, next - 350_000, false, 0, false);
+		assertEquals(600_000, ctrl.computePreInputWaitNs(next, false, false));
+	}
+
+	@Test
 	void isolatedSubmitStallKeepsTheNextInputQueueShallow() {
 		var ctrl = new VulkanReflexController();
 		long now = 1_000_000_000L;

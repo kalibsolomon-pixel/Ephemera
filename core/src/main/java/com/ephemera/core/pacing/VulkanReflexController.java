@@ -47,6 +47,7 @@ public final class VulkanReflexController {
 	private long predictedGpuEndNs;
 	private long lastObservedSubmitId;
 	private boolean lastObservedEstimated;
+	private boolean lastSubmitComplete;
 	private long preStepArriveNs;
 	private long preStepAwaitBlockReturnNs;
 	private long preStepPredictedGpuEndNs;
@@ -82,6 +83,7 @@ public final class VulkanReflexController {
 		predictedGpuEndNs = 0L;
 		lastObservedSubmitId = 0L;
 		lastObservedEstimated = false;
+		lastSubmitComplete = false;
 		preStepArriveNs = 0L;
 		preStepAwaitBlockReturnNs = 0L;
 		preStepPredictedGpuEndNs = 0L;
@@ -208,6 +210,7 @@ public final class VulkanReflexController {
 			preStepPredictedGpuEndNs = predictedGpuEndNs;
 			preStepFallbackDelayNs = fallbackDelayNs;
 			lastObservedSubmitId = submitIndex;
+			lastSubmitComplete = false;
 		}
 		lastObservedEstimated = estimated;
 
@@ -216,7 +219,7 @@ public final class VulkanReflexController {
 			if (gap > PAUSE_GAP_NS || gap < 0L) {
 				lastArriveNs = arriveNs;
 				lastAwaitBlockReturnNs = 0L;
-				predictedGpuEndNs = hasGpuTiming ? (arriveNs + emaGpuBusyNs) : 0L;
+				predictedGpuEndNs = hasGpuTiming && !lastSubmitComplete ? arriveNs + emaGpuBusyNs : 0L;
 				fallbackDelayNs = 0L;
 				// GPU retirement can update this streak between the provisional and
 				// measured arrivals. Only a confirmed discontinuity can reset it here.
@@ -229,7 +232,7 @@ public final class VulkanReflexController {
 		}
 		lastArriveNs = arriveNs;
 		lastAwaitBlockReturnNs = awaitBlockReturnNs;
-		if (hasGpuTiming) {
+		if (hasGpuTiming && !lastSubmitComplete) {
 			long floorStart = Math.max(arriveNs, awaitBlockReturnNs);
 			// FIFO GPU queue prediction: Frame S starts once both submitted AND previous GPU work retires.
 			// Clamp predicted start to at most 1 queued frame ahead of arriveNs so small EMA errors never drift.
@@ -288,11 +291,8 @@ public final class VulkanReflexController {
 	 * (CPU-bound, VSync, or frame-capped) or when the idle-gap safety governor is cooling down.
 	 */
 	public long computePreInputWaitNs(long nowNs, boolean nextFrameIsTick, boolean prevGpuFrameDone) {
-		if (prevGpuFrameDone || lastArriveNs <= 0L) {
-			if (prevGpuFrameDone && predictedGpuEndNs > nowNs) {
-				// Ground truth: real GPU already finished Frame S, snap predicted end down to nowNs.
-				predictedGpuEndNs = nowNs;
-			}
+		if (prevGpuFrameDone) observeGpuCompletion();
+		if (lastSubmitComplete || lastArriveNs <= 0L) {
 			return 0L;
 		}
 		if (governorSuspendUntilNs != 0L && nowNs < governorSuspendUntilNs) {
@@ -318,6 +318,13 @@ public final class VulkanReflexController {
 		long elapsed = nowNs - lastArriveNs;
 		long remaining = fallbackDelayNs - Math.max(0L, elapsed);
 		return remaining > 0L ? remaining : 0L;
+	}
+
+	/** A signalled timeline supersedes even a pending worker timestamp for this submit. */
+	public void observeGpuCompletion() {
+		lastSubmitComplete = true;
+		predictedGpuEndNs = 0L;
+		preStepPredictedGpuEndNs = 0L;
 	}
 
 	public long marginNs() { return marginNs; }
