@@ -15,7 +15,7 @@ import org.lwjgl.opengl.GL33C;
 final class GpuClock {
 	private static final int SLOTS = 6, NOTES = 24, EVERY = 4;
 	/** Sections of the 1.21.11 and 26.1.2 renderer that draw. Anything else counts as "other". */
-	static final java.util.Set<String> SECTIONS = java.util.Set.of("sky", "terrain", "renderFeatures", "submitEntities", "submitBlockEntities",
+	static final java.util.Set<String> SECTIONS = java.util.Set.of("sky", "terrain", "renderFeatures", "renderSolidFeatures", "renderTranslucentFeatures", "submitEntities", "submitBlockEntities",
 		"translucent", "string", "clouds", "weather", "particles", "hand", "screenEffects", "blur", "guiRendering", "gui", "blit", "present");
 
 	private final int[][] queries = new int[SLOTS][NOTES];
