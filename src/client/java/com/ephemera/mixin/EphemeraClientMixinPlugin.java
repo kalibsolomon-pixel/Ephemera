@@ -141,6 +141,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("FeatureRenderDispatcherPrepareFastMixin", "vulkanmod", "immediatelyfast");
 		registerYield("RenderTypeScissorFastMixin", "vulkanmod", "immediatelyfast");
 		registerYield("CommandEncoderRenderPassFastMixin", "vulkanmod");
+		registerYield("InternalRenderPassMixin", "vulkanmod");
 		registerYield("RenderPassDescriptorFastMixin", "vulkanmod");
 		registerYield("PhaseSubmitGrouperPoolMixin", "vulkanmod");
 		registerYield("PreparedFrameListRecycleMixin", "vulkanmod");
@@ -410,7 +411,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "StagedVertexBufferEndDrawMixin", "StagedVertexBufferUploadMixin",
 				 "StagedVertexBufferBuilderPoolMixin", "StagedVertexBufferSortFastMixin", "BufferBuilderResetAccess",
 				 "GpuDeviceCommandEncoderCacheMixin",
-				 "CommandEncoderRenderPassFastMixin", "RenderPassDescriptorFastMixin", "FeatureRendererMapFastMixin",
+				 "CommandEncoderRenderPassFastMixin", "InternalRenderPassMixin", "RenderPassDescriptorFastMixin", "FeatureRendererMapFastMixin",
 				 "FeatureRenderDispatcherPrepareFastMixin", "RenderTypeScissorFastMixin",
 				 "FrameGraphPassPoolMixin", "FrameGraphResourcesMixin", "PhaseSubmitGrouperPoolMixin", "PreparedFrameListRecycleMixin", "PreparedGroupSliceMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanModernGpu;

@@ -89,6 +89,15 @@ final class PresentPipelineOrderTest {
 	}
 
 	@Test
+	void onlyRepeatedIdleGapsShortenWorkerSpin() {
+		long normal = VulkanAsyncPresenter.idleSpinNs(false, false, 0);
+		assertEquals(normal, VulkanAsyncPresenter.idleSpinNs(false, false, 7));
+		assertEquals(normal, VulkanAsyncPresenter.idleSpinNs(false, true, 8));
+		assertTrue(VulkanAsyncPresenter.idleSpinNs(false, false, 8) < normal);
+		assertEquals(40_000L, VulkanAsyncPresenter.idleSpinNs(true, true, 8));
+	}
+
+	@Test
 	void singleLanePresentsAfterItsSubmitThenAcquires() {
 		VulkanAsyncPresenter.enqueueSubmit(null, 5L);
 		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 200L, 3, 0L);

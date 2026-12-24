@@ -29,6 +29,29 @@ import org.joml.Vector3fc;
  */
 public final class DrawDistanceLimits {
 	private static final DisplayTextBounds TEXT = new DisplayTextBounds();
+	// A display's interpolation endpoints stay fixed until its render state
+	// changes. Cache only their extent, never the camera-relative decision.
+	private static final DisplayExtent[] EXTENTS = new DisplayExtent[256];
+
+	static final class DisplayExtent {
+		private Display.GenericInterpolator<Transformation> source;
+		float reach, scale;
+	}
+
+	static DisplayExtent extent(int id, Display.GenericInterpolator<Transformation> transform) {
+		int slot = id & (EXTENTS.length - 1);
+		DisplayExtent result = EXTENTS[slot];
+		if (result == null) EXTENTS[slot] = result = new DisplayExtent();
+		if (result.source != transform) {
+			Transformation from = transform.get(0f), to = transform.get(1f);
+			result.reach = Math.max(from.translation().length(), to.translation().length());
+			result.scale = Math.max(largest(from.scale()), largest(to.scale()));
+			// Foreign interpolators may read mutable state even at fixed endpoints.
+			result.source = transform.getClass().getNestHost() == Display.class ? transform : null;
+		}
+		return result;
+	}
+
 	private static boolean active;
 	private static double camX, camY, camZ;
 	private static int players, mobs, details, blockEntities;
@@ -39,6 +62,7 @@ public final class DrawDistanceLimits {
 	private DrawDistanceLimits() {}
 
 	public static void beginFrame(EphemeraConfig cfg, double x, double y, double z) {
+		if (active && !cfg.drawDistanceLimits) java.util.Arrays.fill(EXTENTS, null);
 		active = cfg.drawDistanceLimits;
 		camX = x;
 		camY = y;
@@ -98,9 +122,9 @@ public final class DrawDistanceLimits {
 	private static boolean hides(Display display, double distanceSq, int limit) {
 		Display.RenderState state = display.renderState();
 		if (state == null) return true;
-		Transformation from = state.transformation().get(0f), to = state.transformation().get(1f);
-		double nearest = Math.sqrt(distanceSq) - Math.max(from.translation().length(), to.translation().length());
-		float scale = Math.max(largest(from.scale()), largest(to.scale()));
+		DisplayExtent extent = extent(display.getId(), state.transformation());
+		double nearest = Math.sqrt(distanceSq) - extent.reach;
+		float scale = extent.scale;
 		if (nearest <= 0 || !DrawDistancePolicy.hides(nearest * nearest, limit, scale)) return false;
 		if (!(display instanceof Display.TextDisplay text)) return true;
 		// A leaderboard of many lines is one entity without a size.
