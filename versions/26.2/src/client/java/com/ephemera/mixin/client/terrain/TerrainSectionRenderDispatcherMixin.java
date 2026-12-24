@@ -98,7 +98,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			int threads = ChunkBuildExecutor.threads(configured, bufferPool.getFreeBufferCount(),
 				Runtime.getRuntime().availableProcessors());
 			if (configured == 0) {
-				int autoCap = Integer.getInteger("ephemera.chunkBuildAutoCap", 4);
+				int autoCap = Integer.getInteger("ephemera.chunkBuildAutoCap", 0);
 				if (autoCap > 0 && threads > autoCap) {
 					threads = autoCap;
 				}
@@ -106,7 +106,11 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			ChunkBuildExecutor pool = new ChunkBuildExecutor(threads, r -> {
 				Thread t = new Thread(() -> {
 					com.ephemera.platform.Win32DisplayRuntime.configureBackgroundWorkerThread();
-					r.run();
+					try {
+						r.run();
+					} finally {
+						com.ephemera.platform.Win32DisplayRuntime.unregisterBackgroundWorkerThread();
+					}
 				}, "Ephemera-ChunkBuild-" + EPHEMERA$CHUNK_BUILD_THREAD.incrementAndGet());
 				t.setDaemon(true);
 				t.setPriority(Thread.NORM_PRIORITY - 1);

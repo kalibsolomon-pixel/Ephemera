@@ -6,6 +6,7 @@
   "plugin": "com.ephemera.mixin.EphemeraCommonMixinPlugin",
   "mixins": [
     "ArrayVoxelShapeMixin",
+    "AttributeMapFastMixin",
     "BlockCollisionsFastMixin",
     "BlockGetterFastMixin",
     "BlockLightMapCopyMixin",

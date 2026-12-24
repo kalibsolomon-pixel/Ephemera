@@ -109,6 +109,10 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique private static final long EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS = 150_000L;
 	@Unique private static final long EPHEMERA$SUBOPTIMAL_COOLDOWN_NS = 2_000_000_000L;
+	@Unique private static final boolean EPHEMERA$BLIT_WAIT_STAGE =
+		!"false".equals(System.getProperty("ephemera.vulkan.blitWaitStage"));
+	@Unique private static final int EPHEMERA$DEEP_ACQUIRE_DEPTH =
+		Math.max(2, Math.min(3, Integer.getInteger("ephemera.vulkan.deepAcquireDepth", 3)));
 
 	@Unique private long ephemera$t0;
 	@Unique private long ephemera$acquireStartNs;
@@ -199,6 +203,21 @@ abstract class VulkanGpuSurfaceMixin {
 		if (ephemera$drainCount < ephemera$drainSemaphores.length) {
 			ephemera$drainSemaphores[ephemera$drainCount++] = semaphoreIndex;
 		}
+	}
+
+	/** Pre-acquiring extra images needs matching spare images beyond the surface minimum. */
+	@Unique
+	private int ephemera$deepAcquireDepth() {
+		if (!ephemera$deepAcquire()) {
+			return 1;
+		}
+		if (EPHEMERA$DEEP_ACQUIRE_DEPTH >= 3
+			&& !ephemera$effectiveFifoLatestReady
+			&& ephemera$lastSurfaceMinImages > 0
+			&& Math.min(ephemera$lastRequestedImageCount, swapchainImages.size()) - ephemera$lastSurfaceMinImages >= 3) {
+			return 3;
+		}
+		return 2;
 	}
 
 	/** Pre-acquiring a second image needs one more than the surface's minimum spare images. */
@@ -309,11 +328,14 @@ abstract class VulkanGpuSurfaceMixin {
 		if (mem == 0L) {
 			return false;
 		}
+		long blitStage = EPHEMERA$BLIT_WAIT_STAGE
+			? KHRSynchronization2.VK_PIPELINE_STAGE_2_BLIT_BIT_KHR
+			: KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
 		VkImageMemoryBarrier2 bIn = VkImageMemoryBarrier2.create(mem + offBarrierIn)
 			.sType$Default()
-			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcStageMask(blitStage)
 			.srcAccessMask(0L)
-			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.dstStageMask(blitStage)
 			.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
 			.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
 			.newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
@@ -350,7 +372,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 		VkImageMemoryBarrier2 bOut = VkImageMemoryBarrier2.create(mem + offBarrierOut)
 			.sType$Default()
-			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcStageMask(blitStage)
 			.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
 			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR)
 			.dstAccessMask(0L)
@@ -367,7 +389,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 		VkMemoryBarrier2.create(mem + offMemBarrierOut)
 			.sType$Default()
-			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.srcStageMask(blitStage)
 			.srcAccessMask(0L)
 			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
 				| KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
@@ -764,11 +786,15 @@ abstract class VulkanGpuSurfaceMixin {
 			}
 			// Single-stage submit: attach the acquireSemaphore wait onto stage 0 so the blit
 			// records directly onto the already-open frame command buffer (1 CB, submitCount = 1),
-			// falling back cleanly to a second stage if stage 0 already has signals.
+			// falling back cleanly to a second stage if stage 0 already has signals. Using BLIT_BIT
+			// avoids stalling earlier COPY/CLEAR commands in the same batch on swapchain acquire.
+			long blitStage = EPHEMERA$BLIT_WAIT_STAGE
+				? KHRSynchronization2.VK_PIPELINE_STAGE_2_BLIT_BIT_KHR
+				: KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
 			bridge.ephemera$waitSemaphoreSingleStage(
 				acquireSemaphores[currentAcquireSemaphore],
 				0L,
-				KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+				blitStage
 			);
 			ephemera$encoder = bridge;
 			ephemera$semaphores().waitedBy(currentAcquireSemaphore, bridge.ephemera$currentSubmitIndex());
@@ -789,7 +815,7 @@ abstract class VulkanGpuSurfaceMixin {
 			vkEncoder.signalSemaphore(
 				presentSemaphores[currentImageIndex],
 				0L,
-				KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+				blitStage
 			);
 			ephemera$recordFastBlitDiag();
 			ci.cancel();
@@ -888,9 +914,9 @@ abstract class VulkanGpuSurfaceMixin {
 			long presentSem = presentSemaphores[imgIdx];
 			currentImageIndex = -1;
 
-			// Keep one image acquired ahead, or two on uncapped throughput frames so the next
-			// blit pops an image acquired a frame ago instead of waiting on this present.
-			int desired = ephemera$deepAcquire() ? 2 : 1;
+			// Keep one image acquired ahead, or two/three on uncapped throughput frames so the next
+			// blit pops an image acquired earlier instead of waiting on this present.
+			int desired = ephemera$deepAcquireDepth();
 			int outstanding = VulkanAsyncPresenter.outstandingAcquires();
 			AcquireSemaphorePool pool = ephemera$semaphores();
 			int semIdx = outstanding < desired ? ephemera$reserveAcquireSemaphore(pool) : -1;
@@ -908,7 +934,7 @@ abstract class VulkanGpuSurfaceMixin {
 				VulkanAsyncPresenter.enqueueAcquire(device.vkDevice(), swapchain, acquireSemaphores[extra], extra);
 				outstanding++;
 			}
-			VulkanAsyncPresenter.setDeepPipeline(desired == 2 && outstanding == 2);
+			VulkanAsyncPresenter.setDeepPipeline(desired >= 2 && outstanding >= 2);
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;

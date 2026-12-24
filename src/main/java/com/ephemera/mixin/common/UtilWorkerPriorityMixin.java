@@ -55,22 +55,30 @@ abstract class UtilWorkerPriorityMixin {
 		}
 		AtomicInteger workerId = new AtomicInteger(1);
 		ForkJoinPool.ForkJoinWorkerThreadFactory wrapped = pool -> {
+			String threadName = "Worker-" + name + "-" + workerId.getAndIncrement();
 			ForkJoinWorkerThread thread = new ForkJoinWorkerThread(pool) {
 				@Override
 				protected void onStart() {
+					com.mojang.jtracy.TracyClient.setThreadName(threadName, name.hashCode());
 					super.onStart();
 					EphemeraCommon.configureCurrentBackgroundWorker();
 				}
 
 				@Override
 				protected void onTermination(Throwable exception) {
-					if (exception != null) {
-						EphemeraCommon.LOGGER.warn("{} died", getName(), exception);
+					try {
+						EphemeraCommon.unregisterCurrentBackgroundWorker();
+					} finally {
+						if (exception != null) {
+							EphemeraCommon.LOGGER.warn("{} died", getName(), exception);
+						} else {
+							EphemeraCommon.LOGGER.debug("{} shutdown", getName());
+						}
+						super.onTermination(exception);
 					}
-					super.onTermination(exception);
 				}
 			};
-			thread.setName("Worker-" + name + "-" + workerId.getAndIncrement());
+			thread.setName(threadName);
 			try {
 				thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
 			} catch (SecurityException ignored) {
@@ -101,15 +109,8 @@ abstract class UtilWorkerPriorityMixin {
 		if (cpus < 8) {
 			return;
 		}
-		int target;
-		if (cpus >= 16) {
-			// High-core-count / hybrid desktop CPUs: cap Worker-Main to leave dedicated P-core,
-			// L3 cache, and memory-bandwidth headroom for Render, present lanes, and GPU drivers.
-			target = Math.min(12, Math.max(6, cpus / 2));
-		} else {
-			int reserve = Math.max(2, cpus / 4);
-			target = Math.max(4, cpus - reserve);
-		}
+		int reserve = Math.max(2, cpus / 4);
+		int target = Math.max(4, cpus - reserve);
 		if (cir.getReturnValueI() > target) {
 			cir.setReturnValue(target);
 		}

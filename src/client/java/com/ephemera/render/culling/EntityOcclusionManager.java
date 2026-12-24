@@ -327,17 +327,17 @@ public final class EntityOcclusionManager {
         // Returning visible is safe even if a name, leash, team or renderer changed mid-tick.
         if (hit && memo.visible()) return false;
         boolean shadowsOn = frameActive ? entityShadowsEnabled : Minecraft.getInstance().options.entityShadows().get();
+        if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
         // Between 20 Hz ticks (and intervening team/leash/entity-data/attribute packets which bump
-        // exclusionEpoch), an already-proven occluded non-Display entity at exact same coordinates
-        // and shadow setting skips getTeam(), getScale(), and bounds quantization completely.
+        // exclusionEpoch), an already-proven occluded non-Display entity with identical live
+        // coordinates, bounding dimensions, and shadow setting skips bounds quantization + sweep.
         if (hit && !isDisplay
                 && memo.matchesExactHidden(entity.getX(), entity.getY(), entity.getZ(),
-                    entity.xOld, entity.yOld, entity.zOld, shadowsOn)
-                && isVanillaEntityRenderer(renderer)) {
+                    entity.xOld, entity.yOld, entity.zOld,
+                    entity.getBbWidth(), entity.getBbHeight(), shadowsOn)) {
             occludedEntities++;
             return true;
         }
-        if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (isDisplay) {
             Display display = (Display) entity;
@@ -418,7 +418,8 @@ public final class EntityOcclusionManager {
         if (hidden) {
             if (memo != null && !isDisplay) {
                 memo.stampExact(entity.getX(), entity.getY(), entity.getZ(),
-                        entity.xOld, entity.yOld, entity.zOld, shadowsOn);
+                        entity.xOld, entity.yOld, entity.zOld,
+                        entity.getBbWidth(), entity.getBbHeight(), shadowsOn);
             }
             occludedEntities++;
         }

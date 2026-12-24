@@ -427,7 +427,7 @@ public final class FastShadowCache {
         }
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
         if (totalPieces > 0 && out instanceof ArrayList<?> al) {
-            al.ensureCapacity(out.size() + totalPieces);
+            al.ensureCapacity(Math.max(16, out.size() + totalPieces));
         }
         int idx = 0;
         for (int z = z0; z <= z1; z++) {
@@ -638,7 +638,7 @@ public final class FastShadowCache {
             return;
         }
         if (out instanceof ArrayList<?> al) {
-            al.ensureCapacity(out.size() + count);
+            al.ensureCapacity(Math.max(16, out.size() + count));
         }
         int powBits = Float.floatToRawIntBits(pow);
         EntityRenderState.ShadowPiece[] cached = geom.lastPieces;

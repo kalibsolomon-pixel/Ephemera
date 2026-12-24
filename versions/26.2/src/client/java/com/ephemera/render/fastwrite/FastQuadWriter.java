@@ -174,7 +174,8 @@ public final class FastQuadWriter {
 		CachedItemQuadList.FastMeta meta = cached.fastMeta();
 		int mask = runDirMask >= 0 ? runDirMask : meta.dirMask;
 		int[] normals = fillCardinalNormals(pose.normal(), trusted, mask);
-		if (cached.slanted == null && meta.tintIndices == null && meta.emissions == null) {
+		if (cached.slanted == null && meta.emissions == null
+			&& (meta.tintIndices == null || tintLayers == null || tintLayers.length == 0)) {
 			return writeCachedEntityUniform(address, stride, pose.pose(), meta, normals, start, end,
 				-1, packedOverlay, packedBaseLight, baseOverlayAndLight);
 		}

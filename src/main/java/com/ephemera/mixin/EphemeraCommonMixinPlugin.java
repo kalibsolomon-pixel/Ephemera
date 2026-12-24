@@ -102,7 +102,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			case "ConnectionFlushMixin" -> cfg.networkFlushConsolidation;
 			case "Utf8StringFastMixin", "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
 			case "GizmosCollectorAccess", "GizmosPoolMixin", "GizmosTemporaryCollectionMixin",
-				 "LivingEntityDirtyAttributesMixin" -> cfg.engineIdleShortCircuits;
+				 "LivingEntityDirtyAttributesMixin", "AttributeMapFastMixin" -> cfg.engineIdleShortCircuits;
 			default -> true;
 		};
 	}
@@ -138,6 +138,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("EntityFluidTrackerMixin", "lithium", "radium", "canary");
 		registerYield("EntityEquipmentFastMixin", "lithium", "radium", "canary");
 		registerYield("LivingEntityDirtyAttributesMixin", "lithium", "radium", "canary");
+		registerYield("AttributeMapFastMixin", "lithium", "radium", "canary");
 		registerYield("CubeVoxelShapeFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockCollisionsFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockGetterFastMixin", "lithium", "radium", "canary");

@@ -39,6 +39,9 @@ public final class VulkanDiagTracker {
 	private static long workerPresECoreHits;
 	private static int workerPresCoreMin = Integer.MAX_VALUE;
 	private static int workerPresCoreMax = -1;
+	// Present-call wall-time histogram buckets (us): <100, 100-150, 150-200, 200-300, 300-500, 500-1000, >=1000.
+	private static final int[] workerPresHist = new int[7];
+	private static long workerPresMaxNs;
 	private static long lastReportNs;
 	private static String lastPresentMode = "?";
 	private static long reflexSamples;
@@ -100,6 +103,18 @@ public final class VulkanDiagTracker {
 		workerAcqNs += acqNs;
 		workerAcqCyc += acqCyc;
 		workerJobs++;
+		if (presNs > workerPresMaxNs) {
+			workerPresMaxNs = presNs;
+		}
+		int bucket;
+		if (presNs < 100_000L) bucket = 0;
+		else if (presNs < 150_000L) bucket = 1;
+		else if (presNs < 200_000L) bucket = 2;
+		else if (presNs < 300_000L) bucket = 3;
+		else if (presNs < 500_000L) bucket = 4;
+		else if (presNs < 1_000_000L) bucket = 5;
+		else bucket = 6;
+		workerPresHist[bucket]++;
 		if (core >= 0) {
 			if (core < workerPresCoreMin) workerPresCoreMin = core;
 			if (core > workerPresCoreMax) workerPresCoreMax = core;
@@ -110,18 +125,22 @@ public final class VulkanDiagTracker {
 	record WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs,
 		long submitCyc, long subJobs, long preWaitNs, long presentCyc, long acquireCyc,
 		int subCoreMin, int subCoreMax, long subECoreHits,
-		int presCoreMin, int presCoreMax, long presECoreHits) {
+		int presCoreMin, int presCoreMax, long presECoreHits,
+		int presH0, int presH1, int presH2, int presH3, int presH4, int presH5, int presH6, long presMaxNs) {
 		WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs) {
 			this(submitNs, presentNs, acquireNs, jobs, 0L, 0L, 0L, 0L, 0L,
-				Integer.MAX_VALUE, -1, 0L, Integer.MAX_VALUE, -1, 0L);
+				Integer.MAX_VALUE, -1, 0L, Integer.MAX_VALUE, -1, 0L, 0, 0, 0, 0, 0, 0, 0, 0L);
 		}
 	}
 
 	static synchronized WorkerTimings takeWorkerTimings() {
+		long maxPres = workerPresMaxNs;
 		WorkerTimings timings = new WorkerTimings(workerSubNs, workerPresNs, workerAcqNs, workerJobs,
 			workerSubCyc, workerSubJobs, workerPreWaitNs, workerPresCyc, workerAcqCyc,
 			workerSubCoreMin, workerSubCoreMax, workerSubECoreHits,
-			workerPresCoreMin, workerPresCoreMax, workerPresECoreHits);
+			workerPresCoreMin, workerPresCoreMax, workerPresECoreHits,
+			workerPresHist[0], workerPresHist[1], workerPresHist[2], workerPresHist[3],
+			workerPresHist[4], workerPresHist[5], workerPresHist[6], maxPres);
 		workerSubNs = 0L;
 		workerSubCyc = 0L;
 		workerSubJobs = 0L;
@@ -137,6 +156,8 @@ public final class VulkanDiagTracker {
 		workerPresECoreHits = 0L;
 		workerPresCoreMin = Integer.MAX_VALUE;
 		workerPresCoreMax = -1;
+		java.util.Arrays.fill(workerPresHist, 0);
+		workerPresMaxNs = 0L;
 		return timings;
 	}
 
@@ -265,8 +286,10 @@ public final class VulkanDiagTracker {
 			);
 			if (reflexSamples > 0L || passesTotal > 0L) {
 				long rs = Math.max(1L, reflexSamples);
+				int slowStalls = worker.presH5() + worker.presH6();
+				double slowHz = slowStalls * 1e9 / elapsed;
 				LOGGER.info(
-					"VkReflex: gpu={}us idle={}us ({}% >15us) wait={}us margin={}us | passes resumed={}/{} ({}%) clears(c={},d={},fb={})",
+					"VkReflex: gpu={}us idle={}us ({}% >15us) wait={}us margin={}us | passes resumed={}/{} ({}%) clears(c={},d={},fb={}) | presHist[<100:{},100-150:{},150-200:{},200-300:{},300-500:{},500-1k:{},>1k:{}] max={}us (>500us={}Hz)",
 					String.format("%.0f", reflexGpuNs / (rs * 1000.0)),
 					String.format("%.1f", reflexIdleNs / (rs * 1000.0)),
 					String.format("%.1f", 100.0 * reflexIdleHits / rs),
@@ -277,7 +300,11 @@ public final class VulkanDiagTracker {
 					String.format("%.1f", passesTotal > 0L ? (100.0 * passesResumed / passesTotal) : 0.0),
 					foldedColorClears,
 					foldedDepthClears,
-					fallbackClearFlushes
+					fallbackClearFlushes,
+					worker.presH0(), worker.presH1(), worker.presH2(), worker.presH3(),
+					worker.presH4(), worker.presH5(), worker.presH6(),
+					String.format("%.0f", worker.presMaxNs() / 1000.0),
+					String.format("%.0f", slowHz)
 				);
 			}
 			frames = 0L;

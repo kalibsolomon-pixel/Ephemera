@@ -1,7 +1,5 @@
 package com.ephemera.mixin.client.engine;
 
-import com.ephemera.platform.Win32BufferedRawMouse;
-import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
@@ -21,11 +19,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = Minecraft.class, priority = 10500)
 abstract class MinecraftFramePacingMixin {
-	@Unique private static final boolean EPHEMERA$GATE_POLL_EVENTS = Boolean.getBoolean("ephemera.win32.gatePollEvents");
-	@Unique private static final long EPHEMERA$POLL_HEARTBEAT_NS = 4_000_000L; // 250 Hz forced GLFW poll floor
 	@Unique private MouseHandler ephemera$pendingMouse;
 	@Unique private boolean ephemera$singleTick;
-	@Unique private long ephemera$lastRealPollNs;
 
 	@Inject(
 		method = "run",
@@ -33,32 +28,6 @@ abstract class MinecraftFramePacingMixin {
 	)
 	private void ephemera$onBeforeRunPollEvents(CallbackInfo ci) {
 		EphemeraPacerRuntime.onBeforeInputPoll((Minecraft) (Object) this);
-	}
-
-	@WrapWithCondition(
-		method = "run",
-		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/RenderSystem;pollEvents()V")
-	)
-	private boolean ephemera$gateEmptyPollEvents() {
-		if (!EPHEMERA$GATE_POLL_EVENTS || !Win32DisplayRuntime.IS_WINDOWS) {
-			return true;
-		}
-		Minecraft mc = (Minecraft) (Object) this;
-		long now = System.nanoTime();
-		if (mc.level != null
-			&& mc.isWindowActive()
-			&& mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()
-			&& !mc.isPaused()
-			&& mc.gui.screen() == null
-			&& mc.gui.overlay() == null
-			&& Win32BufferedRawMouse.isActive()
-			&& EphemeraPacerRuntime.isUncappedThroughputFrame()
-			&& now - ephemera$lastRealPollNs < EPHEMERA$POLL_HEARTBEAT_NS
-			&& !Win32DisplayRuntime.hasPendingWindowQueueInput()) {
-			return false;
-		}
-		ephemera$lastRealPollNs = now;
-		return true;
 	}
 
 	@Inject(method = "runTick", at = @At("HEAD"))

@@ -9,6 +9,7 @@ public final class EntitySweepMemo {
 	private long tick = Long.MIN_VALUE, terrain, block;
 	private int cx, cy, cz, ax, ay, az, bx, by, bz;
 	private double ex, ey, ez, ox, oy, oz;
+	private float bbW, bbH;
 	private boolean hidden, exactValid, shadowsOn;
 
 	boolean matches(long tick, long terrain, long block, int cx, int cy, int cz) {
@@ -18,8 +19,10 @@ public final class EntitySweepMemo {
 
 	boolean visible() { return !hidden; }
 
-	boolean matchesExactHidden(double ex, double ey, double ez, double ox, double oy, double oz, boolean shadowsOn) {
+	boolean matchesExactHidden(double ex, double ey, double ez, double ox, double oy, double oz,
+			float bbW, float bbH, boolean shadowsOn) {
 		return hidden && exactValid && this.shadowsOn == shadowsOn
+			&& this.bbW == bbW && this.bbH == bbH
 			&& this.ex == ex && this.ey == ey && this.ez == ez
 			&& this.ox == ox && this.oy == oy && this.oz == oz;
 	}
@@ -41,9 +44,11 @@ public final class EntitySweepMemo {
 		this.exactValid = false;
 	}
 
-	void stampExact(double ex, double ey, double ez, double ox, double oy, double oz, boolean shadowsOn) {
+	void stampExact(double ex, double ey, double ez, double ox, double oy, double oz,
+			float bbW, float bbH, boolean shadowsOn) {
 		this.ex = ex; this.ey = ey; this.ez = ez;
 		this.ox = ox; this.oy = oy; this.oz = oz;
+		this.bbW = bbW; this.bbH = bbH;
 		this.shadowsOn = shadowsOn;
 		this.exactValid = true;
 	}

@@ -321,6 +321,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ServerNameResolverFastMixin", "fast-ip-ping");
 		registerYield("ScreenEffectRendererFastMixin", "badoptimizations");
 		registerYield("CameraFluidFastMixin", "badoptimizations");
+		registerYield("LevelRendererOutlineFastMixin", "iris", "oculus", "vulkanmod");
+		registerYield("SkyRendererBatchMixin", "iris", "oculus", "vulkanmod", "sodium");
+		registerYield("SkyRendererAccessor", "iris", "oculus", "vulkanmod", "sodium");
 		registerYield("TextureTransformFastMixin", "iris", "oculus", "optifabric");
 		registerYield("PostChainDepthMixin", "iris", "oculus", "vulkanmod");
 
@@ -381,6 +384,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		}
 		if ("CommandEncoderRenderPassFastMixin".equals(simple) && disabledViaProp.contains("RenderPassDescriptorFastMixin")) {
 			MixinHealth.recordStoodDown(simple, "RenderPassDescriptorFastMixin disabled");
+			return false;
+		}
+		if ("SkyRendererBatchMixin".equals(simple) && disabledViaProp.contains("SkyRendererAccessor")) {
+			MixinHealth.recordStoodDown(simple, "SkyRendererAccessor disabled");
 			return false;
 		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
@@ -448,6 +455,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "MultiPartChildrenAccessor", "SingleVariantPartAccessor", "WeightedVariantListAccessor",
 				 "VertexRunBufferMixin", "VertexRunGlyphMixin", "VertexRunPairMixin", "VertexRunQuadMixin",
 				 "VertexRunSpriteMixin", "ItemQuadMixin", "ItemQuadRunMixin",
+				 "SkyRendererBatchMixin", "SkyRendererAccessor",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache;
 
@@ -468,7 +476,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "DebugEntryMixin" -> cfg.engineDebugHudCache;
 			case "SoundListenerMixin" -> cfg.engineSoundListenerThrottle;
 			case "ToastIdleMixin", "TutorialIdleMixin", "DebugRendererIdleMixin", "FovIdleMixin",
-				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin",
+				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin", "LevelRendererOutlineFastMixin",
 				 "RenderTypesEntityCacheMixin", "CameraFluidFastMixin",
 				 "SoundEngineTickMixin" -> cfg.engineIdleShortCircuits;
 			case "LevelLoadDelayMixin" -> cfg.loadingSkipLevelLoadDelay;

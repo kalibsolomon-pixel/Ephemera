@@ -12,6 +12,7 @@ import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.ephemera.render.backend.GlProgramBindings;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.visuals.VisualsRuntime;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -78,6 +79,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	@Unique private static final boolean EPHEMERA$CLEAN_SETUP = !"false".equals(System.getProperty("ephemera.gl.cleanSetup"));
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
 	@Unique private boolean ephemera$deferredFboUnbind;
+	@Unique private int ephemera$deferredFboId;
 	@Unique private GpuTexture ephemera$pendingClearColorTex;
 	@Unique private float ephemera$pendingClearR;
 	@Unique private float ephemera$pendingClearG;
@@ -257,15 +259,20 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		try {
 			boolean cLive = colorTex != null && !colorTex.isClosed();
 			boolean dLive = depthTex != null && !depthTex.isClosed();
-			if (cLive && dLive) {
+			if (cLive && dLive
+				&& colorTex.getWidth(0) == depthTex.getWidth(0)
+				&& colorTex.getHeight(0) == depthTex.getHeight(0)) {
 				clearColorAndDepthTextures(colorTex,
 					new org.joml.Vector4f(ephemera$pendingClearR, ephemera$pendingClearG, ephemera$pendingClearB, ephemera$pendingClearA),
 					depthTex, ephemera$pendingClearDepth);
-			} else if (cLive) {
-				clearColorTexture(colorTex,
-					new org.joml.Vector4f(ephemera$pendingClearR, ephemera$pendingClearG, ephemera$pendingClearB, ephemera$pendingClearA));
-			} else if (dLive) {
-				clearDepthTexture(depthTex, ephemera$pendingClearDepth);
+			} else {
+				if (cLive) {
+					clearColorTexture(colorTex,
+						new org.joml.Vector4f(ephemera$pendingClearR, ephemera$pendingClearG, ephemera$pendingClearB, ephemera$pendingClearA));
+				}
+				if (dLive) {
+					clearDepthTexture(depthTex, ephemera$pendingClearDepth);
+				}
 			}
 		} finally {
 			ephemera$flushingClears = false;
@@ -686,7 +693,9 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 			}
 		}
 		boolean dispatch = DispatchSettings.refreshGlDispatch();
-		boolean continuous = ephemera$deferredFboUnbind && EPHEMERA$PASS_CONTINUITY && dispatch && !ephemera$passOpen;
+		boolean continuous = ephemera$deferredFboUnbind && EPHEMERA$PASS_CONTINUITY && dispatch
+			&& !ephemera$passOpen && !VisualsRuntime.externalShadersActive()
+			&& GlStateManager.getFrameBuffer(GL_DRAW_FRAMEBUFFER) == ephemera$deferredFboId;
 		ephemera$deferredFboUnbind = false;
 		ephemera$hadOpenPass = ephemera$passOpen;
 		ephemera$passOpen = true;
@@ -992,9 +1001,13 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	)
 	private void ephemera$deferFramebufferUnbind(int target, int framebuffer, Operation<Void> original) {
 		if (framebuffer == 0 && target == 36160 && EPHEMERA$PASS_CONTINUITY
-			&& DispatchSettings.glDispatch() && !ephemera$hadOpenPass) {
-			ephemera$deferredFboUnbind = true;
-			return;
+			&& DispatchSettings.glDispatch() && !ephemera$hadOpenPass && !VisualsRuntime.externalShadersActive()) {
+			int bound = GlStateManager.getFrameBuffer(GL_DRAW_FRAMEBUFFER);
+			if (bound != 0) {
+				ephemera$deferredFboUnbind = true;
+				ephemera$deferredFboId = bound;
+				return;
+			}
 		}
 		ephemera$deferredFboUnbind = false;
 		original.call(target, framebuffer);

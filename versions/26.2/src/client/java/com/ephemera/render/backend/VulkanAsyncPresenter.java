@@ -964,13 +964,19 @@ public final class VulkanAsyncPresenter {
 		jobs.device[i] = null;
 		jobs.queue[i] = null;
 		long acquireSem = jobs.acquireSem[i];
+		long preWaitNs = 0L;
 		long presNs = 0L;
 		long presCyc = 0L;
 		long acqNs = 0L;
 		long acqCyc = 0L;
 		try {
 			int presRes;
-			if (presentLane && !awaitSubmitIssued(jobs.requiredSubmit[i])) {
+			long preWaitStart = VulkanDiagTracker.ENABLED && presentLane ? System.nanoTime() : 0L;
+			boolean submitReady = !presentLane || awaitSubmitIssued(jobs.requiredSubmit[i]);
+			if (preWaitStart != 0L) {
+				preWaitNs = System.nanoTime() - preWaitStart;
+			}
+			if (!submitReady) {
 				presRes = VK12.VK_ERROR_DEVICE_LOST;
 			} else {
 				long t0 = System.nanoTime();
@@ -1006,7 +1012,7 @@ public final class VulkanAsyncPresenter {
 			}
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerPresentAcquire(0L, presNs, presCyc, acqNs, acqCyc, Win32DisplayRuntime.currentProcessorNumber());
+			VulkanDiagTracker.recordWorkerPresentAcquire(preWaitNs, presNs, presCyc, acqNs, acqCyc, Win32DisplayRuntime.currentProcessorNumber());
 		}
 		presentDoneSeq = presentDoneSeq + 1L;
 	}
