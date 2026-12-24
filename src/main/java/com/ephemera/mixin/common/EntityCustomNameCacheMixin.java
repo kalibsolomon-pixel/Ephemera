@@ -1,5 +1,6 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.engine.common.EntityCustomNameCacheAccess;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -28,8 +29,21 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 	@Shadow @Final private static EntityDataAccessor<Optional<Component>> DATA_CUSTOM_NAME;
 	@Shadow @Final private static EntityDataAccessor<Boolean> DATA_CUSTOM_NAME_VISIBLE;
 
+	@Unique private static boolean ephemera$updaterConfirmed;
 	@Unique private boolean ephemera$hasCustomName;
 	@Unique private boolean ephemera$customNameVisible;
+
+	@Unique
+	private static boolean ephemera$canUseCache() {
+		if (ephemera$updaterConfirmed) {
+			return true;
+		}
+		if (Accessors.updaterActive && MixinHealth.isConfirmedApplied("SynchedEntityDataCustomNameMixin")) {
+			ephemera$updaterConfirmed = true;
+			return true;
+		}
+		return false;
+	}
 
 	@Inject(method = "<clinit>", at = @At("TAIL"))
 	private static void ephemera$publishCustomNameAccessors(CallbackInfo ci) {
@@ -49,11 +63,11 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 
 	@WrapMethod(method = "hasCustomName")
 	private boolean ephemera$fastHasCustomName(Operation<Boolean> original) {
-		return Accessors.updaterActive ? this.ephemera$hasCustomName : original.call();
+		return ephemera$canUseCache() ? this.ephemera$hasCustomName : original.call();
 	}
 
 	@WrapMethod(method = "isCustomNameVisible")
 	private boolean ephemera$fastIsCustomNameVisible(Operation<Boolean> original) {
-		return Accessors.updaterActive ? this.ephemera$customNameVisible : original.call();
+		return ephemera$canUseCache() ? this.ephemera$customNameVisible : original.call();
 	}
 }

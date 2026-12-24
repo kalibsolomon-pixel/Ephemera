@@ -95,9 +95,10 @@ public final class VulkanAsyncPresenter {
 	private static final long DEFAULT_WORKER_WAIT_TIMEOUT_NS = 15_000_000_000L;
 	/** Short timeout for subsequent teardown waits once a worker has already hit a hard timeout. */
 	private static final long DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS = 100_000_000L;
-	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms instead. */
+	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms (at most 2 per wait). */
 	private static final long SLEEP_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final long SLEEP_JUMP_CHARGE_NS = 100_000_000L;
+	private static final int MAX_SLEEP_JUMPS = 2;
 	/** Package-private for deterministic timeout tests. */
 	static volatile long workerWaitWarnNs = DEFAULT_WORKER_WAIT_WARN_NS;
 	static volatile long workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
@@ -545,6 +546,11 @@ public final class VulkanAsyncPresenter {
 		return idle();
 	}
 
+	/** True after a worker hit a hard timeout and has not yet drained back to idle. */
+	public static boolean isWorkerTimedOut() {
+		return workerTimedOut;
+	}
+
 	/** Concise snapshot of worker and queue state for stall diagnostics and timeout reports. */
 	public static String describeState() {
 		Thread w = worker;
@@ -579,6 +585,9 @@ public final class VulkanAsyncPresenter {
 	public static void awaitIdle() {
 		if (head != tail || presentHead != presentTail) {
 			awaitCondition(COND_IDLE, 0L);
+		}
+		if (idle()) {
+			workerTimedOut = false;
 		}
 		checkAsyncError();
 	}
@@ -766,6 +775,7 @@ public final class VulkanAsyncPresenter {
 			}
 			int spins = 0;
 			boolean warned = false;
+			int sleepJumpsForgiven = 0;
 			long accountedWaitNs = 0L;
 			long lastTickNs = start;
 			while (!conditionMet(cond, arg)) {
@@ -779,7 +789,12 @@ public final class VulkanAsyncPresenter {
 					long nowNs = System.nanoTime();
 					long deltaNs = Math.max(0L, nowNs - lastTickNs);
 					lastTickNs = nowNs;
-					accountedWaitNs += deltaNs > SLEEP_JUMP_THRESHOLD_NS ? SLEEP_JUMP_CHARGE_NS : deltaNs;
+					if (deltaNs > SLEEP_JUMP_THRESHOLD_NS && sleepJumpsForgiven < MAX_SLEEP_JUMPS) {
+						sleepJumpsForgiven++;
+						accountedWaitNs += SLEEP_JUMP_CHARGE_NS;
+					} else {
+						accountedWaitNs += deltaNs;
+					}
 					long warnThreshold = workerWaitWarnNs;
 					if (!warned && !workerTimedOut && accountedWaitNs >= warnThreshold) {
 						warned = true;

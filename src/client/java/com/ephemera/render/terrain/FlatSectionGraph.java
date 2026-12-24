@@ -22,9 +22,10 @@ import java.util.function.LongConsumer;
 /** Two persistent buffers. Only the render thread publishes, applies mesh changes and consumes events. */
 public final class FlatSectionGraph implements AutoCloseable {
 	private final SectionOcclusionGraph owner;
-	private final RotatingSectionStorageFastAccess storage;
+	private RotatingSectionStorageFastAccess storage;
 	private final LongOpenHashSet workerEmpty = new LongOpenHashSet();
 	private final LongOpenHashSet workerLoaded = new LongOpenHashSet();
+	private final AtomicBoolean cancel = new AtomicBoolean();
 	private final Thread worker;
 	private final LongConsumer resume = this::resume;
 	private FlatGraphBuffer front, back;
@@ -139,22 +140,77 @@ public final class FlatSectionGraph implements AutoCloseable {
 					while (!running && !closed) wait();
 					if (closed) return;
 				}
-				back.rebuild(workerEmpty, workerLoaded);
+				boolean completed = back.rebuild(workerEmpty, workerLoaded, cancel);
 				synchronized (this) {
-					ready = true;
+					if (completed && !cancel.get() && !closed) {
+						ready = true;
+					}
 					running = false;
+					notifyAll();
 				}
 			}
 		} catch (Throwable error) {
 			synchronized (this) {
 				failure = error;
+				running = false;
+				notifyAll();
 			}
 		}
 	}
 
+	/**
+	 * Cooperatively cancels any in-flight occlusion BFS, waits for the worker to park, and rebinds
+	 * to {@code nextStorage} while keeping the existing worker thread (and reusing primitive buffers
+	 * when the grid dimensions match). Returns {@code false} if the worker is closed or dead so the
+	 * caller can close and replace the graph.
+	 */
+	public boolean tryReset(RotatingSectionStorageFastAccess nextStorage) {
+		boolean interrupted = false;
+		synchronized (this) {
+			if (closed || failure != null || !worker.isAlive()) {
+				return false;
+			}
+			cancel.set(true);
+			while (running) {
+				try {
+					wait();
+				} catch (InterruptedException ignored) {
+					interrupted = true;
+				}
+			}
+			if (closed || failure != null || !worker.isAlive()) {
+				if (interrupted) Thread.currentThread().interrupt();
+				return false;
+			}
+			ready = false;
+			cancel.set(false);
+			storage = nextStorage;
+			if (front.matchesShape(nextStorage) && back.matchesShape(nextStorage)) {
+				front.rebind(nextStorage);
+				back.rebind(nextStorage);
+			} else {
+				front = new FlatGraphBuffer(nextStorage);
+				back = new FlatGraphBuffer(nextStorage);
+			}
+			workerEmpty.clear();
+			workerLoaded.clear();
+			generation++;
+		}
+		if (interrupted) Thread.currentThread().interrupt();
+		TerrainTopology.bumpExpectedChunks();
+		return true;
+	}
+
+	/** Package-private diagnostic accessor for reset/reuse tests. */
+	Thread workerThreadForTest() { return worker; }
+
+	/** Package-private diagnostic accessor for buffer-reuse tests. */
+	FlatGraphBuffer frontBufferForTest() { return front; }
+
 	@Override
 	public void close() {
 		synchronized (this) {
+			cancel.set(true);
 			closed = true;
 			notifyAll();
 		}
@@ -165,6 +221,12 @@ public final class FlatSectionGraph implements AutoCloseable {
 			} catch (InterruptedException ignored) {
 				interrupted = true;
 			}
+		}
+		synchronized (this) {
+			front.detachValues();
+			back.detachValues();
+			workerEmpty.clear();
+			workerLoaded.clear();
 		}
 		if (interrupted) Thread.currentThread().interrupt();
 		TerrainTopology.bumpExpectedChunks();

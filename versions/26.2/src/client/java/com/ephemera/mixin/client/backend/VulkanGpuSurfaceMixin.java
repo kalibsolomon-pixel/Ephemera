@@ -261,7 +261,11 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$drainCount = 0;
 		if (count > 0) {
 			// Waiting is the only way to unsignal a binary semaphore. Idle the queue so every
-			// earlier wait has completed too.
+			// earlier wait has completed too. Never run an unbounded wait or reset the pool if
+			// a worker already timed out or vkQueueWaitIdle fails.
+			if (VulkanAsyncPresenter.isWorkerTimedOut()) {
+				throw new IllegalStateException("Vulkan async worker already timed out before acquire drain");
+			}
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				VkSemaphoreSubmitInfo.Buffer wait = VkSemaphoreSubmitInfo.calloc(count, stack);
 				for (int i = 0; i < count; i++) {
@@ -272,7 +276,8 @@ abstract class VulkanGpuSurfaceMixin {
 					.sType$Default().pWaitSemaphoreInfos(wait);
 				int result = KHRSynchronization2.vkQueueSubmit2KHR(device.graphicsQueue().vkQueue(), submit, 0L);
 				VulkanUtils.crashIfFailure(device, result, "Failed to drain acquired image");
-				device.graphicsQueue().waitIdle();
+				int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
+				VulkanUtils.crashIfFailure(device, waitRes, "Failed to idle graphics queue after acquire drain");
 			}
 			pool.idle();
 		}
@@ -281,7 +286,11 @@ abstract class VulkanGpuSurfaceMixin {
 			free = pool.nextFree(ephemera$completedSubmit(true));
 		}
 		if (free < 0) {
-			device.graphicsQueue().waitIdle();
+			if (VulkanAsyncPresenter.isWorkerTimedOut()) {
+				throw new IllegalStateException("Vulkan async worker already timed out before semaphore pool idle");
+			}
+			int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
+			VulkanUtils.crashIfFailure(device, waitRes, "Failed to idle graphics queue for free acquire semaphore");
 			pool.idle();
 			free = 0;
 		}

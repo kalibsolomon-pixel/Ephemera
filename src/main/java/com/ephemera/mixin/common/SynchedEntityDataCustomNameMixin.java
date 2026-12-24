@@ -74,14 +74,18 @@ abstract class SynchedEntityDataCustomNameMixin {
 
 	@Unique
 	private void ephemera$mirror(EntityDataAccessor<?> accessor, Object value) {
-		if (accessor == EntityCustomNameCacheAccess.Accessors.customNameVisible) {
-			if (this.entity instanceof EntityCustomNameCacheAccess cache) {
-				cache.ephemera$setCustomNameVisible(Boolean.TRUE.equals(value));
-			}
-		} else if (accessor == EntityCustomNameCacheAccess.Accessors.customName) {
-			if (this.entity instanceof EntityCustomNameCacheAccess cache) {
-				cache.ephemera$setHasCustomName(value instanceof Optional<?> opt && opt.isPresent());
-			}
+		if (accessor == null || !(this.entity instanceof EntityCustomNameCacheAccess cache)) {
+			return;
+		}
+		int id = accessor.id();
+		EntityDataAccessor<?> visAcc = EntityCustomNameCacheAccess.Accessors.customNameVisible;
+		if (visAcc != null && id == visAcc.id()) {
+			cache.ephemera$setCustomNameVisible(Boolean.TRUE.equals(value));
+			return;
+		}
+		EntityDataAccessor<?> nameAcc = EntityCustomNameCacheAccess.Accessors.customName;
+		if (nameAcc != null && id == nameAcc.id()) {
+			cache.ephemera$setHasCustomName(value instanceof Optional<?> opt && opt.isPresent());
 		}
 	}
 }

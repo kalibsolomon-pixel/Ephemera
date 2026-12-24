@@ -8,9 +8,7 @@ package com.ephemera.render.culling;
 public final class EntitySweepMemo {
 	private long tick = Long.MIN_VALUE, terrain, block;
 	private int cx, cy, cz, ax, ay, az, bx, by, bz;
-	private double ex, ey, ez, ox, oy, oz;
-	private float bbW, bbH;
-	private boolean hidden, exactValid, shadowsOn;
+	private boolean hidden;
 
 	boolean matches(long tick, long terrain, long block, int cx, int cy, int cz) {
 		return this.tick == tick && this.terrain == terrain && this.block == block
@@ -18,14 +16,6 @@ public final class EntitySweepMemo {
 	}
 
 	boolean visible() { return !hidden; }
-
-	boolean matchesExactHidden(double ex, double ey, double ez, double ox, double oy, double oz,
-			float bbW, float bbH, boolean shadowsOn) {
-		return hidden && exactValid && this.shadowsOn == shadowsOn
-			&& this.bbW == bbW && this.bbH == bbH
-			&& this.ex == ex && this.ey == ey && this.ez == ez
-			&& this.ox == ox && this.oy == oy && this.oz == oz;
-	}
 
 	boolean covers(int ax, int ay, int az, int bx, int by, int bz) {
 		return hidden && ax >= this.ax && ay >= this.ay && az >= this.az
@@ -41,15 +31,5 @@ public final class EntitySweepMemo {
 		this.ax = ax; this.ay = ay; this.az = az;
 		this.bx = bx; this.by = by; this.bz = bz;
 		this.hidden = hidden;
-		this.exactValid = false;
-	}
-
-	void stampExact(double ex, double ey, double ez, double ox, double oy, double oz,
-			float bbW, float bbH, boolean shadowsOn) {
-		this.ex = ex; this.ey = ey; this.ez = ez;
-		this.ox = ox; this.oy = oy; this.oz = oz;
-		this.bbW = bbW; this.bbH = bbH;
-		this.shadowsOn = shadowsOn;
-		this.exactValid = true;
 	}
 }

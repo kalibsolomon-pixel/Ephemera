@@ -17,7 +17,10 @@ final class FramePacketBudgetTest {
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 2));
 		long deadline = 1_000_000_000L;
 		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 70, deadline + 2_000_000, deadline, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, FramePacketBudget.MAX_TICK_GAMEPLAY_TAIL_PACKETS, deadline, deadline, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 0, deadline + FramePacketBudget.TICK_GAMEPLAY_TAIL_EXTRA_NS, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline, true));
+		// Capped play wakes early for ticks via Stage 1 and does not slice single-tick queues.
 		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
 	}
@@ -128,14 +131,16 @@ final class FramePacketBudgetTest {
 
 		// Still below 15 ms -> base budget
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, budget.computeBudgetNs(0, 0L, t0 + 10_000_000L));
-		// >= 15 ms -> 2x
+		// >= 15 ms -> 2x (5 ms, below 6 ms ceiling)
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 2L, budget.computeBudgetNs(0, 0L, t0 + 15_000_000L));
-		// >= 30 ms -> 4x
-		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 4L, budget.computeBudgetNs(0, 0L, t0 + 30_000_000L));
-		// >= 40 ms -> bounded catch-up slice (no sudden unbounded cliff under steady streaming)
-		assertEquals(
-			Math.max(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 4L, FramePacketBudget.BACKLOG_CATCHUP_BUDGET_NS),
+		// >= 30 ms -> 4x clamped strictly to 6 ms MAX_BUDGETED_SLICE_NS
+		assertEquals(FramePacketBudget.MAX_BUDGETED_SLICE_NS, budget.computeBudgetNs(0, 0L, t0 + 30_000_000L));
+		// >= 40 ms -> bounded 6 ms catch-up slice (no sudden unbounded cliff under steady streaming)
+		assertEquals(FramePacketBudget.MAX_BUDGETED_SLICE_NS,
 			budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_CATCHUP_AGE_NS));
+		// Just below 120 ms -> still strictly bounded to 6 ms
+		assertEquals(FramePacketBudget.MAX_BUDGETED_SLICE_NS,
+			budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_DRAIN_AGE_NS - 1L));
 		// >= 120 ms -> hard anti-starvation unbounded catch-up drain
 		assertEquals(Long.MAX_VALUE, budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_DRAIN_AGE_NS));
 
@@ -261,10 +266,58 @@ final class FramePacketBudgetTest {
 		assertEquals(List.of("chunk1", "move1", "move2", "attack"), handled, "FIFO order preserved and zero combat packets missed tick");
 		assertTrue(queue.isEmpty());
 
-		// Sustained 50 ms streaming between ticks must use bounded catch-up, not unbounded Long.MAX_VALUE.
+		// Sustained 50 ms streaming between ticks must stay strictly clamped at 6 ms (never 10 ms or 16 ms).
 		packets.observeDrainResult(true, now);
-		long catchup = packets.computeBudgetNs(frame, now + 50_000_000L);
-		assertNotEquals(Long.MAX_VALUE, catchup, "steady 50 ms streaming must not trigger unbounded drain cliff");
-		assertTrue(catchup >= FramePacketBudget.BACKLOG_CATCHUP_BUDGET_NS && catchup <= 10_000_000L);
+		for (long ageMs : new long[]{0L, 15L, 30L, 40L, 50L, 119L}) {
+			long normalSlice = packets.computeBudgetNs(frame, now + ageMs * 1_000_000L);
+			long tickSlice = packets.computeTickBudgetNs(frame, now + ageMs * 1_000_000L);
+			assertTrue(normalSlice > 0L && normalSlice <= FramePacketBudget.MAX_BUDGETED_SLICE_NS,
+				"normal slice exceeded 6 ms at age=" + ageMs + " ms: " + normalSlice);
+			assertTrue(tickSlice >= FramePacketBudget.TICK_BURST_BUDGET_NS && tickSlice <= FramePacketBudget.MAX_BUDGETED_SLICE_NS,
+				"tick slice exceeded 6 ms at age=" + ageMs + " ms: " + tickSlice);
+		}
+		assertEquals(Long.MAX_VALUE, packets.computeTickBudgetNs(frame, now + FramePacketBudget.BACKLOG_DRAIN_AGE_NS));
+	}
+
+	@Test
+	void multiHeavyPacketTickQueueYieldsBeforeSecondChunkAndNeverExceedsSixMs() {
+		FramePacketBudget packets = new FramePacketBudget();
+		FrameBudgetPacer frame = new FrameBudgetPacer();
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 20; i++) {
+			frame.beginFrameWork(t + i * 500_000L);
+		}
+		long now = t + 20 * 500_000L;
+		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
+		long tickBudget = packets.computeTickBudgetNs(frame, now);
+		assertEquals(FramePacketBudget.TICK_BURST_BUDGET_NS, tickBudget);
+
+		record SimPacket(String name, boolean heavy, long costNs) {}
+		ArrayDeque<SimPacket> queue = new ArrayDeque<>(List.of(
+			new SimPacket("chunk1", true, 2_500_000L),
+			new SimPacket("chunk2", true, 2_500_000L),
+			new SimPacket("chunk3", true, 2_500_000L),
+			new SimPacket("move1", false, 50_000L)
+		));
+		List<String> handled = new java.util.ArrayList<>();
+		long deadline = now + tickBudget;
+		long clock = now;
+		int tail = 0;
+		while (!queue.isEmpty()) {
+			SimPacket p = queue.poll();
+			handled.add(p.name());
+			clock += p.costNs();
+			if (!queue.isEmpty() && clock >= deadline) {
+				SimPacket next = queue.peek();
+				if (FramePacketBudget.shouldYieldAtDeadline(next.heavy(), tail, clock, deadline, true)) {
+					break;
+				}
+				tail++;
+			}
+		}
+		// chunk1 (2.5 ms) + chunk2 (5.0 ms >= 4 ms deadline) finish, then chunk3 yields cleanly before blowing the frame.
+		assertEquals(List.of("chunk1", "chunk2"), handled);
+		assertEquals("chunk3", queue.peek().name());
 	}
 }

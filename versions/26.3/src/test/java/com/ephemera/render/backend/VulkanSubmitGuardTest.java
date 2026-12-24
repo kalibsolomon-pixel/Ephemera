@@ -105,6 +105,30 @@ final class VulkanSubmitGuardTest {
 	}
 
 	@Test
+	void repeatedClockJumpsExceedingLimitStillTimeOut() {
+		long[] fakeClock = {1_000_000_000L};
+		AtomicInteger slices = new AtomicInteger();
+		boolean done = VulkanSubmitGuard.awaitFrameRetirement(
+			102L,
+			sliceNs -> {
+				slices.incrementAndGet();
+				fakeClock[0] += TimeUnit.SECONDS.toNanos(6);
+				return false;
+			},
+			() -> 100L,
+			() -> {},
+			() -> "repeated-stall-test",
+			() -> fakeClock[0],
+			TimeUnit.SECONDS.toNanos(5),
+			TimeUnit.SECONDS.toNanos(15),
+			TimeUnit.MILLISECONDS.toNanos(16),
+			VulkanSubmitGuard.CLOCK_JUMP_THRESHOLD_NS
+		);
+		assertFalse(done, "repeated >1s stalls past the jump-forgiveness cap must still hit the 15s budget");
+		assertEquals(5, slices.get());
+	}
+
+	@Test
 	void submitPreservesInterruptStatusDuringRetry() {
 		AtomicInteger calls = new AtomicInteger();
 		Thread.currentThread().interrupt();

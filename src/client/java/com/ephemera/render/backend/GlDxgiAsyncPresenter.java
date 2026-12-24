@@ -42,6 +42,8 @@ public final class GlDxgiAsyncPresenter {
 	private static final int BATCH_FLUSH_DEPTH = Math.max(1, Math.min(7, Integer.getInteger("ephemera.gl.dxgiBatchDepth", 1)));
 	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.gl");
 	private static final long GL_FENCE_DRAIN_DEADLINE_NS = 500_000_000L;
+	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
+	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
 
 	// State owned strictly by the OpenGL render thread.
 	private static boolean permanentFallback;
@@ -297,8 +299,13 @@ public final class GlDxgiAsyncPresenter {
 		}
 		c.disarmDeferredShow();
 		invalidateSourceBinding();
-		boolean ok = drainGlSyncsThrough(c, renderSeq) && c.quiesceAndDrain(renderSeq);
-		c.showChildNow(false);
+		boolean ok = false;
+		try {
+			ok = drainGlSyncsThrough(c, renderSeq) && c.quiesceAndDrain(renderSeq);
+		} finally {
+			// Always hide the child window even if draining throws unexpectedly.
+			c.showChildNow(false);
+		}
 		if (!ok) {
 			LOGGER.warn("OpenGL->DXGI drain failed ({}); disabling DXGI presenter", c.failureReason());
 			destroyInternal(true);
@@ -353,18 +360,28 @@ public final class GlDxgiAsyncPresenter {
 
 	private static boolean drainGlSyncsThrough(Win32DxgiFlipCore c, long targetSeq) {
 		int ringMask = c.ringMask();
-		long deadline = System.nanoTime() + GL_FENCE_DRAIN_DEADLINE_NS;
+		long accountedNs = 0L;
+		int clockJumps = 0;
 		while (nextToDxgi <= targetSeq && nextToDxgi <= renderSeq) {
 			int ks = (int) ((nextToDxgi - 1L) & ringMask);
 			long sync = slotGlSync[ks];
 			if (sync == 0L) {
 				return false;
 			}
-			long remaining = deadline - System.nanoTime();
+			long remaining = GL_FENCE_DRAIN_DEADLINE_NS - accountedNs;
 			if (remaining <= 0L) {
 				return false;
 			}
-			int res = GL32C.glClientWaitSync(sync, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, Math.min(remaining, 100_000_000L));
+			long slice = Math.min(remaining, 100_000_000L);
+			long t0 = System.nanoTime();
+			int res = GL32C.glClientWaitSync(sync, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, slice);
+			long step = Math.max(0L, System.nanoTime() - t0);
+			if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
+				clockJumps++;
+				accountedNs += slice;
+			} else {
+				accountedNs += res == GL32C.GL_TIMEOUT_EXPIRED ? Math.max(slice, step) : step;
+			}
 			if (res == GL32C.GL_ALREADY_SIGNALED || res == GL32C.GL_CONDITION_SATISFIED) {
 				GL32C.glDeleteSync(sync);
 				slotGlSync[ks] = 0L;

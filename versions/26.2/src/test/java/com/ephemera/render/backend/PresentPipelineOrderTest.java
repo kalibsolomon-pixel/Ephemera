@@ -398,12 +398,34 @@ final class PresentPipelineOrderTest {
 				assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
 			}
 			long chainedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - chainedStart);
-			assertTrue(chainedMs < 500L, "chained teardown waits took too long: " + chainedMs + " ms");
+			assertTrue(chainedMs < 180L, "chained teardown waits took too long (expected ~75 ms): " + chainedMs + " ms");
+			assertTrue(VulkanAsyncPresenter.isWorkerTimedOut(), "workerTimedOut must be armed after timeout");
 		} finally {
 			submitGate.countDown();
 		}
 		VulkanAsyncPresenter.awaitIdle();
 		assertTrue(VulkanAsyncPresenter.isIdle());
+		assertFalse(VulkanAsyncPresenter.isWorkerTimedOut(), "workerTimedOut must clear once lanes go idle");
+	}
+
+	@Test
+	void workerTimedOutClearsEvenOnAlreadyIdleEarlyReturn() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(60);
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(20);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 22L);
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+		assertTrue(VulkanAsyncPresenter.isWorkerTimedOut());
+		submitGate.countDown();
+		// Wait until worker finishes on its own so awaitIdle takes the fast early-return branch.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+		while (!VulkanAsyncPresenter.isIdle() && System.nanoTime() < deadline) {
+			sleep(5L);
+		}
+		assertTrue(VulkanAsyncPresenter.isIdle());
+		VulkanAsyncPresenter.awaitIdle();
+		assertFalse(VulkanAsyncPresenter.isWorkerTimedOut(), "early-return awaitIdle must clear stale workerTimedOut");
 	}
 
 	@Test

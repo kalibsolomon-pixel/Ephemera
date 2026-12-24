@@ -47,6 +47,9 @@ public final class Win32DxgiFlipCore {
 	private static final int RING_SIZE_PROP = Integer.getInteger("ephemera.dxgi.ringSize", 0);
 	private static final long BACKPRESSURE_DEADLINE_NS = 1_000_000_000L;
 	private static final long QUIESCE_DEADLINE_NS = 1_500_000_000L;
+	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
+	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
+	private static final long MAX_PREPARE_SAMPLE_NS = 250_000_000L;
 	private static final long WORKER_MAX_PARK_NS = 5_000_000L;
 	private static final long LOW_FPS_ENTER_NS = 2_000_000L; // > 2.0 ms (< 500 FPS) sustained enters low-latency mode
 	private static final long LOW_FPS_EXIT_NS = 1_500_000L; // < 1.5 ms (> 666 FPS) sustained exits low-latency mode
@@ -508,36 +511,40 @@ public final class Win32DxgiFlipCore {
 		long now = System.nanoTime();
 		if (lastPrepareNs != 0L) {
 			long delta = now - lastPrepareNs;
-			if (!lowFpsMode) {
-				if (delta > LOW_FPS_ENTER_NS) {
-					if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
-						lowFpsMode = true;
-						highFpsStreak = 0;
-						if (MAX_FRAME_LATENCY > 0) {
-							desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
+			if (delta > 0L && delta <= MAX_PREPARE_SAMPLE_NS) {
+				if (!lowFpsMode) {
+					if (delta > LOW_FPS_ENTER_NS) {
+						if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+							lowFpsMode = true;
+							highFpsStreak = 0;
+							if (MAX_FRAME_LATENCY > 0) {
+								desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
+							}
 						}
-					}
-				} else {
-					lowFpsStreak = 0;
-				}
-			} else {
-				if (delta < LOW_FPS_EXIT_NS) {
-					if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
-						lowFpsMode = false;
+					} else {
 						lowFpsStreak = 0;
-						if (MAX_FRAME_LATENCY > 0) {
-							desiredMaxLatency.set(MAX_FRAME_LATENCY);
-						}
 					}
 				} else {
-					highFpsStreak = 0;
+					if (delta < LOW_FPS_EXIT_NS) {
+						if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+							lowFpsMode = false;
+							lowFpsStreak = 0;
+							if (MAX_FRAME_LATENCY > 0) {
+								desiredMaxLatency.set(MAX_FRAME_LATENCY);
+							}
+						}
+					} else {
+						highFpsStreak = 0;
+					}
 				}
 			}
 		}
 		lastPrepareNs = now;
 		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
 		long neededFence = coveringFenceFor(prevSeq);
-		long waitStart = now;
+		long lastCheckNs = now;
+		long accountedNs = 0L;
+		int clockJumps = 0;
 		int spins = 0;
 		while (true) {
 			if (workerFailed.get()) {
@@ -578,12 +585,20 @@ public final class Win32DxgiFlipCore {
 			Thread.onSpinWait();
 			Thread.onSpinWait();
 			if ((++spins & 511) == 0) {
-				long elapsed = System.nanoTime() - waitStart;
-				if (elapsed > BACKPRESSURE_DEADLINE_NS) {
+				long nowCheck = System.nanoTime();
+				long step = Math.max(0L, nowCheck - lastCheckNs);
+				lastCheckNs = nowCheck;
+				if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
+					clockJumps++;
+					accountedNs += 250_000L;
+				} else {
+					accountedNs += step;
+				}
+				if (accountedNs > BACKPRESSURE_DEADLINE_NS) {
 					markFailed("Render thread backpressure wait exceeded 1s (seq=" + seq + " pres=" + pres + " needed=" + neededFence + ")");
 					return false;
 				}
-				if (elapsed > 2_000_000L) {
+				if (accountedNs > 2_000_000L) {
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
@@ -624,7 +639,10 @@ public final class Win32DxgiFlipCore {
 		if (t != null) {
 			LockSupport.unpark(t);
 		}
-		long deadline = System.nanoTime() + QUIESCE_DEADLINE_NS;
+		long lastCheckNs = System.nanoTime();
+		long accountedNs = 0L;
+		int clockJumps = 0;
+		int spins = 0;
 		while (true) {
 			if (workerFailed.get()) {
 				return false;
@@ -637,10 +655,24 @@ public final class Win32DxgiFlipCore {
 			if (quiesceAck.get() >= targetSeq && presentedSeq.get() >= targetSeq && done >= targetSeq) {
 				return true;
 			}
-			if (System.nanoTime() >= deadline) {
-				markFailed("quiesceAndDrain timed out (target=" + targetSeq
-					+ " ack=" + quiesceAck.get() + " pres=" + presentedSeq.get() + " fence=" + done + ")");
-				return false;
+			if ((++spins & 63) == 0) {
+				long nowCheck = System.nanoTime();
+				long step = Math.max(0L, nowCheck - lastCheckNs);
+				lastCheckNs = nowCheck;
+				if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
+					clockJumps++;
+					accountedNs += 100_000L;
+				} else {
+					accountedNs += step;
+				}
+				if (accountedNs >= QUIESCE_DEADLINE_NS) {
+					markFailed("quiesceAndDrain timed out (target=" + targetSeq
+						+ " ack=" + quiesceAck.get() + " pres=" + presentedSeq.get() + " fence=" + done + ")");
+					return false;
+				}
+				if (accountedNs > 2_000_000L) {
+					Win32DisplayRuntime.parkNanos(100_000L);
+				}
 			}
 			if (workerParked.get() && t != null) {
 				LockSupport.unpark(t);

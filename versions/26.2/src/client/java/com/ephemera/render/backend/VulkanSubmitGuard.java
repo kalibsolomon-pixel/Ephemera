@@ -36,6 +36,8 @@ public final class VulkanSubmitGuard {
 	static final long SLICE_NS = 16_000_000L;
 	/** Any single 16 ms slice jumping more than 1 s is treated as OS sleep/resume, not a GPU stall. */
 	static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
+	/** Forgive at most 2 OS sleep jumps per wait so repeated >1 s driver stalls cannot stretch 15 s forever. */
+	static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
 
 	private VulkanSubmitGuard() {}
 
@@ -155,8 +157,9 @@ public final class VulkanSubmitGuard {
 	) {
 		// Track max(requestedSlice, non-jump wall elapsed) so real oversleeps never stretch past
 		// the 15 s budget, spurious zero-time VK_TIMEOUT returns never spin, and PC sleep/resume
-		// jumps never burn the entire retirement budget in a single wake.
+		// jumps forgive at most MAX_CLOCK_JUMP_FORGIVENESS times without concealing real stalls.
 		long accountedNs = 0L;
+		int jumpsForgiven = 0;
 		boolean warned = false;
 		while (accountedNs < totalBudgetNs) {
 			long phaseLimit = warned ? totalBudgetNs : Math.min(warnNs, totalBudgetNs);
@@ -183,7 +186,9 @@ public final class VulkanSubmitGuard {
 			if (waitSlice.test(slice)) {
 				if (warned) {
 					long afterNs = clock.getAsLong();
-					long step = clampSleepJump(Math.max(0L, afterNs - beforeNs), slice, clockJumpThresholdNs);
+					long wallNs = Math.max(0L, afterNs - beforeNs);
+					boolean isJump = isClockJump(wallNs, slice, clockJumpThresholdNs) && jumpsForgiven < MAX_CLOCK_JUMP_FORGIVENESS;
+					long step = isJump ? slice : Math.max(slice, wallNs);
 					LOGGER.warn("Vulkan frame submit {} recovered after {} ms (counter {})",
 						submitIndex, (accountedNs + step) / 1_000_000L, completedCounter.getAsLong());
 				}
@@ -191,7 +196,12 @@ public final class VulkanSubmitGuard {
 			}
 			long afterNs = clock.getAsLong();
 			long sliceWallNs = Math.max(0L, afterNs - beforeNs);
-			accountedNs += clampSleepJump(sliceWallNs, slice, clockJumpThresholdNs);
+			if (isClockJump(sliceWallNs, slice, clockJumpThresholdNs) && jumpsForgiven < MAX_CLOCK_JUMP_FORGIVENESS) {
+				jumpsForgiven++;
+				accountedNs += slice;
+			} else {
+				accountedNs += Math.max(slice, sliceWallNs);
+			}
 		}
 		// Final real timeline counter recheck before declaring timeout.
 		ensureSubmitted.run();
@@ -206,10 +216,7 @@ public final class VulkanSubmitGuard {
 		return false;
 	}
 
-	private static long clampSleepJump(long wallNs, long sliceNs, long jumpThresholdNs) {
-		if (jumpThresholdNs > 0L && wallNs > Math.max(jumpThresholdNs, sliceNs * 4L)) {
-			return sliceNs;
-		}
-		return Math.max(sliceNs, wallNs);
+	private static boolean isClockJump(long wallNs, long sliceNs, long jumpThresholdNs) {
+		return jumpThresholdNs > 0L && wallNs > Math.max(jumpThresholdNs, sliceNs * 4L);
 	}
 }

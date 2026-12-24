@@ -44,20 +44,36 @@ abstract class SectionOcclusionGraphFlatMixin implements FlatGraphAccess {
 		return ephemera$graph;
 	}
 
-	@Inject(method = "waitAndReset", at = @At("HEAD"))
-	private void ephemera$close(ViewArea area, CallbackInfo ci) {
-		FlatSectionGraph old = ephemera$graph;
-		ephemera$graph = null;
-		if (old != null) old.close();
-	}
-
-	@Inject(method = "waitAndReset", at = @At("RETURN"))
-	private void ephemera$attach(ViewArea area, CallbackInfo ci) {
+	@Unique
+	private static RotatingSectionStorageFastAccess ephemera$storageFor(ViewArea area) {
 		var cfg = EphemeraCommon.config();
 		if (cfg.terrainFastOcclusionGraph && cfg.terrainAsyncGraphUpdates && cfg.terrainFastFrustumAndGrid
 				&& area instanceof ViewAreaStorageAccessor view
 				&& (Object) view.ephemera$sectionStorage() instanceof RotatingSectionStorageFastAccess storage
 				&& storage.ephemera$values() != null) {
+			return storage;
+		}
+		return null;
+	}
+
+	@Inject(method = "waitAndReset", at = @At("HEAD"))
+	private void ephemera$close(ViewArea area, CallbackInfo ci) {
+		FlatSectionGraph old = ephemera$graph;
+		if (old == null) return;
+		RotatingSectionStorageFastAccess nextStorage = ephemera$storageFor(area);
+		if (nextStorage != null && old.tryReset(nextStorage)) {
+			// Cooperatively canceled and rebound in place — keep the persistent worker and buffers.
+			return;
+		}
+		ephemera$graph = null;
+		old.close();
+	}
+
+	@Inject(method = "waitAndReset", at = @At("RETURN"))
+	private void ephemera$attach(ViewArea area, CallbackInfo ci) {
+		if (ephemera$graph != null) return;
+		RotatingSectionStorageFastAccess storage = ephemera$storageFor(area);
+		if (storage != null) {
 			ephemera$graph = new FlatSectionGraph((SectionOcclusionGraph) (Object) this, storage);
 		}
 	}
