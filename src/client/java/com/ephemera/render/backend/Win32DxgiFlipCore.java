@@ -4,6 +4,7 @@ import com.ephemera.platform.Win32DisplayRuntime;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import org.lwjgl.PointerBuffer;
@@ -182,6 +183,7 @@ public final class Win32DxgiFlipCore {
 	private long d3dDevice5;
 	private long d3dContext;
 	private long d3dContext4;
+	private long dxgiDevice1;
 	private long dxgiFactory5;
 	private long dxgiSwapChain;
 	private long dxgiBackBuffer;
@@ -194,6 +196,9 @@ public final class Win32DxgiFlipCore {
 	private long pCtxFlush;
 	private long pSwapPresent;
 	private long pFenceGetCompletedValue;
+	private long pSetMaxFrameLatency;
+	private final AtomicInteger desiredMaxLatency = new AtomicInteger(0);
+	private int appliedMaxLatency;
 
 	// SPSC ring & quiesce handshake between render thread and Ephemera-DxgiPresent
 	private int[] queueSlots;
@@ -321,13 +326,12 @@ public final class Win32DxgiFlipCore {
 				long iidDxgiDev1 = makeGuid(stack, 0x77db970f, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c);
 				int lhr = JNI.callPPPI(d3dDevice, iidDxgiDev1, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
 				if (lhr >= 0 && pp.get(0) != 0L) {
-					long dxgiDev1 = pp.get(0);
-					try {
-						// IDXGIDevice1::SetMaximumFrameLatency (vtable slot 12)
-						JNI.callPI(dxgiDev1, MAX_FRAME_LATENCY, vtbl(dxgiDev1, 12));
-					} finally {
-						comRelease(dxgiDev1);
-					}
+					dxgiDevice1 = pp.get(0);
+					// IDXGIDevice1::SetMaximumFrameLatency (vtable slot 12)
+					pSetMaxFrameLatency = vtbl(dxgiDevice1, 12);
+					JNI.callPI(dxgiDevice1, MAX_FRAME_LATENCY, pSetMaxFrameLatency);
+					appliedMaxLatency = MAX_FRAME_LATENCY;
+					desiredMaxLatency.set(MAX_FRAME_LATENCY);
 				}
 			}
 
@@ -509,6 +513,9 @@ public final class Win32DxgiFlipCore {
 					if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 						lowFpsMode = true;
 						highFpsStreak = 0;
+						if (MAX_FRAME_LATENCY > 0) {
+							desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
+						}
 					}
 				} else {
 					lowFpsStreak = 0;
@@ -518,6 +525,9 @@ public final class Win32DxgiFlipCore {
 					if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 						lowFpsMode = false;
 						lowFpsStreak = 0;
+						if (MAX_FRAME_LATENCY > 0) {
+							desiredMaxLatency.set(MAX_FRAME_LATENCY);
+						}
 					}
 				} else {
 					highFpsStreak = 0;
@@ -697,6 +707,7 @@ public final class Win32DxgiFlipCore {
 		comRelease(d3dDxDoneFence); d3dDxDoneFence = 0L;
 		comRelease(dxgiSwapChain); dxgiSwapChain = 0L;
 		comRelease(dxgiFactory5); dxgiFactory5 = 0L;
+		comRelease(dxgiDevice1); dxgiDevice1 = 0L;
 		comRelease(d3dContext4); d3dContext4 = 0L;
 		comRelease(d3dContext); d3dContext = 0L;
 		comRelease(d3dDevice5); d3dDevice5 = 0L;
@@ -818,6 +829,11 @@ public final class Win32DxgiFlipCore {
 				if (DUMP_BMP_PATH != null && !bmpDumped && seq == DUMP_BMP_FRAME) {
 					bmpDumped = true;
 					dumpBackbufferBmp(back, width, height, DUMP_BMP_PATH);
+				}
+				int wantLatency = desiredMaxLatency.get();
+				if (wantLatency > 0 && wantLatency != appliedMaxLatency && dxgiDevice1 != 0L && pSetMaxFrameLatency != 0L) {
+					JNI.callPI(dxgiDevice1, wantLatency, pSetMaxFrameLatency);
+					appliedMaxLatency = wantLatency;
 				}
 				long tPres0 = diag ? System.nanoTime() : 0L;
 				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);

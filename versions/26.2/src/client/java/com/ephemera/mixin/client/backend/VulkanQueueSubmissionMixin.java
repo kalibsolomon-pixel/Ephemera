@@ -17,7 +17,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * (when stage 0 has no signals yet) without opening a second {@code SubmitStage} or closing the
  * frame's active {@code VkCommandBuffer}.
  */
-@Mixin(targets = "com.mojang.blaze3d.vulkan.VulkanQueue$Submission")
+// Split so the version rename of the outer class also reaches the nested class name.
+@Mixin(targets = "com.mojang.blaze3d.vulkan.VulkanQueue" + "$Submission")
 abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage {
 	@Shadow private boolean closed;
 	@Shadow @Final private ReferenceArrayList<?> stages;

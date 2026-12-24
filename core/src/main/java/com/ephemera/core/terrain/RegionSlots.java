@@ -5,7 +5,7 @@ import java.util.Arrays;
 
 /**
  * Maps a baked region to its nonnegative uniform or instance slot for one draw plan.
- * The low bits of all three coordinates distinguish an 8 x 4 x 8 region window,
+ * The low bits of all three coordinates distinguish a 16 x 4 x 16 region window (1,024 slots),
  * including across zero. Full keys disambiguate taller worlds and distant sections.
  */
 public final class RegionSlots {

@@ -55,6 +55,14 @@ public final class VulkanLowLatencyRuntime {
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			return "Off";
 		}
+		if (mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			if (VulkanDxgiAsyncPresenter.ownsCurrentFrame()) {
+				return "DXGI Async + Ephemera Reflex (auto)";
+			}
+			if (VulkanAsyncPresenter.isDualQueueActive()) {
+				return "Dual-Queue + Ephemera Reflex (auto)";
+			}
+		}
 		return mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA ? "Ultra 1-frame (emulated)" : "Ephemera Reflex (emulated)";
 	}
 
@@ -91,9 +99,19 @@ public final class VulkanLowLatencyRuntime {
 			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
 			return VulkanAntiLag.sleep(backlogged);
 		}
-		if ((VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.ownsCurrentFrame())
-			&& mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
-			return false;
+		if (VulkanDxgiAsyncPresenter.ownsCurrentFrame() && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			VulkanEncoderBridge encoder = activeEncoder;
+			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
+			if (!backlogged && !VulkanDxgiAsyncPresenter.isLowFpsMode()) {
+				return false;
+			}
+			// GPU-backlogged or sustained low-FPS while DXGI owns frames: engage Ephemera's
+			// emulated Reflex pre-input wait instead of silently disabling REFLEX.
+		} else if (VulkanAsyncPresenter.isDualQueueActive() && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			VulkanEncoderBridge encoder = activeEncoder;
+			if (encoder == null || !encoder.ephemera$isGpuBacklogged()) {
+				return false;
+			}
 		}
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {

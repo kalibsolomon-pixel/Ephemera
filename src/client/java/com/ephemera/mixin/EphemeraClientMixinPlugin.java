@@ -390,6 +390,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			MixinHealth.recordStoodDown(simple, "SkyRendererAccessor disabled");
 			return false;
 		}
+		if (("GlSubmitDepthMixin".equals(simple) || "GlPersistentMappingDepthMixin".equals(simple))
+			&& disabledViaProp.contains("GlCommandEncoderMixin")) {
+			MixinHealth.recordStoodDown(simple, "GlCommandEncoderMixin disabled");
+			return false;
+		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
 	}
 

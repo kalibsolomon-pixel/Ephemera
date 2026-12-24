@@ -98,12 +98,13 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long phaseStartNs = 0L;
 	private static int phaseTicks = 0;
 
-	// Pre-allocated frame timing buffers (handles up to 1,000,000 frames without resizing: >33,000 FPS for 30s)
+	// Pre-allocated frame timing buffers (handles up to 1,000,000 intervals + 1,000,001 render durations)
 	private static final long[] FRAME_DELTAS = new long[1_000_000];
-	private static final long[] RENDER_DURATIONS = new long[1_000_000];
+	private static final long[] RENDER_DURATIONS = new long[1_000_001];
 	private static int frameCount = 0;
 	private static int renderCount = 0;
 	private static int truncatedFrames = 0;
+	private static int truncatedRenderFrames = 0;
 	private static long lastFrameNs = 0L;
 	private static long currentRenderStartNs = 0L;
 	private static boolean measuringFrames = false;
@@ -242,10 +243,14 @@ public final class BenchProbeClient implements ClientModInitializer {
 		boolean gcDuringFrame = gcCount != frameLastGcCount;
 		if (MOTION) CAMERA_PAN.renderEnded(now - sceneMeasureStartNs, gcDuringFrame);
 		frameLastGcCount = gcCount;
-		if (currentRenderStartNs != 0L && renderCount < RENDER_DURATIONS.length) {
+		if (currentRenderStartNs != 0L) {
 			long renderDt = now - currentRenderStartNs;
 			if (renderDt > 0L) {
-				RENDER_DURATIONS[renderCount++] = renderDt;
+				if (renderCount < RENDER_DURATIONS.length) {
+					RENDER_DURATIONS[renderCount++] = renderDt;
+				} else {
+					truncatedRenderFrames++;
+				}
 				if (gcDuringFrame && renderDt > gcFrameRenderMaxNs) {
 					gcFrameRenderMaxNs = renderDt;
 				}
@@ -1088,6 +1093,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		frameCount = 0;
 		renderCount = 0;
 		truncatedFrames = 0;
+		truncatedRenderFrames = 0;
 		lastFrameNs = 0L;
 		currentRenderStartNs = 0L;
 		sceneMeasureStartNs = now;
@@ -1177,6 +1183,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("samples", n);
 		if (truncatedFrames > 0) {
 			row.put("samplesTruncated", truncatedFrames);
+		}
+		if (truncatedRenderFrames > 0) {
+			row.put("renderSamplesTruncated", truncatedRenderFrames);
 		}
 		row.put("osFocusedStart", focusedAtStart);
 		row.put("osFocusedEnd", osFocused());

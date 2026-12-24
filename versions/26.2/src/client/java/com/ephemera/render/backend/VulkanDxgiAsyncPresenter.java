@@ -1,9 +1,9 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import java.nio.LongBuffer;
-import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.Platform;
@@ -61,7 +61,7 @@ public final class VulkanDxgiAsyncPresenter {
 	private static boolean permanentFallback;
 	private static boolean owningCurrentFrame;
 	private static Win32DxgiFlipCore core;
-	private static long ownerGlfwWindow;
+	private static long ownerWindow;
 	private static VulkanDevice ownerDevice;
 	private static VkDevice vkDevice;
 	private static int maxImportWidth;
@@ -108,6 +108,12 @@ public final class VulkanDxgiAsyncPresenter {
 	/** True only while DXGI actively owns the current frame (false during native WSI fallback/capped/unfocused frames). */
 	public static boolean ownsCurrentFrame() {
 		return isActive() && owningCurrentFrame;
+	}
+
+	/** True when sustained frame pacing is below the high-FPS DXGI band (signals REFLEX to engage). */
+	public static boolean isLowFpsMode() {
+		Win32DxgiFlipCore c = core;
+		return c != null && c.isLowFpsMode();
 	}
 
 	/** Marks the current frame as native WSI and disarms any pending DXGI child-window show. */
@@ -160,8 +166,8 @@ public final class VulkanDxgiAsyncPresenter {
 	 * DXGI ring is full or D3D11 has not yet retired the slot's previous copy.
 	 * Returns slot index {@code >= 0}, or {@code -1} to fall back to native Vulkan WSI.
 	 */
-	public static int prepareFrame(long glfwWindow, VulkanDevice device, int width, int height) {
-		if (!isEnabled() || glfwWindow == 0L || device == null || width <= 0 || height <= 0
+	public static int prepareFrame(long windowHandle, VulkanDevice device, int width, int height) {
+		if (!isEnabled() || windowHandle == 0L || device == null || width <= 0 || height <= 0
 			|| CaptureOptimizationService.isCaptureActive()) {
 			noteNativeFrame();
 			return -1;
@@ -172,9 +178,9 @@ public final class VulkanDxgiAsyncPresenter {
 			destroyInternal(true);
 			return -1;
 		}
-		if (c == null || ownerGlfwWindow != glfwWindow || ownerDevice != device
+		if (c == null || ownerWindow != windowHandle || ownerDevice != device
 			|| c.ringSize() != Win32DxgiFlipCore.chooseRingSize(width, height)) {
-			if (!initForWindow(glfwWindow, device, width, height)) {
+			if (!initForWindow(windowHandle, device, width, height)) {
 				return -1;
 			}
 			c = core;
@@ -387,14 +393,17 @@ public final class VulkanDxgiAsyncPresenter {
 		destroyInternal(false);
 	}
 
-	private static boolean initForWindow(long glfwWindow, VulkanDevice device, int width, int height) {
+	private static boolean initForWindow(long windowHandle, VulkanDevice device, int width, int height) {
 		destroyInternal(false);
+		if (permanentFallback) {
+			return false;
+		}
 		if (!Win32DxgiFlipCore.ensureLibraries()) {
 			permanentFallback = true;
 			return false;
 		}
 		try {
-			long hwnd = GLFWNativeWin32.glfwGetWin32Window(glfwWindow);
+			long hwnd = RenderPlatform.nativeWindowHandle(windowHandle);
 			if (hwnd == 0L) {
 				permanentFallback = true;
 				return false;
@@ -469,7 +478,7 @@ public final class VulkanDxgiAsyncPresenter {
 			allocRenderScratch();
 			vkDevice = dev;
 			ownerDevice = device;
-			ownerGlfwWindow = glfwWindow;
+			ownerWindow = windowHandle;
 
 			Win32DxgiFlipCore newCore = new Win32DxgiFlipCore(
 				"Vulkan", hwnd, vkLuid, width, height, DIAG, null);
@@ -657,6 +666,9 @@ public final class VulkanDxgiAsyncPresenter {
 		boolean workerExited = true;
 		if (c != null) {
 			workerExited = c.destroy();
+			if (!workerExited) {
+				permanentFallback = true;
+			}
 		}
 		VulkanDevice od = ownerDevice;
 		VkDevice dev = vkDevice;
@@ -667,9 +679,6 @@ public final class VulkanDxgiAsyncPresenter {
 			}
 			if (workerExited) {
 				releaseVulkanImports(dev);
-			} else {
-				// Worker hung and leaked its D3D11 shared textures; avoid freeing backing VK imports under it.
-				permanentFallback = true;
 			}
 		}
 		freeRenderScratch();
@@ -684,7 +693,7 @@ public final class VulkanDxgiAsyncPresenter {
 		maxImportHeight = 0;
 		ownerDevice = null;
 		vkDevice = null;
-		ownerGlfwWindow = 0L;
+		ownerWindow = 0L;
 	}
 
 	private static void allocRenderScratch() {

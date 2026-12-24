@@ -1,10 +1,10 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.core.render.GlVendor;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
-import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.EXTMemoryObjectWin32;
@@ -48,7 +48,7 @@ public final class GlDxgiAsyncPresenter {
 	private static boolean permanentFallback;
 	private static boolean owningCurrentFrame;
 	private static Win32DxgiFlipCore core;
-	private static long ownerGlfwWindow;
+	private static long ownerWindow;
 
 	private static int[] glMemObjs;
 	private static int[] glSharedTex;
@@ -143,9 +143,9 @@ public final class GlDxgiAsyncPresenter {
 	 *
 	 * @param srcTexOwner unique owner object (e.g. {@code GlTexture}) to detect GL texture-ID reuse
 	 */
-	public static boolean tryBlitAndQueue(long glfwWindow, Object srcTexOwner, int glColorTexId,
+	public static boolean tryBlitAndQueue(long windowHandle, Object srcTexOwner, int glColorTexId,
 			int texW, int texH, int swapW, int swapH, boolean uncapped, boolean exclusiveFullscreen) {
-		return tryBlitAndQueue(glfwWindow, srcTexOwner, glColorTexId, texW, texH, swapW, swapH,
+		return tryBlitAndQueue(windowHandle, srcTexOwner, glColorTexId, texW, texH, swapW, swapH,
 			uncapped, exclusiveFullscreen, 0L);
 	}
 
@@ -156,14 +156,14 @@ public final class GlDxgiAsyncPresenter {
 	 * @param srcTexOwner unique owner object (e.g. {@code GlTexture}) to detect GL texture-ID reuse
 	 * @param priorSubmitIdx highest {@code GlCommandEncoder.submit()} index guaranteed earlier in GL FIFO order
 	 */
-	public static boolean tryBlitAndQueue(long glfwWindow, Object srcTexOwner, int glColorTexId,
+	public static boolean tryBlitAndQueue(long windowHandle, Object srcTexOwner, int glColorTexId,
 			int texW, int texH, int swapW, int swapH, boolean uncapped, boolean exclusiveFullscreen,
 			long priorSubmitIdx) {
 		if (!ENABLED || permanentFallback) {
 			owningCurrentFrame = false;
 			return false;
 		}
-		if (!uncapped || exclusiveFullscreen || glfwWindow == 0L || glColorTexId <= 0 || srcTexOwner == null
+		if (!uncapped || exclusiveFullscreen || windowHandle == 0L || glColorTexId <= 0 || srcTexOwner == null
 			|| swapW <= 0 || swapH <= 0 || texW != swapW || texH != swapH
 			|| CaptureOptimizationService.isCaptureActive()) {
 			noteNativeFrame();
@@ -175,8 +175,8 @@ public final class GlDxgiAsyncPresenter {
 			destroyInternal(true);
 			return false;
 		}
-		if (c == null || ownerGlfwWindow != glfwWindow || c.ringSize() != Win32DxgiFlipCore.chooseRingSize(swapW, swapH)) {
-			if (!initForWindow(glfwWindow, swapW, swapH)) {
+		if (c == null || ownerWindow != windowHandle || c.ringSize() != Win32DxgiFlipCore.chooseRingSize(swapW, swapH)) {
+			if (!initForWindow(windowHandle, swapW, swapH)) {
 				return false;
 			}
 			c = core;
@@ -384,8 +384,11 @@ public final class GlDxgiAsyncPresenter {
 		return true;
 	}
 
-	private static boolean initForWindow(long glfwWindow, int width, int height) {
+	private static boolean initForWindow(long windowHandle, int width, int height) {
 		destroyInternal(false);
+		if (permanentFallback) {
+			return false;
+		}
 		if (!Win32DxgiFlipCore.ensureLibraries()) {
 			permanentFallback = true;
 			return false;
@@ -405,7 +408,7 @@ public final class GlDxgiAsyncPresenter {
 				permanentFallback = true;
 				return false;
 			}
-			long hwnd = GLFWNativeWin32.glfwGetWin32Window(glfwWindow);
+			long hwnd = RenderPlatform.nativeWindowHandle(windowHandle);
 			if (hwnd == 0L) {
 				permanentFallback = true;
 				return false;
@@ -454,7 +457,7 @@ public final class GlDxgiAsyncPresenter {
 			glSrcFbo = ARBDirectStateAccess.glCreateFramebuffers();
 			checkGl("glCreateFramebuffers src");
 			invalidateSourceBinding();
-			ownerGlfwWindow = glfwWindow;
+			ownerWindow = windowHandle;
 			renderSeq = 0L;
 			nextToDxgi = 1L;
 
@@ -574,6 +577,11 @@ public final class GlDxgiAsyncPresenter {
 		boolean workerExited = true;
 		if (c != null) {
 			workerExited = c.destroy();
+			if (!workerExited) {
+				// Worker hung and leaked its D3D11 shared textures; disable future generations
+				// regardless of whether a GL context is currently bound.
+				permanentFallback = true;
+			}
 		}
 		boolean hasGl = false;
 		try {
@@ -588,8 +596,6 @@ public final class GlDxgiAsyncPresenter {
 			if (workerExited) {
 				releaseGlImports();
 			} else {
-				// Worker timed out and leaked its D3D11 shared textures; avoid freeing GL backing memory under it.
-				permanentFallback = true;
 				invalidateSourceBinding();
 			}
 			if (glSrcFbo != 0) {
@@ -604,7 +610,7 @@ public final class GlDxgiAsyncPresenter {
 		slotGlSync = null;
 		slotPriorSubmitIdx = null;
 		completedPriorSubmitIdx = 0L;
-		ownerGlfwWindow = 0L;
+		ownerWindow = 0L;
 		invalidateSourceBinding();
 	}
 

@@ -49,6 +49,7 @@ import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.glfw.GLFWVidMode;
 import org.lwjgl.system.MemoryStack;
 
@@ -168,6 +169,11 @@ public final class RenderPlatform {
 		if (mc != null && mc.windowSurface() != null) {
 			mc.invalidateSurfaceConfiguration();
 		}
+	}
+
+	/** Resolves the native Win32 HWND for a GLFW window handle, or 0 outside Windows. */
+	public static long nativeWindowHandle(long window) {
+		return Win32DisplayRuntime.IS_WINDOWS && window != 0L ? GLFWNativeWin32.glfwGetWin32Window(window) : 0L;
 	}
 
 	/** Ephemera's buffered raw mouse reader is Win32-only ({@code GetRawInputBuffer}). */

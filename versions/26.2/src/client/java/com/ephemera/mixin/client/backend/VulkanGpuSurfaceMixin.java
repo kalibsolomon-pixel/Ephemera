@@ -858,46 +858,54 @@ abstract class VulkanGpuSurfaceMixin {
 				&& source.getHeight(0) == swapchainHeight
 				&& ephemera$ensureBlitScratch()
 				&& ephemera$ensureDxBlitScratch(device.graphicsQueue().queueFamilyIndex())) {
-				bridge.ephemera$prepareForBlit();
-				ephemera$encoder = bridge;
-				VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
-				int w = swapchainWidth;
-				int h = swapchainHeight;
-				int mip = source.baseMipLevel();
-				if (w != ephemera$lastBlitW || h != ephemera$lastBlitH || mip != ephemera$lastBlitMip) {
-					VkImageBlit region = ephemera$blitRegion;
-					region.srcSubresource().mipLevel(mip);
-					region.srcOffsets(1).set(w, h, 1);
-					region.dstOffsets(0).set(0, h, 0);
-					region.dstOffsets(1).set(w, 0, 1);
-					ephemera$lastBlitW = w;
-					ephemera$lastBlitH = h;
-					ephemera$lastBlitMip = mip;
+				long tlSem = bridge.ephemera$submitSemaphore();
+				long tlIdx = bridge.ephemera$currentSubmitIndex();
+				if (tlSem == 0L || tlIdx <= 0L) {
+					VulkanDxgiAsyncPresenter.failAndDisable("invalid timeline semaphore/index (sem=" + tlSem + ", idx=" + tlIdx + ")");
+				} else {
+					bridge.ephemera$prepareForBlit();
+					ephemera$encoder = bridge;
+					VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+					int w = swapchainWidth;
+					int h = swapchainHeight;
+					int mip = source.baseMipLevel();
+					if (w != ephemera$lastBlitW || h != ephemera$lastBlitH || mip != ephemera$lastBlitMip) {
+						VkImageBlit region = ephemera$blitRegion;
+						region.srcSubresource().mipLevel(mip);
+						region.srcOffsets(1).set(w, h, 1);
+						region.dstOffsets(0).set(0, h, 0);
+						region.dstOffsets(1).set(w, 0, 1);
+						ephemera$lastBlitW = w;
+						ephemera$lastBlitH = h;
+						ephemera$lastBlitMip = mip;
+					}
+					ephemera$dxBlitBarrierIn.image(dxImg);
+					ephemera$dxBlitBarrierOut.image(dxImg);
+					KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepInAddr);
+					VK12.nvkCmdBlitImage(
+						cmd,
+						vkSource.vkImage(),
+						VK10.VK_IMAGE_LAYOUT_GENERAL,
+						dxImg,
+						VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						1,
+						ephemera$blitRegionAddr,
+						VK10.VK_FILTER_NEAREST
+					);
+					KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepOutAddr);
+					bridge.ephemera$writeFrameEndTimestamp(cmd);
+					ephemera$dxgiSubmitIndex = tlIdx;
+					ephemera$dxgiTimelineSem = tlSem;
+					ephemera$dxgiBlitRecorded = true;
+					ephemera$recordFastBlitDiag();
+					ci.cancel();
+					return;
 				}
-				ephemera$dxBlitBarrierIn.image(dxImg);
-				ephemera$dxBlitBarrierOut.image(dxImg);
-				KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepInAddr);
-				VK12.nvkCmdBlitImage(
-					cmd,
-					vkSource.vkImage(),
-					VK10.VK_IMAGE_LAYOUT_GENERAL,
-					dxImg,
-					VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					1,
-					ephemera$blitRegionAddr,
-					VK10.VK_FILTER_NEAREST
-				);
-				KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepOutAddr);
-				bridge.ephemera$writeFrameEndTimestamp(cmd);
-				ephemera$dxgiSubmitIndex = bridge.ephemera$currentSubmitIndex();
-				ephemera$dxgiTimelineSem = bridge.ephemera$submitSemaphore();
-				ephemera$dxgiBlitRecorded = ephemera$dxgiTimelineSem != 0L && ephemera$dxgiSubmitIndex > 0L;
-				ephemera$recordFastBlitDiag();
-				ci.cancel();
-				return;
 			}
 			ephemera$dxgiActiveThisFrame = false;
 			ephemera$dxgiBlitRecorded = false;
+			ephemera$dxgiSlot = -1;
+			VulkanDxgiAsyncPresenter.noteNativeFrame();
 			ephemera$dxgiSlot = -1;
 			ephemera$skipPresent = true;
 			VulkanDxgiAsyncPresenter.failAndDisable("blit preconditions not met");

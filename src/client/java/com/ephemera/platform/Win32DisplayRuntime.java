@@ -919,7 +919,9 @@ public final class Win32DisplayRuntime {
 		int access = THREAD_SET_LIMITED_INFORMATION | (pGetProcessIdOfThread != 0L && pid != 0 ? THREAD_QUERY_LIMITED_INFORMATION : 0);
 		for (Integer tidObj : tids) {
 			int tid = tidObj;
-			long hThread = JNI.invokeP(access, 0, tid, pOpenThread);
+			// invokePPPP exists across both LWJGL 3.3.3 (1.21.11) and 3.4.x; Win64 passes the three
+			// scalar arguments zero-extended in RCX, RDX, R8 identically to DWORD/BOOL/DWORD.
+			long hThread = JNI.invokePPPP((long) access, 0L, (long) tid, pOpenThread);
 			if (hThread != 0L) {
 				try {
 					if (pGetProcessIdOfThread != 0L && pid != 0 && JNI.invokePI(hThread, pGetProcessIdOfThread) != pid) {
