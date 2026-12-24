@@ -1,22 +1,90 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
+import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlSurface;
+import com.mojang.blaze3d.opengl.GlTexture;
+import com.mojang.blaze3d.systems.CommandEncoderBackend;
 import com.mojang.blaze3d.systems.GpuSurface;
+import com.mojang.blaze3d.textures.GpuTextureView;
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Preserves vanilla's strict tear-free OpenGL VSync interval ({@code 1} instead of late-swap
- * tearing {@code -1}) and notifies {@link EphemeraPacerRuntime} whenever the GL surface
- * reconfigures so hardware VSync effectiveness is freshly evaluated.
+ * Integrates {@link GlDxgiAsyncPresenter} on uncapped Windows OpenGL frames (with instant live
+ * fallback to stock WGL {@code glfwSwapBuffers} for VSync, capped FPS, pause/title screens,
+ * capture, or unsupported drivers) and notifies {@link EphemeraPacerRuntime} on surface
+ * reconfiguration.
  */
 @Mixin(GlSurface.class)
 abstract class GlSurfaceMixin {
+	@Shadow @Final private long windowHandle;
+	@Shadow private int swapchainWidth;
+	@Shadow private int swapchainHeight;
+
+	@Unique private boolean ephemera$uncappedMode;
+	@Unique private boolean ephemera$dxgiPresentedThisFrame;
+
 	@Inject(method = "configure", at = @At("RETURN"))
 	private void ephemera$noteConfigure(GpuSurface.Configuration config, CallbackInfo ci) {
 		EphemeraPacerRuntime.onSurfaceConfigured();
+		boolean uncapped = config != null && config.presentMode() != GpuSurface.PresentMode.FIFO;
+		this.ephemera$uncappedMode = uncapped;
+		if (!uncapped) {
+			GlDxgiAsyncPresenter.hideAndDrain();
+		}
+	}
+
+	@Inject(method = "blitFromTexture", at = @At("HEAD"), cancellable = true)
+	private void ephemera$asyncDxgiBlit(CommandEncoderBackend encoder, GpuTextureView textureView, CallbackInfo ci) {
+		this.ephemera$dxgiPresentedThisFrame = false;
+		if (!GlDxgiAsyncPresenter.isEnabled()) {
+			return;
+		}
+		boolean allow = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
+		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
+			GlDxgiAsyncPresenter.hideAndDrain();
+			return;
+		}
+		if (encoder instanceof GlEncoderBridge bridge) {
+			bridge.ephemera$flushBeforeExternalPresent();
+		}
+		GlStateManager._disableScissorTest();
+		GlStateManager._colorMask(15);
+		if (GlDxgiAsyncPresenter.tryBlitAndQueue(
+			this.windowHandle,
+			glTex.glId(),
+			textureView.getWidth(0),
+			textureView.getHeight(0),
+			this.swapchainWidth,
+			this.swapchainHeight,
+			true
+		)) {
+			this.ephemera$dxgiPresentedThisFrame = true;
+			ci.cancel();
+		}
+	}
+
+	@Inject(method = "present", at = @At("HEAD"), cancellable = true)
+	private void ephemera$asyncDxgiPresent(CallbackInfo ci) {
+		if (this.ephemera$dxgiPresentedThisFrame) {
+			this.ephemera$dxgiPresentedThisFrame = false;
+			ci.cancel();
+			return;
+		}
+		GlDxgiAsyncPresenter.hideAndDrain();
+	}
+
+	@Inject(method = "close", at = @At("HEAD"))
+	private void ephemera$destroyDxgiPresenter(CallbackInfo ci) {
+		this.ephemera$dxgiPresentedThisFrame = false;
+		GlDxgiAsyncPresenter.destroy();
 	}
 }

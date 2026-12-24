@@ -58,6 +58,7 @@ public final class Win32DisplayRuntime {
 	private static final int THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
 	private static final boolean HYBRID_CPU_SETS_ENABLED = !"false".equals(System.getProperty("ephemera.win32.cpuSets"));
 	private static final int RESERVED_P_CORES = Math.max(0, Math.min(4, Integer.getInteger("ephemera.win32.reservePCores", 0)));
+	private static final String PRESENT_ISOLATE_MODE = System.getProperty("ephemera.win32.presentIsolate", "off");
 	private static final boolean BG_WORKER_ECO_QOS = Boolean.getBoolean("ephemera.win32.bgEcoQos");
 
 	// Win32 High-Resolution Waitable Timer (Windows 10 1803+ / Windows 11)
@@ -235,12 +236,21 @@ public final class Win32DisplayRuntime {
 	private static volatile boolean cpuTopologyProbed;
 	private static volatile boolean hybridCpuSetsActive;
 	private static volatile int[] foregroundCpuSetIds;
+	private static volatile int[] presentLaneCpuSetIds;
 	private static volatile int[] backgroundCpuSetIds;
 	private static volatile boolean[] logicalEfficiencyCore;
+	private static final boolean POLL_EVENTS_GATE = !"false".equals(System.getProperty("ephemera.win32.pollEventsGate"));
+	// QS_ALLINPUT (0x04FF) | QS_SENDMESSAGE (0x0040) | QS_RAWINPUT (0x0400) | QS_TOUCH (0x0800) | QS_POINTER (0x1000)
+	private static final int QS_POLL_MASK = 0x1CFF;
+	private static final long POLL_FORCE_INTERVAL_NS = 4_000_000L; // Force a full glfwPollEvents() at least every 4 ms (250 Hz)
+
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
 	private static long pWaitForSingleObject;
 	private static long pCloseHandle;
+	private static long pGetQueueStatus;
+	private static boolean pollEventsGateArmed;
+	private static long lastFullPollEventsNs;
 
 	private static volatile Thread renderThread;
 	private static volatile boolean runtimeEnabled;
@@ -403,6 +413,55 @@ public final class Win32DisplayRuntime {
 			pWaitForSingleObject = kernel32Lib.getFunctionAddress("WaitForSingleObject");
 			pCloseHandle = kernel32Lib.getFunctionAddress("CloseHandle");
 		}
+		user32Lib = tryLoad("user32");
+		if (user32Lib != null) {
+			pGetQueueStatus = user32Lib.getFunctionAddress("GetQueueStatus");
+		}
+	}
+
+	/**
+	 * Arms or disarms Win32 {@code GetQueueStatus} gating for {@code RenderSystem.pollEvents()}.
+	 * Any state transition forces the next poll to run {@code glfwPollEvents()} immediately.
+	 */
+	public static void setPollEventsGateArmed(boolean armed) {
+		if (pollEventsGateArmed != armed) {
+			pollEventsGateArmed = armed;
+			lastFullPollEventsNs = 0L;
+		}
+	}
+
+	/** Forces the next {@code RenderSystem.pollEvents()} call to run {@code glfwPollEvents()}. */
+	public static void forceNextPollEvents() {
+		lastFullPollEventsNs = 0L;
+	}
+
+	/**
+	 * Returns {@code true} when {@code GLFW.glfwPollEvents()} should execute on this frame.
+	 *
+	 * <p>On Windows, {@code GetQueueStatus(0x1CFF)} checks the thread's user-space queue flags in
+	 * ~50 ns and detects any queued or newly arrived input, mouse, raw-input, keyboard, paint,
+	 * timer, touch, pointer, or cross-thread {@code SendMessage} immediately. When the queue is
+	 * completely empty during focused uncapped in-world play, skipping redundant kernel
+	 * {@code PeekMessageW}/{@code GetAsyncKeyState} syscalls saves ~16-24 us/frame while a 4 ms
+	 * forced-poll ceiling keeps GLFW stuck-key/cursor-recenter housekeeping and Windows hang
+	 * detection continuously active.
+	 */
+	public static boolean shouldRunGlfwPollEvents() {
+		if (!IS_WINDOWS || !POLL_EVENTS_GATE || !pollEventsGateArmed || pGetQueueStatus == 0L
+			|| Thread.currentThread() != renderThread) {
+			return true;
+		}
+		long now = System.nanoTime();
+		if (now - lastFullPollEventsNs >= POLL_FORCE_INTERVAL_NS) {
+			lastFullPollEventsNs = now;
+			return true;
+		}
+		// High word = messages currently present; low word = messages arrived since last check.
+		if (JNI.invokeI(QS_POLL_MASK, pGetQueueStatus) != 0) {
+			lastFullPollEventsNs = now;
+			return true;
+		}
+		return false;
 	}
 
 	private static WindowsLibrary tryLoad(String name) {
@@ -662,13 +721,34 @@ public final class Win32DisplayRuntime {
 						reservedCores[reservedCount++] = 0;
 					}
 				}
-				int[] fgIds = new int[fgCount];
+				boolean isolateSibling = "sibling".equalsIgnoreCase(PRESENT_ISOLATE_MODE);
+				boolean isolateCore = "core".equalsIgnoreCase(PRESENT_ISOLATE_MODE);
+				int presentCore = -1;
+				int presentPrimaryId = -1;
+				int presentSiblingId = -1;
+				if ((isolateSibling || isolateCore) && pCoreCount >= 6) {
+					for (int i = 0; i < pCoreCount; i++) {
+						if (pCoreOrder[i] != 0) {
+							presentCore = pCoreOrder[i];
+							break;
+						}
+					}
+					if (presentCore < 0) presentCore = pCoreOrder[0];
+					for (int i = 0; i < count; i++) {
+						if (eff[i] == maxEff && cores[i] == presentCore) {
+							if (presentPrimaryId < 0) presentPrimaryId = ids[i];
+							else if (presentSiblingId < 0) presentSiblingId = ids[i];
+						}
+					}
+				}
+				int[] fgTmp = new int[fgCount];
 				int[] bgTmp = new int[count];
 				int fgIdx = 0;
 				int bgIdx = 0;
 				for (int i = 0; i < count; i++) {
-					if (eff[i] == maxEff) {
-						fgIds[fgIdx++] = ids[i];
+					boolean isPresCore = presentCore >= 0 && eff[i] == maxEff && cores[i] == presentCore;
+					if (eff[i] == maxEff && !isPresCore) {
+						fgTmp[fgIdx++] = ids[i];
 					}
 					boolean reserved = false;
 					if (reservedCount > 0 && eff[i] == maxEff) {
@@ -679,20 +759,43 @@ public final class Win32DisplayRuntime {
 							}
 						}
 					}
+					if (!reserved && isolateSibling && ids[i] == presentSiblingId) {
+						reserved = true;
+					} else if (!reserved && isolateCore && isPresCore) {
+						reserved = true;
+					}
 					if (!reserved) {
 						bgTmp[bgIdx++] = ids[i];
 					}
 				}
+				int[] fgIds = new int[fgIdx > 0 ? fgIdx : fgCount];
+				if (fgIdx > 0) {
+					System.arraycopy(fgTmp, 0, fgIds, 0, fgIdx);
+				} else {
+					for (int i = 0, k = 0; i < count; i++) {
+						if (eff[i] == maxEff) fgIds[k++] = ids[i];
+					}
+				}
+				int[] presIds = null;
+				if (presentPrimaryId >= 0) {
+					if (isolateCore && presentSiblingId >= 0) {
+						presIds = new int[]{presentPrimaryId, presentSiblingId};
+					} else {
+						presIds = new int[]{presentPrimaryId};
+					}
+				}
 				int[] bgIds = null;
-				if (reservedCount > 0 && bgIdx >= 4) {
+				if (bgIdx < count && bgIdx >= 4) {
 					bgIds = new int[bgIdx];
 					System.arraycopy(bgTmp, 0, bgIds, 0, bgIdx);
 				}
 				foregroundCpuSetIds = fgIds;
+				presentLaneCpuSetIds = presIds;
 				backgroundCpuSetIds = bgIds;
 				hybridCpuSetsActive = true;
-				LOGGER.info("Detected hybrid CPU topology ({} P-cores / {} logical fg, {} logical bg, {} P-cores reserved)",
-					pCoreCount, fgIds.length, bgIds != null ? bgIds.length : count, reservedCount);
+				LOGGER.info("Detected hybrid CPU topology ({} P-cores / {} logical fg, {} logical bg, {} P-cores reserved, presentIsolate={})",
+					pCoreCount, fgIds.length, bgIds != null ? bgIds.length : count, bgIds != null ? reservedCount : 0,
+					presIds != null ? PRESENT_ISOLATE_MODE : "off");
 			} finally {
 				MemoryUtil.nmemFree(buf);
 			}
@@ -904,6 +1007,41 @@ public final class Win32DisplayRuntime {
 				initHybridCpuSets();
 			}
 			applyForegroundCpuSet(stack, hThread);
+		} catch (Throwable ignored) {
+		}
+	}
+
+	/**
+	 * Marks a dedicated presentation lane thread (e.g. {@code Ephemera-VkPresent2} or
+	 * {@code Ephemera-DxgiPresent}) as HighQoS and applies the isolated present-lane CPU set when
+	 * {@code -Dephemera.win32.presentIsolate=sibling|core} is active (otherwise foreground P-cores).
+	 */
+	public static void boostPresentLaneHighQoS() {
+		if (!IS_WINDOWS || !EphemeraCommon.config().windowsLowLatencyRuntime) {
+			return;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentThread == 0L) {
+			return;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long hThread = JNI.invokeP(pGetCurrentThread);
+			if (pSetThreadInformation != 0L) {
+				setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
+			}
+			if (pSetThreadPriority != 0L) {
+				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
+			}
+			if (!cpuTopologyProbed) {
+				initHybridCpuSets();
+			}
+			int[] presIds = presentLaneCpuSetIds;
+			if (hybridCpuSetsActive && presIds != null && pSetThreadSelectedCpuSets != 0L) {
+				IntBuffer buf = stack.ints(presIds);
+				JNI.invokePPI(hThread, MemoryUtil.memAddress(buf), presIds.length, pSetThreadSelectedCpuSets);
+			} else {
+				applyForegroundCpuSet(stack, hThread);
+			}
 		} catch (Throwable ignored) {
 		}
 	}

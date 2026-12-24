@@ -8,13 +8,17 @@ import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.extract.LevelExtractor;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -27,7 +31,35 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(LevelExtractor.class)
 public abstract class LevelExtractorCullingMixin {
     @Shadow @Final private LevelRenderer levelRenderer;
+    @Shadow protected abstract boolean isEntityVisible(Entity entity, Frustum frustum, double camX, double camY, double camZ);
     @Unique private Frustum ephemera$particleFrustum;
+
+    /**
+     * Evaluates vanilla's first-person camera-entity and non-camera local-player exclusions BEFORE
+     * calling {@code isEntityVisible}, avoiding {@code EntityRenderDispatcher.getRenderer(localPlayer)}
+     * and {@code AbstractClientPlayer.getSkin()} lookups for an entity that will immediately be skipped.
+     */
+    @Redirect(
+        method = "extractVisibleEntities",
+        at = @At(
+            value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/extract/LevelExtractor;isEntityVisible(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z"
+        )
+    )
+    private boolean ephemera$skipUnrenderedCameraEntity(
+        LevelExtractor self, Entity entity, Frustum frustum, double camX, double camY, double camZ,
+        @Local(argsOnly = true) Camera camera
+    ) {
+        Entity camEntity = camera.entity();
+        if (entity == camEntity && !camera.isDetached()
+            && !(camEntity instanceof LivingEntity living && living.isSleeping())) {
+            return false;
+        }
+        if (entity instanceof LocalPlayer && camEntity != entity) {
+            return false;
+        }
+        return this.isEntityVisible(entity, frustum, camX, camY, camZ);
+    }
 
     @Redirect(
         method = "extract",

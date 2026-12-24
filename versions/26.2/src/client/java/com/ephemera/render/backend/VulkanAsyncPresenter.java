@@ -310,7 +310,11 @@ public final class VulkanAsyncPresenter {
 	}
 
 	private static void setUpNativeWorker() {
-		Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		if ("Ephemera-VkPresent2".equals(Thread.currentThread().getName())) {
+			Win32DisplayRuntime.boostPresentLaneHighQoS();
+		} else {
+			Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		}
 		if (WORKER_AFFINITY) {
 			Win32DisplayRuntime.preferCoreAwayFromRenderThread();
 		}

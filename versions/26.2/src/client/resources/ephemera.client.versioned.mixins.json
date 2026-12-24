@@ -82,6 +82,7 @@
     "engine.PreparedFrameExecutePhaseFastMixin",
     "engine.MouseBufferedRawInputMixin",
     "engine.RenderSetupFastMixin",
+    "engine.RenderSystemPollEventsMixin",
     "engine.RenderSetupTextureBindingAccess",
     "engine.SkyRendererAccessor",
     "engine.SkyRendererBatchMixin",

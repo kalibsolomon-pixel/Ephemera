@@ -41,15 +41,17 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 	 */
 	static final class FastMeta {
 		final Vector3fc[] positions;
+		final float[] xyz;
 		final long[] packedUvs;
 		final byte[] dirOrdinals;
 		final int dirMask;
 		final int @Nullable [] tintIndices;
 		final byte @Nullable [] emissions;
 
-		FastMeta(Vector3fc[] positions, long[] packedUvs, byte[] dirOrdinals, int dirMask,
+		FastMeta(Vector3fc[] positions, float[] xyz, long[] packedUvs, byte[] dirOrdinals, int dirMask,
 				int @Nullable [] tintIndices, byte @Nullable [] emissions) {
 			this.positions = positions;
+			this.xyz = xyz;
 			this.packedUvs = packedUvs;
 			this.dirOrdinals = dirOrdinals;
 			this.dirMask = dirMask;
@@ -133,6 +135,7 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 		if (result == null) {
 			int len = array.length;
 			Vector3fc[] pos = new Vector3fc[len * 4];
+			float[] xyz = new float[len * 12];
 			long[] uvs = new long[len * 4];
 			byte[] dirs = new byte[len];
 			int dirMask = 0;
@@ -141,10 +144,19 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 			for (int i = 0; i < len; i++) {
 				BakedQuad q = array[i];
 				int base = i << 2;
-				pos[base] = q.position0();
-				pos[base + 1] = q.position1();
-				pos[base + 2] = q.position2();
-				pos[base + 3] = q.position3();
+				Vector3fc p0 = q.position0();
+				Vector3fc p1 = q.position1();
+				Vector3fc p2 = q.position2();
+				Vector3fc p3 = q.position3();
+				pos[base] = p0;
+				pos[base + 1] = p1;
+				pos[base + 2] = p2;
+				pos[base + 3] = p3;
+				int xBase = i * 12;
+				xyz[xBase] = p0.x(); xyz[xBase + 1] = p0.y(); xyz[xBase + 2] = p0.z();
+				xyz[xBase + 3] = p1.x(); xyz[xBase + 4] = p1.y(); xyz[xBase + 5] = p1.z();
+				xyz[xBase + 6] = p2.x(); xyz[xBase + 7] = p2.y(); xyz[xBase + 8] = p2.z();
+				xyz[xBase + 9] = p3.x(); xyz[xBase + 10] = p3.y(); xyz[xBase + 11] = p3.z();
 				uvs[base] = q.packedUV0();
 				uvs[base + 1] = q.packedUV1();
 				uvs[base + 2] = q.packedUV2();
@@ -170,7 +182,7 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 					emissions[i] = (byte) em;
 				}
 			}
-			result = new FastMeta(pos, uvs, dirs, dirMask, tints, emissions);
+			result = new FastMeta(pos, xyz, uvs, dirs, dirMask, tints, emissions);
 			this.fastMeta = result;
 		}
 		return result;

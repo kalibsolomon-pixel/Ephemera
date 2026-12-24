@@ -17,6 +17,9 @@ public interface GlEncoderBridge {
 	/** Finishes any deferred mandatory fence wait and {@code transientMemory.rotate()}. */
 	default void ephemera$drainDeferredRetirement() {}
 
+	/** Flushes deferred clears, FBO unbinds, and pass caches before an external present blit. */
+	default void ephemera$flushBeforeExternalPresent() {}
+
 	/** Optional zero-overhead GlDiag hook: records {@code GpuSurface.present()} duration when {@code -Dephemera.diag.gl=true}. */
 	default void ephemera$recordDiagSwap(long swapNs) {}
 }

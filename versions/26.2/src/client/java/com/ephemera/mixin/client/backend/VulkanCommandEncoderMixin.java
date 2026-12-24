@@ -157,7 +157,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Unique private static final boolean EPHEMERA$DIAG_TIMESTAMPS = Boolean.getBoolean("ephemera.diag.vkTimestamps");
 	@Unique private static final boolean EPHEMERA$COALESCE_CLEARS = !"false".equals(System.getProperty("ephemera.vulkan.coalesceClears"));
-	@Unique private static final boolean EPHEMERA$IN_PASS_DEPTH_CLEAR = !"false".equals(System.getProperty("ephemera.vulkan.inPassDepthClear"));
+	@Unique private static final boolean EPHEMERA$IN_PASS_DEPTH_CLEAR = Boolean.getBoolean("ephemera.vulkan.inPassDepthClear");
 	@Unique private static final boolean EPHEMERA$SINGLE_STAGE_SUBMIT = !"false".equals(System.getProperty("ephemera.vulkan.singleStageSubmit"));
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
 
@@ -1500,19 +1500,20 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "writeToBuffer", at = @At("HEAD"), cancellable = true)
 	private void ephemera$syncBeforeWriteBuffer(GpuBufferSlice slice, ByteBuffer data, CallbackInfo ci) {
+		VulkanGpuBuffer dst = slice != null && slice.buffer() instanceof VulkanGpuBuffer vk ? vk : null;
+		long length = data != null ? data.remaining() : slice != null ? slice.length() : TransferRangeTracker.WHOLE;
+		if (VulkanModernCapabilities.modernSyncActive() && dst != null && data != null && length == 0L && slice.length() >= 0L) {
+			// VUID-VkBufferCopy-size-01988 forbids size == 0 in vkCmdCopyBuffer; a zero-byte write is a no-op
+			// and must not unnecessarily close a lazily suspended dynamic render pass.
+			ci.cancel();
+			return;
+		}
 		ephemera$finishSuspendedPass();
 		if (!VulkanModernCapabilities.modernSyncActive()) {
 			return;
 		}
-		VulkanGpuBuffer dst = slice != null && slice.buffer() instanceof VulkanGpuBuffer vk ? vk : null;
 		long dstHandle = dst != null ? dst.vkBuffer() : 0L;
 		long dstOffset = slice != null ? slice.offset() : 0L;
-		long length = data != null ? data.remaining() : slice != null ? slice.length() : TransferRangeTracker.WHOLE;
-		if (dst != null && data != null && length == 0L && slice.length() >= 0L) {
-			// VUID-VkBufferCopy-size-01988 forbids size == 0 in vkCmdCopyBuffer; a zero-byte write is a no-op.
-			ci.cancel();
-			return;
-		}
 		ephemera$syncBeforeTransfer(-1L, 0L, dstHandle, dstOffset, length, false);
 		if (dst != null && data != null && length > 0L) {
 			long scratch = ephemera$scratch();

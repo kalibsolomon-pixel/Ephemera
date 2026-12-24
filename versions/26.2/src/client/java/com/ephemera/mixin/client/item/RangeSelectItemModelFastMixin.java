@@ -28,6 +28,11 @@ abstract class RangeSelectItemModelFastMixin {
 	)
 	private int ephemera$cachedLastIndexLessOrEqual(float[] thresholds, float value) {
 		int len = thresholds.length;
+		// Vanilla uses a linear `>` scan for <16 thresholds (where -0.0f matches +0.0f) and
+		// Arrays.binarySearch (Float.compare) for >=16 thresholds; only cache the binary-search path.
+		if (len < 16) {
+			return lastIndexLessOrEqual(thresholds, value);
+		}
 		int idx = this.ephemera$lastIdx;
 		if (idx == -1) {
 			if (len == 0 || Float.compare(value, thresholds[0]) < 0) {

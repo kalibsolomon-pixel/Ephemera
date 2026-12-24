@@ -76,6 +76,7 @@ abstract class StagedVertexBufferUploadMixin {
 		}
 		int startDstPos = mappedData.position();
 		int dstPos = startDstPos;
+		int committedPos = startDstPos;
 		int dstLim = mappedData.limit();
 		long runSrc = 0L;
 		long runDst = 0L;
@@ -85,29 +86,50 @@ abstract class StagedVertexBufferUploadMixin {
 				ByteBufferBuilder.Result slice = slices.get(i);
 				if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
 						|| !(slice instanceof ByteBufferBuilderResultAccess access)) {
-					dstPos = startDstPos;
-					return slices;
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+						committedPos = dstPos;
+					}
+					if (committedPos == startDstPos) {
+						return slices;
+					}
+					// Already copied earlier slices; copy remaining slices via vanilla ByteBuffer path.
+					mappedData.position(committedPos);
+					for (int j = i; j < count; j++) {
+						mappedData.put(slices.get(j).byteBuffer());
+					}
+					committedPos = mappedData.position();
+					return Collections.emptyList();
 				}
 				int len = slice.size();
 				if (len < 0) {
-					dstPos = startDstPos;
-					return slices;
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+						committedPos = dstPos;
+					}
+					return committedPos == startDstPos ? slices : Collections.emptyList();
 				}
 				if (len > dstLim - dstPos) {
 					throw new BufferOverflowException();
 				}
+				long srcAddr = access.ephemera$validatedAddress();
 				if (len == 0) {
 					continue;
 				}
-				long srcAddr = access.ephemera$validatedAddress();
 				long dstAddr = dstBase + dstPos;
-				// Coalesce contiguous source slices into one memCopy to cut native-call overhead.
+				// Coalesce contiguous non-overlapping source slices into one memCopy (checking whole combined range).
 				if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
-					if (runLen > 0 && srcAddr == runSrc + runLen && dstAddr == runDst + runLen) {
-						runLen += len;
+					long combinedLen = (long) runLen + len;
+					if (runLen > 0 && srcAddr == runSrc + runLen && dstAddr == runDst + runLen
+							&& combinedLen <= Integer.MAX_VALUE
+							&& (runSrc + combinedLen <= runDst || runDst + combinedLen <= runSrc)) {
+						runLen = (int) combinedLen;
 					} else {
 						if (runLen > 0) {
 							MemoryUtil.memCopy(runSrc, runDst, runLen);
+							committedPos = dstPos;
 						}
 						runSrc = srcAddr;
 						runDst = dstAddr;
@@ -118,17 +140,20 @@ abstract class StagedVertexBufferUploadMixin {
 					if (runLen > 0) {
 						MemoryUtil.memCopy(runSrc, runDst, runLen);
 						runLen = 0;
+						committedPos = dstPos;
 					}
 					mappedData.position(dstPos);
 					mappedData.put(slice.byteBuffer());
 					dstPos = mappedData.position();
+					committedPos = dstPos;
 				}
 			}
 			if (runLen > 0) {
 				MemoryUtil.memCopy(runSrc, runDst, runLen);
+				committedPos = dstPos;
 			}
 		} finally {
-			mappedData.position(dstPos);
+			mappedData.position(committedPos);
 		}
 		return Collections.emptyList();
 	}

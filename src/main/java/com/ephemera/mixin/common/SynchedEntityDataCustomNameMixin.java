@@ -54,7 +54,11 @@ abstract class SynchedEntityDataCustomNameMixin {
 
 	@Inject(
 		method = "set(Lnet/minecraft/network/syncher/EntityDataAccessor;Ljava/lang/Object;Z)V",
-		at = @At("TAIL")
+		at = @At(
+			value = "INVOKE",
+			target = "Lnet/minecraft/network/syncher/SynchedEntityData$DataItem;setValue(Ljava/lang/Object;)V",
+			shift = At.Shift.AFTER
+		)
 	)
 	private <T> void ephemera$mirrorSet(EntityDataAccessor<T> accessor, T value, boolean force, CallbackInfo ci) {
 		ephemera$mirror(accessor, value);

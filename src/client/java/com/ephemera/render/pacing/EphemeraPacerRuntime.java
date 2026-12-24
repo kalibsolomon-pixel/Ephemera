@@ -266,8 +266,12 @@ public final class EphemeraPacerRuntime {
 		return PACER.adaptiveOvershootMicros();
 	}
 
+	private static boolean lastPollGateGrabbed;
+	private static Object lastPollGateScreen;
+
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
+		Win32DisplayRuntime.setPollEventsGateArmed(false);
 		PACER.refreshLock().reset();
 		refreshLockLogged = false;
 		UNCAPPED_MOTION.reset();
@@ -322,6 +326,24 @@ public final class EphemeraPacerRuntime {
 	public static void onBeforeInputPoll(Minecraft mc) {
 		nativeReflexPacedFrame = false;
 		preInputAcquireWaitNs = 0L;
+		boolean cappedOrVsync = isCappedOrVsyncFrame(mc);
+		if (mc != null) {
+			Object screen = mc.gui != null ? mc.gui.screen() : null;
+			boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+			if (screen != lastPollGateScreen || grabbed != lastPollGateGrabbed) {
+				lastPollGateScreen = screen;
+				lastPollGateGrabbed = grabbed;
+				Win32DisplayRuntime.forceNextPollEvents();
+			}
+			boolean gatePoll = mc.level != null
+				&& mc.isWindowActive()
+				&& !RenderPlatform.isWindowMinimized(mc)
+				&& !CaptureOptimizationService.isCaptureActive()
+				&& !cappedOrVsync;
+			Win32DisplayRuntime.setPollEventsGateArmed(gatePoll);
+		} else {
+			Win32DisplayRuntime.setPollEventsGateArmed(false);
+		}
 		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
 				&& LatestReadyOverlap.canWaitBeforeInput(mc.isWindowActive(), RenderPlatform.isWindowMinimized(mc))) {
 			long start = System.nanoTime();
@@ -337,7 +359,7 @@ public final class EphemeraPacerRuntime {
 			PerformanceRecorder.exit();
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
 			return;
-		} else if (!isCappedOrVsyncFrame(mc)) {
+		} else if (!cappedOrVsync) {
 			long untilTick = nsUntilNextGameTick(mc);
 			timeToNextTickNs = untilTick;
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);

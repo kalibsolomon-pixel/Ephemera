@@ -421,6 +421,17 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		}
 	}
 
+	@Override
+	public void ephemera$flushBeforeExternalPresent() {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
+		ephemera$flushPendingClears();
+		ephemera$flushDeferredFboUnbind();
+		ephemera$cleanPass = null;
+		ephemera$cleanPipeline = null;
+	}
+
 	@Inject(
 		method = {
 			"writeToTexture", "copyBufferToTexture", "copyTextureToBuffer", "copyTextureToTexture",
@@ -430,13 +441,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		at = @At("HEAD")
 	)
 	private void ephemera$drainAndFlushBeforeTextureOrPresentUse(CallbackInfo ci) {
-		if (ephemera$hasDeferredRetirement) {
-			ephemera$drainDeferredRetirement();
-		}
-		ephemera$flushPendingClears();
-		ephemera$flushDeferredFboUnbind();
-		ephemera$cleanPass = null;
-		ephemera$cleanPipeline = null;
+		ephemera$flushBeforeExternalPresent();
 	}
 
 	@Inject(method = "submit", at = @At("RETURN"))

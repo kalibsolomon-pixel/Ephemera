@@ -3,6 +3,7 @@ package com.ephemera.platform;
 import com.ephemera.EphemeraClient;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
@@ -12,6 +13,7 @@ import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
+import com.ephemera.render.fastwrite.FastQuadWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.TextureSetupCache;
@@ -76,6 +78,9 @@ public final class RenderPlatform {
 	public static void onWorldUnload() {
 		TextureSetupCache.clear();
 		GlRenderPassPool.clearTextureCache();
+		if (RenderSystem.isOnRenderThread()) {
+			FastQuadWriter.clearItemRunCache();
+		}
 		ChunkRenderBatcher.get().release();
 		InstancedGpu.onWorldUnload();
 	}
@@ -86,6 +91,7 @@ public final class RenderPlatform {
 		GlRenderPassPool.clearTextureCache();
 		if (RenderSystem.isOnRenderThread()) {
 			VulkanDescriptorPlan.clearRenderThreadCache();
+			FastQuadWriter.clearItemRunCache();
 		}
 		AnisotropyService.clearCache();
 		VulkanMeshTerrainEngine.get().prewarm();
@@ -309,6 +315,7 @@ public final class RenderPlatform {
 
 	/** The per-frame caches of this version's renderer. */
 	public static void onFrameHead() {
+		GlDxgiAsyncPresenter.pollReadyFrames();
 		GuiItemBakingManager.beginFrame();
 		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
@@ -321,6 +328,9 @@ public final class RenderPlatform {
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		if (RenderSystem.isOnRenderThread()) {
+			FastQuadWriter.clearItemRunCache();
+		}
 		FastShadowCache.invalidate();
 		WorldPreparedTextCache.invalidate();
 	}
