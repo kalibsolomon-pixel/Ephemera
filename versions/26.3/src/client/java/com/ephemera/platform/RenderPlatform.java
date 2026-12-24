@@ -328,7 +328,7 @@ public final class RenderPlatform {
 	public static void onFrameHead() {
 		if (GlDxgiAsyncPresenter.isActive()) {
 			GlDxgiAsyncPresenter.pollReadyFrames();
-		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+		} else if (VulkanDxgiAsyncPresenter.isActive() || VulkanDxgiAsyncPresenter.hasRetiredImports()) {
 			VulkanDxgiAsyncPresenter.pollReadyFrames();
 		}
 		GuiItemBakingManager.beginFrame();
@@ -340,7 +340,7 @@ public final class RenderPlatform {
 	public static void onRenderFrameEnd() {
 		if (GlDxgiAsyncPresenter.isActive()) {
 			GlDxgiAsyncPresenter.pollReadyFrames();
-		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+		} else if (VulkanDxgiAsyncPresenter.isActive() || VulkanDxgiAsyncPresenter.hasRetiredImports()) {
 			VulkanDxgiAsyncPresenter.pollReadyFrames();
 		}
 		FrameSubmitMatrixPool.resetFrame();

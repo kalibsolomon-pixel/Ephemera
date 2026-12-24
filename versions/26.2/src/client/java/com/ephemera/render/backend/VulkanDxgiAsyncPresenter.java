@@ -68,6 +68,30 @@ public final class VulkanDxgiAsyncPresenter {
 	/** Bounded single-generation deferred cleanup when a transient timeline drain times out. */
 	private record RetiredImports(VkDevice dev, long[] images, long[] memories, long[] sems, long[] vals, int syncCount) {}
 
+	/** Package-private hook for deterministic deferred-retirement unit tests without a GPU. */
+	interface RetiredOps {
+		int getCounter(VkDevice dev, long sem, long[] outVal);
+		void destroyImports(VkDevice dev, long[] imgs, long[] mems);
+	}
+
+	private static final RetiredOps NATIVE_RETIRED_OPS = new RetiredOps() {
+		@Override
+		public int getCounter(VkDevice dev, long sem, long[] outVal) {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				LongBuffer pVal = stack.mallocLong(1);
+				int res = VK12.vkGetSemaphoreCounterValue(dev, sem, pVal);
+				outVal[0] = pVal.get(0);
+				return res;
+			}
+		}
+
+		@Override
+		public void destroyImports(VkDevice dev, long[] imgs, long[] mems) {
+			destroyImportArrays(dev, imgs, mems);
+		}
+	};
+
+	private static volatile RetiredOps retiredOps = NATIVE_RETIRED_OPS;
 	private static boolean permanentFallback;
 	private static long cooldownUntilNs;
 	private static int transientDrainFailures;
@@ -116,6 +140,11 @@ public final class VulkanDxgiAsyncPresenter {
 	public static boolean isActive() {
 		Win32DxgiFlipCore c = core;
 		return c != null && !permanentFallback && !c.hasFailed();
+	}
+
+	/** True while a prior generation's imported Vulkan surfaces await timeline completion for deferred cleanup. */
+	public static boolean hasRetiredImports() {
+		return retiredImports != null;
 	}
 
 	/** True only while DXGI actively owns the current frame (false during native WSI fallback/capped/unfocused frames). */
@@ -261,7 +290,9 @@ public final class VulkanDxgiAsyncPresenter {
 		boolean ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK);
 		spinCore = null;
 		if (!ready || !spinOk) {
-			VulkanAsyncPresenter.markGpuDrainTimedOut();
+			if (nextToDxgi <= renderSeq) {
+				VulkanAsyncPresenter.markGpuDrainTimedOut();
+			}
 			LOGGER.warn("Vulkan->DXGI backpressure failed ({}); falling back to native WSI", c.failureReason());
 			destroyInternal(true, true);
 			return -1;
@@ -357,7 +388,7 @@ public final class VulkanDxgiAsyncPresenter {
 			throw new IllegalStateException("Vulkan->DXGI drain interrupted by async error", idleErr);
 		}
 		if (vkDrain != DRAIN_OK || !dxOk) {
-			if (vkDrain == DRAIN_TIMEOUT || !dxOk) {
+			if (vkDrain == DRAIN_TIMEOUT) {
 				VulkanAsyncPresenter.markGpuDrainTimedOut();
 			}
 			transientDrainFailures++;
@@ -755,7 +786,6 @@ public final class VulkanDxgiAsyncPresenter {
 				throw new IllegalStateException("Timeline drain before resize failed (status=" + drainStatus + ")");
 			}
 			if (!c.quiesceAndDrain(renderSeq)) {
-				VulkanAsyncPresenter.markGpuDrainTimedOut();
 				throw new IllegalStateException("Quiesce before resize failed: " + c.failureReason());
 			}
 			int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
@@ -784,17 +814,18 @@ public final class VulkanDxgiAsyncPresenter {
 		if (expectedDev != null && ret.dev != expectedDev) {
 			return false;
 		}
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			LongBuffer pVal = stack.mallocLong(1);
+		RetiredOps ops = retiredOps;
+		long[] counterOut = new long[1];
+		try {
 			for (int i = 0; i < ret.syncCount; i++) {
-				int res = VK12.vkGetSemaphoreCounterValue(ret.dev, ret.sems[i], pVal);
+				int res = ops.getCounter(ret.dev, ret.sems[i], counterOut);
 				if (res != VK10.VK_SUCCESS) {
 					LOGGER.warn("Deferred Vulkan->DXGI import check failed (VkResult {}); retaining safely until exit", res);
 					retiredImports = null;
 					permanentFallback = true;
 					return false;
 				}
-				if (pVal.get(0) < ret.vals[i]) {
+				if (counterOut[0] < ret.vals[i]) {
 					return false;
 				}
 			}
@@ -804,7 +835,7 @@ public final class VulkanDxgiAsyncPresenter {
 			permanentFallback = true;
 			return false;
 		}
-		destroyImportArrays(ret.dev, ret.images, ret.memories);
+		ops.destroyImports(ret.dev, ret.images, ret.memories);
 		retiredImports = null;
 		VulkanAsyncPresenter.clearGpuDrainTimedOut();
 		LOGGER.info("Reaped deferred Vulkan->DXGI imports after GPU catch-up");
@@ -971,10 +1002,12 @@ public final class VulkanDxgiAsyncPresenter {
 			// fallbacks release their imported VkImage/VkDeviceMemory handles as soon as the GPU finishes.
 			if (workerExited && asyncIdle && queueIdle) {
 				releaseVulkanImports(dev);
+				VulkanAsyncPresenter.clearGpuDrainTimedOut();
 			} else if (workerExited && asyncIdle && retiredImports == null) {
 				RetiredImports pending = captureRetiredImports(dev, ringMask);
 				if (pending != null && pending.syncCount == 0) {
 					releaseVulkanImports(dev);
+					VulkanAsyncPresenter.clearGpuDrainTimedOut();
 				} else if (pending != null) {
 					retiredImports = pending;
 				} else {
@@ -1031,5 +1064,48 @@ public final class VulkanDxgiAsyncPresenter {
 			renderWaitInfoAddr = 0L;
 			MemoryUtil.nmemFree(addr);
 		}
+	}
+
+	/** Tests only: installs synthetic retired imports + fallback state to verify reaping without a GPU. */
+	static void seedRetiredForTest(VkDevice dev, long[] imgs, long[] mems, long[] sems, long[] vals,
+			boolean permanent, RetiredOps ops) {
+		retiredOps = ops != null ? ops : NATIVE_RETIRED_OPS;
+		permanentFallback = permanent;
+		retiredImports = new RetiredImports(dev, imgs, mems, sems, vals, sems.length);
+	}
+
+	/** Tests only: exercises DXGI-only teardown when every Vulkan timeline frame has already drained. */
+	static void simulateDxgiOnlyFallbackAfterVulkanDrainedForTest(VkDevice dev, long[] imgs, long[] mems, RetiredOps ops) {
+		retiredOps = ops != null ? ops : NATIVE_RETIRED_OPS;
+		vkImages = imgs;
+		vkMemories = mems;
+		renderSeq = 5L;
+		nextToDxgi = 6L;
+		RetiredImports pending = captureRetiredImports(dev, 7);
+		permanentFallback = true;
+		if (pending != null && pending.syncCount == 0) {
+			retiredOps.destroyImports(dev, pending.images, pending.memories);
+			VulkanAsyncPresenter.clearGpuDrainTimedOut();
+		} else if (pending != null) {
+			retiredImports = pending;
+		}
+		vkImages = null;
+		vkMemories = null;
+		renderSeq = 0L;
+		nextToDxgi = 1L;
+	}
+
+	/** Tests only: restores static presenter state between test cases. */
+	static void resetForTest() {
+		retiredOps = NATIVE_RETIRED_OPS;
+		retiredImports = null;
+		permanentFallback = false;
+		cooldownUntilNs = 0L;
+		transientDrainFailures = 0;
+		owningCurrentFrame = false;
+		vkImages = null;
+		vkMemories = null;
+		renderSeq = 0L;
+		nextToDxgi = 1L;
 	}
 }
