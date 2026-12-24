@@ -16,13 +16,18 @@ final class FramePacketBudgetTest {
 		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 2));
 		long deadline = 1_000_000_000L;
-		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 70, deadline + 2_000_000, deadline, true));
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 256, deadline + 2_000_000, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, FramePacketBudget.MAX_TICK_GAMEPLAY_TAIL_PACKETS, deadline, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 0, deadline + FramePacketBudget.TICK_GAMEPLAY_TAIL_EXTRA_NS, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline, true));
-		// Capped play wakes early for ticks via Stage 1 and does not slice single-tick queues.
+		// Sustained 6 ms storm pushing meanFrameMs past 4 ms must keep slicing until backlog clears.
+		for (int i = 0; i < 20; i++) frame.beginFrameWork(2_000_000_000L + i * 6_000_000L);
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1, false));
+		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1, true));
+		// Capped play wakes early for ticks via Stage 1 and does not slice single-tick queues even with backlog.
 		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 240);
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1));
+		assertFalse(FramePacketBudget.sliceTickBurst(frame, 1, true));
 	}
 
 	@Test

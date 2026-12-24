@@ -39,14 +39,24 @@ public final class FramePacketBudget {
 	 */
 	public static final long GAMEPLAY_TAIL_EXTRA_NS = 1_500_000L;
 	public static final int MAX_GAMEPLAY_TAIL_PACKETS = 64;
-	/** Generous but bounded gameplay tail cap on simulation tick frames (guards against pathological packet floods). */
+	/** Generous but bounded gameplay tail cap on simulation tick frames (guards against pathological packet floods while keeping crowded fights atomic). */
 	public static final long TICK_GAMEPLAY_TAIL_EXTRA_NS = 4_000_000L;
-	public static final int MAX_TICK_GAMEPLAY_TAIL_PACKETS = 128;
+	public static final int MAX_TICK_GAMEPLAY_TAIL_PACKETS = 1024;
 
 	/** Only split a single simulation tick's queue when uncapped with many render frames per tick (capped play wakes early for ticks via Stage 1). */
 	public static boolean sliceTickBurst(FrameBudgetPacer frame, int ticksDue) {
+		return sliceTickBurst(frame, ticksDue, false);
+	}
+
+	/**
+	 * Keeps slicing single-tick uncapped bursts while an active backlog is draining so consecutive
+	 * 6 ms catch-up frames cannot push {@code meanFrameMs()} past 4 ms and disable slicing before
+	 * {@link #BACKLOG_DRAIN_AGE_NS}.
+	 */
+	public static boolean sliceTickBurst(FrameBudgetPacer frame, int ticksDue, boolean hasBacklog) {
 		return ticksDue == 1 && frame.owner() == FrameBudgetPacer.PacerOwner.EPHEMERA
-			&& frame.effectiveTargetFps() == 0 && frame.meanFrameMs() > 0 && frame.meanFrameMs() <= 4.0;
+			&& frame.effectiveTargetFps() == 0
+			&& (hasBacklog || (frame.meanFrameMs() > 0 && frame.meanFrameMs() <= 4.0));
 	}
 
 	public static boolean shouldYieldAtDeadline(boolean heavy, int tail, long nowNs, long deadlineNs, boolean tick) {
@@ -245,6 +255,10 @@ public final class FramePacketBudget {
 		if (backlogSinceNs == 0L) {
 			backlogSinceNs = nowNs;
 		}
+	}
+
+	public boolean hasBacklog() {
+		return backlogSinceNs != 0L;
 	}
 
 	public long backlogAgeNs(long nowNs) {

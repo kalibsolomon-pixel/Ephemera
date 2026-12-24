@@ -41,8 +41,9 @@ abstract class StyleFastHashMixin {
 	 */
 	@Overwrite
 	public int hashCode() {
-		// HoverEvent.ShowText can wrap a MutableComponent, so skip caching when hoverEvent is present.
-		boolean cacheable = this.hoverEvent == null;
+		// HoverEvent.ShowText can wrap a MutableComponent and ClickEvent.Custom can hold mutable NBT,
+		// so only cache styles without hover or click events.
+		boolean cacheable = this.hoverEvent == null && this.clickEvent == null;
 		int h = cacheable ? this.ephemera$cachedHash : 0;
 		if (h != 0) {
 			return h;

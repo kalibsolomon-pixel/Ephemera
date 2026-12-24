@@ -35,10 +35,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.BitSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Opt in per packet, never per process or per network protocol. */
 public final class LocalChunkTransfer {
 	private static final String NAME = "ephemera_local_chunks";
+	private static final AtomicBoolean LOGGED_ACTIVE = new AtomicBoolean();
 	private static final ThreadLocal<Scope> SCOPE = new ThreadLocal<>();
 	private static final String[] REQUIRED = {
 		"LocalChunkBlockEntityMixin", "LocalChunkCodecMixin", "LocalChunkConnectionMixin",
@@ -188,6 +190,9 @@ public final class LocalChunkTransfer {
 						&& vanillaPipeline(context.pipeline()) && vanillaPipeline(peer.pipeline()) && snapshot.admit(connection)) {
 					// Skip only PacketEncoder. Preserve unbundling, ordering, the local frame handlers,
 					// the original promise, the receiver's bundler and normal client dispatch.
+					if (LOGGED_ACTIVE.compareAndSet(false, true)) {
+						EphemeraCommon.LOGGER.info("Enabled direct singleplayer local chunk transfer");
+					}
 					encoder.write(message, promise);
 					return;
 				}

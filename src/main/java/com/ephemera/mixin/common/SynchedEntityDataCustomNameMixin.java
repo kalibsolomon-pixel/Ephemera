@@ -38,7 +38,7 @@ abstract class SynchedEntityDataCustomNameMixin {
 			int id = visAcc.id();
 			if (id >= 0 && id < items.length) {
 				SynchedEntityData.DataItem<?> item = items[id];
-				if (item != null && item.getAccessor() == visAcc && item.getValue() instanceof Boolean b) {
+				if (item != null && item.getAccessor() != null && item.getAccessor().id() == id && item.getValue() instanceof Boolean b) {
 					cache.ephemera$setCustomNameVisible(b);
 				}
 			}
@@ -48,7 +48,7 @@ abstract class SynchedEntityDataCustomNameMixin {
 			int id = nameAcc.id();
 			if (id >= 0 && id < items.length) {
 				SynchedEntityData.DataItem<?> item = items[id];
-				if (item != null && item.getAccessor() == nameAcc && item.getValue() instanceof Optional<?> opt) {
+				if (item != null && item.getAccessor() != null && item.getAccessor().id() == id && item.getValue() instanceof Optional<?> opt) {
 					cache.ephemera$setHasCustomName(opt.isPresent());
 				}
 			}

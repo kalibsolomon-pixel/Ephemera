@@ -132,7 +132,7 @@ public final class GlDxgiAsyncPresenter {
 		}
 		if (!pollReadyFramesInternal(c, false)) {
 			LOGGER.warn("OpenGL fence polling failed; falling back to stock WGL SwapBuffers");
-			destroyInternal(true);
+			destroyInternal(true, true);
 			return;
 		}
 		c.syncChildVisibility();
@@ -173,7 +173,7 @@ public final class GlDxgiAsyncPresenter {
 		Win32DxgiFlipCore c = core;
 		if (c != null && c.hasFailed()) {
 			LOGGER.warn("Ephemera-DxgiPresent (OpenGL) failed ({}); falling back to stock WGL", c.failureReason());
-			destroyInternal(true);
+			destroyInternal(true, true);
 			return false;
 		}
 		if (c == null || ownerWindow != windowHandle || c.ringSize() != Win32DxgiFlipCore.chooseRingSize(swapW, swapH)) {
@@ -196,13 +196,13 @@ public final class GlDxgiAsyncPresenter {
 
 		long waitStart = DIAG ? System.nanoTime() : 0L;
 		if (!pollReadyFramesInternal(c, false)) {
-			destroyInternal(true);
+			destroyInternal(true, true);
 			return false;
 		}
 		long neededFence = c.coveringFenceFor(prevSeq);
 		if (neededFence > 0L && nextToDxgi <= neededFence) {
 			if (!drainGlSyncsThrough(c, neededFence)) {
-				destroyInternal(true);
+				destroyInternal(true, true);
 				return false;
 			}
 		}
@@ -214,7 +214,7 @@ public final class GlDxgiAsyncPresenter {
 		spinCore = null;
 		if (!ready || !spinOk) {
 			LOGGER.warn("OpenGL->DXGI backpressure failed ({}); falling back to stock WGL", c.failureReason());
-			destroyInternal(true);
+			destroyInternal(true, true);
 			return false;
 		}
 		if (DIAG) {
@@ -254,7 +254,7 @@ public final class GlDxgiAsyncPresenter {
 			GL11.glFlush();
 		}
 		if (!pollReadyFramesInternal(c, !flushNow)) {
-			destroyInternal(true);
+			destroyInternal(true, true);
 			return false;
 		}
 		c.syncChildVisibility();
@@ -300,15 +300,25 @@ public final class GlDxgiAsyncPresenter {
 		c.disarmDeferredShow();
 		invalidateSourceBinding();
 		boolean ok = false;
+		Throwable drainErr = null;
 		try {
 			ok = drainGlSyncsThrough(c, renderSeq) && c.quiesceAndDrain(renderSeq);
+		} catch (Throwable t) {
+			drainErr = t;
 		} finally {
 			// Always hide the child window even if draining throws unexpectedly.
 			c.showChildNow(false);
 		}
+		if (drainErr != null) {
+			LOGGER.warn("OpenGL->DXGI drain threw ({}); disabling DXGI presenter", drainErr.toString());
+			destroyInternal(true, true);
+			if (drainErr instanceof RuntimeException re) throw re;
+			if (drainErr instanceof Error e) throw e;
+			throw new IllegalStateException("OpenGL->DXGI drain failed", drainErr);
+		}
 		if (!ok) {
 			LOGGER.warn("OpenGL->DXGI drain failed ({}); disabling DXGI presenter", c.failureReason());
-			destroyInternal(true);
+			destroyInternal(true, true);
 		}
 	}
 
@@ -563,24 +573,30 @@ public final class GlDxgiAsyncPresenter {
 		if (c == null) {
 			return false;
 		}
+		boolean glDrained = false;
 		try {
 			if (!drainGlSyncsThrough(c, renderSeq) || !c.quiesceAndDrain(renderSeq)) {
 				throw new IllegalStateException("Quiesce before resize failed: " + c.failureReason());
 			}
 			// Both GL and D3D11 are now 100% drained; release old GL imports, resize D3D11, re-import.
 			GL11.glFinish();
+			glDrained = true;
 			releaseGlImports();
 			c.resizeAfterQuiesce(width, height);
 			importSharedTextures(c, width, height);
 			return true;
 		} catch (Throwable t) {
 			LOGGER.warn("OpenGL->DXGI resize ({}x{}) failed ({}); falling back to stock WGL", width, height, t.toString());
-			destroyInternal(true);
+			destroyInternal(true, !glDrained);
 			return false;
 		}
 	}
 
 	private static void destroyInternal(boolean permanent) {
+		destroyInternal(permanent, false);
+	}
+
+	private static void destroyInternal(boolean permanent, boolean skipGlFinish) {
 		if (permanent) {
 			permanentFallback = true;
 		}
@@ -605,11 +621,16 @@ public final class GlDxgiAsyncPresenter {
 			}
 		}
 		if (hasGl) {
-			try {
-				GL11.glFinish();
-			} catch (Throwable ignored) {
+			boolean glIdle = false;
+			if (!skipGlFinish) {
+				try {
+					GL11.glFinish();
+					glIdle = true;
+				} catch (Throwable ignored) {
+				}
 			}
-			if (workerExited) {
+			// Never destroy GL shared imports while the D3D11 worker or an un-drained GL queue may still use them.
+			if (workerExited && glIdle) {
 				releaseGlImports();
 			} else {
 				invalidateSourceBinding();

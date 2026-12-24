@@ -159,12 +159,11 @@ public final class FlatSectionGraph implements AutoCloseable {
 	}
 
 	/**
-	 * Cooperatively cancels any in-flight occlusion BFS, waits for the worker to park, and rebinds
-	 * to {@code nextStorage} while keeping the existing worker thread (and reusing primitive buffers
-	 * when the grid dimensions match). Returns {@code false} if the worker is closed or dead so the
-	 * caller can close and replace the graph.
+	 * Phase 1 of reset (before vanilla {@code waitAndReset} runs): cooperatively cancels any
+	 * in-flight occlusion BFS and waits for the worker to park cleanly. Returns {@code false} if
+	 * the worker is closed or dead so the caller can close and replace the graph.
 	 */
-	public boolean tryReset(RotatingSectionStorageFastAccess nextStorage) {
+	public boolean cancelForReset() {
 		boolean interrupted = false;
 		synchronized (this) {
 			if (closed || failure != null || !worker.isAlive()) {
@@ -183,6 +182,23 @@ public final class FlatSectionGraph implements AutoCloseable {
 				return false;
 			}
 			ready = false;
+			workerEmpty.clear();
+			workerLoaded.clear();
+		}
+		if (interrupted) Thread.currentThread().interrupt();
+		return true;
+	}
+
+	/**
+	 * Phase 2 of reset (after vanilla {@code waitAndReset} succeeds): rebinds buffers to
+	 * {@code nextStorage}, reusing primitive arrays when grid dimensions match, and bumps
+	 * {@link #generation()} to invalidate downstream visibility caches.
+	 */
+	public boolean finishReset(RotatingSectionStorageFastAccess nextStorage) {
+		synchronized (this) {
+			if (closed || failure != null || !worker.isAlive() || running) {
+				return false;
+			}
 			cancel.set(false);
 			storage = nextStorage;
 			if (front.matchesShape(nextStorage) && back.matchesShape(nextStorage)) {
@@ -192,13 +208,15 @@ public final class FlatSectionGraph implements AutoCloseable {
 				front = new FlatGraphBuffer(nextStorage);
 				back = new FlatGraphBuffer(nextStorage);
 			}
-			workerEmpty.clear();
-			workerLoaded.clear();
 			generation++;
 		}
-		if (interrupted) Thread.currentThread().interrupt();
 		TerrainTopology.bumpExpectedChunks();
 		return true;
+	}
+
+	/** Convenience one-step reset combining {@link #cancelForReset()} and {@link #finishReset}. */
+	public boolean tryReset(RotatingSectionStorageFastAccess nextStorage) {
+		return cancelForReset() && finishReset(nextStorage);
 	}
 
 	/** Package-private diagnostic accessor for reset/reuse tests. */
@@ -225,6 +243,7 @@ public final class FlatSectionGraph implements AutoCloseable {
 		synchronized (this) {
 			front.detachValues();
 			back.detachValues();
+			storage = null;
 			workerEmpty.clear();
 			workerLoaded.clear();
 		}
@@ -246,8 +265,9 @@ public final class FlatSectionGraph implements AutoCloseable {
 	}
 
 	public SectionOcclusionGraph.@Nullable Node debugNode(RenderSection section) {
+		if (section == null) return null;
 		int slot = section.index;
-		if (!front.bfs.seen(slot) || front.nodes[slot] != section.getSectionNode()) return null;
+		if (slot < 0 || slot >= front.nodes.length || !front.bfs.seen(slot) || front.nodes[slot] != section.getSectionNode()) return null;
 		try {
 			var node = DebugNode.CONSTRUCTOR.newInstance(section, null, front.bfs.step(slot));
 			DebugNode.SOURCES.setByte(node, (byte) front.bfs.incoming(slot));

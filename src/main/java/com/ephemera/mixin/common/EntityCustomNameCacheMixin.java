@@ -29,7 +29,7 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 	@Shadow @Final private static EntityDataAccessor<Optional<Component>> DATA_CUSTOM_NAME;
 	@Shadow @Final private static EntityDataAccessor<Boolean> DATA_CUSTOM_NAME_VISIBLE;
 
-	@Unique private static boolean ephemera$updaterConfirmed;
+	@Unique private static volatile boolean ephemera$updaterConfirmed;
 	@Unique private boolean ephemera$hasCustomName;
 	@Unique private boolean ephemera$customNameVisible;
 

@@ -368,9 +368,9 @@ final class PresentPipelineOrderTest {
 
 	@Test
 	void chainedTeardownAfterWorkerTimeoutFailsFast() {
-		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
-		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(80);
-		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(25);
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(30);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(120);
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(20);
 		submitGate = new CountDownLatch(1);
 		VulkanAsyncPresenter.enqueueSubmit(null, 21L);
 		try {
@@ -380,7 +380,7 @@ final class PresentPipelineOrderTest {
 				assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
 			}
 			long chainedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - chainedStart);
-			assertTrue(chainedMs < 180L, "chained teardown waits took too long (expected ~75 ms): " + chainedMs + " ms");
+			assertTrue(chainedMs < 250L, "chained teardown waits took too long (expected ~60 ms): " + chainedMs + " ms");
 			assertTrue(VulkanAsyncPresenter.isWorkerTimedOut(), "workerTimedOut must be armed after timeout");
 		} finally {
 			submitGate.countDown();

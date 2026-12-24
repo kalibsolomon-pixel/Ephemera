@@ -300,12 +300,23 @@ final class FlatSectionGraphTest {
 	}
 
 	@Test
-	void cooperativeCancelStopsExpandEarly() {
+	void cooperativeCancelStopsExpandEarlyAndGuardsDebugNodeBounds() {
 		Grid grid = new Grid();
 		var flat = new FlatGraphBuffer(grid);
 		flat.prepare(grid.window, camera(false));
 		var cancel = new AtomicBoolean(true);
 		assertFalse(flat.rebuild(new LongOpenHashSet(), grid.loaded, cancel));
 		assertEquals(0, flat.visibleCount);
+
+		// Verify split two-phase reset (cancelForReset -> finishReset) and out-of-range debugNode guard.
+		try (var graph = new FlatSectionGraph(new SectionOcclusionGraph(), grid)) {
+			assertTrue(graph.cancelForReset());
+			assertTrue(graph.finishReset(new Grid()));
+			var outOfRange = dispatcher.new RenderSection(999_999, SectionPos.asLong(0, 0, 0)) {
+				@Override public void reset() {}
+			};
+			assertNull(graph.debugNode(outOfRange));
+			assertNull(graph.debugNode(null));
+		}
 	}
 }

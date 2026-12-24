@@ -105,6 +105,8 @@ public final class VulkanAsyncPresenter {
 	static volatile long hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
 	/** Set on first hard worker timeout so chained teardown awaits fail fast instead of multiplying 15 s waits. */
 	private static volatile boolean workerTimedOut;
+	/** Set when a bounded GPU timeline/backpressure drain times out so teardown avoids unbounded vkQueueWaitIdle. */
+	private static volatile boolean gpuDrainTimedOut;
 	/**
 	 * With {@link #SMART_WAIT}: present waits this long, several frames in a row, mean the GPU or
 	 * the presentation engine is the limit, so the render thread spins briefly and parks; the
@@ -335,6 +337,10 @@ public final class VulkanAsyncPresenter {
 		}
 		awaitIdle();
 		if (prev != null) {
+			if (workerTimedOut || gpuDrainTimedOut) {
+				dualQueue = queue;
+				throw new IllegalStateException("Skipping unbounded vkQueueWaitIdle on dual queue after GPU/worker timeout");
+			}
 			// Vanilla destroySwapchain() only idles graphicsQueue(); drain any pending present
 			// semaphore waits on the distinct presentation queue before releasing it or destroying
 			// swapchain resources.
@@ -530,6 +536,7 @@ public final class VulkanAsyncPresenter {
 	public static void resetSubmittedIndex() {
 		submitFailed = false;
 		workerTimedOut = false;
+		gpuDrainTimedOut = false;
 		lastSubmittedIndex = Long.MIN_VALUE;
 		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
@@ -549,6 +556,21 @@ public final class VulkanAsyncPresenter {
 	/** True after a worker hit a hard timeout and has not yet drained back to idle. */
 	public static boolean isWorkerTimedOut() {
 		return workerTimedOut;
+	}
+
+	/** Marks that a bounded GPU timeline/backpressure drain timed out so teardown skips unbounded queue-idle waits. */
+	public static void markGpuDrainTimedOut() {
+		gpuDrainTimedOut = true;
+	}
+
+	/** Clears the GPU drain timeout flag once subsequent timeline/queue progress is confirmed. */
+	public static void clearGpuDrainTimedOut() {
+		gpuDrainTimedOut = false;
+	}
+
+	/** True after a bounded GPU timeline/backpressure drain timed out and has not yet recovered. */
+	public static boolean isGpuDrainTimedOut() {
+		return gpuDrainTimedOut;
 	}
 
 	/** Concise snapshot of worker and queue state for stall diagnostics and timeout reports. */

@@ -38,6 +38,7 @@ abstract class SectionOcclusionGraphFlatMixin implements FlatGraphAccess {
 	@Shadow private void scheduleFullUpdate(CameraRenderState camera) { throw new AssertionError(); }
 	@Shadow private void runPartialUpdate(CameraRenderState camera, LongSet loadedExpected) { throw new AssertionError(); }
 	@Unique private volatile FlatSectionGraph ephemera$graph;
+	@Unique private FlatSectionGraph ephemera$pendingReuse;
 
 	@Override
 	public FlatSectionGraph ephemera$flatGraph() {
@@ -58,24 +59,39 @@ abstract class SectionOcclusionGraphFlatMixin implements FlatGraphAccess {
 
 	@Inject(method = "waitAndReset", at = @At("HEAD"))
 	private void ephemera$close(ViewArea area, CallbackInfo ci) {
+		// Clean up any stalled reuse candidate if a previous vanilla waitAndReset threw.
+		FlatSectionGraph stale = ephemera$pendingReuse;
+		ephemera$pendingReuse = null;
+		if (stale != null) stale.close();
+
 		FlatSectionGraph old = ephemera$graph;
+		ephemera$graph = null;
 		if (old == null) return;
-		RotatingSectionStorageFastAccess nextStorage = ephemera$storageFor(area);
-		if (nextStorage != null && old.tryReset(nextStorage)) {
-			// Cooperatively canceled and rebound in place — keep the persistent worker and buffers.
+		if (ephemera$storageFor(area) != null && old.cancelForReset()) {
+			// Hold the parked worker until vanilla waitAndReset completes cleanly at RETURN.
+			ephemera$pendingReuse = old;
 			return;
 		}
-		ephemera$graph = null;
 		old.close();
 	}
 
 	@Inject(method = "waitAndReset", at = @At("RETURN"))
 	private void ephemera$attach(ViewArea area, CallbackInfo ci) {
-		if (ephemera$graph != null) return;
+		FlatSectionGraph pending = ephemera$pendingReuse;
+		ephemera$pendingReuse = null;
 		RotatingSectionStorageFastAccess storage = ephemera$storageFor(area);
-		if (storage != null) {
-			ephemera$graph = new FlatSectionGraph((SectionOcclusionGraph) (Object) this, storage);
+		if (storage == null) {
+			if (pending != null) pending.close();
+			return;
 		}
+		if (pending != null) {
+			if (pending.finishReset(storage)) {
+				ephemera$graph = pending;
+				return;
+			}
+			pending.close();
+		}
+		ephemera$graph = new FlatSectionGraph((SectionOcclusionGraph) (Object) this, storage);
 	}
 
 	// Keep the vanilla load/empty diffs, camera-capture check and movement/FOV/smartCull invalidation.

@@ -126,7 +126,7 @@ abstract class MinecraftTaskPacingMixin {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		boolean tick = this.ephemera$ticksDueThisFrame > 0;
-		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame)) {
+		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame, packetBudget.hasBacklog())) {
 			packetBudget.clearBacklog();
 			original.call(processor);
 			return;
