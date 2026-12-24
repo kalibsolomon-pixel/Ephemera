@@ -78,6 +78,7 @@
     "engine.MouseBufferedRawInputMixin",
     "engine.NumericAddressMixin",
     "engine.PacketProcessorBudgetMixin",
+    "engine.TransferReadOnlyMixin",
     "engine.PerformanceRecorderMixin",
     "engine.QuadCollectionDedupMixin",
     "engine.ReloadWaitMixin",

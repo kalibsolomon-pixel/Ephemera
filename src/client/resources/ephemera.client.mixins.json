@@ -96,6 +96,7 @@
     "engine.ModelManagerReloadMixin",
     "engine.NumericAddressMixin",
     "engine.PacketProcessorBudgetMixin",
+    "engine.TransferReadOnlyMixin",
     "engine.QuadCollectionDedupMixin",
     "engine.RenderTypeFeatureRendererGroupFastMixin",
     "engine.RenderTypeFeatureRendererPoolMixin",

@@ -195,7 +195,7 @@ abstract class GuiRenderStateMixin implements GuiRenderStateAccess {
 		this.ephemera$stratumTop = null;
 		this.ephemera$stratumCount = 0;
 		if (EPHEMERA$POOL_SAFE) {
-			ephemera$nodes.clear();
+			ephemera$nodes.beginRecycle();
 			for (int i = 0, n = strata.size(); i < n; i++) {
 				Object next = strata.get(i);
 				GuiRenderState.Node parent = null;

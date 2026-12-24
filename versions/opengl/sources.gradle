@@ -36,7 +36,7 @@ def shared = [
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/InstanceStaging'],
 	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
-		'mixin/common/WaveLCommonParityTest',
+		'mixin/client/engine/TransferReadOnlyTest', 'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]
 // 1.21.11 has neither the split light map nor the material record these helpers are for.
