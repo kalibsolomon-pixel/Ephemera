@@ -374,7 +374,8 @@ abstract class VulkanGpuSurfaceMixin {
 			.sType$Default()
 			.srcStageMask(blitStage)
 			.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR)
+			// Chain the PRESENT_SRC layout transition into the subsequent present-semaphore signal.
+			.dstStageMask(blitStage)
 			.dstAccessMask(0L)
 			.oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
 			.newLayout(KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
@@ -815,7 +816,7 @@ abstract class VulkanGpuSurfaceMixin {
 			vkEncoder.signalSemaphore(
 				presentSemaphores[currentImageIndex],
 				0L,
-				blitStage
+				KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR
 			);
 			ephemera$recordFastBlitDiag();
 			ci.cancel();
@@ -1020,8 +1021,9 @@ abstract class VulkanGpuSurfaceMixin {
 		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/VkImageMemoryBarrier2$Buffer;dstStageMask(J)Lorg/lwjgl/vulkan/VkImageMemoryBarrier2$Buffer;", ordinal = 1)
 	)
 	private VkImageMemoryBarrier2.Buffer ephemera$narrowPresentTransitionDstStage(VkImageMemoryBarrier2.Buffer barrier, long dstStage, Operation<VkImageMemoryBarrier2.Buffer> original) {
+		// Chain the PRESENT_SRC layout transition into vanilla's TRANSFER present-semaphore signal.
 		return original.call(barrier, VulkanModernCapabilities.modernSyncActive()
-			? KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR
+			? KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
 			: dstStage);
 	}
 

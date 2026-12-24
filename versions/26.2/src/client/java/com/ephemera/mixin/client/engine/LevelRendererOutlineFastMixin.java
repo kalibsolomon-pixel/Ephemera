@@ -29,7 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(LevelRenderer.class)
 abstract class LevelRendererOutlineFastMixin {
-	@Unique private boolean ephemera$hasOutlineThisFrame = true;
+	@Unique private boolean ephemera$skipOutlineThisFrame;
 
 	@ModifyExpressionValue(
 		method = "render",
@@ -39,7 +39,11 @@ abstract class LevelRendererOutlineFastMixin {
 		)
 	)
 	private FeatureRenderDispatcher.PreparedFrame ephemera$trackPreparedOutlines(FeatureRenderDispatcher.PreparedFrame frame) {
-		this.ephemera$hasOutlineThisFrame = frame != null && frame.hasAnyOutline();
+		// Latch one decision for the entire frame so clear and composite always agree.
+		this.ephemera$skipOutlineThisFrame = frame != null
+			&& !frame.hasAnyOutline()
+			&& EphemeraCommon.config().engineIdleShortCircuits
+			&& !VisualsRuntime.externalShadersActive();
 		return frame;
 	}
 
@@ -51,16 +55,12 @@ abstract class LevelRendererOutlineFastMixin {
 		)
 	)
 	private boolean ephemera$skipUnusedOutlineClear(CommandEncoder encoder, GpuTexture color, Vector4fc clearColor, GpuTexture depth, double clearDepth) {
-		return this.ephemera$hasOutlineThisFrame
-			|| !EphemeraCommon.config().engineIdleShortCircuits
-			|| VisualsRuntime.externalShadersActive();
+		return !this.ephemera$skipOutlineThisFrame;
 	}
 
 	@Inject(method = "doEntityOutline", at = @At("HEAD"), cancellable = true)
 	private void ephemera$skipUnusedOutlineBlit(CallbackInfo ci) {
-		if (!this.ephemera$hasOutlineThisFrame
-			&& EphemeraCommon.config().engineIdleShortCircuits
-			&& !VisualsRuntime.externalShadersActive()) {
+		if (this.ephemera$skipOutlineThisFrame) {
 			ci.cancel();
 		}
 	}

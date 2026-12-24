@@ -3,12 +3,16 @@ package com.ephemera.render.fastwrite;
 import com.ephemera.core.render.VertexPacking;
 import com.ephemera.render.culling.FastShadowCache;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import java.nio.ByteOrder;
 import java.util.List;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.feature.ShadowFeatureRenderer;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.util.ARGB;
+import net.minecraft.util.Mth;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.joml.Matrix4fc;
 
 import static org.joml.Math.fma;
@@ -19,8 +23,16 @@ public final class FastShadowWriter {
 	private static final int PACKED_OVERLAY = FastVertexBuffer.packUv(OverlayTexture.NO_OVERLAY);
 	private static final int PACKED_LIGHT = FastVertexBuffer.packUv(SHADOW_LIGHT);
 	private static final int PACKED_UP_NORMAL = VertexPacking.normal(0.0f, 1.0f, 0.0f);
+	private static final VoxelShape FULL_CUBE = Shapes.block();
+	private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
 
 	private FastShadowWriter() {}
+
+	private static int packWhiteAlpha(float alpha) {
+		int argb = (Mth.floor(alpha * 255.0f) << 24) | 0x00FFFFFF;
+		// R == G == B == 0xFF, so little-endian ABGR is identical to ARGB without byte swaps.
+		return LITTLE_ENDIAN ? argb : FastVertexBuffer.packColor(argb);
+	}
 
 	public static boolean write(ShadowFeatureRenderer.Submit submit, VertexConsumer consumer) {
 		List<EntityRenderState.ShadowPiece> pieces = submit.pieces();
@@ -61,16 +73,23 @@ public final class FastShadowWriter {
 
 	private static long writeEntityIdentity(List<EntityRenderState.ShadowPiece> pieces, int count,
 			long address, int stride, float invScale) {
+		VoxelShape fullCube = FULL_CUBE;
 		for (int i = 0; i < count; i++) {
 			EntityRenderState.ShadowPiece piece = pieces.get(i);
-			AABB bounds = FastShadowCache.bounds(piece.shapeBelow());
 			float rx = piece.relativeX(), ry = piece.relativeY(), rz = piece.relativeZ();
-			float minX = rx + (float) bounds.minX, maxX = rx + (float) bounds.maxX;
-			float minY = ry + (float) bounds.minY;
-			float minZ = rz + (float) bounds.minZ, maxZ = rz + (float) bounds.maxZ;
+			float minX, maxX, minY, minZ, maxZ;
+			VoxelShape shape = piece.shapeBelow();
+			if (shape == fullCube) {
+				minX = rx; maxX = rx + 1.0f; minY = ry; minZ = rz; maxZ = rz + 1.0f;
+			} else {
+				AABB bounds = FastShadowCache.bounds(shape);
+				minX = rx + (float) bounds.minX; maxX = rx + (float) bounds.maxX;
+				minY = ry + (float) bounds.minY;
+				minZ = rz + (float) bounds.minZ; maxZ = rz + (float) bounds.maxZ;
+			}
 			float u0 = fma(minX, invScale, 0.5f), u1 = fma(maxX, invScale, 0.5f);
 			float v0 = fma(minZ, invScale, 0.5f), v1 = fma(maxZ, invScale, 0.5f);
-			int packedColor = FastVertexBuffer.packColor(ARGB.white(piece.alpha()));
+			int packedColor = packWhiteAlpha(piece.alpha());
 			putEntityVertex(address, minX, minY, minZ, packedColor, u0, v0); address += stride;
 			putEntityVertex(address, minX, minY, maxZ, packedColor, u0, v1); address += stride;
 			putEntityVertex(address, maxX, minY, maxZ, packedColor, u1, v1); address += stride;
@@ -81,16 +100,23 @@ public final class FastShadowWriter {
 
 	private static long writeEntityTranslation(List<EntityRenderState.ShadowPiece> pieces, int count,
 			long address, int stride, float invScale, float m30, float m31, float m32) {
+		VoxelShape fullCube = FULL_CUBE;
 		for (int i = 0; i < count; i++) {
 			EntityRenderState.ShadowPiece piece = pieces.get(i);
-			AABB bounds = FastShadowCache.bounds(piece.shapeBelow());
 			float rx = piece.relativeX(), ry = piece.relativeY(), rz = piece.relativeZ();
-			float minX = rx + (float) bounds.minX, maxX = rx + (float) bounds.maxX;
-			float minY = ry + (float) bounds.minY;
-			float minZ = rz + (float) bounds.minZ, maxZ = rz + (float) bounds.maxZ;
+			float minX, maxX, minY, minZ, maxZ;
+			VoxelShape shape = piece.shapeBelow();
+			if (shape == fullCube) {
+				minX = rx; maxX = rx + 1.0f; minY = ry; minZ = rz; maxZ = rz + 1.0f;
+			} else {
+				AABB bounds = FastShadowCache.bounds(shape);
+				minX = rx + (float) bounds.minX; maxX = rx + (float) bounds.maxX;
+				minY = ry + (float) bounds.minY;
+				minZ = rz + (float) bounds.minZ; maxZ = rz + (float) bounds.maxZ;
+			}
 			float u0 = fma(minX, invScale, 0.5f), u1 = fma(maxX, invScale, 0.5f);
 			float v0 = fma(minZ, invScale, 0.5f), v1 = fma(maxZ, invScale, 0.5f);
-			int packedColor = FastVertexBuffer.packColor(ARGB.white(piece.alpha()));
+			int packedColor = packWhiteAlpha(piece.alpha());
 			float tx0 = minX + m30, tx1 = maxX + m30, ty = minY + m31, tz0 = minZ + m32, tz1 = maxZ + m32;
 			putEntityVertex(address, tx0, ty, tz0, packedColor, u0, v0); address += stride;
 			putEntityVertex(address, tx0, ty, tz1, packedColor, u0, v1); address += stride;
@@ -106,16 +132,23 @@ public final class FastShadowWriter {
 		float m10 = pose.m10(), m11 = pose.m11(), m12 = pose.m12();
 		float m20 = pose.m20(), m21 = pose.m21(), m22 = pose.m22();
 		float m30 = pose.m30(), m31 = pose.m31(), m32 = pose.m32();
+		VoxelShape fullCube = FULL_CUBE;
 		for (int i = 0; i < count; i++) {
 			EntityRenderState.ShadowPiece piece = pieces.get(i);
-			AABB bounds = FastShadowCache.bounds(piece.shapeBelow());
 			float rx = piece.relativeX(), ry = piece.relativeY(), rz = piece.relativeZ();
-			float minX = rx + (float) bounds.minX, maxX = rx + (float) bounds.maxX;
-			float minY = ry + (float) bounds.minY;
-			float minZ = rz + (float) bounds.minZ, maxZ = rz + (float) bounds.maxZ;
+			float minX, maxX, minY, minZ, maxZ;
+			VoxelShape shape = piece.shapeBelow();
+			if (shape == fullCube) {
+				minX = rx; maxX = rx + 1.0f; minY = ry; minZ = rz; maxZ = rz + 1.0f;
+			} else {
+				AABB bounds = FastShadowCache.bounds(shape);
+				minX = rx + (float) bounds.minX; maxX = rx + (float) bounds.maxX;
+				minY = ry + (float) bounds.minY;
+				minZ = rz + (float) bounds.minZ; maxZ = rz + (float) bounds.maxZ;
+			}
 			float u0 = fma(minX, invScale, 0.5f), u1 = fma(maxX, invScale, 0.5f);
 			float v0 = fma(minZ, invScale, 0.5f), v1 = fma(maxZ, invScale, 0.5f);
-			int packedColor = FastVertexBuffer.packColor(ARGB.white(piece.alpha()));
+			int packedColor = packWhiteAlpha(piece.alpha());
 			float yx = fma(m10, minY, m30), yy = fma(m11, minY, m31), yz = fma(m12, minY, m32);
 			float x0x = fma(m00, minX, yx), x0y = fma(m01, minX, yy), x0z = fma(m02, minX, yz);
 			float x1x = fma(m00, maxX, yx), x1y = fma(m01, maxX, yy), x1z = fma(m02, maxX, yz);

@@ -45,16 +45,54 @@ public final class SectionDrawState {
 	public double lastCamZ;
 	/** Bitmask of layers whose cached spans are verified for {@code (lastCamX, lastCamY, lastCamZ)}. */
 	public int validCamLayers;
-	/** Last directional visibleMask computed per layer (-1 when uncached). */
-	public final int[] cachedCullMask = new int[LAYER_COUNT];
-	/** Number of cached spans per layer. */
-	public final int[] cachedSpanCount = new int[LAYER_COUNT];
+	/**
+	 * Inline per-layer directional visibleMask cache (8 signed bits per layer, {@code 0xFF = -1}
+	 * uncached; 7-bit {@code QuadBuckets.visibleMask} fits losslessly for up to 8 layers).
+	 */
+	public long cachedCullMasks = -1L;
+	/** Inline per-layer cached span count (4 bits per layer; {@code MAX_SPANS = 4} fits in 3 bits). */
+	public int cachedSpanCounts;
+	/** Inline single-span fast path for layers 0 (SOLID) and 1 (CUTOUT) to avoid reading {@link #cachedSpans}. */
+	public int singleStart0;
+	public int singleIndices0;
+	public int singleStart1;
+	public int singleIndices1;
 	/** Flat {@code [startQuad, endQuad)} pairs per layer, stride {@link #SPAN_STRIDE}. */
 	public final int[] cachedSpans = new int[LAYER_COUNT * SPAN_STRIDE];
 
 	public SectionDrawState(int epoch) {
 		this.epoch = epoch;
-		java.util.Arrays.fill(cachedCullMask, -1);
+	}
+
+	/** Returns the cached span count for {@code layer} without chasing a separate heap array. */
+	public int cachedSpanCount(int layer) {
+		return (cachedSpanCounts >>> (layer << 2)) & 0xF;
+	}
+
+	/** Returns the cached 7-bit visibleMask for {@code layer}, or {@code -1} when uncached. */
+	public int cachedCullMask(int layer) {
+		return (byte) (cachedCullMasks >>> (layer << 3));
+	}
+
+	/** Updates inline cull mask, span count, and single-span fast fields for {@code layer}. */
+	public int updateCachedSpans(int layer, int vm, QuadBuckets buckets, int spanOff) {
+		int shift8 = layer << 3;
+		cachedCullMasks = (cachedCullMasks & ~(0xFFL << shift8)) | ((vm & 0xFFL) << shift8);
+		int n = buckets.spans(vm, cachedSpans, spanOff);
+		int shift4 = layer << 2;
+		cachedSpanCounts = (cachedSpanCounts & ~(0xF << shift4)) | ((n & 0xF) << shift4);
+		if (n == 1) {
+			int start = cachedSpans[spanOff];
+			int indices = (cachedSpans[spanOff + 1] - start) * 6;
+			if (layer == 0) {
+				singleStart0 = start << 2;
+				singleIndices0 = indices;
+			} else if (layer == 1) {
+				singleStart1 = start << 2;
+				singleIndices1 = indices;
+			}
+		}
+		return n;
 	}
 
 	/** Recomputes one layer from the mesh's draw, layout and current allocations. */
@@ -62,8 +100,9 @@ public final class SectionDrawState {
 						TlsfAllocator.@Nullable Allocation vertex, TlsfAllocator.@Nullable Allocation index) {
 		int bit = 1 << layer;
 		validCamLayers &= ~bit;
-		cachedCullMask[layer] = -1;
-		cachedSpanCount[layer] = 0;
+		int shift8 = layer << 3;
+		cachedCullMasks |= (0xFFL << shift8);
+		cachedSpanCounts &= ~(0xF << (layer << 2));
 		boolean custom = draw != null && draw.hasCustomIndexBuffer();
 		if (draw == null || vertex == null || (custom && index == null)) {
 			readyMask &= ~bit;

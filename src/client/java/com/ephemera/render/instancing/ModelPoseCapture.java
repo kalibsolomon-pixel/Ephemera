@@ -27,6 +27,8 @@ public final class ModelPoseCapture {
 	// Column-major 3x4 affine + 3x3 normal + trusted flag. Level zero is the submit pose.
 	private static final int STRIDE = 22;
 	private static float[] stack = new float[STRIDE * 32];
+	// Per-depth cached packed normal ints: [n0, n1, n2, validFlag].
+	private static int[] packedNormals = new int[32 * 4];
 	private static final VarHandle TRUSTED;
 
 	static {
@@ -47,25 +49,195 @@ public final class ModelPoseCapture {
 			int color, int light, int overlay, float[] uv) {
 		writeHeader(address, color, light, overlay, uv);
 		float[] m = stack;
+		int[] pn = packedNormals;
 		seed(m, submitPose);
+		pn[3] = 0;
+		ModelPart[] parts = geometry.parts;
+		int[] drawable = geometry.drawable;
+		int[] subtreeEnd = geometry.subtreeEnd;
+		int[] depths = geometry.depth;
 		int hiddenUntil = -1;
-		for (int i = 0; i < geometry.parts.length; i++) {
-			int slot = geometry.drawable[i];
-			ModelPart part = geometry.parts[i];
+		for (int i = 0, len = parts.length; i < len; i++) {
+			int slot = drawable[i];
+			ModelPart part = parts[i];
 			if (i < hiddenUntil || !part.visible) {
-				if (i >= hiddenUntil) hiddenUntil = geometry.subtreeEnd[i];
+				if (i >= hiddenUntil) hiddenUntil = subtreeEnd[i];
 				if (slot >= 0) writeHidden(address, slot);
 				continue;
 			}
-			if (slot < 0 && geometry.subtreeEnd[i] == i + 1) continue;
-			int d = (geometry.depth[i] + 1) * STRIDE;
-			if (d >= m.length) stack = m = java.util.Arrays.copyOf(m, m.length * 2);
-			transform(m, d, part);
+			boolean isLeaf = subtreeEnd[i] == i + 1;
+			if (slot < 0 && isLeaf) continue;
+			int parentDepth = depths[i];
+			int p = parentDepth * STRIDE;
+			if (isLeaf) {
+				if (part.skipDraw) {
+					writeHidden(address, slot);
+					continue;
+				}
+				float sx = part.xScale, sy = part.yScale, sz = part.zScale;
+				if (sx == 1.0f && sy == 1.0f && sz == 1.0f) {
+					float rx = part.xRot, ry = part.yRot, rz = part.zRot;
+					if (rx == 0.0f && ry == 0.0f && rz == 0.0f) {
+						writeLeafIdentity(address, slot, m, p, pn, parentDepth << 2,
+							part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f));
+						continue;
+					}
+					if (ry == 0.0f && rz == 0.0f) {
+						writeLeafRotX(address, slot, m, p,
+							part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f), rx);
+						continue;
+					}
+				}
+			}
+			int childDepth = parentDepth + 1;
+			int d = childDepth * STRIDE;
+			if (d + STRIDE > m.length) {
+				stack = m = java.util.Arrays.copyOf(m, m.length * 2);
+				packedNormals = pn = java.util.Arrays.copyOf(pn, (m.length / STRIDE) * 4);
+			}
+			int cpn = childDepth << 2;
+			if (cpn + 4 > pn.length) {
+				packedNormals = pn = java.util.Arrays.copyOf(pn, Math.max(pn.length * 2, cpn + 4));
+			}
+			float rx = part.xRot, ry = part.yRot, rz = part.zRot;
+			float sx = part.xScale, sy = part.yScale, sz = part.zScale;
+			if (rx == 0.0f && ry == 0.0f && rz == 0.0f && sx == 1.0f && sy == 1.0f && sz == 1.0f) {
+				transformTranslateOnly(m, p, d, part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f));
+				int ppn = parentDepth << 2;
+				if (pn[ppn + 3] != 0) {
+					pn[cpn] = pn[ppn];
+					pn[cpn + 1] = pn[ppn + 1];
+					pn[cpn + 2] = pn[ppn + 2];
+					pn[cpn + 3] = 1;
+				} else {
+					pn[cpn + 3] = 0;
+				}
+			} else {
+				transform(m, d, part);
+				pn[cpn + 3] = 0;
+			}
 			if (slot >= 0) {
 				if (part.skipDraw) writeHidden(address, slot);
-				else writePart(address, slot, m, d);
+				else writePartCached(address, slot, m, d, pn, cpn);
 			}
 		}
+	}
+
+	private static void transformTranslateOnly(float[] m, int p, int d, float x, float y, float z) {
+		System.arraycopy(m, p, m, d, STRIDE);
+		m[d + 9] = fma(m[p], x, fma(m[p + 3], y, fma(m[p + 6], z, m[p + 9])));
+		m[d + 10] = fma(m[p + 1], x, fma(m[p + 4], y, fma(m[p + 7], z, m[p + 10])));
+		m[d + 11] = fma(m[p + 2], x, fma(m[p + 5], y, fma(m[p + 8], z, m[p + 11])));
+	}
+
+	private static void ensurePackedNormals(float[] m, int base, int[] pn, int pni) {
+		if (pn[pni + 3] != 0) return;
+		boolean untrusted = m[base + 21] == 0.0f;
+		for (int r = 0; r < 3; r++) {
+			int n = base + 12 + 3 * r;
+			float nx = m[n], ny = m[n + 1], nz = m[n + 2];
+			if (untrusted) {
+				float inv = invsqrt(fma(nx, nx, fma(ny, ny, nz * nz)));
+				nx *= inv; ny *= inv; nz *= inv;
+			}
+			pn[pni + r] = InstanceRecordLayout.packNormal(nx, ny, nz);
+		}
+		pn[pni + 3] = 1;
+	}
+
+	/** Zero-stack direct writer for an unrotated, unscaled leaf part. */
+	private static void writeLeafIdentity(long address, int slot, float[] m, int p, int[] pn, int pni,
+			float x, float y, float z) {
+		ensurePackedNormals(m, p, pn, pni);
+		long a = address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES;
+		float m0 = m[p], m3 = m[p + 3], m6 = m[p + 6];
+		MemoryUtil.memPutFloat(a, m0);
+		MemoryUtil.memPutFloat(a + 4, m3);
+		MemoryUtil.memPutFloat(a + 8, m6);
+		MemoryUtil.memPutFloat(a + 12, fma(m0, x, fma(m3, y, fma(m6, z, m[p + 9]))));
+		float m1 = m[p + 1], m4 = m[p + 4], m7 = m[p + 7];
+		MemoryUtil.memPutFloat(a + 16, m1);
+		MemoryUtil.memPutFloat(a + 20, m4);
+		MemoryUtil.memPutFloat(a + 24, m7);
+		MemoryUtil.memPutFloat(a + 28, fma(m1, x, fma(m4, y, fma(m7, z, m[p + 10]))));
+		float m2 = m[p + 2], m5 = m[p + 5], m8 = m[p + 8];
+		MemoryUtil.memPutFloat(a + 32, m2);
+		MemoryUtil.memPutFloat(a + 36, m5);
+		MemoryUtil.memPutFloat(a + 40, m8);
+		MemoryUtil.memPutFloat(a + 44, fma(m2, x, fma(m5, y, fma(m8, z, m[p + 11]))));
+		MemoryUtil.memPutInt(a + 48, pn[pni]);
+		MemoryUtil.memPutInt(a + 52, pn[pni + 1]);
+		MemoryUtil.memPutInt(a + 56, pn[pni + 2]);
+		MemoryUtil.memPutInt(a + 60, 1);
+	}
+
+	/** Zero-stack direct writer for an X-axis-only rotated, unscaled leaf part (walking legs). */
+	private static void writeLeafRotX(long address, int slot, float[] m, int p,
+			float x, float y, float z, float angle) {
+		float half = angle * 0.5f;
+		float s = sin(half), c = cosFromSin(s, half);
+		float sum = c * c + s * s, cos = c * c - s * s, sin2 = 2.0f * (s * c);
+		long a = address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES;
+		boolean untrusted = m[p + 21] == 0.0f;
+
+		float p0 = m[p], p3 = m[p + 3], p6 = m[p + 6];
+		MemoryUtil.memPutFloat(a, p0 * sum);
+		MemoryUtil.memPutFloat(a + 4, p3 * cos + p6 * sin2);
+		MemoryUtil.memPutFloat(a + 8, p6 * cos - p3 * sin2);
+		MemoryUtil.memPutFloat(a + 12, fma(p0, x, fma(p3, y, fma(p6, z, m[p + 9]))));
+
+		float p1 = m[p + 1], p4 = m[p + 4], p7 = m[p + 7];
+		MemoryUtil.memPutFloat(a + 16, p1 * sum);
+		MemoryUtil.memPutFloat(a + 20, p4 * cos + p7 * sin2);
+		MemoryUtil.memPutFloat(a + 24, p7 * cos - p4 * sin2);
+		MemoryUtil.memPutFloat(a + 28, fma(p1, x, fma(p4, y, fma(p7, z, m[p + 10]))));
+
+		float p2 = m[p + 2], p5 = m[p + 5], p8 = m[p + 8];
+		MemoryUtil.memPutFloat(a + 32, p2 * sum);
+		MemoryUtil.memPutFloat(a + 36, p5 * cos + p8 * sin2);
+		MemoryUtil.memPutFloat(a + 40, p8 * cos - p5 * sin2);
+		MemoryUtil.memPutFloat(a + 44, fma(p2, x, fma(p5, y, fma(p8, z, m[p + 11]))));
+
+		// Normal columns 0 (fixed * sum), 1 (u*cos + v*sin2), 2 (v*cos - u*sin2)
+		float n0x = m[p + 12] * sum, n0y = m[p + 13] * sum, n0z = m[p + 14] * sum;
+		float u0 = m[p + 15], v0 = m[p + 18];
+		float u1 = m[p + 16], v1 = m[p + 19];
+		float u2 = m[p + 17], v2 = m[p + 20];
+		float n1x = u0 * cos + v0 * sin2, n1y = u1 * cos + v1 * sin2, n1z = u2 * cos + v2 * sin2;
+		float n2x = v0 * cos - u0 * sin2, n2y = v1 * cos - u1 * sin2, n2z = v2 * cos - u2 * sin2;
+		if (untrusted) {
+			float inv0 = invsqrt(fma(n0x, n0x, fma(n0y, n0y, n0z * n0z)));
+			n0x *= inv0; n0y *= inv0; n0z *= inv0;
+			float inv1 = invsqrt(fma(n1x, n1x, fma(n1y, n1y, n1z * n1z)));
+			n1x *= inv1; n1y *= inv1; n1z *= inv1;
+			float inv2 = invsqrt(fma(n2x, n2x, fma(n2y, n2y, n2z * n2z)));
+			n2x *= inv2; n2y *= inv2; n2z *= inv2;
+		}
+		MemoryUtil.memPutInt(a + 48, InstanceRecordLayout.packNormal(n0x, n0y, n0z));
+		MemoryUtil.memPutInt(a + 52, InstanceRecordLayout.packNormal(n1x, n1y, n1z));
+		MemoryUtil.memPutInt(a + 56, InstanceRecordLayout.packNormal(n2x, n2y, n2z));
+		MemoryUtil.memPutInt(a + 60, 1);
+	}
+
+	private static void writePartCached(long address, int slot, float[] m, int d, int[] pn, int pni) {
+		ensurePackedNormals(m, d, pn, pni);
+		long a = address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES;
+		MemoryUtil.memPutFloat(a, m[d]);
+		MemoryUtil.memPutFloat(a + 4, m[d + 3]);
+		MemoryUtil.memPutFloat(a + 8, m[d + 6]);
+		MemoryUtil.memPutFloat(a + 12, m[d + 9]);
+		MemoryUtil.memPutFloat(a + 16, m[d + 1]);
+		MemoryUtil.memPutFloat(a + 20, m[d + 4]);
+		MemoryUtil.memPutFloat(a + 24, m[d + 7]);
+		MemoryUtil.memPutFloat(a + 28, m[d + 10]);
+		MemoryUtil.memPutFloat(a + 32, m[d + 2]);
+		MemoryUtil.memPutFloat(a + 36, m[d + 5]);
+		MemoryUtil.memPutFloat(a + 40, m[d + 8]);
+		MemoryUtil.memPutFloat(a + 44, m[d + 11]);
+		MemoryUtil.memPutInt(a + 48, pn[pni]);
+		MemoryUtil.memPutInt(a + 52, pn[pni + 1]);
+		MemoryUtil.memPutInt(a + 56, pn[pni + 2]);
+		MemoryUtil.memPutInt(a + 60, 1);
 	}
 
 	/** Everything but the poses of the parts. */

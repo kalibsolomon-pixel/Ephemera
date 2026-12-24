@@ -70,39 +70,62 @@ abstract class StagedVertexBufferUploadMixin {
 			}
 			return Collections.emptyList();
 		}
-		for (int i = 0; i < count; i++) {
-			ByteBufferBuilder.Result slice = slices.get(i);
-			if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
-					|| !(slice instanceof ByteBufferBuilderResultAccess) || slice.size() < 0) {
-				return slices;
-			}
-		}
 		long dstBase = MemoryUtil.memAddress0(mappedData);
 		if (dstBase == 0L) {
 			return slices;
 		}
-		int dstPos = mappedData.position();
+		int startDstPos = mappedData.position();
+		int dstPos = startDstPos;
 		int dstLim = mappedData.limit();
+		long runSrc = 0L;
+		long runDst = 0L;
+		int runLen = 0;
 		try {
 			for (int i = 0; i < count; i++) {
 				ByteBufferBuilder.Result slice = slices.get(i);
-				long srcAddr = ((ByteBufferBuilderResultAccess) slice).ephemera$validatedAddress();
+				if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
+						|| !(slice instanceof ByteBufferBuilderResultAccess access)) {
+					dstPos = startDstPos;
+					return slices;
+				}
 				int len = slice.size();
+				if (len < 0) {
+					dstPos = startDstPos;
+					return slices;
+				}
 				if (len > dstLim - dstPos) {
 					throw new BufferOverflowException();
 				}
-				if (len > 0) {
-					long dstAddr = dstBase + dstPos;
-					// Guard against any exotic overlapping mapping by delegating that slice to ByteBuffer.put.
-					if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
-						MemoryUtil.memCopy(srcAddr, dstAddr, len);
-						dstPos += len;
-					} else {
-						mappedData.position(dstPos);
-						mappedData.put(slice.byteBuffer());
-						dstPos = mappedData.position();
-					}
+				if (len == 0) {
+					continue;
 				}
+				long srcAddr = access.ephemera$validatedAddress();
+				long dstAddr = dstBase + dstPos;
+				// Coalesce contiguous source slices into one memCopy to cut native-call overhead.
+				if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
+					if (runLen > 0 && srcAddr == runSrc + runLen && dstAddr == runDst + runLen) {
+						runLen += len;
+					} else {
+						if (runLen > 0) {
+							MemoryUtil.memCopy(runSrc, runDst, runLen);
+						}
+						runSrc = srcAddr;
+						runDst = dstAddr;
+						runLen = len;
+					}
+					dstPos += len;
+				} else {
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+					}
+					mappedData.position(dstPos);
+					mappedData.put(slice.byteBuffer());
+					dstPos = mappedData.position();
+				}
+			}
+			if (runLen > 0) {
+				MemoryUtil.memCopy(runSrc, runDst, runLen);
 			}
 		} finally {
 			mappedData.position(dstPos);

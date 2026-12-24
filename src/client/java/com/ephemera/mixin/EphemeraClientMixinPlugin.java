@@ -478,6 +478,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "ToastIdleMixin", "TutorialIdleMixin", "DebugRendererIdleMixin", "FovIdleMixin",
 				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin", "LevelRendererOutlineFastMixin",
 				 "RenderTypesEntityCacheMixin", "CameraFluidFastMixin",
+				 "MobRendererNameTagFastMixin", "RangeSelectItemModelFastMixin",
 				 "SoundEngineTickMixin" -> cfg.engineIdleShortCircuits;
 			case "LevelLoadDelayMixin" -> cfg.loadingSkipLevelLoadDelay;
 			case "TitleFadeMixin" -> cfg.loadingSkipTitleFade;

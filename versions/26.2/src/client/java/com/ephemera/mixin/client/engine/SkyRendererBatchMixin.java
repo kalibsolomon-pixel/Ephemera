@@ -52,8 +52,18 @@ abstract class SkyRendererBatchMixin {
 	@Unique private static final Vector4f EPHEMERA$BLACK_COLOR = new Vector4f(0.0f, 0.0f, 0.0f, 1.0f);
 
 	@Unique private static int ephemera$skyRendererClean = -1;
-	@Unique private final Matrix4f ephemera$skyMat = new Matrix4f();
-	@Unique private final Vector4f ephemera$skyColor = new Vector4f();
+	// Distinct reusable scratch objects per draw so vanilla DynamicUniformStorage.lastUniform
+	// reference retention stays safe even when CountedUniformStorageMixin is disabled.
+	@Unique private final Matrix4f ephemera$topMat = new Matrix4f();
+	@Unique private final Matrix4f ephemera$sunriseMat = new Matrix4f();
+	@Unique private final Matrix4f ephemera$sunMat = new Matrix4f();
+	@Unique private final Matrix4f ephemera$moonMat = new Matrix4f();
+	@Unique private final Matrix4f ephemera$starsMat = new Matrix4f();
+	@Unique private final Matrix4f ephemera$darkMat = new Matrix4f();
+	@Unique private final Vector4f ephemera$topColor = new Vector4f();
+	@Unique private final Vector4f ephemera$sunriseColor = new Vector4f();
+	@Unique private final Vector4f ephemera$celestialColor = new Vector4f();
+	@Unique private final Vector4f ephemera$starsColor = new Vector4f();
 
 	@Unique
 	private static boolean ephemera$canBatchSky() {
@@ -97,31 +107,29 @@ abstract class SkyRendererBatchMixin {
 
 		DynamicUniforms dyn = RenderSystem.getDynamicUniforms();
 		Matrix4fStack mv = RenderSystem.getModelViewStack();
-		Matrix4f mat = this.ephemera$skyMat;
-		Vector4f col = this.ephemera$skyColor;
 
 		// 1. Top sky disc transform
-		mat.set(mv);
-		GpuBufferSlice topDiscUbo = dyn.writeTransform(mat, ephemera$fillArgb(col, state.skyColor));
+		this.ephemera$topMat.set(mv);
+		GpuBufferSlice topDiscUbo = dyn.writeTransform(this.ephemera$topMat, ephemera$fillArgb(this.ephemera$topColor, state.skyColor));
 
 		// 2. Sunrise/sunset transform (only when visible)
 		float sunriseAlpha = ARGB.alphaFloat(state.sunriseAndSunsetColor);
 		GpuBufferSlice sunriseUbo = null;
 		if (sunriseAlpha > 0.001f) {
 			float zDeg = Mth.sin(state.sunAngle) < 0.0f ? (EPHEMERA$PI + EPHEMERA$HALF_PI) : EPHEMERA$HALF_PI;
-			mat.set(mv).rotateX(EPHEMERA$HALF_PI).rotateZ(zDeg).scale(1.0f, 1.0f, sunriseAlpha);
-			sunriseUbo = dyn.writeTransform(mat, ephemera$fillArgb(col, state.sunriseAndSunsetColor));
+			this.ephemera$sunriseMat.set(mv).rotateX(EPHEMERA$HALF_PI).rotateZ(zDeg).scale(1.0f, 1.0f, sunriseAlpha);
+			sunriseUbo = dyn.writeTransform(this.ephemera$sunriseMat, ephemera$fillArgb(this.ephemera$sunriseColor, state.sunriseAndSunsetColor));
 		}
 
 		// 3. Sun transform
 		float rain = state.rainBrightness;
-		col.set(1.0f, 1.0f, 1.0f, rain);
-		mat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.sunAngle).translate(0.0f, 100.0f, 0.0f).scale(30.0f, 1.0f, 30.0f);
-		GpuBufferSlice sunUbo = dyn.writeTransform(mat, col);
+		this.ephemera$celestialColor.set(1.0f, 1.0f, 1.0f, rain);
+		this.ephemera$sunMat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.sunAngle).translate(0.0f, 100.0f, 0.0f).scale(30.0f, 1.0f, 30.0f);
+		GpuBufferSlice sunUbo = dyn.writeTransform(this.ephemera$sunMat, this.ephemera$celestialColor);
 
 		// 4. Moon transform
-		mat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.moonAngle).translate(0.0f, 100.0f, 0.0f).scale(20.0f, 1.0f, 20.0f);
-		GpuBufferSlice moonUbo = dyn.writeTransform(mat, col);
+		this.ephemera$moonMat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.moonAngle).translate(0.0f, 100.0f, 0.0f).scale(20.0f, 1.0f, 20.0f);
+		GpuBufferSlice moonUbo = dyn.writeTransform(this.ephemera$moonMat, this.ephemera$celestialColor);
 
 		// 5. Stars transform (only when visible)
 		boolean drawStars = state.starBrightness > 0.0f;
@@ -130,16 +138,16 @@ abstract class SkyRendererBatchMixin {
 		if (drawStars) {
 			starIndexCount = sky.ephemera$starIndexCount();
 			float sb = state.starBrightness;
-			col.set(sb, sb, sb, sb);
-			mat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.starAngle);
-			starsUbo = dyn.writeTransform(mat, col);
+			this.ephemera$starsColor.set(sb, sb, sb, sb);
+			this.ephemera$starsMat.set(mv).rotateY(EPHEMERA$NEG_HALF_PI).rotateX(state.starAngle);
+			starsUbo = dyn.writeTransform(this.ephemera$starsMat, this.ephemera$starsColor);
 		}
 
 		// 6. Dark disc transform (only when below horizon)
 		GpuBufferSlice darkDiscUbo = null;
 		if (state.shouldRenderDarkDisc) {
-			mat.set(mv).translate(0.0f, 12.0f, 0.0f);
-			darkDiscUbo = dyn.writeTransform(mat, EPHEMERA$BLACK_COLOR);
+			this.ephemera$darkMat.set(mv).translate(0.0f, 12.0f, 0.0f);
+			darkDiscUbo = dyn.writeTransform(this.ephemera$darkMat, EPHEMERA$BLACK_COLOR);
 		}
 
 		// Ensure the shared sequential quad index buffer is sized BEFORE opening the RenderPass.

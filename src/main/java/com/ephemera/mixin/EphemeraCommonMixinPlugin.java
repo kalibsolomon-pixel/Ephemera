@@ -102,7 +102,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 			case "ConnectionFlushMixin" -> cfg.networkFlushConsolidation;
 			case "Utf8StringFastMixin", "VarIntFastMixin", "VarLongFastMixin" -> cfg.networkFastVarInt;
 			case "GizmosCollectorAccess", "GizmosPoolMixin", "GizmosTemporaryCollectionMixin",
-				 "LivingEntityDirtyAttributesMixin", "AttributeMapFastMixin" -> cfg.engineIdleShortCircuits;
+				 "LivingEntityDirtyAttributesMixin", "AttributeMapFastMixin",
+				 "EntityCustomNameCacheMixin", "SynchedEntityDataCustomNameMixin" -> cfg.engineIdleShortCircuits;
 			default -> true;
 		};
 	}
@@ -139,6 +140,8 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("EntityEquipmentFastMixin", "lithium", "radium", "canary");
 		registerYield("LivingEntityDirtyAttributesMixin", "lithium", "radium", "canary");
 		registerYield("AttributeMapFastMixin", "lithium", "radium", "canary");
+		registerYield("EntityCustomNameCacheMixin", "lithium", "radium", "canary");
+		registerYield("SynchedEntityDataCustomNameMixin", "lithium", "radium", "canary");
 		registerYield("CubeVoxelShapeFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockCollisionsFastMixin", "lithium", "radium", "canary");
 		registerYield("BlockGetterFastMixin", "lithium", "radium", "canary");
@@ -247,6 +250,14 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		}
 		if ("PalettedContainerFastMixin".equals(simple) && disabledViaProp.contains("PalettedContainerCopyInvoker")) {
 			MixinHealth.recordStoodDown(simple, "PalettedContainerCopyInvoker disabled");
+			return false;
+		}
+		if ("EntityCustomNameCacheMixin".equals(simple) && disabledViaProp.contains("SynchedEntityDataCustomNameMixin")) {
+			MixinHealth.recordStoodDown(simple, "SynchedEntityDataCustomNameMixin disabled");
+			return false;
+		}
+		if ("SynchedEntityDataCustomNameMixin".equals(simple) && disabledViaProp.contains("EntityCustomNameCacheMixin")) {
+			MixinHealth.recordStoodDown(simple, "EntityCustomNameCacheMixin disabled");
 			return false;
 		}
 		if (MC_26_2_ONLY.contains(simple) && !IS_MC_26_2) {

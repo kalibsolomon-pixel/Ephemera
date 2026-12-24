@@ -59,6 +59,7 @@
     "culling.LevelRendererShadowPoolMixin",
     "culling.LivingEntityRenderStateHeadMixin",
     "culling.LivingEntityRendererHeadFastMixin",
+    "culling.MobRendererNameTagFastMixin",
     "culling.ModelPartFastChildrenMixin",
     "culling.ModelPartTransformScratchMixin",
     "culling.ModelResetPoseFastMixin",

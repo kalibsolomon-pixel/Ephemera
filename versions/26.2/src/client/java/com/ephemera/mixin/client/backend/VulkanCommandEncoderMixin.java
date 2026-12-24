@@ -54,6 +54,8 @@ import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkBufferCopy;
+import org.lwjgl.vulkan.VkClearAttachment;
+import org.lwjgl.vulkan.VkClearRect;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -155,6 +157,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Unique private static final boolean EPHEMERA$DIAG_TIMESTAMPS = Boolean.getBoolean("ephemera.diag.vkTimestamps");
 	@Unique private static final boolean EPHEMERA$COALESCE_CLEARS = !"false".equals(System.getProperty("ephemera.vulkan.coalesceClears"));
+	@Unique private static final boolean EPHEMERA$IN_PASS_DEPTH_CLEAR = !"false".equals(System.getProperty("ephemera.vulkan.inPassDepthClear"));
 	@Unique private static final boolean EPHEMERA$SINGLE_STAGE_SUBMIT = !"false".equals(System.getProperty("ephemera.vulkan.singleStageSubmit"));
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
 
@@ -229,6 +232,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private static long ephemera$rpColorBaseAddr;
 	@Unique private static long ephemera$rpDepthAddr;
 	@Unique private static long ephemera$rpInfoAddr;
+	@Unique private static VkClearAttachment ephemera$rpClearAttachment;
+	@Unique private static VkClearRect ephemera$rpClearRect;
+	@Unique private static long ephemera$rpClearAttAddr;
+	@Unique private static long ephemera$rpClearRectAddr;
 
 	@Override
 	public VulkanDevice ephemera$device() {
@@ -509,8 +516,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		int rectSize = (VkRect2D.SIZEOF + 15) & ~15;
 		int infoSize = (VkRenderingInfo.SIZEOF + 15) & ~15;
 		int attSize = (VkRenderingAttachmentInfo.SIZEOF + 15) & ~15;
-		int colorBytes = VkRenderingAttachmentInfo.SIZEOF * EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS;
-		long total = rectSize + infoSize + attSize + colorBytes;
+		int colorBytes = (VkRenderingAttachmentInfo.SIZEOF * EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS + 15) & ~15;
+		int clearAttSize = (VkClearAttachment.SIZEOF + 15) & ~15;
+		int clearRectSize = (VkClearRect.SIZEOF + 15) & ~15;
+		long total = rectSize + infoSize + attSize + colorBytes + clearAttSize + clearRectSize;
 		long addr = MemoryUtil.nmemCalloc(1L, total);
 		if (addr == 0L) {
 			return false;
@@ -518,6 +527,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		long infoAddr = addr + rectSize;
 		long depthAddr = infoAddr + infoSize;
 		long colorAddr = depthAddr + attSize;
+		long clearAttAddr = colorAddr + colorBytes;
+		long clearRectAddr = clearAttAddr + clearAttSize;
 		ephemera$rpRect = VkRect2D.create(addr);
 		ephemera$rpRenderingInfo = VkRenderingInfo.create(infoAddr);
 		ephemera$rpDepthAttachment = VkRenderingAttachmentInfo.create(depthAddr);
@@ -525,10 +536,20 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		for (int i = 1; i <= EPHEMERA$MAX_CACHED_COLOR_ATTACHMENTS; i++) {
 			bufs[i] = VkRenderingAttachmentInfo.create(colorAddr, i);
 		}
+		VkClearAttachment clearAtt = VkClearAttachment.create(clearAttAddr);
+		clearAtt.aspectMask(VK10.VK_IMAGE_ASPECT_DEPTH_BIT);
+		clearAtt.colorAttachment(0);
+		VkClearRect clearRect = VkClearRect.create(clearRectAddr);
+		clearRect.baseArrayLayer(0);
+		clearRect.layerCount(1);
 		ephemera$rpInfoAddr = infoAddr;
 		ephemera$rpDepthAddr = depthAddr;
 		ephemera$rpColorBaseAddr = colorAddr;
 		ephemera$rpColorBuffers = bufs;
+		ephemera$rpClearAttachment = clearAtt;
+		ephemera$rpClearRect = clearRect;
+		ephemera$rpClearAttAddr = clearAttAddr;
+		ephemera$rpClearRectAddr = clearRectAddr;
 		ephemera$rpScratchAddr = addr;
 		return true;
 	}
@@ -633,6 +654,41 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	}
 
 	@Unique
+	private VulkanRenderPass ephemera$tryResumeWithInPassDepthClear(
+		GpuTextureView cView, GpuTextureView dView, RenderPass.RenderArea area, float depthVal
+	) {
+		VulkanRenderPass suspended = ephemera$suspendedPass;
+		if (!EPHEMERA$IN_PASS_DEPTH_CLEAR || suspended == null || ephemera$transfers.pending()
+			|| cView == null || dView == null || area == null || currentCommandBuffer == null
+			|| cView != ephemera$suspendedColorView || dView != ephemera$suspendedDepthView
+			|| !Objects.equals(area, ephemera$suspendedRenderArea)
+			|| !RenderSystem.isOnRenderThread() || !ephemera$ensureRenderPassScratch()) {
+			return null;
+		}
+		ephemera$suspendedPass = null;
+		ephemera$suspendedColorView = null;
+		ephemera$suspendedDepthView = null;
+		ephemera$suspendedRenderArea = null;
+		currentRenderPass = suspended;
+		ephemera$activeSingleColor = true;
+		ephemera$activeColorView = cView;
+		ephemera$activeDepthView = dView;
+		ephemera$activeRenderArea = area;
+		if (suspended instanceof VulkanRenderPassBridge bridge) {
+			bridge.ephemera$prepareForReuse();
+		}
+		ephemera$rpClearAttachment.clearValue().depthStencil().depth(depthVal).stencil(0);
+		ephemera$rpClearRect.rect().offset().set(area.x(), area.y());
+		ephemera$rpClearRect.rect().extent().set(area.width(), area.height());
+		VK12.nvkCmdClearAttachments(currentCommandBuffer, 1, ephemera$rpClearAttAddr, 1, ephemera$rpClearRectAddr);
+		if (VulkanDiagTracker.ENABLED) {
+			VulkanDiagTracker.recordRenderPass(true);
+			VulkanDiagTracker.recordFoldedClear(false, true);
+		}
+		return suspended;
+	}
+
+	@Unique
 	private RenderPassBackend ephemera$openPassWithPendingClears(RenderPassDescriptor descriptor, Operation<RenderPassBackend> original) {
 		List<RenderPassDescriptor.Attachment<java.util.Optional<org.joml.Vector4fc>>> colors = descriptor.colorAttachments();
 		boolean singleColor = colors != null && colors.size() == 1
@@ -652,6 +708,17 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			&& dView != null && dNoClear
 			&& dView.texture() == ephemera$pendingClearDepthTex
 			&& ephemera$isFullTextureArea(dView, area);
+
+		// Fast path: depth-only clear on the already-suspended dynamic render pass's exact attachments.
+		// Resume the pass and issue vkCmdClearAttachments instead of ending & reopening rendering.
+		if (matchDepth && !matchColor && ephemera$pendingClearColorTex == null && singleColor && cNoClear) {
+			float depthVal = (float) ephemera$pendingClearDepth;
+			VulkanRenderPass resumed = ephemera$tryResumeWithInPassDepthClear(cView, dView, area, depthVal);
+			if (resumed != null) {
+				ephemera$pendingClearDepthTex = null;
+				return resumed;
+			}
+		}
 
 		if (matchColor) {
 			ephemera$pendingClearColorTex = null;
@@ -765,6 +832,13 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 					VulkanDiagTracker.recordRenderPass(true);
 				}
 				return suspended;
+			}
+			if (singleColor && cNoClear && dView != null && !dNoClear) {
+				VulkanRenderPass resumedClear = ephemera$tryResumeWithInPassDepthClear(
+					cView, dView, area, (float) dAtt.clearValue().getAsDouble());
+				if (resumedClear != null) {
+					return resumedClear;
+				}
 			}
 			ephemera$finishSuspendedPass();
 		}
@@ -1572,8 +1646,19 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 
 	@Inject(method = "clearDepthTexture", at = @At("HEAD"), cancellable = true)
 	private void ephemera$deferFullDepthClear(GpuTexture texture, double depth, CallbackInfo ci) {
-		ephemera$finishSuspendedPass();
 		if (ephemera$canDeferFullClear(texture) && currentRenderPass == null) {
+			// Keep a compatible suspended pass open so the next matching pass can clear depth
+			// in-place via vkCmdClearAttachments instead of ending and reopening dynamic rendering.
+			boolean keepSuspended = EPHEMERA$IN_PASS_DEPTH_CLEAR
+				&& ephemera$suspendedPass != null
+				&& ephemera$pendingClearColorTex == null
+				&& (ephemera$pendingClearDepthTex == null || ephemera$pendingClearDepthTex == texture)
+				&& ephemera$suspendedDepthView != null
+				&& ephemera$suspendedDepthView.texture() == texture
+				&& ephemera$isFullTextureArea(ephemera$suspendedDepthView, ephemera$suspendedRenderArea);
+			if (!keepSuspended) {
+				ephemera$finishSuspendedPass();
+			}
 			if (ephemera$pendingClearDepthTex != null && ephemera$pendingClearDepthTex != texture) {
 				ephemera$flushPendingClears(false);
 			}
@@ -1582,6 +1667,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			ci.cancel();
 			return;
 		}
+		ephemera$finishSuspendedPass();
 		ephemera$flushPendingClears(false);
 		if (VulkanModernCapabilities.modernSyncActive()) {
 			ephemera$flushBarriers();

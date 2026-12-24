@@ -55,7 +55,9 @@ public final class Win32DisplayRuntime {
 	private static final int THREAD_PRIORITY_NORMAL = 0;
 	private static final int THREAD_PRIORITY_ABOVE_NORMAL = 1;
 	private static final int THREAD_SET_LIMITED_INFORMATION = 0x0400;
+	private static final int THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
 	private static final boolean HYBRID_CPU_SETS_ENABLED = !"false".equals(System.getProperty("ephemera.win32.cpuSets"));
+	private static final int RESERVED_P_CORES = Math.max(0, Math.min(4, Integer.getInteger("ephemera.win32.reservePCores", 0)));
 	private static final boolean BG_WORKER_ECO_QOS = Boolean.getBoolean("ephemera.win32.bgEcoQos");
 
 	// Win32 High-Resolution Waitable Timer (Windows 10 1803+ / Windows 11)
@@ -212,9 +214,11 @@ public final class Win32DisplayRuntime {
 	private static long pTimeEndPeriod;
 	private static long pDwmSetWindowAttribute;
 	private static long pGetCurrentProcess;
+	private static long pGetCurrentProcessId;
 	private static long pSetProcessInformation;
 	private static long pGetCurrentThread;
 	private static long pGetCurrentThreadId;
+	private static long pGetProcessIdOfThread;
 	private static long pOpenThread;
 	private static long pSetThreadInformation;
 	private static long pSetThreadPriority;
@@ -224,7 +228,9 @@ public final class Win32DisplayRuntime {
 	private static long pGetSystemCpuSetInformation;
 	private static long pSetThreadSelectedCpuSets;
 	private static long pGetProcessAffinityMask;
-	private static final java.util.Set<Integer> BACKGROUND_WORKER_TIDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	private static volatile int currentProcessId;
+	private static final java.util.Set<Integer> WORKER_MAIN_TIDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	private static final java.util.Set<Integer> CHUNK_BUILD_TIDS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 	private static volatile int renderThreadProcessor = -1;
 	private static volatile boolean cpuTopologyProbed;
 	private static volatile boolean hybridCpuSetsActive;
@@ -375,10 +381,15 @@ public final class Win32DisplayRuntime {
 		kernel32Lib = tryLoad("kernel32");
 		if (kernel32Lib != null) {
 			pGetCurrentProcess = kernel32Lib.getFunctionAddress("GetCurrentProcess");
+			pGetCurrentProcessId = kernel32Lib.getFunctionAddress("GetCurrentProcessId");
 			pSetProcessInformation = kernel32Lib.getFunctionAddress("SetProcessInformation");
 			pGetCurrentThread = kernel32Lib.getFunctionAddress("GetCurrentThread");
 			pGetCurrentThreadId = kernel32Lib.getFunctionAddress("GetCurrentThreadId");
+			pGetProcessIdOfThread = kernel32Lib.getFunctionAddress("GetProcessIdOfThread");
 			pOpenThread = kernel32Lib.getFunctionAddress("OpenThread");
+			if (pGetCurrentProcessId != 0L) {
+				currentProcessId = JNI.invokeI(pGetCurrentProcessId);
+			}
 			pSetThreadInformation = kernel32Lib.getFunctionAddress("SetThreadInformation");
 			pSetThreadPriority = kernel32Lib.getFunctionAddress("SetThreadPriority");
 			pGetCurrentProcessorNumber = kernel32Lib.getFunctionAddress("GetCurrentProcessorNumber");
@@ -634,15 +645,19 @@ public final class Win32DisplayRuntime {
 				if (pCoreCount < 6 || fgCount == 0) {
 					return;
 				}
-				// Reserve 4 whole physical P-cores (avoiding core 0 when possible) outside the background set.
-				int[] reservedCores = new int[4];
+				// Optionally reserve physical P-cores (avoiding core 0 when possible) outside the
+				// background set. Default is 0 reserved cores: foreground threads stay pinned to all
+				// P-cores at HighQoS + ABOVE_NORMAL while background workers keep full CPU access at
+				// BELOW_NORMAL so worldgen / chunk loading maintains baseline throughput.
+				int reserveTarget = Math.min(RESERVED_P_CORES, Math.max(0, pCoreCount - 2));
+				int[] reservedCores = new int[reserveTarget];
 				int reservedCount = 0;
-				for (int i = 0; i < pCoreCount && reservedCount < 4; i++) {
+				for (int i = 0; i < pCoreCount && reservedCount < reserveTarget; i++) {
 					if (pCoreOrder[i] != 0) {
 						reservedCores[reservedCount++] = pCoreOrder[i];
 					}
 				}
-				for (int i = 0; i < pCoreCount && reservedCount < 4; i++) {
+				for (int i = 0; i < pCoreCount && reservedCount < reserveTarget; i++) {
 					if (pCoreOrder[i] == 0) {
 						reservedCores[reservedCount++] = 0;
 					}
@@ -656,7 +671,7 @@ public final class Win32DisplayRuntime {
 						fgIds[fgIdx++] = ids[i];
 					}
 					boolean reserved = false;
-					if (eff[i] == maxEff) {
+					if (reservedCount > 0 && eff[i] == maxEff) {
 						for (int r = 0; r < reservedCount; r++) {
 							if (cores[i] == reservedCores[r]) {
 								reserved = true;
@@ -668,16 +683,16 @@ public final class Win32DisplayRuntime {
 						bgTmp[bgIdx++] = ids[i];
 					}
 				}
-				if (bgIdx < 4) {
-					return;
+				int[] bgIds = null;
+				if (reservedCount > 0 && bgIdx >= 4) {
+					bgIds = new int[bgIdx];
+					System.arraycopy(bgTmp, 0, bgIds, 0, bgIdx);
 				}
-				int[] bgIds = new int[bgIdx];
-				System.arraycopy(bgTmp, 0, bgIds, 0, bgIdx);
 				foregroundCpuSetIds = fgIds;
 				backgroundCpuSetIds = bgIds;
 				hybridCpuSetsActive = true;
-				LOGGER.info("Detected hybrid CPU topology ({} P-cores / {} logical fg, {} logical bg, 4 P-cores reserved)",
-					pCoreCount, fgIds.length, bgIds.length);
+				LOGGER.info("Detected hybrid CPU topology ({} P-cores / {} logical fg, {} logical bg, {} P-cores reserved)",
+					pCoreCount, fgIds.length, bgIds != null ? bgIds.length : count, reservedCount);
 			} finally {
 				MemoryUtil.nmemFree(buf);
 			}
@@ -713,14 +728,19 @@ public final class Win32DisplayRuntime {
 			if (pSetThreadPriority != 0L) {
 				JNI.invokePI(hThread, THREAD_PRIORITY_BELOW_NORMAL, pSetThreadPriority);
 			}
-			applyBackgroundCpuSet(stack, hThread);
+			if (backgroundCpuSetIds != null) {
+				applyBackgroundCpuSet(stack, hThread);
+			} else {
+				clearThreadCpuSet(hThread);
+			}
 			if (BG_WORKER_ECO_QOS && pSetThreadInformation != 0L) {
 				setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
 			}
 		} else {
 			clearThreadCpuSet(hThread);
+			// Restore to BELOW_NORMAL matching UtilWorkerPriorityMixin's Java priority 4 (NORM_PRIORITY - 1).
 			if (pSetThreadPriority != 0L) {
-				JNI.invokePI(hThread, THREAD_PRIORITY_NORMAL, pSetThreadPriority);
+				JNI.invokePI(hThread, THREAD_PRIORITY_BELOW_NORMAL, pSetThreadPriority);
 			}
 			if (BG_WORKER_ECO_QOS && pSetThreadInformation != 0L) {
 				setThreadPowerThrottling(stack, hThread, 0, 0);
@@ -728,11 +748,16 @@ public final class Win32DisplayRuntime {
 		}
 	}
 
+	private static boolean isWorkerMainThread() {
+		String name = Thread.currentThread().getName();
+		return name != null && name.startsWith("Worker-Main");
+	}
+
 	/**
 	 * Configures a background worldgen or chunk-meshing worker thread on its own OS thread:
 	 * registers its Win32 thread ID for deterministic refreshes, applies
-	 * {@code THREAD_PRIORITY_BELOW_NORMAL}, and steers it onto the non-reserved hybrid
-	 * background CPU set (E-cores + spare P-cores) without touching GPU driver threads.
+	 * {@code THREAD_PRIORITY_BELOW_NORMAL}, and steers it onto the configured background CPU set
+	 * (unrestricted by default when {@code reservePCores=0}) without touching GPU driver threads.
 	 */
 	public static void configureBackgroundWorkerThread() {
 		if (!IS_WINDOWS) {
@@ -744,7 +769,11 @@ public final class Win32DisplayRuntime {
 		}
 		int tid = pGetCurrentThreadId != 0L ? JNI.invokeI(pGetCurrentThreadId) : 0;
 		if (tid != 0) {
-			BACKGROUND_WORKER_TIDS.add(tid);
+			if (isWorkerMainThread()) {
+				WORKER_MAIN_TIDS.add(tid);
+			} else {
+				CHUNK_BUILD_TIDS.add(tid);
+			}
 		}
 		boolean active = runtimeEnabled && EphemeraCommon.config().windowsLowLatencyRuntime;
 		if (active && !cpuTopologyProbed) {
@@ -765,30 +794,45 @@ public final class Win32DisplayRuntime {
 		try {
 			int tid = JNI.invokeI(pGetCurrentThreadId);
 			if (tid != 0) {
-				BACKGROUND_WORKER_TIDS.remove(tid);
+				WORKER_MAIN_TIDS.remove(tid);
+				CHUNK_BUILD_TIDS.remove(tid);
 			}
 		} catch (Throwable ignored) {
+		}
+	}
+
+	private static void refreshRegisteredTidSet(MemoryStack stack, java.util.Set<Integer> tids, boolean active) {
+		if (tids.isEmpty() || pOpenThread == 0L || pCloseHandle == 0L) {
+			return;
+		}
+		int pid = currentProcessId;
+		int access = THREAD_SET_LIMITED_INFORMATION | (pGetProcessIdOfThread != 0L && pid != 0 ? THREAD_QUERY_LIMITED_INFORMATION : 0);
+		for (Integer tidObj : tids) {
+			int tid = tidObj;
+			long hThread = JNI.invokeP(access, 0, tid, pOpenThread);
+			if (hThread != 0L) {
+				try {
+					if (pGetProcessIdOfThread != 0L && pid != 0 && JNI.invokePI(hThread, pGetProcessIdOfThread) != pid) {
+						tids.remove(tidObj);
+						continue;
+					}
+					applyBackgroundSchedulingToHandle(stack, hThread, active);
+				} finally {
+					JNI.invokePI(hThread, pCloseHandle);
+				}
+			} else {
+				tids.remove(tidObj);
+			}
 		}
 	}
 
 	private static void refreshBackgroundPoolWorkers() {
 		boolean active = runtimeEnabled && EphemeraCommon.config().windowsLowLatencyRuntime;
 		// Deterministically steer every registered live background worker OS thread via OpenThread.
-		if (pOpenThread != 0L && pCloseHandle != 0L && !BACKGROUND_WORKER_TIDS.isEmpty()) {
+		if (!WORKER_MAIN_TIDS.isEmpty() || !CHUNK_BUILD_TIDS.isEmpty()) {
 			try (MemoryStack stack = MemoryStack.stackPush()) {
-				for (Integer tidObj : BACKGROUND_WORKER_TIDS) {
-					int tid = tidObj;
-					long hThread = JNI.invokeP(THREAD_SET_LIMITED_INFORMATION, 0, tid, pOpenThread);
-					if (hThread != 0L) {
-						try {
-							applyBackgroundSchedulingToHandle(stack, hThread, active);
-						} finally {
-							JNI.invokePI(hThread, pCloseHandle);
-						}
-					} else {
-						BACKGROUND_WORKER_TIDS.remove(tidObj);
-					}
-				}
+				refreshRegisteredTidSet(stack, WORKER_MAIN_TIDS, active);
+				refreshRegisteredTidSet(stack, CHUNK_BUILD_TIDS, active);
 			} catch (Throwable ignored) {
 			}
 		}
@@ -799,13 +843,13 @@ public final class Win32DisplayRuntime {
 			return;
 		}
 		int poolSize = pool.getPoolSize();
-		if (poolSize > 0 && BACKGROUND_WORKER_TIDS.size() < poolSize) {
+		if (poolSize > 0 && WORKER_MAIN_TIDS.size() < poolSize) {
 			int tasks = Math.min(pool.getParallelism() * 2, 64);
 			for (int i = 0; i < tasks; i++) {
 				try {
 					pool.execute(() -> {
 						int tid = pGetCurrentThreadId != 0L ? JNI.invokeI(pGetCurrentThreadId) : 0;
-						boolean added = tid != 0 && !BACKGROUND_WORKER_TIDS.contains(tid);
+						boolean added = tid != 0 && !WORKER_MAIN_TIDS.contains(tid);
 						configureBackgroundWorkerThread();
 						if (added) {
 							Thread.yield();

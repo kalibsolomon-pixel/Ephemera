@@ -122,6 +122,7 @@
     "item.ItemStackRenderStateAabbMixin",
     "item.ItemSubmitFastTranslucencyMixin",
     "item.LayerRenderStateSharedQuadsMixin",
+    "item.RangeSelectItemModelFastMixin",
     "terrain.BlockModelLighterCacheFastMixin",
     "terrain.FluidRendererNeighborPosMixin",
     "terrain.GlDeviceTerrainPatchMixin",

@@ -26,10 +26,11 @@ public final class GuiLayerIndex {
 		}
 	};
 
-	// HUD + inventory frames (gui_pvp_hud) open well over 64 layer nodes; at 64 the overflow allocated
-	// fresh IndexedRectList + GuiBoundsIndex arrays every frame.
+	// HUD + inventory frames (gui_pvp_hud) open well over 64 layer nodes and a primary node can
+	// hold >256 elements; retaining up to 2048 avoids discarding and 5x-growing the main HUD index
+	// on every single frame (~32 KB for the primary node).
 	private static final int MAX_POOLED_LISTS = 512;
-	private static final int MAX_POOLED_RECT_CAPACITY = 256;
+	static final int MAX_POOLED_RECT_CAPACITY = 2048;
 
 	private static final int MAX_POOLED_GLYPH_LISTS = 256;
 
