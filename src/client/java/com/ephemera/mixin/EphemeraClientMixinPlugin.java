@@ -169,7 +169,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlProgramTerrainBatchMixin", "sodium", "iris", "oculus", "vulkanmod");
 		for (String m : new String[] {
 			"CommandEncoderBackendAccessor", "DestructionQueueFastMixin", "RenderPassBackendAccessor",
-			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
+			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
 			"VulkanDevicePipelineInvoker",
 			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 			"VulkanRenderPassMixin", "VulkanRenderPassFormatsMixin",
@@ -428,7 +428,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				// 26.3 drops VulkanBufferViewMixin and caches buffer views inside this mixin instead;
 				// on 26.2 the buffer-view cache must not drag in pass coalescing when dispatch caching is off.
 				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || (!IS_MC_26_2 && cfg.backendVulkanBufferViewCache);
-			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanDevicePipelineCacheFastMixin",
+			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
 				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",
 				 "CommandEncoderBackendAccessor", "RenderPassBackendAccessor" ->

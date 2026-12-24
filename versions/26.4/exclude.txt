@@ -8,3 +8,5 @@ ItemPipelineWarmupTest
 RenderTypeScissorFastMixin
 GlStateManagerBindTrackingMixin
 VulkanDescriptorPlan
+# Minecraft retries the frame timeline wait itself starting in 26.4.
+VulkanSubmitRetryMixin
