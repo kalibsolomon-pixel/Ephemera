@@ -1,0 +1,992 @@
+package com.ephemera.render.backend;
+
+import com.ephemera.platform.Win32DisplayRuntime;
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
+import org.lwjgl.PointerBuffer;
+import org.lwjgl.system.JNI;
+import org.lwjgl.system.Library;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.Platform;
+import org.lwjgl.system.SharedLibrary;
+import org.lwjgl.system.libffi.FFICIF;
+import org.lwjgl.system.libffi.LibFFI;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Shared Windows asynchronous DXGI Flip-Model ({@code DXGI_SWAP_EFFECT_FLIP_DISCARD} +
+ * {@code DXGI_PRESENT_ALLOW_TEARING}) presentation engine used by both OpenGL and Vulkan on
+ * uncapped frames.
+ *
+ * <p>Owns a {@code WS_DISABLED} borderless child HWND, a same-LUID D3D11 device + Flip-Discard
+ * swapchain, a resolution-scaled ring of shared {@code ID3D11Texture2D} surfaces
+ * ({@code SHARED | SHARED_NTHANDLE}), a hardware monitored {@code ID3D11Fence} signaled every
+ * {@code signalInterval} frames (after {@code Present()}) and on explicit quiesce drains, and a
+ * dedicated {@code Ephemera-DxgiPresent} worker thread with a generation-safe quiesce handshake.
+ *
+ * <p>Uses only LWJGL {@code JNI} and {@code LibFFI} (zero Java 22+ FFM APIs and zero Minecraft
+ * version-specific imports) so the exact same core works across Java 21 and Java 25 on all
+ * supported Minecraft versions.
+ */
+public final class Win32DxgiFlipCore {
+	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/Win32Dxgi");
+
+	private static final long WORKER_SPIN_NS = Math.max(0L,
+		Integer.getInteger("ephemera.dxgi.workerSpinUs", 100) * 1_000L);
+	private static final boolean WORKER_NORMAL_PRIO =
+		"normal".equalsIgnoreCase(System.getProperty("ephemera.dxgi.workerPriority"));
+	private static final boolean SIGNAL_BEFORE_PRESENT =
+		Boolean.getBoolean("ephemera.dxgi.signalBeforePresent");
+	private static final int SIGNAL_INTERVAL_PROP = Integer.getInteger("ephemera.dxgi.signalInterval", 0);
+	private static final int RING_SIZE_PROP = Integer.getInteger("ephemera.dxgi.ringSize", 0);
+	private static final long BACKPRESSURE_DEADLINE_NS = 1_000_000_000L;
+	private static final long QUIESCE_DEADLINE_NS = 1_500_000_000L;
+	private static final long WORKER_MAX_PARK_NS = 5_000_000L;
+	private static final long LOW_FPS_FRAME_NS = 2_000_000L; // > 2 ms (< 500 FPS) sustained triggers low-latency mode
+	private static final int LOW_FPS_STREAK_THRESHOLD = 8;
+	private static final int SWAPCHAIN_BUFFERS = 4;
+
+	private static final String DUMP_BMP_PATH = System.getProperty(
+		"ephemera.dxgi.dumpBmp",
+		System.getProperty("ephemera.gl.dxgiDumpBmp")
+	);
+	private static final int DUMP_BMP_FRAME = Integer.getInteger("ephemera.dxgi.dumpFrame", 1500);
+
+	private static final int WS_CHILD = 0x40000000;
+	private static final int WS_DISABLED = 0x08000000;
+	private static final int WS_CLIPSIBLINGS = 0x04000000;
+	private static final int SW_HIDE = 0;
+	private static final int SW_SHOWNA = 8;
+	private static final int SWP_NOZORDER = 0x0004;
+	private static final int SWP_NOACTIVATE = 0x0010;
+
+	private static final int DXGI_FORMAT_R8G8B8A8_UNORM = 28;
+	private static final int DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20;
+	private static final int DXGI_SWAP_EFFECT_FLIP_DISCARD = 4;
+	private static final int DXGI_ALPHA_MODE_IGNORE = 3;
+	private static final int DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 0x800;
+	private static final int DXGI_PRESENT_ALLOW_TEARING = 0x200;
+	private static final int DXGI_MWA_NO_ALT_ENTER = 2;
+	private static final int D3D11_SDK_VERSION = 7;
+	private static final int D3D11_BIND_SHADER_RESOURCE = 0x8;
+	private static final int D3D11_BIND_RENDER_TARGET = 0x20;
+	private static final int D3D11_RESOURCE_MISC_SHARED = 0x2;
+	private static final int D3D11_RESOURCE_MISC_SHARED_NTHANDLE = 0x800;
+	private static final int DXGI_SHARED_RESOURCE_RW = 0x80000001;
+
+	/** Optional hook run on {@code Ephemera-DxgiPresent} before {@code CopyResource} (e.g., Vulkan timeline wait). */
+	@FunctionalInterface
+	public interface BeforeCopyHook {
+		/** Returns {@code true} once the source shared texture is GPU-ready for D3D11 reading. */
+		boolean awaitReady(int slot, long seq, long token, AtomicBoolean stopFlag);
+	}
+
+	// Lazy native libraries (loaded once on Windows).
+	private static boolean libsChecked;
+	private static boolean libsAvailable;
+	private static SharedLibrary user32Lib;
+	private static SharedLibrary kernel32Lib;
+	private static SharedLibrary d3d11Lib;
+	private static SharedLibrary dxgiLib;
+	private static long pCreateWindowExW;
+	private static long pDestroyWindow;
+	private static long pShowWindow;
+	private static long pSetWindowPos;
+	private static long pGetModuleHandleW;
+	private static long pCloseHandle;
+	private static long pD3D11CreateDevice;
+	private static long pCreateDXGIFactory1;
+
+	public static boolean ensureLibraries() {
+		if (libsChecked) {
+			return libsAvailable;
+		}
+		libsChecked = true;
+		if (Platform.get() != Platform.WINDOWS) {
+			return false;
+		}
+		try {
+			user32Lib = Library.loadNative(Win32DxgiFlipCore.class, "user32", "user32");
+			kernel32Lib = Library.loadNative(Win32DxgiFlipCore.class, "kernel32", "kernel32");
+			d3d11Lib = Library.loadNative(Win32DxgiFlipCore.class, "d3d11", "d3d11");
+			dxgiLib = Library.loadNative(Win32DxgiFlipCore.class, "dxgi", "dxgi");
+			pCreateWindowExW = user32Lib.getFunctionAddress("CreateWindowExW");
+			pDestroyWindow = user32Lib.getFunctionAddress("DestroyWindow");
+			pShowWindow = user32Lib.getFunctionAddress("ShowWindow");
+			pSetWindowPos = user32Lib.getFunctionAddress("SetWindowPos");
+			pGetModuleHandleW = kernel32Lib.getFunctionAddress("GetModuleHandleW");
+			pCloseHandle = kernel32Lib.getFunctionAddress("CloseHandle");
+			pD3D11CreateDevice = d3d11Lib.getFunctionAddress("D3D11CreateDevice");
+			pCreateDXGIFactory1 = dxgiLib.getFunctionAddress("CreateDXGIFactory1");
+			libsAvailable = pCreateWindowExW != 0L && pDestroyWindow != 0L && pShowWindow != 0L
+				&& pSetWindowPos != 0L && pGetModuleHandleW != 0L && pCloseHandle != 0L
+				&& pD3D11CreateDevice != 0L && pCreateDXGIFactory1 != 0L;
+		} catch (Throwable t) {
+			LOGGER.debug("Windows DXGI interop libraries unavailable: {}", t.toString());
+			libsAvailable = false;
+		}
+		return libsAvailable;
+	}
+
+	/** Chooses ring size based on resolution to keep VRAM usage bounded (~135 MB max even at 1080p/4K). */
+	public static int chooseRingSize(int width, int height) {
+		if (RING_SIZE_PROP == 4 || RING_SIZE_PROP == 8 || RING_SIZE_PROP == 16) {
+			return RING_SIZE_PROP;
+		}
+		long pixels = (long) width * (long) height;
+		if (pixels > 4_000_000L) {
+			return 4;
+		}
+		if (pixels > 2_200_000L) {
+			return 8;
+		}
+		return 16;
+	}
+
+	// Instance state (one core per active surface; leaked safely on hung-driver fallback rather than UAF).
+	private final String backendTag;
+	private final long parentHwnd;
+	private final long expectedLuid;
+	private final boolean diag;
+	private final BeforeCopyHook beforeCopyHook;
+
+	private int width;
+	private int height;
+	private int ringSize;
+	private int ringMask;
+	private int signalInterval;
+	private int signalMask;
+
+	private long childHwnd;
+	private boolean childVisible;
+	private long showAfterSeq = Long.MAX_VALUE;
+
+	private long d3dDevice;
+	private long d3dDevice5;
+	private long d3dContext;
+	private long d3dContext4;
+	private long dxgiFactory5;
+	private long dxgiSwapChain;
+	private long dxgiBackBuffer;
+	private long[] d3dSharedTex;
+	private long[] d3dSharedHandles;
+	private long d3dDxDoneFence;
+
+	private long pCtxSignal;
+	private long pCtxCopyRes;
+	private long pCtxFlush;
+	private long pSwapPresent;
+	private long pFenceGetCompletedValue;
+
+	// SPSC ring & quiesce handshake between render thread and Ephemera-DxgiPresent
+	private int[] queueSlots;
+	private long[] queueSeqs;
+	private long[] queueTokens;
+	private final AtomicLong enqueuedSeq = new AtomicLong(0L);
+	private final AtomicLong presentedSeq = new AtomicLong(0L);
+	private final AtomicLong quiesceTarget = new AtomicLong(0L);
+	private final AtomicLong quiesceAck = new AtomicLong(0L);
+	private final AtomicBoolean workerParked = new AtomicBoolean(false);
+	private final AtomicBoolean workerStop = new AtomicBoolean(false);
+	private final AtomicBoolean workerFailed = new AtomicBoolean(false);
+	private volatile String failureReason;
+	private Thread workerThread;
+	private long lastEnqueueNs;
+	private int lowFpsStreak;
+	private boolean lowFpsMode;
+	private boolean bmpDumped;
+
+	// Diagnostics
+	private final AtomicLong diagDxTotNs = new AtomicLong(0L);
+	private final AtomicLong diagDxWaitNs = new AtomicLong(0L);
+	private final AtomicLong diagDxCopyNs = new AtomicLong(0L);
+	private final AtomicLong diagDxPresNs = new AtomicLong(0L);
+	private final AtomicLong diagDxFrames = new AtomicLong(0L);
+
+	public Win32DxgiFlipCore(String backendTag, long parentHwnd, long expectedLuid,
+			int width, int height, boolean diag, BeforeCopyHook beforeCopyHook) {
+		this.backendTag = backendTag;
+		this.parentHwnd = parentHwnd;
+		this.expectedLuid = expectedLuid;
+		this.diag = diag;
+		this.beforeCopyHook = beforeCopyHook;
+		init(width, height);
+	}
+
+	private void init(int w, int h) {
+		if (!ensureLibraries()) {
+			throw new IllegalStateException("Win32 DXGI libraries unavailable");
+		}
+		this.width = w;
+		this.height = h;
+		this.ringSize = chooseRingSize(w, h);
+		this.ringMask = ringSize - 1;
+		int defaultSigInt = ringSize >= 16 ? 8 : (ringSize >= 8 ? 4 : 2);
+		int sigInt = (SIGNAL_INTERVAL_PROP == 1 || SIGNAL_INTERVAL_PROP == 2
+				|| SIGNAL_INTERVAL_PROP == 4 || SIGNAL_INTERVAL_PROP == 8)
+			? Math.min(SIGNAL_INTERVAL_PROP, ringSize >> 1)
+			: defaultSigInt;
+		this.signalInterval = Math.max(1, sigInt);
+		this.signalMask = this.signalInterval - 1;
+		this.d3dSharedTex = new long[ringSize];
+		this.d3dSharedHandles = new long[ringSize];
+		this.queueSlots = new int[ringSize];
+		this.queueSeqs = new long[ringSize];
+		this.queueTokens = new long[ringSize];
+
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long iidFactory1 = makeGuid(stack, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
+			long iidFactory5 = makeGuid(stack, 0x7632e1f5, 0xee65, 0x4dca, 0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d);
+			long iidDev5 = makeGuid(stack, 0x8ffde202, 0xa0e7, 0x45df, 0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0);
+			long iidCtx4 = makeGuid(stack, 0x917600da, 0xf58c, 0x4c33, 0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24);
+			long iidFence = makeGuid(stack, 0xaffde9d1, 0x1df7, 0x4bb7, 0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80);
+
+			PointerBuffer pp = stack.callocPointer(1);
+			int hr = JNI.callPPI(iidFactory1, MemoryUtil.memAddress(pp), pCreateDXGIFactory1);
+			if (hr < 0) throw new IllegalStateException("CreateDXGIFactory1 hr=0x" + Integer.toHexString(hr));
+			long factory1 = pp.get(0);
+			long matchedAdapter = 0L;
+			try {
+				hr = JNI.callPPPI(factory1, iidFactory5, MemoryUtil.memAddress(pp), vtbl(factory1, 0));
+				if (hr < 0) throw new IllegalStateException("QI IDXGIFactory5 hr=0x" + Integer.toHexString(hr));
+				dxgiFactory5 = pp.get(0);
+
+				IntBuffer allowTear = stack.ints(0);
+				hr = JNI.callPPI(dxgiFactory5, 0, MemoryUtil.memAddress(allowTear), 4, vtbl(dxgiFactory5, 28));
+				if (hr < 0 || allowTear.get(0) == 0) {
+					throw new IllegalStateException("DXGI_FEATURE_PRESENT_ALLOW_TEARING unsupported");
+				}
+
+				ByteBuffer adapterDesc = stack.calloc(304);
+				for (int idx = 0; idx < 16; idx++) {
+					hr = JNI.callPPI(factory1, idx, MemoryUtil.memAddress(pp), vtbl(factory1, 12)); // EnumAdapters1
+					if (hr < 0) break;
+					long cand = pp.get(0);
+					int dhr = JNI.callPPI(cand, MemoryUtil.memAddress(adapterDesc), vtbl(cand, 8)); // GetDesc
+					if (dhr >= 0 && adapterDesc.getLong(296) == expectedLuid) {
+						matchedAdapter = cand;
+						break;
+					}
+					comRelease(cand);
+				}
+				if (matchedAdapter == 0L) {
+					throw new IllegalStateException("No DXGI adapter matched LUID=0x" + Long.toHexString(expectedLuid));
+				}
+			} finally {
+				comRelease(factory1);
+			}
+
+			try {
+				PointerBuffer ppDev = stack.callocPointer(1);
+				PointerBuffer ppCtx = stack.callocPointer(1);
+				IntBuffer pFl = stack.ints(0);
+				// Keep flags = 0 (not SINGLETHREADED) so driver-threaded Present() remains active.
+				hr = ffiD3D11CreateDevice(stack, matchedAdapter, 0, 0L, 0, 0L, 0, D3D11_SDK_VERSION,
+					MemoryUtil.memAddress(ppDev), MemoryUtil.memAddress(pFl), MemoryUtil.memAddress(ppCtx));
+				if (hr < 0) throw new IllegalStateException("D3D11CreateDevice hr=0x" + Integer.toHexString(hr));
+				d3dDevice = ppDev.get(0);
+				d3dContext = ppCtx.get(0);
+			} finally {
+				comRelease(matchedAdapter);
+			}
+
+			hr = JNI.callPPPI(d3dDevice, iidDev5, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
+			if (hr < 0) throw new IllegalStateException("QI ID3D11Device5 hr=0x" + Integer.toHexString(hr));
+			d3dDevice5 = pp.get(0);
+
+			hr = JNI.callPPPI(d3dContext, iidCtx4, MemoryUtil.memAddress(pp), vtbl(d3dContext, 0));
+			if (hr < 0) throw new IllegalStateException("QI ID3D11DeviceContext4 hr=0x" + Integer.toHexString(hr));
+			d3dContext4 = pp.get(0);
+
+			// Child HWND starts hidden; shown on render thread only after first Present() completes (zero flash).
+			long hInst = JNI.callPP(0L, pGetModuleHandleW);
+			ByteBuffer cls = stack.UTF16("STATIC", true);
+			ByteBuffer title = stack.UTF16("", true);
+			childHwnd = ffiCreateWindowExW(stack, 0, MemoryUtil.memAddress(cls), MemoryUtil.memAddress(title),
+				WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
+				0, 0, w, h, parentHwnd, 0L, hInst, 0L);
+			if (childHwnd == 0L) throw new IllegalStateException("CreateWindowExW child failed");
+			childVisible = false;
+
+			ByteBuffer scDesc = stack.calloc(48);
+			scDesc.putInt(0, w);
+			scDesc.putInt(4, h);
+			scDesc.putInt(8, DXGI_FORMAT_R8G8B8A8_UNORM);
+			scDesc.putInt(16, 1); // SampleDesc.Count
+			scDesc.putInt(24, DXGI_USAGE_RENDER_TARGET_OUTPUT);
+			scDesc.putInt(28, SWAPCHAIN_BUFFERS);
+			scDesc.putInt(32, 0); // DXGI_SCALING_STRETCH
+			scDesc.putInt(36, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+			scDesc.putInt(40, DXGI_ALPHA_MODE_IGNORE);
+			scDesc.putInt(44, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+
+			hr = ffiCreateSwapChainForHwnd(stack, dxgiFactory5, d3dDevice, childHwnd,
+				MemoryUtil.memAddress(scDesc), 0L, 0L, MemoryUtil.memAddress(pp));
+			if (hr < 0) throw new IllegalStateException("CreateSwapChainForHwnd hr=0x" + Integer.toHexString(hr));
+			dxgiSwapChain = pp.get(0);
+			JNI.callPPI(dxgiFactory5, childHwnd, DXGI_MWA_NO_ALT_ENTER, vtbl(dxgiFactory5, 8));
+
+			hr = ffiCreateFence(stack, d3dDevice5, 0L, 0, iidFence, MemoryUtil.memAddress(pp));
+			if (hr < 0) throw new IllegalStateException("CreateFence dxDone hr=0x" + Integer.toHexString(hr));
+			d3dDxDoneFence = pp.get(0);
+
+			createSizedTextures(stack, w, h);
+
+			pCtxCopyRes = vtbl(d3dContext4, 47);
+			pCtxFlush = vtbl(d3dContext4, 111);
+			pCtxSignal = vtbl(d3dContext4, 147);
+			pSwapPresent = vtbl(dxgiSwapChain, 8);
+			pFenceGetCompletedValue = vtbl(d3dDxDoneFence, 8);
+
+			Thread t = new Thread(this::workerLoop, "Ephemera-DxgiPresent");
+			t.setDaemon(true);
+			t.setPriority(WORKER_NORMAL_PRIO ? Thread.NORM_PRIORITY : Thread.MAX_PRIORITY);
+			workerThread = t;
+			t.start();
+		} catch (Throwable t) {
+			destroy();
+			if (t instanceof RuntimeException re) throw re;
+			throw new IllegalStateException(t);
+		}
+	}
+
+	private void createSizedTextures(MemoryStack stack, int w, int h) {
+		long iidTex2D = makeGuid(stack, 0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
+		long iidRes1 = makeGuid(stack, 0x30961379, 0x4609, 0x4a41, 0x99, 0x8e, 0x54, 0xfe, 0x56, 0x7e, 0xe0, 0xc1);
+		PointerBuffer pp = stack.callocPointer(1);
+
+		int hr = JNI.callPPPI(dxgiSwapChain, 0, iidTex2D, MemoryUtil.memAddress(pp), vtbl(dxgiSwapChain, 9));
+		if (hr < 0) throw new IllegalStateException("SwapChain.GetBuffer hr=0x" + Integer.toHexString(hr));
+		dxgiBackBuffer = pp.get(0);
+
+		ByteBuffer texDesc = stack.calloc(44);
+		texDesc.putInt(0, w);
+		texDesc.putInt(4, h);
+		texDesc.putInt(8, 1); // MipLevels
+		texDesc.putInt(12, 1); // ArraySize
+		texDesc.putInt(16, DXGI_FORMAT_R8G8B8A8_UNORM);
+		texDesc.putInt(20, 1); // SampleDesc.Count
+		texDesc.putInt(28, 0); // D3D11_USAGE_DEFAULT
+		texDesc.putInt(32, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+		texDesc.putInt(40, D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
+
+		PointerBuffer pHandle = stack.callocPointer(1);
+		for (int i = 0; i < ringSize; i++) {
+			hr = JNI.callPPPPI(d3dDevice, MemoryUtil.memAddress(texDesc), 0L, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 5));
+			if (hr < 0) throw new IllegalStateException("CreateTexture2D[" + i + "] hr=0x" + Integer.toHexString(hr));
+			d3dSharedTex[i] = pp.get(0);
+
+			hr = JNI.callPPPI(d3dSharedTex[i], iidRes1, MemoryUtil.memAddress(pp), vtbl(d3dSharedTex[i], 0));
+			if (hr < 0) throw new IllegalStateException("QI IDXGIResource1 hr=0x" + Integer.toHexString(hr));
+			long res1 = pp.get(0);
+			try {
+				hr = ffiCreateSharedHandle(stack, res1, vtbl(res1, 13), 0L, DXGI_SHARED_RESOURCE_RW, 0L, MemoryUtil.memAddress(pHandle));
+				if (hr < 0) throw new IllegalStateException("CreateSharedHandle tex[" + i + "] hr=0x" + Integer.toHexString(hr));
+			} finally {
+				comRelease(res1);
+			}
+			d3dSharedHandles[i] = pHandle.get(0);
+		}
+	}
+
+	private void releaseSizedTextures() {
+		if (d3dSharedTex != null) {
+			for (int i = 0; i < d3dSharedTex.length; i++) {
+				comRelease(d3dSharedTex[i]);
+				d3dSharedTex[i] = 0L;
+				if (d3dSharedHandles[i] != 0L && pCloseHandle != 0L) {
+					JNI.callPI(d3dSharedHandles[i], pCloseHandle);
+					d3dSharedHandles[i] = 0L;
+				}
+			}
+		}
+		comRelease(dxgiBackBuffer);
+		dxgiBackBuffer = 0L;
+	}
+
+	public int width() { return width; }
+	public int height() { return height; }
+	public int ringSize() { return ringSize; }
+	public int ringMask() { return ringMask; }
+	public int signalInterval() { return signalInterval; }
+	public long sharedHandle(int slot) { return d3dSharedHandles[slot]; }
+	public boolean hasFailed() { return workerFailed.get(); }
+	public String failureReason() { return failureReason; }
+	public long presentedSeq() { return presentedSeq.get(); }
+	public long enqueuedSeq() { return enqueuedSeq.get(); }
+	public boolean isChildVisible() { return childVisible; }
+	public boolean isLowFpsMode() { return lowFpsMode; }
+
+	/** Returns the covering periodic D3D11 fence value for a previous sequence occupying a ring slot. */
+	public long coveringFenceFor(long prevSeq) {
+		if (prevSeq <= 0L) return 0L;
+		return (prevSeq + signalMask) & ~((long) signalMask);
+	}
+
+	/** Reads D3D11 fence completed value; returns -1L on device removal ({@code UINT64_MAX}). */
+	public long completedD3dFence() {
+		if (pFenceGetCompletedValue == 0L || d3dDxDoneFence == 0L) return 0L;
+		return JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
+	}
+
+	/** Arms showing the child HWND once {@code seq} has actually been presented (eliminates stale flash). */
+	public void armShowAfter(long seq) {
+		if (!childVisible && showAfterSeq == Long.MAX_VALUE) {
+			showAfterSeq = seq;
+		}
+	}
+
+	/** Render thread: applies deferred {@code ShowWindow(SW_SHOWNA)} once the first new frame is presented. */
+	public void syncChildVisibility() {
+		if (!childVisible && presentedSeq.get() >= showAfterSeq) {
+			showChildNow(true);
+		}
+	}
+
+	public void showChildNow(boolean show) {
+		if (childHwnd != 0L && pShowWindow != 0L) {
+			if (show) {
+				showAfterSeq = Long.MAX_VALUE;
+			} else {
+				showAfterSeq = Long.MAX_VALUE;
+			}
+			if (childVisible != show) {
+				JNI.callPI(childHwnd, show ? SW_SHOWNA : SW_HIDE, pShowWindow);
+				childVisible = show;
+			}
+		}
+	}
+
+	/**
+	 * Render thread: waits with a bounded 1 s deadline until queue depth is within {@code maxQueued}
+	 * and D3D11 has retired the covering fence for {@code prevSeq}. Detects worker failure and
+	 * {@code UINT64_MAX} (-1L) device removal immediately.
+	 */
+	public boolean awaitSlotReady(long seq, long prevSeq, int maxQueued, Runnable onSpin) {
+		long now = System.nanoTime();
+		if (lastEnqueueNs != 0L) {
+			if ((now - lastEnqueueNs) > LOW_FPS_FRAME_NS) {
+				if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+					lowFpsMode = true;
+				}
+			} else {
+				lowFpsStreak = 0;
+				lowFpsMode = false;
+			}
+		}
+		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
+		long neededFence = coveringFenceFor(prevSeq);
+		long waitStart = now;
+		int spins = 0;
+		while (true) {
+			if (workerFailed.get()) {
+				return false;
+			}
+			long pres = presentedSeq.get();
+			boolean queueOk = (seq - pres) <= effMaxQ;
+			boolean slotOk = true;
+			if (neededFence > 0L) {
+				if (pres < neededFence) {
+					slotOk = false;
+				} else if (queueOk || (spins & 3) == 0) {
+					long done = completedD3dFence();
+					if (done == -1L) {
+						markFailed("ID3D11Fence::GetCompletedValue returned UINT64_MAX (device removed)");
+						return false;
+					}
+					if (done < neededFence) {
+						slotOk = false;
+					}
+				} else {
+					slotOk = false;
+				}
+			}
+			if (queueOk && slotOk) {
+				return true;
+			}
+			if (onSpin != null && (spins & 63) == 0) {
+				onSpin.run();
+			}
+			// Grouped PAUSE lowers P-core spin power and SMT contention (<0.6 us poll cadence).
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			if ((++spins & 511) == 0) {
+				long elapsed = System.nanoTime() - waitStart;
+				if (elapsed > BACKPRESSURE_DEADLINE_NS) {
+					markFailed("Render thread backpressure wait exceeded 1s (seq=" + seq + " pres=" + pres + " needed=" + neededFence + ")");
+					return false;
+				}
+				if (elapsed > 2_000_000L) {
+					LockSupport.parkNanos(50_000L);
+				}
+			}
+		}
+	}
+
+	/** Render thread: publishes a completed/ready slot to {@code Ephemera-DxgiPresent} with full volatile ordering. */
+	public void enqueue(int slot, long seq, long token) {
+		int qIdx = (int) ((seq - 1L) & ringMask);
+		queueSlots[qIdx] = slot;
+		queueSeqs[qIdx] = seq;
+		queueTokens[qIdx] = token;
+		// Full volatile write before reading workerParked eliminates StoreLoad lost-wakeup risk.
+		enqueuedSeq.set(seq);
+		lastEnqueueNs = System.nanoTime();
+		if (workerParked.get()) {
+			Thread t = workerThread;
+			if (t != null) {
+				LockSupport.unpark(t);
+			}
+		}
+	}
+
+	/**
+	 * Render thread: explicit quiesce handshake. Guarantees {@code Ephemera-DxgiPresent} has
+	 * presented every frame through {@code targetSeq}, signaled and flushed {@code d3dDxDoneFence}
+	 * to {@code targetSeq}, confirmed GPU fence completion through {@code targetSeq}, and stopped
+	 * touching any D3D11/DXGI objects.
+	 */
+	public boolean quiesceAndDrain(long targetSeq) {
+		if (workerFailed.get()) {
+			return false;
+		}
+		if (targetSeq <= 0L) {
+			return true;
+		}
+		quiesceTarget.set(targetSeq);
+		Thread t = workerThread;
+		if (t != null) {
+			LockSupport.unpark(t);
+		}
+		long deadline = System.nanoTime() + QUIESCE_DEADLINE_NS;
+		while (true) {
+			if (workerFailed.get()) {
+				return false;
+			}
+			long done = completedD3dFence();
+			if (done == -1L) {
+				markFailed("Device removed during quiesceAndDrain");
+				return false;
+			}
+			if (quiesceAck.get() >= targetSeq && presentedSeq.get() >= targetSeq && done >= targetSeq) {
+				return true;
+			}
+			if (System.nanoTime() >= deadline) {
+				markFailed("quiesceAndDrain timed out (target=" + targetSeq
+					+ " ack=" + quiesceAck.get() + " pres=" + presentedSeq.get() + " fence=" + done + ")");
+				return false;
+			}
+			if (workerParked.get() && t != null) {
+				LockSupport.unpark(t);
+			}
+			Thread.onSpinWait();
+		}
+	}
+
+	/**
+	 * Render thread: resizes the child HWND, swapchain, and shared D3D11 textures after the caller
+	 * has already quiesced the worker via {@link #quiesceAndDrain(long)} and released backend imports.
+	 * Note: keeps {@code ringSize} constant across same-generation resizes; caller should recreate
+	 * the core if {@link #chooseRingSize(int, int)} changes (e.g., 1080p <-> 4K).
+	 */
+	public void resizeAfterQuiesce(int newW, int newH) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			releaseSizedTextures();
+			ffiSetWindowPos(stack, childHwnd, 0L, 0, 0, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+			int hr = ffiResizeBuffers(stack, dxgiSwapChain, SWAPCHAIN_BUFFERS, newW, newH,
+				DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+			if (hr < 0) {
+				throw new IllegalStateException("ResizeBuffers hr=0x" + Integer.toHexString(hr));
+			}
+			createSizedTextures(stack, newW, newH);
+			this.width = newW;
+			this.height = newH;
+			// Require a fresh present at the new size before showing if hidden.
+			if (!childVisible) {
+				showAfterSeq = Long.MAX_VALUE;
+			}
+		}
+	}
+
+	/**
+	 * Stops the worker thread and releases all native COM/Win32 resources ONLY if the worker
+	 * thread has confirmed exit. If a hung driver keeps the worker alive past 1.5 s, hides the
+	 * child window and safely retains the generation's COM handles instead of causing UAF.
+	 */
+	public void destroy() {
+		showChildNow(false);
+		Thread t = workerThread;
+		boolean workerExited = true;
+		if (t != null) {
+			workerStop.set(true);
+			LockSupport.unpark(t);
+			try {
+				t.join(1500L);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+			workerExited = !t.isAlive();
+			if (workerExited) {
+				workerThread = null;
+			} else {
+				LOGGER.warn("Ephemera-DxgiPresent ({}) did not exit within 1.5s; leaking generation safely to avoid native UAF",
+					backendTag);
+				return;
+			}
+		}
+		releaseSizedTextures();
+		comRelease(d3dDxDoneFence); d3dDxDoneFence = 0L;
+		comRelease(dxgiSwapChain); dxgiSwapChain = 0L;
+		comRelease(dxgiFactory5); dxgiFactory5 = 0L;
+		comRelease(d3dContext4); d3dContext4 = 0L;
+		comRelease(d3dContext); d3dContext = 0L;
+		comRelease(d3dDevice5); d3dDevice5 = 0L;
+		comRelease(d3dDevice); d3dDevice = 0L;
+		if (childHwnd != 0L && pDestroyWindow != 0L) {
+			JNI.callPI(childHwnd, pDestroyWindow);
+			childHwnd = 0L;
+		}
+		childVisible = false;
+	}
+
+	public long[] consumeDiagTotals() {
+		return new long[]{
+			diagDxFrames.getAndSet(0L),
+			diagDxTotNs.getAndSet(0L),
+			diagDxWaitNs.getAndSet(0L),
+			diagDxCopyNs.getAndSet(0L),
+			diagDxPresNs.getAndSet(0L)
+		};
+	}
+
+	private void markFailed(String reason) {
+		if (failureReason == null) {
+			failureReason = reason;
+		}
+		workerFailed.set(true);
+	}
+
+	private void workerLoop() {
+		try {
+			if (WORKER_NORMAL_PRIO) {
+				Win32DisplayRuntime.boostCurrentThreadHighQoS();
+			} else {
+				Win32DisplayRuntime.boostPresentLaneHighQoS();
+			}
+			long cur = 0L;
+			long lastSignaled = 0L;
+			boolean signalNeedsFlush = false;
+			while (true) {
+				long avail = enqueuedSeq.get();
+				if (cur >= avail) {
+					long qTarget = quiesceTarget.get();
+					if (qTarget > quiesceAck.get() && cur >= qTarget) {
+						if (lastSignaled < cur) {
+							int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, cur, pCtxSignal);
+							if (hr < 0) {
+								markFailed("Idle quiesce Signal hr=0x" + Integer.toHexString(hr));
+								break;
+							}
+							JNI.callPV(d3dContext4, pCtxFlush);
+							lastSignaled = cur;
+							signalNeedsFlush = false;
+						} else if (signalNeedsFlush) {
+							JNI.callPV(d3dContext4, pCtxFlush);
+							signalNeedsFlush = false;
+						}
+						quiesceAck.set(cur);
+						// Remain cleanly parked until new frames arrive or shutdown.
+						workerParked.set(true);
+						if (enqueuedSeq.get() <= cur && quiesceTarget.get() <= cur && !workerStop.get()) {
+							LockSupport.parkNanos(this, WORKER_MAX_PARK_NS);
+						}
+						workerParked.set(false);
+						continue;
+					}
+					if (workerStop.get()) {
+						break;
+					}
+					long spinStart = System.nanoTime();
+					int spins = 0;
+					while (cur >= enqueuedSeq.get() && quiesceTarget.get() <= quiesceAck.get() && !workerStop.get()) {
+						Thread.onSpinWait();
+						Thread.onSpinWait();
+						Thread.onSpinWait();
+						Thread.onSpinWait();
+						if ((++spins & 15) == 0 && System.nanoTime() - spinStart >= WORKER_SPIN_NS) {
+							workerParked.set(true);
+							if (cur >= enqueuedSeq.get() && quiesceTarget.get() <= quiesceAck.get() && !workerStop.get()) {
+								LockSupport.parkNanos(this, WORKER_MAX_PARK_NS);
+							}
+							workerParked.set(false);
+							break;
+						}
+					}
+					continue;
+				}
+				cur++;
+				int qIdx = (int) ((cur - 1L) & ringMask);
+				int slot = queueSlots[qIdx];
+				long seq = queueSeqs[qIdx];
+				long token = queueTokens[qIdx];
+				long tex = d3dSharedTex[slot];
+				long back = dxgiBackBuffer;
+				if (tex == 0L || back == 0L) {
+					markFailed("Null D3D11 texture/backbuffer on seq=" + seq);
+					break;
+				}
+				long t0 = diag ? System.nanoTime() : 0L;
+				if (beforeCopyHook != null) {
+					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop)) {
+						if (!workerStop.get()) {
+							markFailed("beforeCopyHook failed on seq=" + seq);
+						}
+						break;
+					}
+				}
+				long tCopy0 = diag ? System.nanoTime() : 0L;
+				JNI.callPPPV(d3dContext4, back, tex, pCtxCopyRes);
+				boolean shouldSignal = (seq & signalMask) == 0L;
+				if (SIGNAL_BEFORE_PRESENT && shouldSignal) {
+					int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
+					if (hr < 0) {
+						markFailed("Signal(before) hr=0x" + Integer.toHexString(hr));
+						break;
+					}
+					lastSignaled = seq;
+				}
+				if (DUMP_BMP_PATH != null && !bmpDumped && seq == DUMP_BMP_FRAME) {
+					bmpDumped = true;
+					dumpBackbufferBmp(back, width, height, DUMP_BMP_PATH);
+				}
+				long tPres0 = diag ? System.nanoTime() : 0L;
+				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);
+				signalNeedsFlush = false;
+				if (hr < 0) {
+					markFailed("Present hr=0x" + Integer.toHexString(hr));
+					break;
+				}
+				if (!SIGNAL_BEFORE_PRESENT && shouldSignal) {
+					hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
+					if (hr < 0) {
+						markFailed("Signal(after) hr=0x" + Integer.toHexString(hr));
+						break;
+					}
+					lastSignaled = seq;
+					signalNeedsFlush = true;
+				}
+				long tEnd = diag ? System.nanoTime() : 0L;
+				presentedSeq.set(seq);
+				if (diag) {
+					diagDxTotNs.addAndGet(tEnd - t0);
+					diagDxWaitNs.addAndGet(tCopy0 - t0);
+					diagDxCopyNs.addAndGet(tPres0 - tCopy0);
+					diagDxPresNs.addAndGet(tEnd - tPres0);
+					diagDxFrames.incrementAndGet();
+				}
+			}
+		} catch (Throwable t) {
+			markFailed("Uncaught exception in Ephemera-DxgiPresent: " + t);
+			LOGGER.warn("Ephemera-DxgiPresent ({}) crashed: {}", backendTag, t.toString());
+		}
+	}
+
+	private void dumpBackbufferBmp(long backTex, int w, int h, String path) {
+		if (backTex == 0L || d3dDevice == 0L || d3dContext4 == 0L || w <= 0 || h <= 0) {
+			return;
+		}
+		long staging = 0L;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			ByteBuffer desc = stack.calloc(44);
+			desc.putInt(0, w);
+			desc.putInt(4, h);
+			desc.putInt(8, 1);
+			desc.putInt(12, 1);
+			desc.putInt(16, DXGI_FORMAT_R8G8B8A8_UNORM);
+			desc.putInt(20, 1);
+			desc.putInt(28, 3); // D3D11_USAGE_STAGING
+			desc.putInt(36, 0x20000); // D3D11_CPU_ACCESS_READ
+			PointerBuffer pp = stack.callocPointer(1);
+			int hr = JNI.callPPPPI(d3dDevice, MemoryUtil.memAddress(desc), 0L, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 5));
+			if (hr < 0) return;
+			staging = pp.get(0);
+			JNI.callPPPV(d3dContext4, staging, backTex, pCtxCopyRes);
+			ByteBuffer mapped = stack.calloc(24);
+			long pt = LibFFI.ffi_type_pointer.address();
+			long ut = LibFFI.ffi_type_uint32.address();
+			hr = ffiCallInt(stack, vtbl(d3dContext4, 14),
+				new long[]{pt, pt, ut, ut, ut, pt},
+				new long[]{ffiPtr(stack, d3dContext4), ffiPtr(stack, staging), ffiI32(stack, 0), ffiI32(stack, 1), ffiI32(stack, 0), ffiPtr(stack, MemoryUtil.memAddress(mapped))});
+			if (hr < 0) return;
+			try {
+				long pData = mapped.getLong(0);
+				int rowPitch = mapped.getInt(8);
+				int rowBytes = ((w * 3 + 3) & ~3);
+				int imgSize = rowBytes * h;
+				byte[] out = new byte[54 + imgSize];
+				out[0] = 'B'; out[1] = 'M';
+				int fileSize = out.length;
+				out[2] = (byte) fileSize; out[3] = (byte) (fileSize >> 8); out[4] = (byte) (fileSize >> 16); out[5] = (byte) (fileSize >> 24);
+				out[10] = 54; out[14] = 40;
+				out[18] = (byte) w; out[19] = (byte) (w >> 8); out[20] = (byte) (w >> 16); out[21] = (byte) (w >> 24);
+				out[22] = (byte) h; out[23] = (byte) (h >> 8); out[24] = (byte) (h >> 16); out[25] = (byte) (h >> 24);
+				out[26] = 1; out[28] = 24;
+				out[34] = (byte) imgSize; out[35] = (byte) (imgSize >> 8); out[36] = (byte) (imgSize >> 16); out[37] = (byte) (imgSize >> 24);
+				for (int y = 0; y < h; y++) {
+					long srcRow = pData + (long) (h - 1 - y) * rowPitch;
+					int dstRow = 54 + y * rowBytes;
+					for (int x = 0; x < w; x++) {
+						int rgba = MemoryUtil.memGetInt(srcRow + (long) x * 4L);
+						out[dstRow + x * 3] = (byte) ((rgba >> 16) & 0xFF);
+						out[dstRow + x * 3 + 1] = (byte) ((rgba >> 8) & 0xFF);
+						out[dstRow + x * 3 + 2] = (byte) (rgba & 0xFF);
+					}
+				}
+				java.nio.file.Files.write(java.nio.file.Path.of(path), out);
+				LOGGER.info("Dumped D3D11 DXGI backbuffer [{}] ({}x{}) to {}", backendTag, w, h, path);
+			} finally {
+				JNI.callPPV(d3dContext4, staging, 0, vtbl(d3dContext4, 15));
+			}
+		} catch (Throwable t) {
+			LOGGER.warn("DXGI backbuffer dump failed: {}", t.toString());
+		} finally {
+			comRelease(staging);
+		}
+	}
+
+	// --- Low-level COM + LibFFI helpers (init/resize only; zero per-frame usage) ---
+
+	private static long vtbl(long comObj, int index) {
+		return MemoryUtil.memGetAddress(MemoryUtil.memGetAddress(comObj) + (long) index * 8L);
+	}
+
+	private static void comRelease(long obj) {
+		if (obj != 0L) {
+			JNI.callPI(obj, vtbl(obj, 2));
+		}
+	}
+
+	private static long makeGuid(MemoryStack stack, int d1, int d2, int d3, int... d4) {
+		ByteBuffer b = stack.malloc(16);
+		b.putInt(0, d1);
+		b.putShort(4, (short) d2);
+		b.putShort(6, (short) d3);
+		for (int i = 0; i < 8; i++) {
+			b.put(8 + i, (byte) d4[i]);
+		}
+		return MemoryUtil.memAddress(b);
+	}
+
+	private static long ffiPtr(MemoryStack stack, long val) { return MemoryUtil.memAddress(stack.pointers(val)); }
+	private static long ffiI32(MemoryStack stack, int val) { return MemoryUtil.memAddress(stack.ints(val)); }
+	private static long ffiU64(MemoryStack stack, long val) { return MemoryUtil.memAddress(stack.longs(val)); }
+
+	private static int ffiCallInt(MemoryStack stack, long fn, long[] types, long[] values) {
+		FFICIF cif = FFICIF.calloc(stack);
+		PointerBuffer pTypes = stack.mallocPointer(types.length);
+		PointerBuffer pVals = stack.mallocPointer(values.length);
+		for (int i = 0; i < types.length; i++) {
+			pTypes.put(i, types[i]);
+			pVals.put(i, values[i]);
+		}
+		int status = LibFFI.ffi_prep_cif(cif, LibFFI.FFI_DEFAULT_ABI, LibFFI.ffi_type_sint32, pTypes);
+		if (status != LibFFI.FFI_OK) throw new IllegalStateException("ffi_prep_cif failed: " + status);
+		ByteBuffer ret = stack.calloc(8);
+		LibFFI.ffi_call(cif, fn, ret, pVals);
+		return ret.getInt(0);
+	}
+
+	private static long ffiCallPtr(MemoryStack stack, long fn, long[] types, long[] values) {
+		FFICIF cif = FFICIF.calloc(stack);
+		PointerBuffer pTypes = stack.mallocPointer(types.length);
+		PointerBuffer pVals = stack.mallocPointer(values.length);
+		for (int i = 0; i < types.length; i++) {
+			pTypes.put(i, types[i]);
+			pVals.put(i, values[i]);
+		}
+		int status = LibFFI.ffi_prep_cif(cif, LibFFI.FFI_DEFAULT_ABI, LibFFI.ffi_type_pointer, pTypes);
+		if (status != LibFFI.FFI_OK) throw new IllegalStateException("ffi_prep_cif failed: " + status);
+		ByteBuffer ret = stack.calloc(8);
+		LibFFI.ffi_call(cif, fn, ret, pVals);
+		return ret.getLong(0);
+	}
+
+	private static long ffiCreateWindowExW(MemoryStack stack, int exStyle, long cls, long title, int style,
+			int x, int y, int w, int h, long parent, long menu, long hInst, long param) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		long s = LibFFI.ffi_type_sint32.address();
+		return ffiCallPtr(stack, pCreateWindowExW,
+			new long[]{u, p, p, u, s, s, s, s, p, p, p, p},
+			new long[]{ffiI32(stack, exStyle), ffiPtr(stack, cls), ffiPtr(stack, title), ffiI32(stack, style),
+				ffiI32(stack, x), ffiI32(stack, y), ffiI32(stack, w), ffiI32(stack, h),
+				ffiPtr(stack, parent), ffiPtr(stack, menu), ffiPtr(stack, hInst), ffiPtr(stack, param)});
+	}
+
+	private static void ffiSetWindowPos(MemoryStack stack, long hwnd, long insertAfter, int x, int y, int cx, int cy, int flags) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long s = LibFFI.ffi_type_sint32.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		ffiCallInt(stack, pSetWindowPos,
+			new long[]{p, p, s, s, s, s, u},
+			new long[]{ffiPtr(stack, hwnd), ffiPtr(stack, insertAfter), ffiI32(stack, x), ffiI32(stack, y),
+				ffiI32(stack, cx), ffiI32(stack, cy), ffiI32(stack, flags)});
+	}
+
+	private static int ffiD3D11CreateDevice(MemoryStack stack, long adapter, int driverType, long software, int flags,
+			long featureLevels, int numLevels, int sdkVer, long ppDev, long pFeatureLevel, long ppCtx) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		return ffiCallInt(stack, pD3D11CreateDevice,
+			new long[]{p, u, p, u, p, u, u, p, p, p},
+			new long[]{ffiPtr(stack, adapter), ffiI32(stack, driverType), ffiPtr(stack, software), ffiI32(stack, flags),
+				ffiPtr(stack, featureLevels), ffiI32(stack, numLevels), ffiI32(stack, sdkVer),
+				ffiPtr(stack, ppDev), ffiPtr(stack, pFeatureLevel), ffiPtr(stack, ppCtx)});
+	}
+
+	private static int ffiCreateSwapChainForHwnd(MemoryStack stack, long factory, long dev, long hwnd,
+			long pDesc, long pFsDesc, long pRestrict, long ppSc) {
+		long p = LibFFI.ffi_type_pointer.address();
+		return ffiCallInt(stack, vtbl(factory, 15),
+			new long[]{p, p, p, p, p, p, p},
+			new long[]{ffiPtr(stack, factory), ffiPtr(stack, dev), ffiPtr(stack, hwnd),
+				ffiPtr(stack, pDesc), ffiPtr(stack, pFsDesc), ffiPtr(stack, pRestrict), ffiPtr(stack, ppSc)});
+	}
+
+	private static int ffiResizeBuffers(MemoryStack stack, long swapChain, int bufCount, int w, int h, int format, int flags) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		return ffiCallInt(stack, vtbl(swapChain, 13),
+			new long[]{p, u, u, u, u, u},
+			new long[]{ffiPtr(stack, swapChain), ffiI32(stack, bufCount), ffiI32(stack, w), ffiI32(stack, h),
+				ffiI32(stack, format), ffiI32(stack, flags)});
+	}
+
+	private static int ffiCreateSharedHandle(MemoryStack stack, long comObj, long fnAddr, long pAttr, int access, long pName, long pHandle) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		return ffiCallInt(stack, fnAddr,
+			new long[]{p, p, u, p, p},
+			new long[]{ffiPtr(stack, comObj), ffiPtr(stack, pAttr), ffiI32(stack, access), ffiPtr(stack, pName), ffiPtr(stack, pHandle)});
+	}
+
+	private static int ffiCreateFence(MemoryStack stack, long dev5, long initialValue, int flags, long riid, long ppFence) {
+		long p = LibFFI.ffi_type_pointer.address();
+		long u64 = LibFFI.ffi_type_uint64.address();
+		long u = LibFFI.ffi_type_uint32.address();
+		return ffiCallInt(stack, vtbl(dev5, 68),
+			new long[]{p, u64, u, p, p},
+			new long[]{ffiPtr(stack, dev5), ffiU64(stack, initialValue), ffiI32(stack, flags), ffiPtr(stack, riid), ffiPtr(stack, ppFence)});
+	}
+}

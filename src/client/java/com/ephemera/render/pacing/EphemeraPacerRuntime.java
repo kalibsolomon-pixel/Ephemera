@@ -337,6 +337,8 @@ public final class EphemeraPacerRuntime {
 			}
 			boolean gatePoll = mc.level != null
 				&& mc.isWindowActive()
+				&& !mc.isPaused()
+				&& (mc.gui == null || mc.gui.overlay() == null)
 				&& !RenderPlatform.isWindowMinimized(mc)
 				&& !CaptureOptimizationService.isCaptureActive()
 				&& !cappedOrVsync;

@@ -79,6 +79,7 @@ public final class RenderPlatform {
 		TextureSetupCache.clear();
 		GlRenderPassPool.clearTextureCache();
 		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			FastQuadWriter.clearItemRunCache();
 		}
 		ChunkRenderBatcher.get().release();
@@ -90,6 +91,7 @@ public final class RenderPlatform {
 		TextureSetupCache.clear();
 		GlRenderPassPool.clearTextureCache();
 		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			VulkanDescriptorPlan.clearRenderThreadCache();
 			FastQuadWriter.clearItemRunCache();
 		}
@@ -329,6 +331,7 @@ public final class RenderPlatform {
 	/** Another world, or none. */
 	public static void onLevelReset() {
 		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			FastQuadWriter.clearItemRunCache();
 		}
 		FastShadowCache.invalidate();

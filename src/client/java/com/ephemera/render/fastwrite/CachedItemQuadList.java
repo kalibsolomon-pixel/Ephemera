@@ -77,8 +77,8 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 		this.allPositionsNonNull = allPositionsNonNull;
 	}
 
-	// Only the baked immutable list takes this path. Keep live vector references for model
-	// integrations that adjust a position in place. Never retain pose, light, tint or foil state.
+	// Only baked CuboidItemModelWrapper quad lists (immutable after model baking; caches are
+	// cleared on resource reload / world unload) take this path. Never retain pose, light, tint or foil state.
 	private volatile FastMeta fastMeta;
 	private volatile MaterialRuns itemRuns;
 	private static final int[] NO_ANIMATED_SPRITES = new int[0];

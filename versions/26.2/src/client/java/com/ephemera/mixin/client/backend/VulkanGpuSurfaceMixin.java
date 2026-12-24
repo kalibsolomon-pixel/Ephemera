@@ -10,6 +10,7 @@ import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
@@ -46,6 +47,7 @@ import org.lwjgl.vulkan.KHRSurface;
 import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.KHRSynchronization2;
 import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VK11;
 import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -152,6 +154,17 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private int ephemera$lastBlitH = -1;
 	@Unique private int ephemera$lastBlitMip = -1;
 	@Unique private boolean ephemera$blitDiagRecorded;
+	// Windows Vulkan -> DXGI Flip-Model async presentation state + off-heap external-release scratch.
+	@Unique private boolean ephemera$dxgiActiveThisFrame;
+	@Unique private int ephemera$dxgiSlot = -1;
+	@Unique private long ephemera$dxgiTimelineSem;
+	@Unique private long ephemera$dxgiSubmitIndex;
+	@Unique private long ephemera$dxBlitScratch;
+	@Unique private long ephemera$dxBlitDepInAddr;
+	@Unique private long ephemera$dxBlitDepOutAddr;
+	@Unique private VkImageMemoryBarrier2 ephemera$dxBlitBarrierIn;
+	@Unique private VkImageMemoryBarrier2 ephemera$dxBlitBarrierOut;
+	@Unique private int ephemera$dxBlitQueueFamily = -1;
 
 	/**
 	 * Vanilla's {@code convertPresentModes} ignores non-core present modes such as
@@ -274,6 +287,9 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
 	private void ephemera$drainAsyncBeforeDestroy(CallbackInfo ci) {
+		ephemera$dxgiActiveThisFrame = false;
+		ephemera$dxgiSlot = -1;
+		VulkanDxgiAsyncPresenter.hideAndDrain();
 		ephemera$drainAcquire();
 		VulkanAsyncPresenter.setDualQueue(null);
 		ephemera$skipPresent = false;
@@ -288,7 +304,18 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "close", at = @At("TAIL"))
 	private void ephemera$releaseNativeLowLatency(CallbackInfo ci) {
+		VulkanDxgiAsyncPresenter.destroy();
 		VulkanNativeLowLatency.onSurfaceClosed();
+		long dxScratch = ephemera$dxBlitScratch;
+		if (dxScratch != 0L) {
+			ephemera$dxBlitScratch = 0L;
+			ephemera$dxBlitDepInAddr = 0L;
+			ephemera$dxBlitDepOutAddr = 0L;
+			ephemera$dxBlitBarrierIn = null;
+			ephemera$dxBlitBarrierOut = null;
+			ephemera$dxBlitQueueFamily = -1;
+			MemoryUtil.nmemFree(dxScratch);
+		}
 		long scratch = ephemera$blitScratch;
 		if (scratch != 0L) {
 			ephemera$blitScratch = 0L;
@@ -413,6 +440,110 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$lastBlitH = -1;
 		ephemera$lastBlitMip = -1;
 		return true;
+	}
+
+	@Unique
+	private boolean ephemera$ensureDxBlitScratch(int graphicsQueueFamily) {
+		if (ephemera$dxBlitScratch != 0L && ephemera$dxBlitQueueFamily == graphicsQueueFamily) {
+			return true;
+		}
+		if (ephemera$dxBlitScratch != 0L) {
+			MemoryUtil.nmemFree(ephemera$dxBlitScratch);
+			ephemera$dxBlitScratch = 0L;
+		}
+		int offBarrierIn = 0;
+		int offDepIn = (offBarrierIn + VkImageMemoryBarrier2.SIZEOF + 7) & ~7;
+		int offBarrierOut = (offDepIn + VkDependencyInfo.SIZEOF + 7) & ~7;
+		int offMemBarrierOut = (offBarrierOut + VkImageMemoryBarrier2.SIZEOF + 7) & ~7;
+		int offDepOut = (offMemBarrierOut + VkMemoryBarrier2.SIZEOF + 7) & ~7;
+		int totalSize = (offDepOut + VkDependencyInfo.SIZEOF + 15) & ~15;
+
+		long mem = MemoryUtil.nmemCalloc(1L, totalSize);
+		if (mem == 0L) {
+			return false;
+		}
+		long blitStage = KHRSynchronization2.VK_PIPELINE_STAGE_2_BLIT_BIT_KHR;
+		// Discard previous contents (UNDEFINED -> TRANSFER_DST_OPTIMAL): no EXTERNAL -> graphics acquire needed.
+		VkImageMemoryBarrier2 bIn = VkImageMemoryBarrier2.create(mem + offBarrierIn)
+			.sType$Default()
+			.srcStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR)
+			.srcAccessMask(0L)
+			.dstStageMask(blitStage)
+			.dstAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+			.oldLayout(VK10.VK_IMAGE_LAYOUT_UNDEFINED)
+			.newLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+			.srcQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED)
+			.dstQueueFamilyIndex(VK10.VK_QUEUE_FAMILY_IGNORED);
+		bIn.subresourceRange()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.baseMipLevel(0)
+			.levelCount(1)
+			.baseArrayLayer(0)
+			.layerCount(1);
+
+		long depInAddr = mem + offDepIn;
+		VkDependencyInfo.create(depInAddr)
+			.sType$Default()
+			.pImageMemoryBarriers(VkImageMemoryBarrier2.create(mem + offBarrierIn, 1));
+
+		// Release shared image to VK_QUEUE_FAMILY_EXTERNAL in GENERAL layout; ordered before encoder's ALL_COMMANDS timeline signal.
+		VkImageMemoryBarrier2 bOut = VkImageMemoryBarrier2.create(mem + offBarrierOut)
+			.sType$Default()
+			.srcStageMask(blitStage)
+			.srcAccessMask(KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_NONE_KHR)
+			.dstAccessMask(0L)
+			.oldLayout(VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+			.newLayout(VK10.VK_IMAGE_LAYOUT_GENERAL)
+			.srcQueueFamilyIndex(graphicsQueueFamily)
+			.dstQueueFamilyIndex(VK11.VK_QUEUE_FAMILY_EXTERNAL);
+		bOut.subresourceRange()
+			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
+			.baseMipLevel(0)
+			.levelCount(1)
+			.baseArrayLayer(0)
+			.layerCount(1);
+
+		VkMemoryBarrier2.create(mem + offMemBarrierOut)
+			.sType$Default()
+			.srcStageMask(blitStage)
+			.srcAccessMask(0L)
+			.dstStageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+				| KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+			.dstAccessMask(0L);
+
+		long depOutAddr = mem + offDepOut;
+		VkDependencyInfo.create(depOutAddr)
+			.sType$Default()
+			.pImageMemoryBarriers(VkImageMemoryBarrier2.create(mem + offBarrierOut, 1))
+			.pMemoryBarriers(VkMemoryBarrier2.create(mem + offMemBarrierOut, 1));
+
+		ephemera$dxBlitScratch = mem;
+		ephemera$dxBlitDepInAddr = depInAddr;
+		ephemera$dxBlitDepOutAddr = depOutAddr;
+		ephemera$dxBlitBarrierIn = bIn;
+		ephemera$dxBlitBarrierOut = bOut;
+		ephemera$dxBlitQueueFamily = graphicsQueueFamily;
+		return true;
+	}
+
+	@Unique
+	private boolean ephemera$canUseDxgiPresent() {
+		if (!VulkanDxgiAsyncPresenter.isEnabled()
+			|| !ephemera$uncappedMode
+			|| ephemera$effectiveFifoLatestReady
+			|| eatenException != null
+			|| swapchainOutOfDate
+			|| swapchainSuboptimal
+			|| swapchain == 0L
+			|| ephemera$isExclusiveFullscreen()
+			|| CaptureOptimizationService.isCaptureActive()
+			|| (VulkanNativeLowLatency.available()
+				&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.OFF)
+			|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) {
+			return false;
+		}
+		return EphemeraPacerRuntime.isUncappedThroughputFrame();
 	}
 
 	/**
@@ -640,6 +771,8 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$acquireStartNs = startNs;
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = startNs;
 		ephemera$skipPresent = false;
+		ephemera$dxgiActiveThisFrame = false;
+		ephemera$dxgiSlot = -1;
 		// Coalesce capture transitions on the render thread and reconfigure only if desired image count changes.
 		boolean captureNow = CaptureOptimizationService.isCaptureActive();
 		if (captureNow != ephemera$lastCaptureActive && ephemera$lastSurfaceMinImages > 0 && swapchain != 0L && !swapchainOutOfDate) {
@@ -653,6 +786,28 @@ abstract class VulkanGpuSurfaceMixin {
 				if (mc != null) {
 					mc.invalidateSurfaceConfiguration();
 				}
+			}
+		}
+		if (ephemera$canUseDxgiPresent()) {
+			Minecraft mc = Minecraft.getInstance();
+			long winHandle = mc != null && mc.getWindow() != null ? mc.getWindow().handle() : 0L;
+			if (!VulkanDxgiAsyncPresenter.isActive() && com.ephemera.render.backend.VulkanAntiLag.pacingActive()) {
+				VulkanAsyncPresenter.awaitIdle();
+				com.ephemera.render.backend.VulkanAntiLag.disengageSync();
+			}
+			if (VulkanAsyncPresenter.hasPendingAcquire()) {
+				ephemera$drainAcquire();
+			}
+			int slot = VulkanDxgiAsyncPresenter.prepareFrame(winHandle, device, swapchainWidth, swapchainHeight);
+			if (slot >= 0) {
+				ephemera$dxgiSlot = slot;
+				ephemera$dxgiActiveThisFrame = true;
+				VulkanAsyncPresenter.setDeepPipeline(true);
+				if (VulkanDiagTracker.ENABLED) {
+					VulkanDiagTracker.recordAcquire(System.nanoTime() - ephemera$t0);
+				}
+				ci.cancel();
+				return;
 			}
 		}
 		if (eatenException == null && !swapchainOutOfDate && !swapchainSuboptimal
@@ -683,7 +838,62 @@ abstract class VulkanGpuSurfaceMixin {
 														  GpuTextureView source, CallbackInfo ci) {
 		ephemera$blitDiagRecorded = false;
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
-		VulkanAsyncPresenter.preWakeSubmitLane();
+		if (!ephemera$dxgiActiveThisFrame) {
+			VulkanAsyncPresenter.preWakeSubmitLane();
+		}
+		if (ephemera$dxgiActiveThisFrame && ephemera$dxgiSlot >= 0) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+			long dxImg = VulkanDxgiAsyncPresenter.vkImage(ephemera$dxgiSlot);
+			if (dxImg != 0L
+				&& encoderBackend instanceof VulkanEncoderBridge bridge
+				&& source != null
+				&& source.texture() instanceof VulkanGpuTexture vkSource
+				&& ephemera$ensureBlitScratch()
+				&& ephemera$ensureDxBlitScratch(device.graphicsQueue().queueFamilyIndex())) {
+				bridge.ephemera$prepareForBlit();
+				ephemera$encoder = bridge;
+				VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
+				int w = Math.min(swapchainWidth, source.getWidth(0));
+				int h = Math.min(swapchainHeight, source.getHeight(0));
+				int mip = source.baseMipLevel();
+				if (w != ephemera$lastBlitW || h != ephemera$lastBlitH || mip != ephemera$lastBlitMip) {
+					VkImageBlit region = ephemera$blitRegion;
+					region.srcSubresource().mipLevel(mip);
+					region.srcOffsets(1).set(w, h, 1);
+					region.dstOffsets(0).set(0, h, 0);
+					region.dstOffsets(1).set(w, 0, 1);
+					ephemera$lastBlitW = w;
+					ephemera$lastBlitH = h;
+					ephemera$lastBlitMip = mip;
+				}
+				ephemera$dxBlitBarrierIn.image(dxImg);
+				ephemera$dxBlitBarrierOut.image(dxImg);
+				KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepInAddr);
+				VK12.nvkCmdBlitImage(
+					cmd,
+					vkSource.vkImage(),
+					VK10.VK_IMAGE_LAYOUT_GENERAL,
+					dxImg,
+					VK10.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					1,
+					ephemera$blitRegionAddr,
+					VK10.VK_FILTER_NEAREST
+				);
+				KHRSynchronization2.nvkCmdPipelineBarrier2KHR(cmd, ephemera$dxBlitDepOutAddr);
+				bridge.ephemera$writeFrameEndTimestamp(cmd);
+				ephemera$dxgiSubmitIndex = bridge.ephemera$currentSubmitIndex();
+				ephemera$dxgiTimelineSem = bridge.ephemera$submitSemaphore();
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
+			}
+			ephemera$dxgiActiveThisFrame = false;
+			ephemera$dxgiSlot = -1;
+			ephemera$skipPresent = true;
+			ephemera$recordFastBlitDiag();
+			ci.cancel();
+			return;
+		}
 		if (ephemera$deferredAcquire) {
 			ephemera$deferredAcquire = false;
 
@@ -885,6 +1095,16 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "present", at = @At("HEAD"), cancellable = true)
 	private void ephemera$asyncPresentAndPreAcquire(CallbackInfo ci) {
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
+		if (ephemera$dxgiActiveThisFrame) {
+			ephemera$dxgiActiveThisFrame = false;
+			int slot = ephemera$dxgiSlot;
+			ephemera$dxgiSlot = -1;
+			VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex);
+			VulkanAsyncPresenter.setDeepPipeline(true);
+			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
+			ci.cancel();
+			return;
+		}
 		if (ephemera$skipPresent) {
 			VulkanAsyncPresenter.setDeepPipeline(false);
 			ephemera$skipPresent = false;
@@ -936,6 +1156,10 @@ abstract class VulkanGpuSurfaceMixin {
 				outstanding++;
 			}
 			VulkanAsyncPresenter.setDeepPipeline(desired >= 2 && outstanding >= 2);
+			if (VulkanDxgiAsyncPresenter.isChildVisible()) {
+				VulkanAsyncPresenter.awaitPresentDone();
+				VulkanDxgiAsyncPresenter.hideAndDrain();
+			}
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;
@@ -984,6 +1208,10 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "present", at = @At("RETURN"))
 	private void ephemera$diagPresentEnd(CallbackInfo ci) {
+		if (!ephemera$dxgiActiveThisFrame && VulkanDxgiAsyncPresenter.isChildVisible()) {
+			// Native WSI just updated the parent window; hide DXGI child cleanly with zero flash.
+			VulkanDxgiAsyncPresenter.hideAndDrain();
+		}
 		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 	}
 

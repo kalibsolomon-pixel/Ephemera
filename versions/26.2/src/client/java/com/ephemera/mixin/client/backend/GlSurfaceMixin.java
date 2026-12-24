@@ -1,5 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.platform.BorderlessFlipWindow;
+import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
@@ -9,6 +11,7 @@ import com.mojang.blaze3d.opengl.GlTexture;
 import com.mojang.blaze3d.systems.CommandEncoderBackend;
 import com.mojang.blaze3d.systems.GpuSurface;
 import com.mojang.blaze3d.textures.GpuTextureView;
+import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -50,7 +53,11 @@ abstract class GlSurfaceMixin {
 		}
 		boolean allow = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
-			GlDxgiAsyncPresenter.hideAndDrain();
+			// Defer hiding child HWND until after WGL swap in present() TAIL so no stale WGL buffer flashes.
+			return;
+		}
+		boolean exclusiveFs = ephemera$isExclusiveFullscreen();
+		if (exclusiveFs) {
 			return;
 		}
 		if (encoder instanceof GlEncoderBridge bridge) {
@@ -60,12 +67,14 @@ abstract class GlSurfaceMixin {
 		GlStateManager._colorMask(15);
 		if (GlDxgiAsyncPresenter.tryBlitAndQueue(
 			this.windowHandle,
+			glTex,
 			glTex.glId(),
 			textureView.getWidth(0),
 			textureView.getHeight(0),
 			this.swapchainWidth,
 			this.swapchainHeight,
-			true
+			true,
+			false
 		)) {
 			this.ephemera$dxgiPresentedThisFrame = true;
 			ci.cancel();
@@ -77,9 +86,25 @@ abstract class GlSurfaceMixin {
 		if (this.ephemera$dxgiPresentedThisFrame) {
 			this.ephemera$dxgiPresentedThisFrame = false;
 			ci.cancel();
-			return;
 		}
-		GlDxgiAsyncPresenter.hideAndDrain();
+	}
+
+	@Inject(method = "present", at = @At("TAIL"))
+	private void ephemera$hideDxgiAfterWglSwap(CallbackInfo ci) {
+		// Stock WGL SwapBuffers just updated the parent window; now drain and hide DXGI child cleanly (zero flash).
+		if (GlDxgiAsyncPresenter.isChildVisible()) {
+			GlDxgiAsyncPresenter.hideAndDrain();
+		}
+	}
+
+	@Unique
+	private static boolean ephemera$isExclusiveFullscreen() {
+		if (Win32DisplayRuntime.isBorderlessActive()) {
+			return false;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		return mc != null && (Object) mc.getWindow() instanceof BorderlessFlipWindow window
+			&& window.ephemera$isExclusiveFullscreen();
 	}
 
 	@Inject(method = "close", at = @At("HEAD"))

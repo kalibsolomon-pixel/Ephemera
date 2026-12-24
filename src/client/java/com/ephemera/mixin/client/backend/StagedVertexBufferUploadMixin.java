@@ -109,7 +109,10 @@ abstract class StagedVertexBufferUploadMixin {
 						runLen = 0;
 						committedPos = dstPos;
 					}
-					return committedPos == startDstPos ? slices : Collections.emptyList();
+					if (committedPos == startDstPos) {
+						return slices;
+					}
+					throw new IllegalArgumentException("Negative staged buffer slice length: " + len);
 				}
 				if (len > dstLim - dstPos) {
 					throw new BufferOverflowException();

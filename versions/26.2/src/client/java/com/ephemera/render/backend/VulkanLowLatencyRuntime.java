@@ -66,7 +66,7 @@ public final class VulkanLowLatencyRuntime {
 	/** True when the driver times the current frame. Radeon Anti-Lag leaves capped frames to the frame pacer. */
 	public static boolean driverPacesFrame() {
 		return VulkanNativeLowLatency.available()
-			|| (VulkanAntiLag.available() || VulkanAsyncPresenter.isDualQueueActive())
+			|| (VulkanAntiLag.available() || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.isActive())
 				&& EphemeraPacerRuntime.isUncappedThroughputFrame();
 	}
 
@@ -91,7 +91,8 @@ public final class VulkanLowLatencyRuntime {
 			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
 			return VulkanAntiLag.sleep(backlogged);
 		}
-		if (VulkanAsyncPresenter.isDualQueueActive() && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+		if ((VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.isActive())
+			&& mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
 			return false;
 		}
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {

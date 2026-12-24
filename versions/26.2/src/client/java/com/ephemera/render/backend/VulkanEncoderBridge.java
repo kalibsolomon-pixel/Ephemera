@@ -73,6 +73,16 @@ public interface VulkanEncoderBridge {
 		return com.ephemera.core.render.SubmitDepth.VANILLA;
 	}
 
+	/** Timeline semaphore signaled by {@code VulkanCommandEncoder.submit()} on submit completion. */
+	default long ephemera$submitSemaphore() {
+		return 0L;
+	}
+
+	/** Finishes suspended render passes, pending clears, and deferred barriers before external blit. */
+	default void ephemera$prepareForBlit() {
+		ephemera$flushBarriers();
+	}
+
 	/**
 	 * Attempts to attach a wait semaphore onto stage 0 of the current submission without closing
 	 * the active command buffer (single-stage submit). Falls back to vanilla {@code waitSemaphore}

@@ -240,9 +240,11 @@ public final class Win32DisplayRuntime {
 	private static volatile int[] backgroundCpuSetIds;
 	private static volatile boolean[] logicalEfficiencyCore;
 	private static final boolean POLL_EVENTS_GATE = !"false".equals(System.getProperty("ephemera.win32.pollEventsGate"));
-	// QS_ALLINPUT (0x04FF) | QS_SENDMESSAGE (0x0040) | QS_RAWINPUT (0x0400) | QS_TOUCH (0x0800) | QS_POINTER (0x1000)
-	private static final int QS_POLL_MASK = 0x1CFF;
+	// QS_ALLINPUT (0x04FF) | QS_ALLPOSTMESSAGE (0x0100) | QS_SENDMESSAGE (0x0040) | QS_RAWINPUT (0x0400) | QS_TOUCH (0x0800) | QS_POINTER (0x1000)
+	private static final int QS_POLL_MASK = 0x1DFF;
 	private static final long POLL_FORCE_INTERVAL_NS = 4_000_000L; // Force a full glfwPollEvents() at least every 4 ms (250 Hz)
+	private static final long POLL_QUEUE_CHECK_INTERVAL_NS = Math.max(0L,
+		Integer.getInteger("ephemera.win32.pollQueueIntervalUs", 500) * 1_000L);
 
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
@@ -251,6 +253,7 @@ public final class Win32DisplayRuntime {
 	private static long pGetQueueStatus;
 	private static boolean pollEventsGateArmed;
 	private static long lastFullPollEventsNs;
+	private static long lastQueueCheckNs;
 
 	private static volatile Thread renderThread;
 	private static volatile boolean runtimeEnabled;
@@ -427,24 +430,23 @@ public final class Win32DisplayRuntime {
 		if (pollEventsGateArmed != armed) {
 			pollEventsGateArmed = armed;
 			lastFullPollEventsNs = 0L;
+			lastQueueCheckNs = 0L;
 		}
 	}
 
 	/** Forces the next {@code RenderSystem.pollEvents()} call to run {@code glfwPollEvents()}. */
 	public static void forceNextPollEvents() {
 		lastFullPollEventsNs = 0L;
+		lastQueueCheckNs = 0L;
 	}
 
 	/**
 	 * Returns {@code true} when {@code GLFW.glfwPollEvents()} should execute on this frame.
 	 *
-	 * <p>On Windows, {@code GetQueueStatus(0x1CFF)} checks the thread's user-space queue flags in
-	 * ~50 ns and detects any queued or newly arrived input, mouse, raw-input, keyboard, paint,
-	 * timer, touch, pointer, or cross-thread {@code SendMessage} immediately. When the queue is
-	 * completely empty during focused uncapped in-world play, skipping redundant kernel
-	 * {@code PeekMessageW}/{@code GetAsyncKeyState} syscalls saves ~16-24 us/frame while a 4 ms
-	 * forced-poll ceiling keeps GLFW stuck-key/cursor-recenter housekeeping and Windows hang
-	 * detection continuously active.
+	 * <p>On Windows, {@code GetQueueStatus(0x1DFF)} checks the thread's queue flags for any queued
+	 * or newly arrived input, mouse, raw-input, keyboard, posted, paint, timer, touch, pointer, or
+	 * cross-thread {@code SendMessage} immediately. A 4 ms forced-poll ceiling keeps GLFW
+	 * stuck-key/cursor-recenter housekeeping and Windows hang detection continuously active.
 	 */
 	public static boolean shouldRunGlfwPollEvents() {
 		if (!IS_WINDOWS || !POLL_EVENTS_GATE || !pollEventsGateArmed || pGetQueueStatus == 0L
@@ -454,8 +456,13 @@ public final class Win32DisplayRuntime {
 		long now = System.nanoTime();
 		if (now - lastFullPollEventsNs >= POLL_FORCE_INTERVAL_NS) {
 			lastFullPollEventsNs = now;
+			lastQueueCheckNs = now;
 			return true;
 		}
+		if (POLL_QUEUE_CHECK_INTERVAL_NS > 0L && now - lastQueueCheckNs < POLL_QUEUE_CHECK_INTERVAL_NS) {
+			return false;
+		}
+		lastQueueCheckNs = now;
 		// High word = messages currently present; low word = messages arrived since last check.
 		if (JNI.invokeI(QS_POLL_MASK, pGetQueueStatus) != 0) {
 			lastFullPollEventsNs = now;

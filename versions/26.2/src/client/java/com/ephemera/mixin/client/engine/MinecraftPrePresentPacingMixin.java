@@ -1,7 +1,9 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.mixin.client.backend.CommandEncoderBackendAccessor;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlEncoderBridge;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -32,6 +34,15 @@ abstract class MinecraftPrePresentPacingMixin {
 	@Shadow @Final private GpuSurface windowSurface;
 	@Unique private static final boolean EPHEMERA$DIAG_GL = Boolean.getBoolean("ephemera.diag.gl");
 	@Unique private GlEncoderBridge ephemera$deferredGlEncoder;
+
+	@Inject(method = "renderFrame", at = @At("HEAD"))
+	private void ephemera$pollDxgiReadyAtFrameStart(boolean advanceGameTime, CallbackInfo ci) {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
+	}
 
 	@WrapOperation(
 		method = "renderFrame",

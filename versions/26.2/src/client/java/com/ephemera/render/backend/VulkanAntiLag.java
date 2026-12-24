@@ -59,10 +59,11 @@ public final class VulkanAntiLag {
 
 	private VulkanAntiLag() {}
 
-	/** Whether the driver supports Anti-Lag for the current configuration (never active alongside dual-queue present). */
+	/** Whether the driver supports Anti-Lag for the current configuration (never active alongside dual-queue or DXGI present). */
 	public static boolean available() {
 		return device != null && !failed
 			&& !VulkanAsyncPresenter.isDualQueueActive()
+			&& !VulkanDxgiAsyncPresenter.isActive()
 			&& EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.REFLEX;
 	}
 
@@ -104,7 +105,7 @@ public final class VulkanAntiLag {
 	 */
 	static boolean sleep(boolean gpuBacklogged) {
 		VkDevice current = device;
-		if (current == null || VulkanAsyncPresenter.isDualQueueActive()) return false;
+		if (current == null || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.isActive()) return false;
 		boolean gated = !ALWAYS_ACTIVE && EphemeraCommon.config().backendVulkanThroughputQueue;
 		if (gated && !backlogEngaged) {
 			if (gpuBacklogged) {

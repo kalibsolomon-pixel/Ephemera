@@ -8,6 +8,8 @@ import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
@@ -39,7 +41,7 @@ public abstract class LevelExtractorCullingMixin {
      * calling {@code isEntityVisible}, avoiding {@code EntityRenderDispatcher.getRenderer(localPlayer)}
      * and {@code AbstractClientPlayer.getSkin()} lookups for an entity that will immediately be skipped.
      */
-    @Redirect(
+    @WrapOperation(
         method = "extractVisibleEntities",
         at = @At(
             value = "INVOKE",
@@ -48,6 +50,7 @@ public abstract class LevelExtractorCullingMixin {
     )
     private boolean ephemera$skipUnrenderedCameraEntity(
         LevelExtractor self, Entity entity, Frustum frustum, double camX, double camY, double camZ,
+        Operation<Boolean> original,
         @Local(argsOnly = true) Camera camera
     ) {
         Entity camEntity = camera.entity();
@@ -58,7 +61,7 @@ public abstract class LevelExtractorCullingMixin {
         if (entity instanceof LocalPlayer && camEntity != entity) {
             return false;
         }
-        return this.isEntityVisible(entity, frustum, camX, camY, camZ);
+        return original.call(self, entity, frustum, camX, camY, camZ);
     }
 
     @Redirect(

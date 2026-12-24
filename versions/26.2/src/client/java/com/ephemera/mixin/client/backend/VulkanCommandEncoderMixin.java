@@ -10,6 +10,7 @@ import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
 import com.ephemera.render.backend.VulkanDiagTracker;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
@@ -204,7 +205,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private final boolean[] ephemera$submitWasTick = new boolean[4];
 	@Unique private final boolean[] ephemera$submitReflexWaited = new boolean[4];
 	@Unique private boolean ephemera$currentFrameReflexWaited;
-	/** Submits in flight for the current submit() call, chosen at its start. */
+	@Unique private static final boolean EPHEMERA$DXGI_ASYNC_SUBMIT =
+		Boolean.getBoolean("ephemera.vulkan.dxgiAsyncSubmit");
 	@Unique private int ephemera$waitDepth = SubmitDepth.VANILLA;
 	/** Staging VkBuffer and offset of the last writeToBuffer copy. Render thread. */
 	@Unique private final long[] ephemera$stagedAt = new long[2];
@@ -248,6 +250,18 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$flushPendingClears(true);
 		ephemera$graphicsReads.markUntracked();
 		return commandBuffer();
+	}
+
+	@Override
+	public long ephemera$submitSemaphore() {
+		return submitSemaphore;
+	}
+
+	@Override
+	public void ephemera$prepareForBlit() {
+		ephemera$finishSuspendedPass();
+		ephemera$flushPendingClears(false);
+		ephemera$flushBarriers();
 	}
 
 	@Override
@@ -1163,7 +1177,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vulkan/VulkanQueue$Submission;close()V")
 	)
 	private void ephemera$asyncQueueSubmit(VulkanQueue.Submission submission, Operation<Void> original) {
-		if (VulkanAsyncPresenter.isAsyncSubmitEnabled()) {
+		if (VulkanAsyncPresenter.isAsyncSubmitEnabled()
+			&& (EPHEMERA$DXGI_ASYNC_SUBMIT || !VulkanDxgiAsyncPresenter.isActive())) {
 			VulkanAsyncPresenter.enqueueSubmit(submission, currentSubmitIndex);
 			return;
 		}
