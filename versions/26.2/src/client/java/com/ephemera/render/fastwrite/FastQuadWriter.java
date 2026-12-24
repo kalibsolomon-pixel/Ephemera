@@ -97,6 +97,17 @@ public final class FastQuadWriter {
 	 */
 	public static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
 			int start, int end, int[] tintLayers, int lightCoords, int overlayCoords, boolean trackSprites) {
+		return writeItemRun(consumer, pose, quads, start, end, -1, tintLayers, lightCoords, overlayCoords, trackSprites);
+	}
+
+	/** Overload for {@link CachedItemQuadList} callers that already stamped sprites and know the per-run direction mask. */
+	public static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, CachedItemQuadList cached,
+			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords) {
+		return writeItemRun(consumer, pose, cached, start, end, runDirMask, tintLayers, lightCoords, overlayCoords, false);
+	}
+
+	private static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
+			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords, boolean trackSprites) {
 		int count = end - start;
 		if (count <= 0 || pose == null || !((Object) pose instanceof PoseAccess access)) {
 			return false;
@@ -106,20 +117,10 @@ public final class FastQuadWriter {
 		if (layout != FastVertexLayout.ENTITY) {
 			return false;
 		}
-		BakedQuad[] array = null;
-		boolean skipPosCheck = false;
-		Vector3fc[] slanted = null;
-		if (quads instanceof CachedItemQuadList cached) {
-			array = cached.array;
-			slanted = cached.slanted;
-			skipPosCheck = cached.allPositionsNonNull;
-		}
-		if (!skipPosCheck) {
-			for (int i = start; i < end; i++) {
-				BakedQuad q = array != null ? array[i] : quads.get(i);
-				if (q.position0() == null || q.position1() == null || q.position2() == null || q.position3() == null) {
-					return false;
-				}
+		CachedItemQuadList cached = quads instanceof CachedItemQuadList c ? c : null;
+		if (cached == null || !cached.allPositionsNonNull) {
+			if (!allPositionsValid(quads, cached != null ? cached.array : null, start, end)) {
+				return false;
 			}
 		}
 		long address = FastVertexBuffer.reserve(builder, layout, count * 4);
@@ -131,216 +132,227 @@ public final class FastQuadWriter {
 		int packedBaseLight = FastVertexBuffer.packUv(lightCoords);
 		long overlayLow = packedOverlay & 0xFFFFFFFFL;
 		long baseOverlayAndLight = overlayLow | ((long) packedBaseLight << 32);
-		Matrix3f normalMat = pose.normal();
-		boolean trusted = access.ephemera$trustedNormals();
-		int normalMask = 0;
-		int n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0, n5 = 0;
-
-		Matrix4f matrix = pose.pose();
-		int props = matrix.properties();
-		boolean identity = (props & Matrix4fc.PROPERTY_IDENTITY) != 0;
-		boolean translation = !identity && (props & Matrix4fc.PROPERTY_TRANSLATION) != 0;
-		float m00 = 0, m01 = 0, m02 = 0, m10 = 0, m11 = 0, m12 = 0, m20 = 0, m21 = 0, m22 = 0;
-		float m30 = 0, m31 = 0, m32 = 0;
-		if (!identity) {
-			m30 = matrix.m30(); m31 = matrix.m31(); m32 = matrix.m32();
-			if (!translation) {
-				m00 = matrix.m00(); m01 = matrix.m01(); m02 = matrix.m02();
-				m10 = matrix.m10(); m11 = matrix.m11(); m12 = matrix.m12();
-				m20 = matrix.m20(); m21 = matrix.m21(); m22 = matrix.m22();
-			}
-		}
-
-		// A model can use the same sprite for every face. All faces in this run
-		// share a visibility timestamp. Always start fresh on the next submission.
-		if (skipPosCheck && quads instanceof CachedItemQuadList cached) {
-			CachedItemQuadList.FastMeta meta = cached.fastMeta();
+		long endAddr;
+		if (cached != null && cached.allPositionsNonNull) {
 			if (trackSprites && VisibleSpriteTracker.trackingOnRenderThread()) {
 				cached.stampSprites(start, end);
-				trackSprites = false;
 			}
-			int[] normals = decalScratch().itemNormal;
-			int mask = meta.dirMask;
-			for (int d = 0; d < 6; d++) {
-				if ((mask & (1 << d)) != 0) {
-					normals[d] = FastVertexTransforms.cardinalNormal(normalMat, trusted, DIRECTIONS[d]);
-				}
-			}
-			Vector3fc[] positions = meta.positions;
-			long[] packedUvs = meta.packedUvs;
-			byte[] dirOrdinals = meta.dirOrdinals;
-			int[] tintIndices = meta.tintIndices;
-			byte[] emissions = meta.emissions;
-			if (slanted == null && tintIndices == null && emissions == null) {
-				if (identity) {
-					for (int i = start; i < end; i++) {
-						int normal = normals[dirOrdinals[i]];
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
-						writeEntityPackedUv(address, -1, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p1 = positions[offset + 1];
-						FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
-						writeEntityPackedUv(address, -1, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p2 = positions[offset + 2];
-						FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
-						writeEntityPackedUv(address, -1, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p3 = positions[offset + 3];
-						FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
-						writeEntityPackedUv(address, -1, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-					}
-				} else if (translation) {
-					for (int i = start; i < end; i++) {
-						int normal = normals[dirOrdinals[i]];
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
-						writeEntityPackedUv(address, -1, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p1 = positions[offset + 1];
-						FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
-						writeEntityPackedUv(address, -1, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p2 = positions[offset + 2];
-						FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
-						writeEntityPackedUv(address, -1, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p3 = positions[offset + 3];
-						FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
-						writeEntityPackedUv(address, -1, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-					}
-				} else {
-					for (int i = start; i < end; i++) {
-						int normal = normals[dirOrdinals[i]];
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-						FastVertexBuffer.position(address,
-							fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-							fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
-							fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
-						writeEntityPackedUv(address, -1, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p1 = positions[offset + 1];
-						float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-						FastVertexBuffer.position(address,
-							fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-							fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
-							fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
-						writeEntityPackedUv(address, -1, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p2 = positions[offset + 2];
-						float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-						FastVertexBuffer.position(address,
-							fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-							fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
-							fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
-						writeEntityPackedUv(address, -1, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-
-						Vector3fc p3 = positions[offset + 3];
-						float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-						FastVertexBuffer.position(address,
-							fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-							fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
-							fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
-						writeEntityPackedUv(address, -1, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-						address += stride;
-					}
-				}
-			} else {
-				for (int i = start; i < end; i++) {
-					int packedColor = -1;
-					if (tintIndices != null) {
-						int ti = tintIndices[i];
-						if (ti >= 0 && ti < tintLayers.length) {
-							packedColor = FastVertexBuffer.packColor(tintLayers[ti]);
-						}
-					}
-					int packedLight = packedBaseLight;
-					long overlayAndLight = baseOverlayAndLight;
-					if (emissions != null) {
-						int em = emissions[i] & 0xFF;
-						if (em != 0) {
-							packedLight = FastVertexBuffer.packUv(LightCoordsUtil.lightCoordsWithEmission(lightCoords, em));
-							overlayAndLight = overlayLow | ((long) packedLight << 32);
-						}
-					}
-					int normal;
-					if (slanted != null && slanted[i] != null) {
-						Vector3fc face = slanted[i];
-						normal = FastVertexTransforms.normal(normalMat, trusted, face.x(), face.y(), face.z());
-					} else {
-						normal = normals[dirOrdinals[i]];
-					}
-					int offset = i << 2;
-					Vector3fc p0 = positions[offset], p1 = positions[offset + 1], p2 = positions[offset + 2], p3 = positions[offset + 3];
-					if (identity) {
-						FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
-						writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-					} else if (translation) {
-						FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
-						writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-					} else {
-						float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-						FastVertexBuffer.position(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-							fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))), fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
-						writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-						FastVertexBuffer.position(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-							fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))), fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-						FastVertexBuffer.position(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-							fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))), fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-						float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-						FastVertexBuffer.position(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-							fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))), fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
-						writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedLight, overlayAndLight, normal);
-						address += stride;
-					}
-				}
-			}
-			FastVertexBuffer.finish(builder, address - stride, count * 4);
-			return true;
+			endAddr = writeCachedItemRun(address, stride, pose, access.ephemera$trustedNormals(), cached,
+				start, end, runDirMask, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight);
+		} else {
+			endAddr = writeGenericItemRun(address, stride, pose, access.ephemera$trustedNormals(), quads,
+				cached != null ? cached.array : null, cached != null ? cached.slanted : null,
+				start, end, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight, trackSprites);
 		}
+		FastVertexBuffer.finish(builder, endAddr - stride, count * 4);
+		return true;
+	}
+
+	private static boolean allPositionsValid(List<BakedQuad> quads, BakedQuad[] array, int start, int end) {
+		for (int i = start; i < end; i++) {
+			BakedQuad q = array != null ? array[i] : quads.get(i);
+			if (q.position0() == null || q.position1() == null || q.position2() == null || q.position3() == null) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static int[] fillCardinalNormals(Matrix3f normalMat, boolean trusted, int mask) {
+		int[] normals = decalScratch().itemNormal;
+		for (int d = 0; d < 6; d++) {
+			if ((mask & (1 << d)) != 0) {
+				normals[d] = FastVertexTransforms.cardinalNormal(normalMat, trusted, DIRECTIONS[d]);
+			}
+		}
+		return normals;
+	}
+
+	private static long writeCachedItemRun(long address, int stride, PoseStack.Pose pose, boolean trusted,
+			CachedItemQuadList cached, int start, int end, int runDirMask, int[] tintLayers, int lightCoords,
+			int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight) {
+		CachedItemQuadList.FastMeta meta = cached.fastMeta();
+		int mask = runDirMask >= 0 ? runDirMask : meta.dirMask;
+		int[] normals = fillCardinalNormals(pose.normal(), trusted, mask);
+		if (cached.slanted == null && meta.tintIndices == null && meta.emissions == null) {
+			return writeCachedEntityUniform(address, stride, pose.pose(), meta, normals, start, end,
+				-1, packedOverlay, packedBaseLight, baseOverlayAndLight);
+		}
+		return writeCachedItemComplex(address, stride, pose.pose(), pose.normal(), trusted, meta, cached.slanted,
+			normals, start, end, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight);
+	}
+
+	private static long writeCachedEntityUniform(long address, int stride, Matrix4f matrix,
+			CachedItemQuadList.FastMeta meta, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		int props = matrix.properties();
+		if ((props & Matrix4fc.PROPERTY_IDENTITY) != 0) {
+			return writeCachedEntityIdentity(address, stride, meta.positions, meta.packedUvs, meta.dirOrdinals, normals,
+				start, end, packedColor, packedOverlay, packedBaseLight, baseOverlayAndLight);
+		}
+		if ((props & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+			return writeCachedEntityTranslation(address, stride, matrix.m30(), matrix.m31(), matrix.m32(),
+				meta.positions, meta.packedUvs, meta.dirOrdinals, normals,
+				start, end, packedColor, packedOverlay, packedBaseLight, baseOverlayAndLight);
+		}
+		return writeCachedEntityMatrix(address, stride, matrix, meta.positions, meta.packedUvs, meta.dirOrdinals, normals,
+			start, end, packedColor, packedOverlay, packedBaseLight, baseOverlayAndLight);
+	}
+
+	private static long writeCachedEntityIdentity(long address, int stride, Vector3fc[] positions, long[] packedUvs,
+			byte[] dirOrdinals, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		for (int i = start; i < end; i++) {
+			int normal = normals[dirOrdinals[i]];
+			int offset = i << 2;
+			Vector3fc p0 = positions[offset];
+			FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
+			writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p1 = positions[offset + 1];
+			FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p2 = positions[offset + 2];
+			FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p3 = positions[offset + 3];
+			FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+		}
+		return address;
+	}
+
+	private static long writeCachedEntityTranslation(long address, int stride, float m30, float m31, float m32,
+			Vector3fc[] positions, long[] packedUvs, byte[] dirOrdinals, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		for (int i = start; i < end; i++) {
+			int normal = normals[dirOrdinals[i]];
+			int offset = i << 2;
+			Vector3fc p0 = positions[offset];
+			FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p1 = positions[offset + 1];
+			FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p2 = positions[offset + 2];
+			FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p3 = positions[offset + 3];
+			FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+		}
+		return address;
+	}
+
+	private static long writeCachedEntityMatrix(long address, int stride, Matrix4f matrix,
+			Vector3fc[] positions, long[] packedUvs, byte[] dirOrdinals, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		float m00 = matrix.m00(), m01 = matrix.m01(), m02 = matrix.m02();
+		float m10 = matrix.m10(), m11 = matrix.m11(), m12 = matrix.m12();
+		float m20 = matrix.m20(), m21 = matrix.m21(), m22 = matrix.m22();
+		float m30 = matrix.m30(), m31 = matrix.m31(), m32 = matrix.m32();
+		for (int i = start; i < end; i++) {
+			int normal = normals[dirOrdinals[i]];
+			int offset = i << 2;
+			Vector3fc p0 = positions[offset];
+			float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
+			FastVertexBuffer.position(address,
+				fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
+				fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
+				fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
+			writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p1 = positions[offset + 1];
+			float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
+			FastVertexBuffer.position(address,
+				fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
+				fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
+				fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p2 = positions[offset + 2];
+			float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
+			FastVertexBuffer.position(address,
+				fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
+				fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
+				fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+
+			Vector3fc p3 = positions[offset + 3];
+			float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
+			FastVertexBuffer.position(address,
+				fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
+				fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
+				fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride;
+		}
+		return address;
+	}
+
+	private static long writeCachedItemComplex(long address, int stride, Matrix4f matrix, Matrix3f normalMat,
+			boolean trusted, CachedItemQuadList.FastMeta meta, Vector3fc[] slanted, int[] normals, int start, int end,
+			int[] tintLayers, int lightCoords, int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight) {
+		Vector3fc[] positions = meta.positions;
+		long[] packedUvs = meta.packedUvs;
+		byte[] dirOrdinals = meta.dirOrdinals;
+		int[] tintIndices = meta.tintIndices;
+		byte[] emissions = meta.emissions;
+		int props = matrix.properties();
+		for (int i = start; i < end; i++) {
+			int packedColor = -1;
+			if (tintIndices != null) {
+				int ti = tintIndices[i];
+				if (ti >= 0 && ti < tintLayers.length) {
+					packedColor = FastVertexBuffer.packColor(tintLayers[ti]);
+				}
+			}
+			int packedLight = packedBaseLight;
+			long overlayAndLight = baseOverlayAndLight;
+			if (emissions != null) {
+				int em = emissions[i] & 0xFF;
+				if (em != 0) {
+					packedLight = FastVertexBuffer.packUv(LightCoordsUtil.lightCoordsWithEmission(lightCoords, em));
+					overlayAndLight = overlayLow | ((long) packedLight << 32);
+				}
+			}
+			int normal = slanted != null && slanted[i] != null
+				? FastVertexTransforms.normal(normalMat, trusted, slanted[i].x(), slanted[i].y(), slanted[i].z())
+				: normals[dirOrdinals[i]];
+			int offset = i << 2;
+			for (int v = 0; v < 4; v++, address += stride) {
+				Vector3fc p = positions[offset + v];
+				FastVertexTransforms.position(address, matrix, props, p.x(), p.y(), p.z());
+				writeEntityPackedUv(address, packedColor, packedUvs[offset + v], packedOverlay, packedLight, overlayAndLight, normal);
+			}
+		}
+		return address;
+	}
+
+	private static long writeGenericItemRun(long address, int stride, PoseStack.Pose pose, boolean trusted,
+			List<BakedQuad> quads, BakedQuad[] array, Vector3fc[] slanted, int start, int end, int[] tintLayers,
+			int lightCoords, int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight, boolean trackSprites) {
+		Matrix4f matrix = pose.pose();
+		int props = matrix.properties();
+		Matrix3f normalMat = pose.normal();
+		int[] normals = decalScratch().itemNormal;
+		int normalMask = 0;
 		TextureAtlasSprite lastSprite = null;
 		for (int i = start; i < end; i++) {
 			BakedQuad q = array != null ? array[i] : quads.get(i);
@@ -357,16 +369,12 @@ public final class FastQuadWriter {
 				}
 			}
 			int emission = info.lightEmission();
-			int packedLight;
-			long overlayAndLight;
-			if (emission == 0) {
-				packedLight = packedBaseLight;
-				overlayAndLight = baseOverlayAndLight;
-			} else {
+			int packedLight = packedBaseLight;
+			long overlayAndLight = baseOverlayAndLight;
+			if (emission != 0) {
 				packedLight = FastVertexBuffer.packUv(LightCoordsUtil.lightCoordsWithEmission(lightCoords, emission));
 				overlayAndLight = overlayLow | ((long) packedLight << 32);
 			}
-
 			int dirOrd = q.direction().ordinal();
 			int bit = 1 << dirOrd;
 			int normal;
@@ -375,98 +383,32 @@ public final class FastQuadWriter {
 				normal = FastVertexTransforms.normal(normalMat, trusted, face.x(), face.y(), face.z());
 			} else if ((normalMask & bit) == 0) {
 				normal = FastVertexTransforms.cardinalNormal(normalMat, trusted, q.direction());
+				normals[dirOrd] = normal;
 				normalMask |= bit;
-				switch (dirOrd) {
-					case 0 -> n0 = normal;
-					case 1 -> n1 = normal;
-					case 2 -> n2 = normal;
-					case 3 -> n3 = normal;
-					case 4 -> n4 = normal;
-					default -> n5 = normal;
-				}
 			} else {
-				normal = switch (dirOrd) {
-					case 0 -> n0;
-					case 1 -> n1;
-					case 2 -> n2;
-					case 3 -> n3;
-					case 4 -> n4;
-					default -> n5;
-				};
+				normal = normals[dirOrd];
 			}
-
 			Vector3fc p0 = q.position0();
+			FastVertexTransforms.position(address, matrix, props, p0.x(), p0.y(), p0.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+
 			Vector3fc p1 = q.position1();
+			FastVertexTransforms.position(address, matrix, props, p1.x(), p1.y(), p1.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+
 			Vector3fc p2 = q.position2();
+			FastVertexTransforms.position(address, matrix, props, p2.x(), p2.y(), p2.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+
 			Vector3fc p3 = q.position3();
-			if (identity) {
-				FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			} else if (translation) {
-				FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			} else {
-				float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-				FastVertexBuffer.position(address,
-					fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-					fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
-					fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-				FastVertexBuffer.position(address,
-					fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-					fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
-					fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-				FastVertexBuffer.position(address,
-					fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-					fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
-					fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-
-				float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-				FastVertexBuffer.position(address,
-					fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-					fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
-					fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			}
+			FastVertexTransforms.position(address, matrix, props, p3.x(), p3.y(), p3.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
 		}
-		FastVertexBuffer.finish(builder, address - stride, count * 4);
-		return true;
+		return address;
 	}
 
 	/**
@@ -475,6 +417,16 @@ public final class FastQuadWriter {
 	 */
 	public static boolean writeFoilRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
 			int start, int end, QuadInstance instance) {
+		return writeFoilRun(consumer, pose, quads, start, end, -1, instance);
+	}
+
+	public static boolean writeFoilRun(VertexConsumer consumer, PoseStack.Pose pose, CachedItemQuadList cached,
+			int start, int end, int runDirMask, QuadInstance instance) {
+		return writeFoilRun(consumer, pose, (List<BakedQuad>) cached, start, end, runDirMask, instance);
+	}
+
+	private static boolean writeFoilRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
+			int start, int end, int runDirMask, QuadInstance instance) {
 		int count = end - start;
 		if (count <= 0 || pose == null || !((Object) pose instanceof PoseAccess access)) {
 			return false;
@@ -487,18 +439,10 @@ public final class FastQuadWriter {
 		if (layout != FastVertexLayout.ENTITY && layout != FastVertexLayout.POSITION_TEX) {
 			return false;
 		}
-		BakedQuad[] array = null;
-		boolean skipPosCheck = false;
-		if (quads instanceof CachedItemQuadList cached) {
-			array = cached.array;
-			skipPosCheck = cached.allPositionsNonNull;
-		}
-		if (!skipPosCheck) {
-			for (int i = start; i < end; i++) {
-				BakedQuad q = array != null ? array[i] : quads.get(i);
-				if (q.position0() == null || q.position1() == null || q.position2() == null || q.position3() == null) {
-					return false;
-				}
+		CachedItemQuadList cached = quads instanceof CachedItemQuadList c ? c : null;
+		if (cached == null || !cached.allPositionsNonNull) {
+			if (!allPositionsValid(quads, cached != null ? cached.array : null, start, end)) {
+				return false;
 			}
 		}
 		long address = FastVertexBuffer.reserve(builder, layout, count * 4);
@@ -506,217 +450,145 @@ public final class FastQuadWriter {
 			return false;
 		}
 		int stride = layout.stride;
+		CachedItemQuadList.FastMeta meta = cached != null && cached.allPositionsNonNull ? cached.fastMeta() : null;
+		long endAddr;
+		if (layout == FastVertexLayout.POSITION_TEX) {
+			endAddr = meta != null
+				? writeFoilPosTexCached(address, stride, pose.pose(), meta.positions, meta.packedUvs, start, end)
+				: writeFoilPosTexGeneric(address, stride, pose.pose(), quads, cached != null ? cached.array : null, start, end);
+		} else {
+			int packedColor = FastVertexBuffer.packColor(instance.getColor(0));
+			int baseLight = instance.getLightCoords(0);
+			int packedBaseLight = FastVertexBuffer.packUv(baseLight);
+			int packedOverlay = FastVertexBuffer.packUv(instance.overlayCoords());
+			long overlayLow = packedOverlay & 0xFFFFFFFFL;
+			long baseOverlayAndLight = overlayLow | ((long) packedBaseLight << 32);
+			if (meta != null && meta.emissions == null) {
+				int mask = runDirMask >= 0 ? runDirMask : meta.dirMask;
+				int[] normals = fillCardinalNormals(pose.normal(), access.ephemera$trustedNormals(), mask);
+				endAddr = writeCachedEntityUniform(address, stride, pose.pose(), meta, normals, start, end,
+					packedColor, packedOverlay, packedBaseLight, baseOverlayAndLight);
+			} else {
+				endAddr = writeFoilEntityGeneric(address, stride, pose, access.ephemera$trustedNormals(), quads,
+					cached != null ? cached.array : null, start, end,
+					packedColor, baseLight, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight);
+			}
+		}
+		FastVertexBuffer.finish(builder, endAddr - stride, count * 4);
+		return true;
+	}
+
+	private static long writeFoilPosTexCached(long address, int stride, Matrix4f matrix,
+			Vector3fc[] positions, long[] packedUvs, int start, int end) {
+		int props = matrix.properties();
+		if ((props & Matrix4fc.PROPERTY_IDENTITY) != 0) {
+			for (int i = start; i < end; i++) {
+				int offset = i << 2;
+				Vector3fc p0 = positions[offset];
+				writePosTex(address, p0.x(), p0.y(), p0.z(), packedUvs[offset]); address += stride;
+				Vector3fc p1 = positions[offset + 1];
+				writePosTex(address, p1.x(), p1.y(), p1.z(), packedUvs[offset + 1]); address += stride;
+				Vector3fc p2 = positions[offset + 2];
+				writePosTex(address, p2.x(), p2.y(), p2.z(), packedUvs[offset + 2]); address += stride;
+				Vector3fc p3 = positions[offset + 3];
+				writePosTex(address, p3.x(), p3.y(), p3.z(), packedUvs[offset + 3]); address += stride;
+			}
+			return address;
+		}
+		if ((props & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+			float m30 = matrix.m30(), m31 = matrix.m31(), m32 = matrix.m32();
+			for (int i = start; i < end; i++) {
+				int offset = i << 2;
+				Vector3fc p0 = positions[offset];
+				writePosTex(address, p0.x() + m30, p0.y() + m31, p0.z() + m32, packedUvs[offset]); address += stride;
+				Vector3fc p1 = positions[offset + 1];
+				writePosTex(address, p1.x() + m30, p1.y() + m31, p1.z() + m32, packedUvs[offset + 1]); address += stride;
+				Vector3fc p2 = positions[offset + 2];
+				writePosTex(address, p2.x() + m30, p2.y() + m31, p2.z() + m32, packedUvs[offset + 2]); address += stride;
+				Vector3fc p3 = positions[offset + 3];
+				writePosTex(address, p3.x() + m30, p3.y() + m31, p3.z() + m32, packedUvs[offset + 3]); address += stride;
+			}
+			return address;
+		}
+		return writeFoilPosTexCachedMatrix(address, stride, matrix, positions, packedUvs, start, end);
+	}
+
+	private static long writeFoilPosTexCachedMatrix(long address, int stride, Matrix4f matrix,
+			Vector3fc[] positions, long[] packedUvs, int start, int end) {
+		float m00 = matrix.m00(), m01 = matrix.m01(), m02 = matrix.m02();
+		float m10 = matrix.m10(), m11 = matrix.m11(), m12 = matrix.m12();
+		float m20 = matrix.m20(), m21 = matrix.m21(), m22 = matrix.m22();
+		float m30 = matrix.m30(), m31 = matrix.m31(), m32 = matrix.m32();
+		for (int i = start; i < end; i++) {
+			int offset = i << 2;
+			Vector3fc p0 = positions[offset];
+			float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
+			writePosTex(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
+				fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
+				fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))), packedUvs[offset]); address += stride;
+			Vector3fc p1 = positions[offset + 1];
+			float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
+			writePosTex(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
+				fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
+				fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))), packedUvs[offset + 1]); address += stride;
+			Vector3fc p2 = positions[offset + 2];
+			float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
+			writePosTex(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
+				fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
+				fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))), packedUvs[offset + 2]); address += stride;
+			Vector3fc p3 = positions[offset + 3];
+			float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
+			writePosTex(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
+				fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
+				fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))), packedUvs[offset + 3]); address += stride;
+		}
+		return address;
+	}
+
+	private static long writeFoilPosTexGeneric(long address, int stride, Matrix4f matrix,
+			List<BakedQuad> quads, BakedQuad[] array, int start, int end) {
+		int props = matrix.properties();
+		for (int i = start; i < end; i++) {
+			BakedQuad q = array != null ? array[i] : quads.get(i);
+			Vector3fc p0 = q.position0();
+			FastVertexTransforms.position(address, matrix, props, p0.x(), p0.y(), p0.z());
+			writePosTexUvOnly(address, q.packedUV0()); address += stride;
+			Vector3fc p1 = q.position1();
+			FastVertexTransforms.position(address, matrix, props, p1.x(), p1.y(), p1.z());
+			writePosTexUvOnly(address, q.packedUV1()); address += stride;
+			Vector3fc p2 = q.position2();
+			FastVertexTransforms.position(address, matrix, props, p2.x(), p2.y(), p2.z());
+			writePosTexUvOnly(address, q.packedUV2()); address += stride;
+			Vector3fc p3 = q.position3();
+			FastVertexTransforms.position(address, matrix, props, p3.x(), p3.y(), p3.z());
+			writePosTexUvOnly(address, q.packedUV3()); address += stride;
+		}
+		return address;
+	}
+
+	private static void writePosTexUvOnly(long address, long uv) {
+		if (FastVertexBuffer.LITTLE_ENDIAN) {
+			FastVertexLayout.putLongUnaligned(address + 12, Long.rotateLeft(uv, 32));
+		} else {
+			org.lwjgl.system.MemoryUtil.memPutFloat(address + 12, UVPair.unpackU(uv));
+			org.lwjgl.system.MemoryUtil.memPutFloat(address + 16, UVPair.unpackV(uv));
+		}
+	}
+
+	private static long writeFoilEntityGeneric(long address, int stride, PoseStack.Pose pose, boolean trusted,
+			List<BakedQuad> quads, BakedQuad[] array, int start, int end, int packedColor, int baseLight,
+			int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight) {
 		Matrix4f matrix = pose.pose();
 		int props = matrix.properties();
-		boolean identity = (props & Matrix4fc.PROPERTY_IDENTITY) != 0;
-		boolean translation = !identity && (props & Matrix4fc.PROPERTY_TRANSLATION) != 0;
-		float m00 = 0, m01 = 0, m02 = 0, m10 = 0, m11 = 0, m12 = 0, m20 = 0, m21 = 0, m22 = 0;
-		float m30 = 0, m31 = 0, m32 = 0;
-		if (!identity) {
-			m30 = matrix.m30(); m31 = matrix.m31(); m32 = matrix.m32();
-			if (!translation) {
-				m00 = matrix.m00(); m01 = matrix.m01(); m02 = matrix.m02();
-				m10 = matrix.m10(); m11 = matrix.m11(); m12 = matrix.m12();
-				m20 = matrix.m20(); m21 = matrix.m21(); m22 = matrix.m22();
-			}
-		}
-		CachedItemQuadList.FastMeta cachedMeta = skipPosCheck && quads instanceof CachedItemQuadList cached
-			? cached.fastMeta() : null;
-		if (layout == FastVertexLayout.POSITION_TEX) {
-			if (cachedMeta != null) {
-				Vector3fc[] positions = cachedMeta.positions;
-				long[] packedUvs = cachedMeta.packedUvs;
-				if (identity) {
-					for (int i = start; i < end; i++) {
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						writePosTex(address, p0.x(), p0.y(), p0.z(), packedUvs[offset]); address += stride;
-						Vector3fc p1 = positions[offset + 1];
-						writePosTex(address, p1.x(), p1.y(), p1.z(), packedUvs[offset + 1]); address += stride;
-						Vector3fc p2 = positions[offset + 2];
-						writePosTex(address, p2.x(), p2.y(), p2.z(), packedUvs[offset + 2]); address += stride;
-						Vector3fc p3 = positions[offset + 3];
-						writePosTex(address, p3.x(), p3.y(), p3.z(), packedUvs[offset + 3]); address += stride;
-					}
-				} else if (translation) {
-					for (int i = start; i < end; i++) {
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						writePosTex(address, p0.x() + m30, p0.y() + m31, p0.z() + m32, packedUvs[offset]); address += stride;
-						Vector3fc p1 = positions[offset + 1];
-						writePosTex(address, p1.x() + m30, p1.y() + m31, p1.z() + m32, packedUvs[offset + 1]); address += stride;
-						Vector3fc p2 = positions[offset + 2];
-						writePosTex(address, p2.x() + m30, p2.y() + m31, p2.z() + m32, packedUvs[offset + 2]); address += stride;
-						Vector3fc p3 = positions[offset + 3];
-						writePosTex(address, p3.x() + m30, p3.y() + m31, p3.z() + m32, packedUvs[offset + 3]); address += stride;
-					}
-				} else {
-					for (int i = start; i < end; i++) {
-						int offset = i << 2;
-						Vector3fc p0 = positions[offset];
-						float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-						writePosTex(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-							fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
-							fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))), packedUvs[offset]); address += stride;
-						Vector3fc p1 = positions[offset + 1];
-						float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-						writePosTex(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-							fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
-							fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))), packedUvs[offset + 1]); address += stride;
-						Vector3fc p2 = positions[offset + 2];
-						float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-						writePosTex(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-							fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
-							fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))), packedUvs[offset + 2]); address += stride;
-						Vector3fc p3 = positions[offset + 3];
-						float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-						writePosTex(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-							fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
-							fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))), packedUvs[offset + 3]); address += stride;
-					}
-				}
-			} else {
-				for (int i = start; i < end; i++) {
-					BakedQuad q = array != null ? array[i] : quads.get(i);
-					Vector3fc p0 = q.position0(), p1 = q.position1(), p2 = q.position2(), p3 = q.position3();
-					if (identity) {
-						writePosTex(address, p0.x(), p0.y(), p0.z(), q.packedUV0()); address += stride;
-						writePosTex(address, p1.x(), p1.y(), p1.z(), q.packedUV1()); address += stride;
-						writePosTex(address, p2.x(), p2.y(), p2.z(), q.packedUV2()); address += stride;
-						writePosTex(address, p3.x(), p3.y(), p3.z(), q.packedUV3()); address += stride;
-					} else if (translation) {
-						writePosTex(address, p0.x() + m30, p0.y() + m31, p0.z() + m32, q.packedUV0()); address += stride;
-						writePosTex(address, p1.x() + m30, p1.y() + m31, p1.z() + m32, q.packedUV1()); address += stride;
-						writePosTex(address, p2.x() + m30, p2.y() + m31, p2.z() + m32, q.packedUV2()); address += stride;
-						writePosTex(address, p3.x() + m30, p3.y() + m31, p3.z() + m32, q.packedUV3()); address += stride;
-					} else {
-						float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-						writePosTex(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-							fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))),
-							fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))), q.packedUV0()); address += stride;
-						float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-						writePosTex(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-							fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))),
-							fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))), q.packedUV1()); address += stride;
-						float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-						writePosTex(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-							fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))),
-							fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))), q.packedUV2()); address += stride;
-						float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-						writePosTex(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-							fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))),
-							fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))), q.packedUV3()); address += stride;
-					}
-				}
-			}
-			FastVertexBuffer.finish(builder, address - stride, count * 4);
-			return true;
-		}
-		int packedColor = FastVertexBuffer.packColor(instance.getColor(0));
-		int baseLight = instance.getLightCoords(0);
-		int packedBaseLight = FastVertexBuffer.packUv(baseLight);
-		int packedOverlay = FastVertexBuffer.packUv(instance.overlayCoords());
-		long overlayLow = packedOverlay & 0xFFFFFFFFL;
-		long baseOverlayAndLight = overlayLow | ((long) packedBaseLight << 32);
 		Matrix3f normalMat = pose.normal();
-		boolean trusted = access.ephemera$trustedNormals();
-		if (cachedMeta != null && cachedMeta.emissions == null) {
-			int[] normals = decalScratch().itemNormal;
-			int mask = cachedMeta.dirMask;
-			for (int d = 0; d < 6; d++) {
-				if ((mask & (1 << d)) != 0) {
-					normals[d] = FastVertexTransforms.cardinalNormal(normalMat, trusted, DIRECTIONS[d]);
-				}
-			}
-			Vector3fc[] positions = cachedMeta.positions;
-			long[] packedUvs = cachedMeta.packedUvs;
-			byte[] dirOrdinals = cachedMeta.dirOrdinals;
-			if (identity) {
-				for (int i = start; i < end; i++) {
-					int normal = normals[dirOrdinals[i]];
-					int offset = i << 2;
-					Vector3fc p0 = positions[offset];
-					FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
-					writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p1 = positions[offset + 1];
-					FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p2 = positions[offset + 2];
-					FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p3 = positions[offset + 3];
-					FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-				}
-			} else if (translation) {
-				for (int i = start; i < end; i++) {
-					int normal = normals[dirOrdinals[i]];
-					int offset = i << 2;
-					Vector3fc p0 = positions[offset];
-					FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
-					writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p1 = positions[offset + 1];
-					FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p2 = positions[offset + 2];
-					FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p3 = positions[offset + 3];
-					FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-				}
-			} else {
-				for (int i = start; i < end; i++) {
-					int normal = normals[dirOrdinals[i]];
-					int offset = i << 2;
-					Vector3fc p0 = positions[offset];
-					float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-					FastVertexBuffer.position(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-						fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))), fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
-					writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p1 = positions[offset + 1];
-					float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-					FastVertexBuffer.position(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-						fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))), fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p2 = positions[offset + 2];
-					float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-					FastVertexBuffer.position(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-						fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))), fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-					Vector3fc p3 = positions[offset + 3];
-					float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-					FastVertexBuffer.position(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-						fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))), fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
-					writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
-					address += stride;
-				}
-			}
-			FastVertexBuffer.finish(builder, address - stride, count * 4);
-			return true;
-		}
+		int[] normals = decalScratch().itemNormal;
 		int normalMask = 0;
-		int n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0, n5 = 0;
 		for (int i = start; i < end; i++) {
 			BakedQuad q = array != null ? array[i] : quads.get(i);
 			int emission = q.materialInfo().lightEmission();
-			int packedLight;
-			long overlayAndLight;
-			if (emission == 0) {
-				packedLight = packedBaseLight;
-				overlayAndLight = baseOverlayAndLight;
-			} else {
+			int packedLight = packedBaseLight;
+			long overlayAndLight = baseOverlayAndLight;
+			if (emission != 0) {
 				packedLight = FastVertexBuffer.packUv(LightCoordsUtil.lightCoordsWithEmission(baseLight, emission));
 				overlayAndLight = overlayLow | ((long) packedLight << 32);
 			}
@@ -725,77 +597,29 @@ public final class FastQuadWriter {
 			int normal;
 			if ((normalMask & bit) == 0) {
 				normal = FastVertexTransforms.cardinalNormal(normalMat, trusted, q.direction());
+				normals[dirOrd] = normal;
 				normalMask |= bit;
-				switch (dirOrd) {
-					case 0 -> n0 = normal;
-					case 1 -> n1 = normal;
-					case 2 -> n2 = normal;
-					case 3 -> n3 = normal;
-					case 4 -> n4 = normal;
-					default -> n5 = normal;
-				}
 			} else {
-				normal = switch (dirOrd) {
-					case 0 -> n0;
-					case 1 -> n1;
-					case 2 -> n2;
-					case 3 -> n3;
-					case 4 -> n4;
-					default -> n5;
-				};
+				normal = normals[dirOrd];
 			}
-			Vector3fc p0 = q.position0(), p1 = q.position1(), p2 = q.position2(), p3 = q.position3();
-			if (identity) {
-				FastVertexBuffer.position(address, p0.x(), p0.y(), p0.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p1.x(), p1.y(), p1.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p2.x(), p2.y(), p2.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p3.x(), p3.y(), p3.z());
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			} else if (translation) {
-				FastVertexBuffer.position(address, p0.x() + m30, p0.y() + m31, p0.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p1.x() + m30, p1.y() + m31, p1.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p2.x() + m30, p2.y() + m31, p2.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				FastVertexBuffer.position(address, p3.x() + m30, p3.y() + m31, p3.z() + m32);
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			} else {
-				float x0 = p0.x(), y0 = p0.y(), z0 = p0.z();
-				FastVertexBuffer.position(address, fma(m00, x0, fma(m10, y0, fma(m20, z0, m30))),
-					fma(m01, x0, fma(m11, y0, fma(m21, z0, m31))), fma(m02, x0, fma(m12, y0, fma(m22, z0, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				float x1 = p1.x(), y1 = p1.y(), z1 = p1.z();
-				FastVertexBuffer.position(address, fma(m00, x1, fma(m10, y1, fma(m20, z1, m30))),
-					fma(m01, x1, fma(m11, y1, fma(m21, z1, m31))), fma(m02, x1, fma(m12, y1, fma(m22, z1, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				float x2 = p2.x(), y2 = p2.y(), z2 = p2.z();
-				FastVertexBuffer.position(address, fma(m00, x2, fma(m10, y2, fma(m20, z2, m30))),
-					fma(m01, x2, fma(m11, y2, fma(m21, z2, m31))), fma(m02, x2, fma(m12, y2, fma(m22, z2, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-				float x3 = p3.x(), y3 = p3.y(), z3 = p3.z();
-				FastVertexBuffer.position(address, fma(m00, x3, fma(m10, y3, fma(m20, z3, m30))),
-					fma(m01, x3, fma(m11, y3, fma(m21, z3, m31))), fma(m02, x3, fma(m12, y3, fma(m22, z3, m32))));
-				writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
-				address += stride;
-			}
+			Vector3fc p0 = q.position0();
+			FastVertexTransforms.position(address, matrix, props, p0.x(), p0.y(), p0.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV0(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+			Vector3fc p1 = q.position1();
+			FastVertexTransforms.position(address, matrix, props, p1.x(), p1.y(), p1.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV1(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+			Vector3fc p2 = q.position2();
+			FastVertexTransforms.position(address, matrix, props, p2.x(), p2.y(), p2.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV2(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
+			Vector3fc p3 = q.position3();
+			FastVertexTransforms.position(address, matrix, props, p3.x(), p3.y(), p3.z());
+			writeEntityPackedUv(address, packedColor, q.packedUV3(), packedOverlay, packedLight, overlayAndLight, normal);
+			address += stride;
 		}
-		FastVertexBuffer.finish(builder, address - stride, count * 4);
-		return true;
+		return address;
 	}
 
 	private static void writeEntityPackedUv(long address, int packedColor, long uv,

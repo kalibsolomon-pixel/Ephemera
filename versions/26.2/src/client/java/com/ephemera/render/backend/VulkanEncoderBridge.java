@@ -74,6 +74,15 @@ public interface VulkanEncoderBridge {
 	}
 
 	/**
+	 * Attempts to attach a wait semaphore onto stage 0 of the current submission without closing
+	 * the active command buffer (single-stage submit). Falls back to vanilla {@code waitSemaphore}
+	 * and returns {@code false} if stage 0 cannot accept the wait.
+	 */
+	default boolean ephemera$waitSemaphoreSingleStage(long semaphore, long value, long stageMask) {
+		return false;
+	}
+
+	/**
 	 * Non-blocking check whether at least two submitted frames remain incomplete on the GPU.
 	 * Used to engage Radeon Anti-Lag 2 only when a GPU submission queue is actually forming.
 	 */

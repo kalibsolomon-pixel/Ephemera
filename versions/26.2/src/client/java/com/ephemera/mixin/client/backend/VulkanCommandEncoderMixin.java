@@ -16,6 +16,7 @@ import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.render.backend.VulkanSharedFence;
+import com.ephemera.render.backend.VulkanSubmissionSingleStage;
 import com.ephemera.render.backend.VulkanTransientMemoryFastAccess;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
@@ -145,13 +146,16 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Shadow private long completedSubmitIndex;
 	@Shadow private VkCommandBuffer currentCommandBuffer;
 	@Shadow private VulkanRenderPass currentRenderPass;
+	@Shadow private VulkanQueue.Submission submissionBuilder;
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
 	@Shadow protected abstract void memoryBarrier(MemoryStack stack);
+	@Shadow public abstract void waitSemaphore(long semaphore, long value, long stageMask);
 	@Shadow public abstract void clearColorTextureUnsynced(MemoryStack stack, GpuTexture texture, org.joml.Vector4fc color);
 	@Shadow public abstract void clearDepthTextureUnsynced(MemoryStack stack, GpuTexture texture, double depth);
 
 	@Unique private static final boolean EPHEMERA$DIAG_TIMESTAMPS = Boolean.getBoolean("ephemera.diag.vkTimestamps");
 	@Unique private static final boolean EPHEMERA$COALESCE_CLEARS = !"false".equals(System.getProperty("ephemera.vulkan.coalesceClears"));
+	@Unique private static final boolean EPHEMERA$SINGLE_STAGE_SUBMIT = !"false".equals(System.getProperty("ephemera.vulkan.singleStageSubmit"));
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
 
 	// Deferred full-target clears folded into the next dynamic render pass's VK_ATTACHMENT_LOAD_OP_CLEAR.
@@ -239,12 +243,34 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		return commandBuffer();
 	}
 
+	@Override
+	public boolean ephemera$waitSemaphoreSingleStage(long semaphore, long value, long stageMask) {
+		ephemera$finishSuspendedPass();
+		ephemera$flushPendingClears(false);
+		ephemera$flushBarriers();
+		if (EPHEMERA$SINGLE_STAGE_SUBMIT
+			&& currentRenderPass == null
+			&& currentCommandBuffer != null
+			&& (Object) submissionBuilder instanceof VulkanSubmissionSingleStage singleStage
+			&& singleStage.ephemera$tryPrependWaitSemaphore(semaphore, value, stageMask)) {
+			if (VulkanDiagTracker.ENABLED) {
+				VulkanDiagTracker.recordSingleStageSubmit();
+			}
+			return true;
+		}
+		waitSemaphore(semaphore, value, stageMask);
+		return false;
+	}
+
 	@Unique
 	private void ephemera$flushPendingClears(boolean flushBarriersAfter) {
 		GpuTexture colorTex = ephemera$pendingClearColorTex;
 		GpuTexture depthTex = ephemera$pendingClearDepthTex;
 		if (colorTex == null && depthTex == null) {
 			return;
+		}
+		if (VulkanDiagTracker.ENABLED) {
+			VulkanDiagTracker.recordFallbackClearFlush();
 		}
 		ephemera$pendingClearColorTex = null;
 		ephemera$pendingClearDepthTex = null;
@@ -648,6 +674,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			ephemera$finishSuspendedPass();
 			if (VulkanDiagTracker.ENABLED) {
 				VulkanDiagTracker.recordRenderPass(false);
+				VulkanDiagTracker.recordFoldedClear(matchColor, matchDepth);
 			}
 			ephemera$activeSingleColor = singleColor;
 			ephemera$activeColorView = cView;
@@ -676,11 +703,11 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		return pass;
 	}
 
-	@WrapOperation(
+	@Redirect(
 		method = "createRenderPass",
 		at = @At(value = "INVOKE", target = "Lorg/lwjgl/vulkan/KHRDynamicRendering;vkCmdBeginRenderingKHR(Lorg/lwjgl/vulkan/VkCommandBuffer;Lorg/lwjgl/vulkan/VkRenderingInfo;)V")
 	)
-	private void ephemera$applyCoalescedLoadOpClears(VkCommandBuffer cmd, VkRenderingInfo info, Operation<Void> original) {
+	private void ephemera$applyCoalescedLoadOpClears(VkCommandBuffer cmd, VkRenderingInfo info) {
 		if (ephemera$injectClearColor) {
 			VkRenderingAttachmentInfo.Buffer colors = info.pColorAttachments();
 			if (colors != null && colors.remaining() > 0) {
@@ -700,7 +727,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				depth.clearValue().depthStencil().depth(ephemera$injectClearDepthVal).stencil(0);
 			}
 		}
-		original.call(cmd, info);
+		KHRDynamicRendering.vkCmdBeginRenderingKHR(cmd, info);
 	}
 
 	@Unique
@@ -1242,9 +1269,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			}
 			throw new IllegalStateException("Cannot wait on a fence for the current submit");
 		}
+		long awaitSubNs = 0L;
 		if (timeoutNs != 0L) {
 			// Never wait on a timeline value whose vkQueueSubmit2KHR is still queued on the worker.
+			long as0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
 			VulkanAsyncPresenter.awaitSubmitted(submitIndex);
+			if (VulkanDiagTracker.ENABLED) {
+				awaitSubNs = System.nanoTime() - as0;
+			}
 			// N-2 has usually retired already: one counter query skips MemoryStack + vkWaitSemaphores.
 			long completed = ephemera$querySubmitCounter();
 			if (completed > completedSubmitIndex) {
@@ -1253,7 +1285,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			if (completedSubmitIndex >= submitIndex) {
 				ephemera$lastSubmitGpuBacklogged = false;
 				if (VulkanDiagTracker.ENABLED) {
-					VulkanDiagTracker.recordWaitSem(System.nanoTime() - waitStartNs);
+					VulkanDiagTracker.recordWaitSemSplit(System.nanoTime() - waitStartNs, awaitSubNs, 0L);
 				}
 				return true;
 			}
@@ -1292,20 +1324,21 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			int res = VK12.vkWaitSemaphores(device.vkDevice(), waitInfo, timeoutNs);
 			VulkanUtils.crashIfFailure(device, res, "Failed to wait for semaphore");
 			boolean done = res == VK12.VK_SUCCESS;
+			long vkDoneNs = (timeoutNs != 0L || VulkanDiagTracker.ENABLED) ? System.nanoTime() : 0L;
 			if (done) {
 				if (timeoutNs != 0L) {
-					long nowNs = System.nanoTime();
-					ephemera$lastSubmitGpuBacklogged = (nowNs - blockStartNs) >= 100_000L;
+					ephemera$lastSubmitGpuBacklogged = (vkDoneNs - blockStartNs) >= 100_000L;
 					int wSlot = (int) (submitIndex & 3L);
 					ephemera$awaitBlockSubmitId[wSlot] = submitIndex;
-					ephemera$awaitBlockReturnNs[wSlot] = nowNs;
+					ephemera$awaitBlockReturnNs[wSlot] = vkDoneNs;
 				}
 				if (submitIndex > completedSubmitIndex) {
 					completedSubmitIndex = submitIndex;
 				}
 			}
 			if (VulkanDiagTracker.ENABLED) {
-				VulkanDiagTracker.recordWaitSem(System.nanoTime() - waitStartNs);
+				long vkDur = timeoutNs != 0L ? (vkDoneNs - blockStartNs) : 0L;
+				VulkanDiagTracker.recordWaitSemSplit(vkDoneNs - waitStartNs, awaitSubNs, vkDur);
 			}
 			return done;
 		}

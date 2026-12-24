@@ -50,7 +50,7 @@ public final class ShadowPiecesListPool {
 			POOL[count] = null;
 			return list;
 		}
-		return new ArrayList<>(8);
+		return new ArrayList<>(16);
 	}
 
 	/**

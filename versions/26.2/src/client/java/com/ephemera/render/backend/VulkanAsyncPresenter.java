@@ -121,8 +121,14 @@ public final class VulkanAsyncPresenter {
 	private static volatile VkQueue dualQueue;
 	/** Monotonic deadline until which the workers stay warm (spinning) for an imminent Stage 2 present. */
 	private static volatile long spinHoldUntilNs;
+	/** Short pre-wake hold strictly for lane 0 in dual-queue mode so unpark overlaps harvest() + blit. */
+	private static volatile long submitWakeHoldUntilNs;
 	/** Hard upper bound on a pre-wake spin hold so a stalled render thread can never pin a core. */
 	static final long MAX_SPIN_HOLD_NS = 5_000_000L;
+	/** Submit-only lane 0 spin budget in dual-queue mode (default 8 us; configurable for screening). */
+	private static final long SUBMIT_ONLY_SPIN_NS = Math.max(0L, Long.getLong("ephemera.vulkan.submitSpinUs", 8L)) * 1_000L;
+	private static final long SUBMIT_ONLY_IDLE_SPIN_NS = Math.min(SUBMIT_ONLY_SPIN_NS, 2_000L);
+	private static final long SUBMIT_PREWAKE_HOLD_NS = 60_000L;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
 	/** Render thread: newest submit queued or issued directly, which the next present waits on. */
@@ -741,6 +747,25 @@ public final class VulkanAsyncPresenter {
 		}
 	}
 
+	/**
+	 * Pre-wakes lane 0 at the start of {@code blitFromTexture} in dual-queue mode so the OS thread
+	 * unpark overlaps {@code harvest()} and swapchain blit recording instead of delaying
+	 * {@code enqueueSubmit()}.
+	 */
+	public static void preWakeSubmitLane() {
+		if (LOW_CORE_CPU || dualQueue == null || !surfaceReady || !uncappedPresent) {
+			return;
+		}
+		Thread w = worker;
+		if (w == null) {
+			return;
+		}
+		submitWakeHoldUntilNs = System.nanoTime() + SUBMIT_PREWAKE_HOLD_NS;
+		if (workerParked) {
+			LockSupport.unpark(w);
+		}
+	}
+
 	/** Pure worker parking rule: parks only after its base spin AND any bounded Stage 2 hold expire. */
 	public static boolean shouldParkWorker(long nowNs, long spinStartNs, long workerSpinNs, long holdUntilNs) {
 		if (nowNs - spinStartNs < workerSpinNs) {
@@ -786,23 +811,32 @@ public final class VulkanAsyncPresenter {
 			long h = presentLane ? presentHead : head;
 			if (h == (presentLane ? presentTail : tail)) {
 				long spinStart = System.nanoTime();
-				long workerSpin = idleSpinNs(capturePrio, afterSubmit, idleMisses);
+				boolean submitOnly = !presentLane && dualQueue != null;
+				long workerSpin = submitOnly
+					? (idleMisses >= 4 ? SUBMIT_ONLY_IDLE_SPIN_NS : SUBMIT_ONLY_SPIN_NS)
+					: idleSpinNs(capturePrio, afterSubmit, idleMisses);
 				boolean parked = false;
 				int spins = 0;
 				while (h == (presentLane ? presentTail : tail) && !stopWorkers) {
 					Thread.onSpinWait();
-					if ((++spins & 31) == 0 && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
-						setParked(presentLane, true);
-						if (h == (presentLane ? presentTail : tail)
-							&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
-							parked = true;
-							LockSupport.park(VulkanAsyncPresenter.class);
+					if ((++spins & 31) == 0) {
+						long hold = presentLane ? spinHoldUntilNs : Math.max(spinHoldUntilNs, submitWakeHoldUntilNs);
+						if (shouldParkWorker(System.nanoTime(), spinStart, workerSpin, hold)) {
+							setParked(presentLane, true);
+							hold = presentLane ? spinHoldUntilNs : Math.max(spinHoldUntilNs, submitWakeHoldUntilNs);
+							if (h == (presentLane ? presentTail : tail)
+								&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, hold)) {
+								parked = true;
+								LockSupport.park(VulkanAsyncPresenter.class);
+							}
+							setParked(presentLane, false);
+							break;
 						}
-						setParked(presentLane, false);
-						break;
 					}
 				}
-				if (!afterSubmit) idleMisses = parked ? Math.min(8, idleMisses + 1) : 0;
+				if (submitOnly || !afterSubmit) {
+					idleMisses = parked ? Math.min(8, idleMisses + 1) : 0;
+				}
 				continue;
 			}
 			int i = (int) (h & RING_MASK);

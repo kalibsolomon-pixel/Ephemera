@@ -1,0 +1,58 @@
+package com.ephemera.mixin.client.backend;
+
+import com.ephemera.render.backend.VulkanSubmissionSingleStage;
+import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
+import java.util.List;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+/**
+ * Permits appending a wait semaphore onto stage 0 of a single-stage {@code VulkanQueue$Submission}
+ * (when stage 0 has no signals yet) without opening a second {@code SubmitStage} or closing the
+ * frame's active {@code VkCommandBuffer}.
+ */
+@Mixin(targets = "com.mojang.blaze3d.vulkan.VulkanQueue$Submission")
+abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage {
+	@Shadow private boolean closed;
+	@Shadow @Final private ReferenceArrayList<?> stages;
+	@Shadow public abstract void waitSemaphore(long semaphore, long value, long stageMask);
+
+	@Unique private boolean ephemera$coalesceWait;
+	@Unique private boolean ephemera$hasSignals;
+
+	@Inject(method = "signalSemaphore", at = @At("HEAD"))
+	private void ephemera$noteSignal(long semaphore, long value, long stageMask, CallbackInfo ci) {
+		ephemera$hasSignals = true;
+	}
+
+	@Redirect(
+		method = "waitSemaphore",
+		at = @At(value = "INVOKE", target = "Ljava/util/List;isEmpty()Z", ordinal = 0)
+	)
+	private boolean ephemera$allowSingleStageWait(List<?> commandBuffers) {
+		if (ephemera$coalesceWait && stages.size() == 1 && !ephemera$hasSignals) {
+			return true;
+		}
+		return commandBuffers.isEmpty();
+	}
+
+	@Override
+	public boolean ephemera$tryPrependWaitSemaphore(long semaphore, long value, long stageMask) {
+		if (closed || ephemera$hasSignals || stages.size() != 1) {
+			return false;
+		}
+		ephemera$coalesceWait = true;
+		try {
+			waitSemaphore(semaphore, value, stageMask);
+		} finally {
+			ephemera$coalesceWait = false;
+		}
+		return stages.size() == 1;
+	}
+}

@@ -127,7 +127,7 @@ public abstract class ClientPacketCullingMixin {
 
 	@Inject(method = {"handleSetEntityPassengersPacket", "handleEntityLinkPacket",
 		"handleSetPlayerTeamPacket", "handleSetDisplayObjective", "handleSetScore", "handleResetScore",
-		"handleAddObjective"}, at = @At("RETURN"))
+		"handleAddObjective", "handleSetEntityData", "handleUpdateAttributes"}, at = @At("RETURN"))
 	private void ephemera$invalidateExclusions(CallbackInfo ci) {
 		EntityOcclusionManager.invalidateExclusions();
 	}

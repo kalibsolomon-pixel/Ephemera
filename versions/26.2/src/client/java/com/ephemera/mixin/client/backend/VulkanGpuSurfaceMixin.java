@@ -407,6 +407,15 @@ abstract class VulkanGpuSurfaceMixin {
 		boolean captureActive = CaptureOptimizationService.isCaptureActive();
 		int desired = CapturePacingPolicy.preferredVulkanSwapchainImages(caps.minImageCount(),
 			caps.maxImageCount(), count, uncapped, Win32DisplayRuntime.isBorderlessActive(), captureActive);
+		Integer imgOverride = Integer.getInteger("ephemera.vulkan.swapchainImages");
+		if (uncapped && imgOverride != null && imgOverride > 0) {
+			int minImg = Math.max(1, caps.minImageCount());
+			int maxImg = caps.maxImageCount();
+			desired = Math.max(minImg, imgOverride);
+			if (maxImg > 0) {
+				desired = Math.min(desired, maxImg);
+			}
+		}
 		ephemera$lastSurfaceMinImages = caps.minImageCount();
 		ephemera$lastSurfaceMaxImages = caps.maxImageCount();
 		ephemera$lastVanillaRequestedImages = count;
@@ -651,6 +660,7 @@ abstract class VulkanGpuSurfaceMixin {
 														  GpuTextureView source, CallbackInfo ci) {
 		ephemera$blitDiagRecorded = false;
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
+		VulkanAsyncPresenter.preWakeSubmitLane();
 		if (ephemera$deferredAcquire) {
 			ephemera$deferredAcquire = false;
 
@@ -752,11 +762,10 @@ abstract class VulkanGpuSurfaceMixin {
 				ephemera$lastBlitH = h;
 				ephemera$lastBlitMip = mip;
 			}
-			// Deferred barriers belong to the frame's command buffer. The acquire wait then ends
-			// that buffer, so the blit opens a new one in the submit stage that waits on the
-			// swapchain image (vanilla records it after the wait too).
-			bridge.ephemera$flushBarriers();
-			vkEncoder.waitSemaphore(
+			// Single-stage submit: attach the acquireSemaphore wait onto stage 0 so the blit
+			// records directly onto the already-open frame command buffer (1 CB, submitCount = 1),
+			// falling back cleanly to a second stage if stage 0 already has signals.
+			bridge.ephemera$waitSemaphoreSingleStage(
 				acquireSemaphores[currentAcquireSemaphore],
 				0L,
 				KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR

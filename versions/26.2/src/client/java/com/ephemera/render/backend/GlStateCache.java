@@ -37,6 +37,7 @@ public final class GlStateCache {
 	private static int polygonFace;
 	private static int polygonMode;
 	private static int vaoCacheGeneration = 1;
+	private static int stateRevision = 1;
 	// Units / bindings holding a known value since the last invalidateAll (bit i = slot i).
 	private static int knownSamplerUnits;
 	private static int knownUniformBindings;
@@ -64,6 +65,20 @@ public final class GlStateCache {
 		int ephemera$colorAttachmentCount();
 
 		void ephemera$applyScissor();
+
+		default boolean ephemera$isCleanForSetup(Object expectedPipeline) {
+			return false;
+		}
+
+		default Object ephemera$currentPipeline() {
+			return null;
+		}
+
+		default void ephemera$markScissorClean() {}
+
+		default boolean ephemera$hasAnyDirtyUniforms() {
+			return true;
+		}
 	}
 
 	public static void bindSampler(int unit, int samplerId) {
@@ -77,6 +92,7 @@ public final class GlStateCache {
 	}
 
 	public static void onSamplerDeleted(int samplerId) {
+		stateRevision++;
 		for (int unit = 0; unit < boundSamplers.length; unit++) {
 			if (boundSamplers[unit] == samplerId) {
 				boundSamplers[unit] = UNKNOWN;
@@ -98,6 +114,7 @@ public final class GlStateCache {
 	}
 
 	public static void onBufferDeleted(int handle) {
+		stateRevision++;
 		for (int binding = 0; binding < uniformHandles.length; binding++) {
 			if (uniformHandles[binding] == handle) {
 				uniformHandles[binding] = UNKNOWN;
@@ -195,7 +212,12 @@ public final class GlStateCache {
 		return vaoCacheGeneration;
 	}
 
+	public static int stateRevision() {
+		return stateRevision;
+	}
+
 	public static void invalidateAll() {
+		stateRevision++;
 		for (int units = knownSamplerUnits; units != 0; units &= units - 1) {
 			boundSamplers[Integer.numberOfTrailingZeros(units)] = UNKNOWN;
 		}

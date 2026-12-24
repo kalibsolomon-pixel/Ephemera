@@ -51,8 +51,12 @@ public final class Win32DisplayRuntime {
 	private static final int THREAD_POWER_THROTTLING = 3;
 	private static final int THREAD_POWER_THROTTLING_CURRENT_VERSION = 1;
 	private static final int THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
+	private static final int THREAD_PRIORITY_BELOW_NORMAL = -1;
 	private static final int THREAD_PRIORITY_NORMAL = 0;
 	private static final int THREAD_PRIORITY_ABOVE_NORMAL = 1;
+	private static final int QS_ALLINPUT_MASK = 0x1CFF;
+	private static final boolean HYBRID_CPU_SETS_ENABLED = !"false".equals(System.getProperty("ephemera.win32.cpuSets"));
+	private static final boolean BG_WORKER_ECO_QOS = Boolean.getBoolean("ephemera.win32.bgEcoQos");
 
 	// Win32 High-Resolution Waitable Timer (Windows 10 1803+ / Windows 11)
 	private static final int CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
@@ -202,6 +206,7 @@ public final class Win32DisplayRuntime {
 	private static WindowsLibrary winmmLib;
 	private static WindowsLibrary dwmapiLib;
 	private static WindowsLibrary kernel32Lib;
+	private static WindowsLibrary user32Lib;
 
 	private static long pTimeBeginPeriod;
 	private static long pTimeEndPeriod;
@@ -214,7 +219,16 @@ public final class Win32DisplayRuntime {
 	private static long pGetCurrentProcessorNumber;
 	private static long pSetThreadIdealProcessor;
 	private static long pQueryThreadCycleTime;
+	private static long pGetSystemCpuSetInformation;
+	private static long pSetThreadSelectedCpuSets;
+	private static long pGetProcessAffinityMask;
+	private static long pGetQueueStatus;
 	private static volatile int renderThreadProcessor = -1;
+	private static volatile boolean cpuTopologyProbed;
+	private static volatile boolean hybridCpuSetsActive;
+	private static volatile int[] foregroundCpuSetIds;
+	private static volatile int[] backgroundCpuSetIds;
+	private static volatile boolean[] logicalEfficiencyCore;
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
 	private static long pWaitForSingleObject;
@@ -310,6 +324,7 @@ public final class Win32DisplayRuntime {
 		}
 		renderThread = Thread.currentThread();
 		ensureLibrariesLoaded();
+		EphemeraCommon.setBackgroundWorkerHook(Win32DisplayRuntime::configureBackgroundWorkerThread);
 		applyRuntimeSettings();
 	}
 
@@ -325,15 +340,18 @@ public final class Win32DisplayRuntime {
 		boolean enable = EphemeraCommon.config().windowsLowLatencyRuntime;
 		runtimeEnabled = enable;
 		if (enable) {
+			initHybridCpuSets();
 			enableHighResTimer();
 			initHighResWaitTimer();
 			optOutPowerThrottling();
 			boostRenderThreadScheduling();
+			refreshBackgroundPoolWorkers();
 			registerShutdownHook();
 		} else {
 			disableHighResTimer();
 			restoreRenderThreadScheduling();
 			restorePowerThrottling();
+			refreshBackgroundPoolWorkers();
 		}
 	}
 
@@ -361,10 +379,17 @@ public final class Win32DisplayRuntime {
 			pGetCurrentProcessorNumber = kernel32Lib.getFunctionAddress("GetCurrentProcessorNumber");
 			pSetThreadIdealProcessor = kernel32Lib.getFunctionAddress("SetThreadIdealProcessor");
 			pQueryThreadCycleTime = kernel32Lib.getFunctionAddress("QueryThreadCycleTime");
+			pGetSystemCpuSetInformation = kernel32Lib.getFunctionAddress("GetSystemCpuSetInformation");
+			pSetThreadSelectedCpuSets = kernel32Lib.getFunctionAddress("SetThreadSelectedCpuSets");
+			pGetProcessAffinityMask = kernel32Lib.getFunctionAddress("GetProcessAffinityMask");
 			pCreateWaitableTimerExW = kernel32Lib.getFunctionAddress("CreateWaitableTimerExW");
 			pSetWaitableTimer = kernel32Lib.getFunctionAddress("SetWaitableTimer");
 			pWaitForSingleObject = kernel32Lib.getFunctionAddress("WaitForSingleObject");
 			pCloseHandle = kernel32Lib.getFunctionAddress("CloseHandle");
+		}
+		user32Lib = tryLoad("user32");
+		if (user32Lib != null) {
+			pGetQueueStatus = user32Lib.getFunctionAddress("GetQueueStatus");
 		}
 	}
 
@@ -467,9 +492,10 @@ public final class Win32DisplayRuntime {
 					renderThreadPriorityBoosted = true;
 				}
 			}
+			applyForegroundCpuSet(stack, hThread);
 			if (renderThreadHighQosActive || renderThreadPriorityBoosted) {
-				LOGGER.info("Enabled render-thread HighQoS P-core scheduling (threadHighQoS={}, aboveNormalPriority={})",
-					renderThreadHighQosActive, renderThreadPriorityBoosted);
+				LOGGER.info("Enabled render-thread HighQoS P-core scheduling (threadHighQoS={}, aboveNormalPriority={}, hybridCpuSets={})",
+					renderThreadHighQosActive, renderThreadPriorityBoosted, hybridCpuSetsActive);
 			}
 		} catch (Throwable t) {
 			LOGGER.debug("Render-thread HighQoS scheduling unavailable: {}", t.toString());
@@ -482,6 +508,7 @@ public final class Win32DisplayRuntime {
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long hThread = JNI.invokeP(pGetCurrentThread);
+			clearThreadCpuSet(hThread);
 			if (renderThreadHighQosActive && pSetThreadInformation != 0L) {
 				if (setThreadPowerThrottling(stack, hThread, 0, 0)) {
 					renderThreadHighQosActive = false;
@@ -493,6 +520,272 @@ public final class Win32DisplayRuntime {
 				}
 			}
 		} catch (Throwable ignored) {
+		}
+	}
+
+	/**
+	 * Enumerates Windows CPU sets once to classify hybrid P-cores vs E-cores. Reserves 4 whole
+	 * physical P-cores (both SMT siblings, avoiding core 0) outside the background-worker CPU set
+	 * while leaving AMD/NVIDIA driver threads completely unrestricted (per-thread sets only).
+	 * Fails open on homogeneous CPUs, multi-group machines, or custom user affinity masks.
+	 */
+	private static synchronized void initHybridCpuSets() {
+		if (cpuTopologyProbed) {
+			return;
+		}
+		cpuTopologyProbed = true;
+		if (!IS_WINDOWS || !HYBRID_CPU_SETS_ENABLED || org.lwjgl.system.Pointer.POINTER_SIZE != 8
+			|| pGetSystemCpuSetInformation == 0L || pSetThreadSelectedCpuSets == 0L || pGetCurrentProcess == 0L) {
+			return;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long hProcess = JNI.invokeP(pGetCurrentProcess);
+			if (pGetProcessAffinityMask != 0L) {
+				LongBuffer procMask = stack.callocLong(1);
+				LongBuffer sysMask = stack.callocLong(1);
+				if (JNI.invokePPPI(hProcess, MemoryUtil.memAddress(procMask), MemoryUtil.memAddress(sysMask), pGetProcessAffinityMask) != 0) {
+					if (procMask.get(0) != sysMask.get(0)) {
+						LOGGER.info("Hybrid CPU sets stood down: custom process affinity mask detected");
+						return;
+					}
+				}
+			}
+			IntBuffer returnedLen = stack.callocInt(1);
+			JNI.invokePPPI(0L, 0, MemoryUtil.memAddress(returnedLen), hProcess, 0, pGetSystemCpuSetInformation);
+			int bytes = returnedLen.get(0);
+			if (bytes <= 0 || bytes > 1_048_576) {
+				return;
+			}
+			long buf = MemoryUtil.nmemCalloc(1L, bytes);
+			if (buf == 0L) {
+				return;
+			}
+			try {
+				returnedLen.put(0, 0);
+				if (JNI.invokePPPI(buf, bytes, MemoryUtil.memAddress(returnedLen), hProcess, 0, pGetSystemCpuSetInformation) == 0) {
+					return;
+				}
+				int total = returnedLen.get(0);
+				if (total <= 0 || total > bytes) {
+					return;
+				}
+				int[] ids = new int[256];
+				int[] logical = new int[256];
+				int[] cores = new int[256];
+				int[] eff = new int[256];
+				int count = 0;
+				int minEff = Integer.MAX_VALUE;
+				int maxEff = Integer.MIN_VALUE;
+				int maxLogical = -1;
+				int offset = 0;
+				while (offset + 20 <= total && count < 256) {
+					int size = MemoryUtil.memGetInt(buf + offset);
+					if (size < 20 || offset + size > total) {
+						break;
+					}
+					int type = MemoryUtil.memGetInt(buf + offset + 4);
+					if (type == 0) { // CpuSetInformation
+						int group = MemoryUtil.memGetShort(buf + offset + 12) & 0xFFFF;
+						if (group != 0) {
+							return; // Multi-group CPU: fail open
+						}
+						int id = MemoryUtil.memGetInt(buf + offset + 8);
+						int lp = MemoryUtil.memGetByte(buf + offset + 14) & 0xFF;
+						int core = MemoryUtil.memGetByte(buf + offset + 15) & 0xFF;
+						int cls = MemoryUtil.memGetByte(buf + offset + 18) & 0xFF;
+						ids[count] = id;
+						logical[count] = lp;
+						cores[count] = core;
+						eff[count] = cls;
+						if (cls < minEff) minEff = cls;
+						if (cls > maxEff) maxEff = cls;
+						if (lp > maxLogical) maxLogical = lp;
+						count++;
+					}
+					offset += size;
+				}
+				if (count == 0 || minEff == maxEff) {
+					return; // Homogeneous CPU
+				}
+				boolean[] isEff = new boolean[maxLogical + 1];
+				int[] pCoreOrder = new int[count];
+				int pCoreCount = 0;
+				int fgCount = 0;
+				for (int i = 0; i < count; i++) {
+					if (eff[i] == maxEff) {
+						fgCount++;
+						int c = cores[i];
+						boolean seen = false;
+						for (int j = 0; j < pCoreCount; j++) {
+							if (pCoreOrder[j] == c) {
+								seen = true;
+								break;
+							}
+						}
+						if (!seen) {
+							pCoreOrder[pCoreCount++] = c;
+						}
+					} else {
+						isEff[logical[i]] = true;
+					}
+				}
+				logicalEfficiencyCore = isEff;
+				if (pCoreCount < 6 || fgCount == 0) {
+					return;
+				}
+				// Reserve 4 whole physical P-cores (avoiding core 0 when possible) outside the background set.
+				int[] reservedCores = new int[4];
+				int reservedCount = 0;
+				for (int i = 0; i < pCoreCount && reservedCount < 4; i++) {
+					if (pCoreOrder[i] != 0) {
+						reservedCores[reservedCount++] = pCoreOrder[i];
+					}
+				}
+				for (int i = 0; i < pCoreCount && reservedCount < 4; i++) {
+					if (pCoreOrder[i] == 0) {
+						reservedCores[reservedCount++] = 0;
+					}
+				}
+				int[] fgIds = new int[fgCount];
+				int[] bgTmp = new int[count];
+				int fgIdx = 0;
+				int bgIdx = 0;
+				for (int i = 0; i < count; i++) {
+					if (eff[i] == maxEff) {
+						fgIds[fgIdx++] = ids[i];
+					}
+					boolean reserved = false;
+					if (eff[i] == maxEff) {
+						for (int r = 0; r < reservedCount; r++) {
+							if (cores[i] == reservedCores[r]) {
+								reserved = true;
+								break;
+							}
+						}
+					}
+					if (!reserved) {
+						bgTmp[bgIdx++] = ids[i];
+					}
+				}
+				if (bgIdx < 4) {
+					return;
+				}
+				int[] bgIds = new int[bgIdx];
+				System.arraycopy(bgTmp, 0, bgIds, 0, bgIdx);
+				foregroundCpuSetIds = fgIds;
+				backgroundCpuSetIds = bgIds;
+				hybridCpuSetsActive = true;
+				LOGGER.info("Detected hybrid CPU topology ({} P-cores / {} logical fg, {} logical bg, 4 P-cores reserved)",
+					pCoreCount, fgIds.length, bgIds.length);
+			} finally {
+				MemoryUtil.nmemFree(buf);
+			}
+		} catch (Throwable t) {
+			LOGGER.debug("GetSystemCpuSetInformation unavailable: {}", t.toString());
+		}
+	}
+
+	private static void applyForegroundCpuSet(MemoryStack stack, long hThread) {
+		int[] ids = foregroundCpuSetIds;
+		if (!hybridCpuSetsActive || ids == null || pSetThreadSelectedCpuSets == 0L) {
+			return;
+		}
+		IntBuffer buf = stack.ints(ids);
+		JNI.invokePPI(hThread, MemoryUtil.memAddress(buf), ids.length, pSetThreadSelectedCpuSets);
+	}
+
+	private static void applyBackgroundCpuSet(MemoryStack stack, long hThread) {
+		int[] ids = backgroundCpuSetIds;
+		if (!hybridCpuSetsActive || ids == null || pSetThreadSelectedCpuSets == 0L) {
+			return;
+		}
+		IntBuffer buf = stack.ints(ids);
+		JNI.invokePPI(hThread, MemoryUtil.memAddress(buf), ids.length, pSetThreadSelectedCpuSets);
+	}
+
+	private static void clearThreadCpuSet(long hThread) {
+		if (pSetThreadSelectedCpuSets != 0L) {
+			JNI.invokePPI(hThread, 0L, 0, pSetThreadSelectedCpuSets);
+		}
+	}
+
+	/**
+	 * Configures a background worldgen or chunk-meshing worker thread on its own OS thread:
+	 * applies {@code THREAD_PRIORITY_BELOW_NORMAL} and steers it onto the non-reserved hybrid
+	 * background CPU set (E-cores + spare P-cores) without touching GPU driver threads.
+	 */
+	public static void configureBackgroundWorkerThread() {
+		if (!IS_WINDOWS) {
+			return;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentThread == 0L) {
+			return;
+		}
+		boolean active = runtimeEnabled && EphemeraCommon.config().windowsLowLatencyRuntime;
+		if (active && !cpuTopologyProbed) {
+			initHybridCpuSets();
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long hThread = JNI.invokeP(pGetCurrentThread);
+			if (active) {
+				if (pSetThreadPriority != 0L) {
+					JNI.invokePI(hThread, THREAD_PRIORITY_BELOW_NORMAL, pSetThreadPriority);
+				}
+				applyBackgroundCpuSet(stack, hThread);
+				if (BG_WORKER_ECO_QOS && pSetThreadInformation != 0L) {
+					setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+				}
+			} else {
+				clearThreadCpuSet(hThread);
+				if (pSetThreadPriority != 0L) {
+					JNI.invokePI(hThread, THREAD_PRIORITY_NORMAL, pSetThreadPriority);
+				}
+				if (BG_WORKER_ECO_QOS && pSetThreadInformation != 0L) {
+					setThreadPowerThrottling(stack, hThread, 0, 0);
+				}
+			}
+		} catch (Throwable ignored) {
+		}
+	}
+
+	private static void refreshBackgroundPoolWorkers() {
+		java.util.concurrent.ForkJoinPool pool = EphemeraCommon.backgroundPool();
+		if (pool == null || pool.isShutdown()) {
+			return;
+		}
+		int n = Math.min(pool.getPoolSize(), 16);
+		for (int i = 0; i < n; i++) {
+			try {
+				pool.execute(Win32DisplayRuntime::configureBackgroundWorkerThread);
+			} catch (Throwable ignored) {
+				break;
+			}
+		}
+	}
+
+	/** True when {@code logicalProcessor} belongs to an efficiency class below the CPU's P-cores. */
+	public static boolean isEfficiencyCore(int logicalProcessor) {
+		boolean[] map = logicalEfficiencyCore;
+		if (map != null && logicalProcessor >= 0 && logicalProcessor < map.length) {
+			return map[logicalProcessor];
+		}
+		return false;
+	}
+
+	/**
+	 * Non-blocking Win32 queue check ({@code HIWORD(GetQueueStatus(0x1CFF)) != 0}). Returns
+	 * {@code true} (fail-open) if unavailable or if any message, input, paint, or timer is queued.
+	 */
+	public static boolean hasPendingWindowQueueInput() {
+		if (!IS_WINDOWS || pGetQueueStatus == 0L) {
+			return true;
+		}
+		try {
+			int status = JNI.invokeI(QS_ALLINPUT_MASK, pGetQueueStatus);
+			return (status >>> 16) != 0;
+		} catch (Throwable ignored) {
+			return true;
 		}
 	}
 
@@ -525,6 +818,10 @@ public final class Win32DisplayRuntime {
 			if (pSetThreadPriority != 0L) {
 				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
 			}
+			if (!cpuTopologyProbed) {
+				initHybridCpuSets();
+			}
+			applyForegroundCpuSet(stack, hThread);
 		} catch (Throwable ignored) {
 		}
 	}

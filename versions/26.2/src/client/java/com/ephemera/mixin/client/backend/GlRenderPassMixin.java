@@ -6,6 +6,8 @@ import com.ephemera.render.backend.GlRenderPassBridge;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.RenderPassTextureBinding;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.IndexType;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
@@ -82,6 +84,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private boolean ephemera$poolVertexBuffers;
 	@Unique private boolean ephemera$pooledScissor;
 	@Unique private boolean ephemera$detached;
+	@Unique private boolean ephemera$scissorDirty = true;
 
 	@Unique
 	private boolean ephemera$canPool() {
@@ -230,6 +233,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		this.vertexBufferDirty = true;
 		this.indexBuffer = null;
 		this.indexType = IndexType.INT;
+		this.ephemera$scissorDirty = true;
 		return true;
 	}
 
@@ -305,6 +309,47 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		} else {
 			GlStateManager._disableScissorTest();
 		}
+	}
+
+	@Override
+	public boolean ephemera$isCleanForSetup(Object expectedPipeline) {
+		return expectedPipeline != null
+			&& this.pipeline == expectedPipeline
+			&& !this.ephemera$scissorDirty
+			&& this.dirtyUniforms.isEmpty();
+	}
+
+	@Override
+	public Object ephemera$currentPipeline() {
+		return this.pipeline;
+	}
+
+	@Override
+	public void ephemera$markScissorClean() {
+		this.ephemera$scissorDirty = false;
+	}
+
+	@Override
+	public boolean ephemera$hasAnyDirtyUniforms() {
+		return !this.dirtyUniforms.isEmpty();
+	}
+
+	@Inject(method = {"enableScissor", "disableScissor"}, at = @At("HEAD"))
+	private void ephemera$markScissorDirty(CallbackInfo ci) {
+		this.ephemera$scissorDirty = true;
+	}
+
+	@WrapOperation(
+		method = "setPipeline",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/opengl/GlDevice;getOrCompilePipeline(Lcom/mojang/blaze3d/pipeline/RenderPipeline;)Lcom/mojang/blaze3d/opengl/GlRenderPipeline;")
+	)
+	private GlRenderPipeline ephemera$skipSamePipelineLookup(GlDevice dev, com.mojang.blaze3d.pipeline.RenderPipeline requested,
+			Operation<GlRenderPipeline> original) {
+		GlRenderPipeline current = this.pipeline;
+		if (current != null && current.info() == requested && !VALIDATION && DispatchSettings.glDispatch()) {
+			return current;
+		}
+		return original.call(dev, requested);
 	}
 
 	@Redirect(

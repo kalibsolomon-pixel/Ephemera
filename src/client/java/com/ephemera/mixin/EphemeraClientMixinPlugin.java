@@ -430,7 +430,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				// on 26.2 the buffer-view cache must not drag in pass coalescing when dispatch caching is off.
 				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || (!IS_MC_26_2 && cfg.backendVulkanBufferViewCache);
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
-				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
+				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanQueueSubmissionMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",
 				 "CommandEncoderBackendAccessor", "RenderPassBackendAccessor" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;

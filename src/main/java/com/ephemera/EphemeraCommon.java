@@ -16,6 +16,27 @@ public final class EphemeraCommon implements ModInitializer {
 
 	private static volatile EphemeraConfig config;
 	private static volatile ConfigStore configStore;
+	private static volatile Runnable backgroundWorkerHook;
+	private static volatile java.util.concurrent.ForkJoinPool backgroundPool;
+
+	public static void setBackgroundWorkerHook(Runnable hook) {
+		backgroundWorkerHook = hook;
+	}
+
+	public static void configureCurrentBackgroundWorker() {
+		Runnable hook = backgroundWorkerHook;
+		if (hook != null) {
+			hook.run();
+		}
+	}
+
+	public static void registerBackgroundPool(java.util.concurrent.ForkJoinPool pool) {
+		backgroundPool = pool;
+	}
+
+	public static java.util.concurrent.ForkJoinPool backgroundPool() {
+		return backgroundPool;
+	}
 
 	public static EphemeraConfig config() {
 		EphemeraConfig current = config;

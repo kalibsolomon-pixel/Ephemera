@@ -62,7 +62,7 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 				int runStart = runs.starts[r];
 				int runEnd = runs.ends[r];
 				VertexConsumer consumer = this.getVertexBuilder(runs.types[r]);
-				if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, tintLayers, lightCoords, overlayCoords, false)) {
+				if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, runs.dirMasks[r], tintLayers, lightCoords, overlayCoords)) {
 					BakedQuad[] arr = cached.array;
 					for (int j = runStart; j < runEnd; j++) {
 						BakedQuad quad = arr[j];
@@ -125,7 +125,7 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 				int runStart = runs.starts[r];
 				int runEnd = runs.ends[r];
 				VertexConsumer foilConsumer = this.getFoilBuffer(runs.types[r], foilPose);
-				if (!FastQuadWriter.writeFoilRun(foilConsumer, pose, cached, runStart, runEnd, this.quadInstance)) {
+				if (!FastQuadWriter.writeFoilRun(foilConsumer, pose, cached, runStart, runEnd, runs.dirMasks[r], this.quadInstance)) {
 					BakedQuad[] arr = cached.array;
 					for (int j = runStart; j < runEnd; j++) {
 						foilConsumer.putBakedQuad(pose, arr[j], this.quadInstance);

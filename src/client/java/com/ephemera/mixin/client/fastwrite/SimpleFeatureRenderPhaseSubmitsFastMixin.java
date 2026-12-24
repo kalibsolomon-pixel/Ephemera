@@ -25,6 +25,9 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 	@Unique private boolean ephemera$hasBatched;
 	@Unique private ArrayList<Object> ephemera$batchKeys;
 	@Unique private ArrayList<List<SubmitNode>> ephemera$batchLists;
+	@Unique @SuppressWarnings("unchecked")
+	private final ArrayList<SubmitNode>[] ephemera$recycledBatchLists = new ArrayList[8];
+	@Unique private int ephemera$recycledCount;
 
 	/**
 	 * @author Ephemera
@@ -40,7 +43,12 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 		this.ephemera$hasBatched = true;
 		List<SubmitNode> list = this.batches.get(key);
 		if (list == null) {
-			list = new ArrayList<>();
+			if (this.ephemera$recycledCount > 0) {
+				list = this.ephemera$recycledBatchLists[--this.ephemera$recycledCount];
+				this.ephemera$recycledBatchLists[this.ephemera$recycledCount] = null;
+			} else {
+				list = new ArrayList<>(32);
+			}
 			this.batches.put(key, list);
 			if (this.ephemera$batchKeys == null) {
 				this.ephemera$batchKeys = new ArrayList<>(4);
@@ -83,6 +91,9 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 			List<SubmitNode> list = lists.get(i);
 			if (list.isEmpty()) {
 				this.batches.remove(keys.get(i));
+				if (list instanceof ArrayList<SubmitNode> al && this.ephemera$recycledCount < 8) {
+					this.ephemera$recycledBatchLists[this.ephemera$recycledCount++] = al;
+				}
 				int last = keys.size() - 1;
 				if (i != last) {
 					keys.set(i, keys.get(last));

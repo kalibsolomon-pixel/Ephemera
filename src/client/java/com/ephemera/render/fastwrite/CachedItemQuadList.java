@@ -22,12 +22,14 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 		public final RenderType[] types;
 		public final int[] starts;
 		public final int[] ends;
+		public final int[] dirMasks;
 		public final int count;
 
-		MaterialRuns(RenderType[] types, int[] starts, int[] ends, int count) {
+		MaterialRuns(RenderType[] types, int[] starts, int[] ends, int[] dirMasks, int count) {
 			this.types = types;
 			this.starts = starts;
 			this.ends = ends;
+			this.dirMasks = dirMasks;
 			this.count = count;
 		}
 	}
@@ -87,7 +89,7 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 		if (result == null) {
 			int len = array.length;
 			if (len == 0) {
-				result = new MaterialRuns(new RenderType[0], new int[0], new int[0], 0);
+				result = new MaterialRuns(new RenderType[0], new int[0], new int[0], new int[0], 0);
 			} else {
 				int cap = 1;
 				RenderType prev = array[0].materialInfo().itemRenderType();
@@ -101,21 +103,25 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 				RenderType[] types = new RenderType[cap];
 				int[] starts = new int[cap];
 				int[] ends = new int[cap];
+				int[] dirMasks = new int[cap];
 				int run = 0;
 				int i = 0;
 				while (i < len) {
 					RenderType type = array[i].materialInfo().itemRenderType();
+					int mask = 1 << array[i].direction().ordinal();
 					int end = i + 1;
 					while (end < len && array[end].materialInfo().itemRenderType() == type) {
+						mask |= 1 << array[end].direction().ordinal();
 						end++;
 					}
 					types[run] = type;
 					starts[run] = i;
 					ends[run] = end;
+					dirMasks[run] = mask;
 					run++;
 					i = end;
 				}
-				result = new MaterialRuns(types, starts, ends, run);
+				result = new MaterialRuns(types, starts, ends, dirMasks, run);
 			}
 			this.itemRuns = result;
 		}

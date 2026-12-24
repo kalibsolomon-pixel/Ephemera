@@ -24,10 +24,8 @@ import org.lwjgl.system.MemoryUtil;
  * parent's affine and normal bases from the preceding depth. Render thread only.
  */
 public final class ModelPoseCapture {
-	// Column-major 3x4 affine + 3x3 normal + mode flag (0=untrusted, 1=trusted, 2=linked) + scale.
-	// When mode == 2, m[d..d+8] stores the exact unit normal basis and upper3x3(affine) == normal * scale
-	// (scale >= 0), skipping the second 3x3 multiply during rotations until an anisotropic scale occurs.
-	private static final int STRIDE = 23;
+	// Column-major 3x4 affine + 3x3 normal + trusted flag. Level zero is the submit pose.
+	private static final int STRIDE = 22;
 	private static float[] stack = new float[STRIDE * 32];
 	private static final VarHandle TRUSTED;
 
@@ -89,107 +87,38 @@ public final class ModelPoseCapture {
 	private static void seed(float[] m, PoseStack.Pose submit) {
 		Matrix4f p = submit.pose();
 		Matrix3f n = submit.normal();
-		float p00 = p.m00(), p01 = p.m01(), p02 = p.m02();
-		float p10 = p.m10(), p11 = p.m11(), p12 = p.m12();
-		float p20 = p.m20(), p21 = p.m21(), p22 = p.m22();
+		m[0] = p.m00(); m[1] = p.m01(); m[2] = p.m02();
+		m[3] = p.m10(); m[4] = p.m11(); m[5] = p.m12();
+		m[6] = p.m20(); m[7] = p.m21(); m[8] = p.m22();
 		m[9] = p.m30(); m[10] = p.m31(); m[11] = p.m32();
-		float n00 = n.m00(), n01 = n.m01(), n02 = n.m02();
-		float n10 = n.m10(), n11 = n.m11(), n12 = n.m12();
-		float n20 = n.m20(), n21 = n.m21(), n22 = n.m22();
-		boolean trusted = (boolean) TRUSTED.get(submit);
-		if (trusted) {
-			float an00 = Math.abs(n00), an11 = Math.abs(n11), an22 = Math.abs(n22);
-			float s;
-			if (an11 >= an00 && an11 >= an22 && an11 > 0.25f) {
-				s = p11 / n11;
-			} else if (an00 >= an22 && an00 > 0.25f) {
-				s = p00 / n00;
-			} else if (an22 > 0.25f) {
-				s = p22 / n22;
-			} else {
-				float len2 = fma(p00, p00, fma(p01, p01, p02 * p02));
-				s = len2 > 0.0f ? (float) Math.sqrt(len2) : 0.0f;
-			}
-			if (s > 0.0f
-				&& Math.abs(p00 - n00 * s) <= 1e-5f
-				&& Math.abs(p01 - n01 * s) <= 1e-5f
-				&& Math.abs(p02 - n02 * s) <= 1e-5f
-				&& Math.abs(p10 - n10 * s) <= 1e-5f
-				&& Math.abs(p11 - n11 * s) <= 1e-5f
-				&& Math.abs(p12 - n12 * s) <= 1e-5f
-				&& Math.abs(p20 - n20 * s) <= 1e-5f
-				&& Math.abs(p21 - n21 * s) <= 1e-5f
-				&& Math.abs(p22 - n22 * s) <= 1e-5f) {
-				m[0] = n00; m[1] = n01; m[2] = n02;
-				m[3] = n10; m[4] = n11; m[5] = n12;
-				m[6] = n20; m[7] = n21; m[8] = n22;
-				m[21] = 2;
-				m[22] = s;
-				return;
-			}
-		}
-		m[0] = p00; m[1] = p01; m[2] = p02;
-		m[3] = p10; m[4] = p11; m[5] = p12;
-		m[6] = p20; m[7] = p21; m[8] = p22;
-		m[12] = n00; m[13] = n01; m[14] = n02;
-		m[15] = n10; m[16] = n11; m[17] = n12;
-		m[18] = n20; m[19] = n21; m[20] = n22;
-		m[21] = trusted ? 1 : 0;
+		m[12] = n.m00(); m[13] = n.m01(); m[14] = n.m02();
+		m[15] = n.m10(); m[16] = n.m11(); m[17] = n.m12();
+		m[18] = n.m20(); m[19] = n.m21(); m[20] = n.m22();
+		m[21] = (boolean) TRUSTED.get(submit) ? 1 : 0;
 	}
 
 	private static void transform(float[] m, int d, ModelPart part) {
 		int p = d - STRIDE;
 		float x = part.x / 16, y = part.y / 16, z = part.z / 16;
 		float rx = part.xRot, ry = part.yRot, rz = part.zRot;
-		boolean linked = m[p + 21] == 2;
 		if (rx == 0 && ry == 0 && rz == 0) {
-			if (linked) {
-				for (int i = 0; i < 9; i++) m[d + i] = m[p + i];
-				m[d + 21] = 2;
-				m[d + 22] = m[p + 22];
-			} else {
-				System.arraycopy(m, p, m, d, 22);
-			}
+			System.arraycopy(m, p, m, d, STRIDE);
 		} else {
-			rotate(m, p, d, rx, ry, rz, linked);
+			rotate(m, p, d, rx, ry, rz);
 			m[d + 21] = m[p + 21];
-			if (linked) m[d + 22] = m[p + 22];
 		}
-		if (x == 0 && y == 0 && z == 0) {
-			m[d + 9] = m[p + 9];
-			m[d + 10] = m[p + 10];
-			m[d + 11] = m[p + 11];
-		} else {
-			if (linked) {
-				float s = m[p + 22];
-				x *= s; y *= s; z *= s;
-			}
-			for (int r = 0; r < 3; r++) {
-				int i = p + r;
-				m[d + 9 + r] = fma(m[i], x, fma(m[i + 3], y, fma(m[i + 6], z, m[i + 9])));
-			}
+		for (int r = 0; r < 3; r++) {
+			int i = p + r;
+			m[d + 9 + r] = fma(m[i], x, fma(m[i + 3], y, fma(m[i + 6], z, m[i + 9])));
 		}
 		float sx = part.xScale, sy = part.yScale, sz = part.zScale;
 		if (sx == 1 && sy == 1 && sz == 1) return;
+		scale(m, d, sx, sy, sz);
 		// Pose.scale post-multiplies the existing inverse transpose. Equal magnitudes
 		// only change signs. Anisotropy requires normalization on output, not at each depth.
-		float absX = Math.abs(sx);
-		if (absX == Math.abs(sy) && absX == Math.abs(sz)) {
-			if (linked) {
-				if (sx < 0 || sy < 0 || sz < 0) scale(m, d, Math.signum(sx), Math.signum(sy), Math.signum(sz));
-				m[d + 22] *= absX;
-				return;
-			}
-			scale(m, d, sx, sy, sz);
+		if (Math.abs(sx) == Math.abs(sy) && Math.abs(sy) == Math.abs(sz)) {
 			if (sx < 0 || sy < 0 || sz < 0) scale(m, d + 12, Math.signum(sx), Math.signum(sy), Math.signum(sz));
 		} else {
-			if (linked) {
-				float s = m[d + 22];
-				for (int i = 0; i < 9; i++) m[d + 12 + i] = m[d + i];
-				scale(m, d, s * sx, s * sy, s * sz);
-			} else {
-				scale(m, d, sx, sy, sz);
-			}
 			scale(m, d + 12, 1 / sx, 1 / sy, 1 / sz);
 			m[d + 21] = 0;
 		}
@@ -203,14 +132,14 @@ public final class ModelPoseCapture {
 		}
 	}
 
-	private static void rotate(float[] m, int p, int d, float rx, float ry, float rz, boolean linked) {
+	private static void rotate(float[] m, int p, int d, float rx, float ry, float rz) {
 		// Match JOML's half-angle rounding, including the nominally unchanged column.
 		if (ry == 0 && rz == 0) {
-			axis(m, p, d, 0, 3, 6, rx, linked);
+			axis(m, p, d, 0, 3, 6, rx);
 		} else if (rx == 0 && rz == 0) {
-			axis(m, p, d, 3, 6, 0, ry, linked);
+			axis(m, p, d, 3, 6, 0, ry);
 		} else if (rx == 0 && ry == 0) {
-			axis(m, p, d, 6, 0, 3, rz, linked);
+			axis(m, p, d, 6, 0, 3, rz);
 		} else {
 			float sx = sin(rx * 0.5f), cx = cosFromSin(sx, rx * 0.5f);
 			float sy = sin(ry * 0.5f), cy = cosFromSin(sy, ry * 0.5f);
@@ -225,8 +154,7 @@ public final class ModelPoseCapture {
 			float a = ww + xx - zz - yy, b = xy + zw, c = xz - yw;
 			float e = xy - zw, f = yy - zz + ww - xx, g = yz + xw;
 			float h = yw + xz, j = yz - xw, k = zz - yy - xx + ww;
-			int end = linked ? 0 : 12;
-			for (int base = 0; base <= end; base += 12) {
+			for (int base = 0; base <= 12; base += 12) {
 				for (int i = base; i < base + 3; i++) {
 					float u = m[p + i], v = m[p + i + 3], r = m[p + i + 6];
 					m[d + i] = u * a + v * b + r * c;
@@ -237,12 +165,11 @@ public final class ModelPoseCapture {
 		}
 	}
 
-	private static void axis(float[] m, int p, int d, int fixed, int a, int b, float angle, boolean linked) {
+	private static void axis(float[] m, int p, int d, int fixed, int a, int b, float angle) {
 		float half = angle * 0.5f;
 		float s = sin(half), c = cosFromSin(s, half);
 		float sum = c * c + s * s, cos = c * c - s * s, sin = 2 * (s * c);
-		int end = linked ? 0 : 12;
-		for (int base = 0; base <= end; base += 12) {
+		for (int base = 0; base <= 12; base += 12) {
 			for (int i = base; i < base + 3; i++) {
 				float u = m[p + i + a], v = m[p + i + b];
 				m[d + i + fixed] = m[p + i + fixed] * sum;
@@ -254,48 +181,20 @@ public final class ModelPoseCapture {
 
 	private static void writePart(long address, int slot, float[] m, int d) {
 		long a = address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES;
-		float mode = m[d + 21];
-		if (mode == 2) {
-			float s = m[d + 22];
-			if (s == 1.0f) {
-				for (int r = 0; r < 3; r++) {
-					int i = d + r;
-					long row = a + 16L * r;
-					MemoryUtil.memPutFloat(row, m[i]);
-					MemoryUtil.memPutFloat(row + 4, m[i + 3]);
-					MemoryUtil.memPutFloat(row + 8, m[i + 6]);
-					MemoryUtil.memPutFloat(row + 12, m[i + 9]);
-					int n = d + 3 * r;
-					MemoryUtil.memPutInt(a + 48 + 4L * r, InstanceRecordLayout.packNormal(m[n], m[n + 1], m[n + 2]));
-				}
-			} else {
-				for (int r = 0; r < 3; r++) {
-					int i = d + r;
-					long row = a + 16L * r;
-					MemoryUtil.memPutFloat(row, m[i] * s);
-					MemoryUtil.memPutFloat(row + 4, m[i + 3] * s);
-					MemoryUtil.memPutFloat(row + 8, m[i + 6] * s);
-					MemoryUtil.memPutFloat(row + 12, m[i + 9]);
-					int n = d + 3 * r;
-					MemoryUtil.memPutInt(a + 48 + 4L * r, InstanceRecordLayout.packNormal(m[n], m[n + 1], m[n + 2]));
-				}
+		for (int r = 0; r < 3; r++) {
+			int i = d + r;
+			long row = a + 16L * r;
+			MemoryUtil.memPutFloat(row, m[i]);
+			MemoryUtil.memPutFloat(row + 4, m[i + 3]);
+			MemoryUtil.memPutFloat(row + 8, m[i + 6]);
+			MemoryUtil.memPutFloat(row + 12, m[i + 9]);
+			int n = d + 12 + 3 * r;
+			float x = m[n], y = m[n + 1], z = m[n + 2];
+			if (m[d + 21] == 0) {
+				float inv = invsqrt(fma(x, x, fma(y, y, z * z)));
+				x *= inv; y *= inv; z *= inv;
 			}
-		} else {
-			for (int r = 0; r < 3; r++) {
-				int i = d + r;
-				long row = a + 16L * r;
-				MemoryUtil.memPutFloat(row, m[i]);
-				MemoryUtil.memPutFloat(row + 4, m[i + 3]);
-				MemoryUtil.memPutFloat(row + 8, m[i + 6]);
-				MemoryUtil.memPutFloat(row + 12, m[i + 9]);
-				int n = d + 12 + 3 * r;
-				float x = m[n], y = m[n + 1], z = m[n + 2];
-				if (mode == 0) {
-					float inv = invsqrt(fma(x, x, fma(y, y, z * z)));
-					x *= inv; y *= inv; z *= inv;
-				}
-				MemoryUtil.memPutInt(a + 48 + 4L * r, InstanceRecordLayout.packNormal(x, y, z));
-			}
+			MemoryUtil.memPutInt(a + 48 + 4L * r, InstanceRecordLayout.packNormal(x, y, z));
 		}
 		MemoryUtil.memPutInt(a + 60, 1);
 	}
