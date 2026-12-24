@@ -1,6 +1,7 @@
 package com.ephemera.render.engine;
 
 import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.backend.InternalRenderPass;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -9,7 +10,6 @@ import com.mojang.blaze3d.textures.GpuTextureView;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
-import java.util.function.Supplier;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.RenderTypeFeatureRenderer;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
@@ -20,7 +20,7 @@ import net.minecraft.client.renderer.rendertype.PreparedRenderType;
  * itself. Render thread only.
  */
 public final class DrawRun {
-	private static final Supplier<String> LABEL = () -> "Immediate draws";
+	private static final InternalRenderPass.Label LABEL = () -> "Immediate draws";
 	private static int gate = -1;
 	private static RenderPass pass;
 	private static GpuTextureView color;

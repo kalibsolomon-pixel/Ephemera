@@ -120,6 +120,8 @@ plus run-merge tests.
 
 ## Behavior notes
 
+HUD refresh pacing saves the GUI and extraction operation only when a loaded in-world frame reuses the previous HUD. If the retained textures become invalid, late extraction consumes the accumulated frame time once. Starting another frame or invalidating the HUD clears the saved operation.
+
 - **Animated items.** Vanilla flags both sprite-animated and enchantment-glint items as `animated`, which makes
   `DynamicAtlasAllocator` free their slot every frame. Sprite-only items now keep the slot and are redrawn once per
   `TextureManager.tick()` (sprite animation only advances there). Glint items keep vanilla's per-frame redraw unless

@@ -5,6 +5,8 @@
     "client/java/com/ephemera/render/backend/GlCoherentWrites.java",
     "client/java/com/ephemera/render/backend/GlProgramBindings.java",
     "client/java/com/ephemera/mixin/client/backend/CommandEncoderRenderPassFastMixin.java",
+    "client/java/com/ephemera/mixin/client/backend/InternalRenderPassMixin.java",
+    "client/java/com/ephemera/render/backend/InternalRenderPass.java",
     "client/java/com/ephemera/mixin/client/backend/DynamicUniformStorageMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlDirectBufferFlushMixin.java",
     "client/java/com/ephemera/mixin/client/backend/GlIntelGen7BufferStorageMixin.java",

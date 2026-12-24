@@ -210,9 +210,23 @@ public final class FastLineWriter {
 		return putPair(addr, x, y, z, color, normal, w2);
 	}
 
-	private static long putPair(long addr, float x, float y, float z, int color, int normal, float width) {
-		putOne(addr, x, y, z, color, normal, width);
-		putOne(addr + STRIDE, x, y, z, color, normal, width);
+	static long putPair(long addr, float x, float y, float z, int color, int normal, float width) {
+		// Hitbox edges and caps duplicate each logical vertex. Pack it once
+		// and issue three adjacent stores per copy. Byte 19 is padding.
+		if (FastVertexBuffer.LITTLE_ENDIAN) {
+			long xy = (Float.floatToRawIntBits(x) & 0xffffffffL) | ((long) Float.floatToRawIntBits(y) << 32);
+			long zc = (Float.floatToRawIntBits(z) & 0xffffffffL) | ((long) color << 32);
+			long nw = (normal & 0xffffffL) | ((long) Float.floatToRawIntBits(width) << 32);
+			MemoryUtil.memPutLong(addr, xy);
+			MemoryUtil.memPutLong(addr + 8, zc);
+			MemoryUtil.memPutLong(addr + 16, nw);
+			MemoryUtil.memPutLong(addr + STRIDE, xy);
+			MemoryUtil.memPutLong(addr + STRIDE + 8, zc);
+			MemoryUtil.memPutLong(addr + STRIDE + 16, nw);
+		} else {
+			putOne(addr, x, y, z, color, normal, width);
+			putOne(addr + STRIDE, x, y, z, color, normal, width);
+		}
 		return addr + (STRIDE * 2L);
 	}
 

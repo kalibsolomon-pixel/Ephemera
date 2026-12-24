@@ -2,9 +2,11 @@ package com.ephemera.render.gui;
 
 import com.ephemera.core.gui.HudPacePolicy;
 import com.ephemera.platform.RenderPlatform;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Gui;
 import net.minecraft.client.renderer.state.WindowRenderState;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
@@ -32,7 +34,8 @@ public final class HudPacer {
 	private static boolean skipped;
 	private static boolean paceable;
 	private static boolean kept;
-	private static @Nullable Runnable skippedExtraction;
+	private static @Nullable Operation<Void> skippedExtraction;
+	private static @Nullable Gui skippedGui;
 
 	// What the kept HUD was laid out for.
 	private static long epoch;
@@ -51,9 +54,30 @@ public final class HudPacer {
 
 	private HudPacer() {}
 
-	/** True to leave out this frame's HUD extraction. {@code extraction} runs it later if needed. */
-	public static boolean skip(Minecraft mc, DeltaTracker delta, boolean inWorld, Runnable extraction) {
+	// Store only a skipped call, without a capturing Runnable on every frame.
+	public static void extract(Minecraft mc, Gui gui, DeltaTracker delta, boolean inWorld,
+			boolean resourcesLoaded, Operation<Void> original) {
+		if (skip(mc, delta, inWorld && resourcesLoaded)) {
+			skippedGui = gui;
+			skippedExtraction = original;
+		} else {
+			runExtraction(gui, delta, inWorld, resourcesLoaded, original);
+		}
+	}
+
+	private static void runExtraction(Gui gui, DeltaTracker delta, boolean inWorld,
+			boolean resourcesLoaded, Operation<Void> original) {
+		extracting(true);
+		try {
+			original.call(gui, delta(delta), inWorld, resourcesLoaded);
+		} finally {
+			extracting(false);
+		}
+	}
+
+	private static boolean skip(Minecraft mc, DeltaTracker delta, boolean inWorld) {
 		skipped = false;
+		skippedGui = null;
 		skippedExtraction = null;
 		paceable = GuiFeatures.get().hudRefreshPacing && inWorld && mc.player != null
 			&& mc.gui.screen() == null && mc.gui.overlay() == null;
@@ -72,7 +96,6 @@ public final class HudPacer {
 		DELTA.add(delta);
 		if (POLICY.canReuse(now, tickFrame) && kept && current(mc)) {
 			skipped = true;
-			skippedExtraction = extraction;
 			return true;
 		}
 		POLICY.built(now);
@@ -111,14 +134,18 @@ public final class HudPacer {
 	}
 
 	public static void extractLate() {
-		Runnable extraction = skippedExtraction;
+		Operation<Void> extraction = skippedExtraction;
+		Gui gui = skippedGui;
 		skipped = false;
 		skippedExtraction = null;
-		if (extraction != null) {
+		skippedGui = null;
+		if (extraction != null && gui != null) {
 			Minecraft mc = Minecraft.getInstance();
 			POLICY.built(System.nanoTime());
 			remember(mc);
-			extraction.run();
+			// Only loaded, in-world frames can be skipped. DELTA holds the
+			// accumulated time including this frame until extraction finishes.
+			runExtraction(gui, DELTA, true, true, extraction);
 		}
 	}
 
@@ -139,6 +166,7 @@ public final class HudPacer {
 		player = null;
 		skipped = false;
 		skippedExtraction = null;
+		skippedGui = null;
 		DELTA.reset();
 		POLICY.invalidate();
 	}

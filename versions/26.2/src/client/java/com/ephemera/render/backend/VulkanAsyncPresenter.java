@@ -757,6 +757,13 @@ public final class VulkanAsyncPresenter {
 	private static final long WORKER_SPIN_NS = LOW_CORE_CPU ? 40_000L : 80_000L;
 	private static final long CAPTURE_WORKER_SPIN_NS = 40_000L;
 
+	// After repeated idle gaps the next frame is far enough away that the full
+	// spin only burns CPU. Keep the full window between submit and present.
+	static long idleSpinNs(boolean capture, boolean afterSubmit, int misses) {
+		long normal = capture ? CAPTURE_WORKER_SPIN_NS : WORKER_SPIN_NS;
+		return !afterSubmit && misses >= 8 ? 20_000L : normal;
+	}
+
 	private static void runLoop(boolean presentLane) {
 		try {
 			workerSetup.run();
@@ -765,6 +772,8 @@ public final class VulkanAsyncPresenter {
 		}
 		Jobs jobs = presentLane ? PRESENT_JOBS : JOBS;
 		boolean capturePrio = false;
+		int idleMisses = 0;
+		boolean afterSubmit = false;
 		while (!stopWorkers) {
 			boolean wantCapturePrio = CaptureOptimizationService.isCaptureActive();
 			if (wantCapturePrio != capturePrio) {
@@ -777,7 +786,8 @@ public final class VulkanAsyncPresenter {
 			long h = presentLane ? presentHead : head;
 			if (h == (presentLane ? presentTail : tail)) {
 				long spinStart = System.nanoTime();
-				long workerSpin = capturePrio ? CAPTURE_WORKER_SPIN_NS : WORKER_SPIN_NS;
+				long workerSpin = idleSpinNs(capturePrio, afterSubmit, idleMisses);
+				boolean parked = false;
 				int spins = 0;
 				while (h == (presentLane ? presentTail : tail) && !stopWorkers) {
 					Thread.onSpinWait();
@@ -785,15 +795,18 @@ public final class VulkanAsyncPresenter {
 						setParked(presentLane, true);
 						if (h == (presentLane ? presentTail : tail)
 							&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
+							parked = true;
 							LockSupport.park(VulkanAsyncPresenter.class);
 						}
 						setParked(presentLane, false);
 						break;
 					}
 				}
+				if (!afterSubmit) idleMisses = parked ? Math.min(8, idleMisses + 1) : 0;
 				continue;
 			}
 			int i = (int) (h & RING_MASK);
+			afterSubmit = jobs.type[i] == JOB_SUBMIT;
 			switch (jobs.type[i]) {
 				case JOB_SUBMIT -> runSubmit(i);
 				case JOB_PRESENT -> runPresent(jobs, i, presentLane);

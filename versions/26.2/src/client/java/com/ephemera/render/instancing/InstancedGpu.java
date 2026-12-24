@@ -3,6 +3,7 @@ package com.ephemera.render.instancing;
 import com.ephemera.core.render.InstanceRecordLayout;
 import com.ephemera.core.render.ParticleSnapshotLayout;
 import com.ephemera.mixin.client.fastwrite.QuadParticleStorageAccess;
+import com.ephemera.render.backend.InternalRenderPass;
 import com.ephemera.render.culling.QuadParticleStateDirectAccess;
 import com.ephemera.render.instancing.InstanceBuffers.Slot;
 import com.mojang.blaze3d.GpuFormat;
@@ -35,7 +36,6 @@ import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
-import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.StagedVertexBuffer;
@@ -74,7 +74,7 @@ public final class InstancedGpu {
 	private static final Identifier INSTANCED_ENTITY_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_entity");
 	private static final Identifier INSTANCED_GLINT_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_glint");
 	private static final Identifier INSTANCED_PARTICLE_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_particle");
-	private static final Supplier<String> MODEL_PASS_LABEL = () -> "Ephemera instanced models";
+	private static final InternalRenderPass.Label MODEL_PASS_LABEL = () -> "Ephemera instanced models";
 
 	public static final VertexFormat MODEL_GEOMETRY = VertexFormat.builder(0)
 		.addAttribute("Position", GpuFormat.RGB32_FLOAT)

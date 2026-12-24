@@ -1,5 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.mixin.ClientMixinIntrospection;
+import com.ephemera.render.backend.InternalRenderPass;
 import com.ephemera.render.backend.RenderPassDescriptorReuseAccess;
 import com.mojang.blaze3d.systems.CommandEncoder;
 import com.mojang.blaze3d.systems.GpuDeviceBackend;
@@ -53,6 +55,7 @@ abstract class CommandEncoderRenderPassFastMixin {
 	/** First finish callback vanilla built for this encoder; every later one is equivalent. */
 	@Unique
 	private Runnable ephemera$onFinish;
+	@Unique private RenderPass ephemera$internalPass;
 
 	/**
 	 * Vanilla builds a {@code this::...} finish callback for every pass. It only captures this
@@ -67,13 +70,26 @@ abstract class CommandEncoderRenderPassFastMixin {
 		GpuDeviceBackend device,
 		List<RenderPassDescriptor.Attachment<Optional<Vector4fc>>> colorAttachments,
 		Runnable onFinish,
-		RenderPass.RenderArea renderArea
+		RenderPass.RenderArea renderArea,
+		RenderPassDescriptor descriptor
 	) {
 		Runnable finish = this.ephemera$onFinish;
 		if (finish == null) {
 			this.ephemera$onFinish = finish = onFinish;
 		}
-		return new RenderPass(backend, device, colorAttachments, finish, renderArea);
+		// Public passes must stay closed forever, even when the backend is reused.
+		// The private descriptor keeps its one attachment list for this encoder's lifetime.
+		boolean internal = descriptor == ephemera$reusableDescriptor
+			&& descriptor.label() instanceof InternalRenderPass.Label
+			&& !ClientMixinIntrospection.hasForeignMixins(RenderPass.class)
+			&& !ClientMixinIntrospection.hasForeignMixins(CommandEncoder.class);
+		if (internal && ephemera$internalPass instanceof InternalRenderPass cached
+				&& cached.ephemera$reopen(backend, renderArea)) {
+			return ephemera$internalPass;
+		}
+		RenderPass pass = new RenderPass(backend, device, colorAttachments, finish, renderArea);
+		if (internal) ephemera$internalPass = pass;
+		return pass;
 	}
 
 	@Redirect(

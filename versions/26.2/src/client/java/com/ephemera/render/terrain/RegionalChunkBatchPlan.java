@@ -1,6 +1,7 @@
 package com.ephemera.render.terrain;
 
 import com.ephemera.core.terrain.IndirectCommandList;
+import com.ephemera.render.backend.InternalRenderPass;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.terrain.gl.GlSingleMdiTerrain;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
@@ -71,6 +72,9 @@ import java.util.OptionalDouble;
  * Render thread only.
  */
 public final class RegionalChunkBatchPlan {
+	private static final InternalRenderPass.Label[] PASS_LABELS = Arrays.stream(ChunkSectionLayerGroup.values())
+		.map(group -> (InternalRenderPass.Label) () -> "Section layers for " + group.label())
+		.toArray(InternalRenderPass.Label[]::new);
 	private static final ChunkSectionLayer[] LAYERS = ChunkSectionLayer.values();
 	private static final int TRANSLUCENT = ChunkSectionLayer.TRANSLUCENT.ordinal();
 	private static final GpuBufferSlice[] NO_SLICES = new GpuBufferSlice[0];
@@ -846,7 +850,7 @@ public final class RegionalChunkBatchPlan {
 		boolean bindBatch = glSingleMdi && !wireframe;
 
 		try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
-			() -> "Section layers for " + group.label(),
+			PASS_LABELS[group.ordinal()],
 			target.getColorTextureView(), Optional.empty(),
 			target.getDepthTextureView(), OptionalDouble.empty())) {
 			GpuTextureView lightmap = minecraft.gameRenderer.lightmap();
