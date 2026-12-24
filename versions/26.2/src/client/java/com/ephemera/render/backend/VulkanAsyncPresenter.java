@@ -150,6 +150,8 @@ public final class VulkanAsyncPresenter {
 	private static final long[] workerArriveId = {-1L, -1L, -1L, -1L};
 	private static final long[] workerArriveNs = new long[4];
 	private static volatile Throwable asyncError;
+	/** Sticky terminal failure flag so early render-thread consumption of asyncError cannot strand lane 1. */
+	private static volatile boolean submitFailed;
 	private static volatile boolean uncappedPresent;
 	private static volatile boolean surfaceReady;
 
@@ -243,7 +245,10 @@ public final class VulkanAsyncPresenter {
 		@Override
 		public void waitQueueIdle(VkQueue queue) {
 			if (queue != null) {
-				VK12.vkQueueWaitIdle(queue);
+				int result = VK12.vkQueueWaitIdle(queue);
+				if (result != VK12.VK_SUCCESS) {
+					throw new IllegalStateException("vkQueueWaitIdle failed with VkResult " + result);
+				}
 			}
 		}
 	};
@@ -320,7 +325,13 @@ public final class VulkanAsyncPresenter {
 			try {
 				backend.waitQueueIdle(prev);
 			} catch (Throwable t) {
-				LOGGER.warn("Failed to idle Vulkan dual presentation queue during teardown: {}", t.toString());
+				LOGGER.error("Failed to idle Vulkan dual presentation queue during teardown: {}", t.toString());
+				if (asyncError == null) {
+					asyncError = t;
+				}
+				submitFailed = true;
+				dualQueue = queue;
+				checkAsyncError();
 			}
 		}
 		dualQueue = queue;
@@ -472,7 +483,7 @@ public final class VulkanAsyncPresenter {
 		directArriveNs[s] = nowNs;
 		lastEnqueuedSubmitIndex = submitIndex;
 		// Direct submits run with both lanes idle, so no worker writes this concurrently.
-		if (submitIndex > lastSubmittedIndex) {
+		if (!submitFailed && submitIndex > lastSubmittedIndex) {
 			lastSubmittedIndex = submitIndex;
 		}
 	}
@@ -501,6 +512,7 @@ public final class VulkanAsyncPresenter {
 
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
+		submitFailed = false;
 		lastSubmittedIndex = Long.MIN_VALUE;
 		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
@@ -895,6 +907,13 @@ public final class VulkanAsyncPresenter {
 		VulkanQueue.Submission submission = JOBS.submission[i];
 		long submitIndex = JOBS.submitIndex[i];
 		JOBS.submission[i] = null;
+		if (submitFailed) {
+			Thread p = presentWorker;
+			if (p != null) {
+				LockSupport.unpark(p);
+			}
+			return;
+		}
 		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
 		long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 		boolean submitted = false;
@@ -906,6 +925,7 @@ public final class VulkanAsyncPresenter {
 			if (asyncError == null) {
 				asyncError = t;
 			}
+			submitFailed = true;
 		}
 		if (VulkanDiagTracker.ENABLED) {
 			long dt = System.nanoTime() - t0;
@@ -942,7 +962,7 @@ public final class VulkanAsyncPresenter {
 	 * Returns false if lane 0 failed or died, in which case the present is skipped.
 	 */
 	private static boolean awaitSubmitIssued(long required) {
-		if (asyncError != null) {
+		if (submitFailed || asyncError != null) {
 			return false;
 		}
 		if (lastSubmittedIndex >= required) {
@@ -952,12 +972,12 @@ public final class VulkanAsyncPresenter {
 		int spins = 0;
 		try {
 			while (lastSubmittedIndex < required) {
-				if (asyncError != null) {
+				if (submitFailed || asyncError != null) {
 					return false;
 				}
 				if ((++spins & 31) == 0 && System.nanoTime() - start >= WORKER_SPIN_NS) {
 					presentWorkerAwaitsSubmit = true;
-					if (asyncError != null) {
+					if (submitFailed || asyncError != null) {
 						return false;
 					}
 					if (lastSubmittedIndex >= required) {
@@ -965,14 +985,14 @@ public final class VulkanAsyncPresenter {
 					}
 					Thread w = worker;
 					if (w == null || !w.isAlive()) {
-						return asyncError == null && lastSubmittedIndex >= required;
+						return !submitFailed && asyncError == null && lastSubmittedIndex >= required;
 					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
 					Thread.onSpinWait();
 				}
 			}
-			return asyncError == null;
+			return !submitFailed && asyncError == null;
 		} finally {
 			presentWorkerAwaitsSubmit = false;
 		}
@@ -1010,7 +1030,7 @@ public final class VulkanAsyncPresenter {
 			int presRes;
 			long preWaitStart = VulkanDiagTracker.ENABLED && presentLane ? System.nanoTime() : 0L;
 			long reqSubmit = jobs.requiredSubmit[i];
-			boolean submitReady = asyncError == null
+			boolean submitReady = !submitFailed && asyncError == null
 				&& (presentLane
 					? awaitSubmitIssued(reqSubmit)
 					: (reqSubmit == Long.MIN_VALUE || lastSubmittedIndex >= reqSubmit));
@@ -1063,11 +1083,11 @@ public final class VulkanAsyncPresenter {
 		jobs.device[i] = null;
 		try {
 			int prevPres = latestPresentResult;
-			if (asyncError == null && usable(prevPres)) {
+			if (!submitFailed && asyncError == null && usable(prevPres)) {
 				long packed = backend.acquire(jobs, device, jobs.swapchain[i], jobs.acquireSem[i]);
 				ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
 			} else {
-				ACQUIRES.publish(false, asyncError != null ? VK12.VK_ERROR_DEVICE_LOST : prevPres, -1);
+				ACQUIRES.publish(false, (submitFailed || asyncError != null) ? VK12.VK_ERROR_DEVICE_LOST : prevPres, -1);
 			}
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter pre-acquire", t);

@@ -76,6 +76,9 @@ public final class LegacyGlDxgiBridge {
 			GlDxgiAsyncPresenter.noteNativeFrame();
 			return false;
 		}
+		if (!retireOldestFenceBeforeBlit()) {
+			return false;
+		}
 		resetGlState.run();
 		if (GlDxgiAsyncPresenter.tryBlitAndQueue(
 			win.handle(),
@@ -89,7 +92,9 @@ public final class LegacyGlDxgiBridge {
 			false,
 			0L
 		)) {
-			enforceInFlightFenceCap();
+			if (!recordCurrentFrameFence()) {
+				return false;
+			}
 			dxgiPresentedThisFrame = true;
 			return true;
 		}
@@ -127,19 +132,36 @@ public final class LegacyGlDxgiBridge {
 		GlDxgiAsyncPresenter.destroy();
 	}
 
-	private static void enforceInFlightFenceCap() {
+	private static boolean retireOldestFenceBeforeBlit() {
 		int idx = throttleCursor;
 		long old = throttleFences[idx];
-		if (old != 0L) {
-			int status = GL32C.glClientWaitSync(old, 0, 0L);
-			if (status == GL32C.GL_TIMEOUT_EXPIRED) {
-				GL32C.glClientWaitSync(old, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, THROTTLE_WAIT_TIMEOUT_NS);
-			}
-			GL32C.glDeleteSync(old);
-			throttleFences[idx] = 0L;
+		if (old == 0L) {
+			return true;
 		}
-		throttleFences[idx] = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		throttleCursor = (idx + 1) % throttleFences.length;
+		int status = GL32C.glClientWaitSync(old, 0, 0L);
+		if (status == GL32C.GL_TIMEOUT_EXPIRED) {
+			status = GL32C.glClientWaitSync(old, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, THROTTLE_WAIT_TIMEOUT_NS);
+		}
+		GL32C.glDeleteSync(old);
+		throttleFences[idx] = 0L;
+		if (status != GL32C.GL_ALREADY_SIGNALED && status != GL32C.GL_CONDITION_SATISFIED) {
+			deleteThrottleFences();
+			GlDxgiAsyncPresenter.hideAndDrain();
+			return false;
+		}
+		return true;
+	}
+
+	private static boolean recordCurrentFrameFence() {
+		long fence = GL32C.glFenceSync(GL32C.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		if (fence == 0L) {
+			deleteThrottleFences();
+			GlDxgiAsyncPresenter.hideAndDrain();
+			return false;
+		}
+		throttleFences[throttleCursor] = fence;
+		throttleCursor = (throttleCursor + 1) % throttleFences.length;
+		return true;
 	}
 
 	private static void deleteThrottleFences() {

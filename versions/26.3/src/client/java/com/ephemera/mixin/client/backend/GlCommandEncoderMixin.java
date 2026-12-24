@@ -183,11 +183,18 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 		original.call(memory);
 	}
 
+	@Inject(method = "transientMemory", at = @At("HEAD"), require = 0)
+	private void ephemera$drainBeforeTransientMemory(CallbackInfoReturnable<?> cir) {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
+	}
+
 	@Inject(
 		method = {
-			"transientMemory", "writeToBuffer", "copyToBuffer", "writeToTexture",
+			"writeToBuffer", "copyToBuffer", "writeToTexture",
 			"copyBufferToTexture", "copyTextureToBuffer", "copyTextureToTexture",
-			"clearColorTexture", "clearColorAndDepthTextures", "presentTexture", "writeTimestamp"
+			"clearColorTexture", "clearDepthTexture", "clearColorAndDepthTextures", "presentTexture", "writeTimestamp"
 		},
 		at = @At("HEAD"),
 		require = 0

@@ -49,7 +49,7 @@ abstract class ClimateRTreeNodeFastMixin {
 	 * @reason Unrolled inline primitive-field 7D AABB squared distance (zero Parameter[] object chasing).
 	 */
 	@Overwrite
-	protected long distance(long[] values) {
+	public long distance(long[] values) {
 		if (!this.ep$is7D || this.parameterSpace.length != 7) {
 			long distance = 0L;
 			for (int axis = 0; axis < this.parameterSpace.length; axis++) {

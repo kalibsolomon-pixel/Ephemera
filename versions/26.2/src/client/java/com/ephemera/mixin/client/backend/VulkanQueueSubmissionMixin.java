@@ -1,8 +1,13 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.VulkanSubmissionSingleStage;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import java.util.List;
+import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VkQueue;
+import org.lwjgl.vulkan.VkSubmitInfo2;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -41,6 +46,23 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 			return true;
 		}
 		return commandBuffers.isEmpty();
+	}
+
+	@WrapOperation(
+		method = "close",
+		at = @At(
+			value = "INVOKE",
+			target = "Lorg/lwjgl/vulkan/KHRSynchronization2;vkQueueSubmit2KHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkSubmitInfo2$Buffer;J)I"
+		)
+	)
+	private int ephemera$checkSubmitResult(VkQueue queue, VkSubmitInfo2.Buffer submits, long fence,
+										   Operation<Integer> original) {
+		int result = original.call(queue, submits, fence);
+		if (result != VK10.VK_SUCCESS) {
+			this.closed = true;
+			throw new IllegalStateException("vkQueueSubmit2KHR failed with VkResult " + result);
+		}
+		return result;
 	}
 
 	@Override

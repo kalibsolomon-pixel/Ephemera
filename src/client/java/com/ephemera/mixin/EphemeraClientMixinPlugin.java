@@ -17,6 +17,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	private static final Set<String> LEGACY_AURORA_ADAPTERS = Set.of(
 		"AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin"
 	);
+	private static final Set<String> LEGACY_DXGI_MIXINS = Set.of(
+		"GlCommandEncoderDxgiMixin", "GlDeviceDxgiSwapMixin",
+		"RenderSystemDxgiSwapMixin", "WindowDxgiLifecycleMixin"
+	);
 
 	private static boolean auroraHasNativeBridge() {
 		return FabricLoader.getInstance().isModLoaded("aurora")
@@ -153,6 +157,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlSurfaceMixin", "vulkanmod");
+		for (String m : LEGACY_DXGI_MIXINS) {
+			registerYield(m, "vulkanmod");
+		}
 		registerYield("GpuSurfacePresentModeMixin", "vulkanmod");
 		registerYield("MouseBufferedRawInputMixin", "ixeris");
 		registerYield("SdlMotionEventMixin", "ixeris");
@@ -394,6 +401,14 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			&& disabledViaProp.contains("GlCommandEncoderMixin")) {
 			MixinHealth.recordStoodDown(simple, "GlCommandEncoderMixin disabled");
 			return false;
+		}
+		if (LEGACY_DXGI_MIXINS.contains(simple)) {
+			for (String peer : LEGACY_DXGI_MIXINS) {
+				if (disabledViaProp.contains(peer)) {
+					MixinHealth.recordStoodDown(simple, peer + " disabled");
+					return false;
+				}
+			}
 		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
 	}

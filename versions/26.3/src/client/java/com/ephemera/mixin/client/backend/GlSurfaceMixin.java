@@ -73,6 +73,8 @@ abstract class GlSurfaceMixin {
 			priorSubmitIdx = bridge.ephemera$currentSubmitIndex() - 1L;
 		}
 		GlStateManager._disableScissorTest();
+		GlStateManager._viewport(0, 0, textureView.getWidth(0), textureView.getHeight(0));
+		GlStateManager._depthMask(true);
 		GlStateManager._colorMask(15);
 		if (GlDxgiAsyncPresenter.tryBlitAndQueue(
 			this.windowHandle,

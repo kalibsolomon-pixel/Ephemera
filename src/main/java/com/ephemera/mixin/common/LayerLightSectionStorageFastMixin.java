@@ -54,7 +54,7 @@ abstract class LayerLightSectionStorageFastMixin<M extends DataLayerStorageMap<M
 	 *         while preserving exact vanilla light section removal and queue-application semantics.
 	 */
 	@Overwrite
-	protected void markNewInconsistencies(LightEngine<M, ?> engine) {
+	public void markNewInconsistencies(LightEngine<M, ?> engine) {
 		if (!this.hasInconsistencies) {
 			return;
 		}
@@ -110,7 +110,7 @@ abstract class LayerLightSectionStorageFastMixin<M extends DataLayerStorageMap<M
 	 *         per-section {@link SectionPos} allocations (~5.3 MB/6 s across GUI/chunk bursts).
 	 */
 	@Overwrite
-	protected void swapSectionMap() {
+	public void swapSectionMap() {
 		if (!this.changedSections.isEmpty()) {
 			M copy = this.updatingSectionData.copy();
 			copy.disableCache();

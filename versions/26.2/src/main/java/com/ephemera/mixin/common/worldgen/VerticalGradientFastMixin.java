@@ -30,7 +30,7 @@ abstract class VerticalGradientFastMixin extends SurfaceRules.LazyYCondition {
 	 */
 	@Overwrite
 	@Override
-	protected boolean compute() {
+	public boolean compute() {
 		int y = this.context.blockY;
 		if (y <= this.val$trueAtAndBelow) {
 			return true;

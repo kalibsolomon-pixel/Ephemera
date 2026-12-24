@@ -32,7 +32,7 @@
  		ephemera$deferRetirementArmed = false;
  		ephemera$hasDeferredRetirement = false;
  		ephemera$externallyCompletedSubmit = -1L;
-@@ -281,17 +285,17 @@
+@@ -288,17 +292,17 @@
  	@Redirect(method = "createRenderPass",
  		at = @At(value = "NEW", target = "com/mojang/renderpearl/backend/opengl/GlRenderPass"))
  	private GlRenderPass ephemera$borrowPass(GlCommandEncoder encoder, GlDevice device,
@@ -54,7 +54,7 @@
  		}
  		ephemera$activePass = pass;
  		return pass;
-@@ -330,6 +334,7 @@
+@@ -337,6 +341,7 @@
  			return true;
  		}
  		if (submitIndex <= ephemera$externallyCompletedSubmit) {
@@ -62,7 +62,7 @@
  			GL33C.glDeleteSync(fence);
  			fences[slot] = 0L;
  			return true;
-@@ -343,6 +348,7 @@
+@@ -350,6 +355,7 @@
  				return false;
  			}
  		}
@@ -70,7 +70,7 @@
  		int status = timeoutNs == -1L && ephemera$frameWait != null
  				&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe())
  			? ephemera$frameWait.await(fence, timeoutNs)
-@@ -355,7 +361,7 @@
+@@ -362,7 +368,7 @@
  			return false;
  		}
  		if (status == GL_WAIT_FAILED) {
@@ -79,7 +79,7 @@
  		}
  		GL33C.glDeleteSync(fence);
  		fences[slot] = 0L;
-@@ -412,7 +418,7 @@
+@@ -419,7 +425,7 @@
  	}
  
  	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
@@ -88,7 +88,7 @@
  	private void ephemera$setMipParameter(int target, int parameter, int level, Operation<Void> original,
  			@Local GlTexture texture) {
  		if (ephemera$isSetupDispatchActive() && texture instanceof GlTextureMipState state) {
-@@ -427,7 +433,7 @@
+@@ -434,7 +440,7 @@
  	}
  
  	@WrapOperation(method = "executeDrawIndirect", at = @At(value = "INVOKE",
