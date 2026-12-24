@@ -311,10 +311,12 @@ final class PresentPipelineOrderTest {
 		assertTrue(presentEntered.await(3, TimeUnit.SECONDS), "lane 1 did not enter present");
 
 		// Frame 11 fails on lane 0 while its present is queued behind frame 10 on lane 1.
+		submitGate = new CountDownLatch(1);
 		submitFailedLatch = new CountDownLatch(1);
 		submitFailure = new IllegalStateException("device lost during submit 11");
 		VulkanAsyncPresenter.enqueueSubmit(null, 11L);
 		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 101L, 1, 303L, 4, 0L);
+		submitGate.countDown();
 		assertTrue(submitFailedLatch.await(3, TimeUnit.SECONDS), "lane 0 did not run failing submit");
 
 		// Wait until lane 0 has published asyncError + submitFailed and finished the slot.
@@ -323,7 +325,6 @@ final class PresentPipelineOrderTest {
 		while (!consumed && System.nanoTime() < deadline) {
 			try {
 				VulkanAsyncPresenter.enqueueSubmit(null, 12L);
-				// Should not succeed once error is visible; if submit 12 slipped in before catch wrote asyncError, retry.
 			} catch (IllegalStateException expected) {
 				consumed = true;
 			}
@@ -341,6 +342,13 @@ final class PresentPipelineOrderTest {
 		assertTrue(System.nanoTime() - idleStart < TimeUnit.SECONDS.toNanos(2), "awaitIdle hung after early error consumption");
 		assertFalse(calls.stream().anyMatch(c -> c.startsWith("present 1 ")), "failed submit authorized present 1: " + calls);
 		assertFalse(calls.stream().anyMatch(c -> c.startsWith("acquire 303")), "failed submit authorized acquire: " + calls);
+		// Already-published submit 10 stays submitted, while unpublished submit 11+ must never pass awaitSubmitted().
+		assertTrue(VulkanAsyncPresenter.isSubmitted(10L));
+		VulkanAsyncPresenter.awaitSubmitted(10L);
+		assertFalse(VulkanAsyncPresenter.isSubmitted(11L));
+		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(11L));
+		assertFalse(VulkanAsyncPresenter.isSubmitted(13L));
+		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(13L));
 	}
 
 	@Test

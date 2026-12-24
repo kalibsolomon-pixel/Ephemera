@@ -519,9 +519,9 @@ public final class VulkanAsyncPresenter {
 		Arrays.fill(workerArriveId, -1L);
 	}
 
-	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing is queued). */
+	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing failed and nothing is queued). */
 	public static boolean isSubmitted(long submitIndex) {
-		return lastSubmittedIndex >= submitIndex || head == tail;
+		return lastSubmittedIndex >= submitIndex || (!submitFailed && head == tail);
 	}
 
 	/** Waits until {@code vkQueueSubmit2KHR} has been issued for {@code targetSubmitIndex}. */
@@ -530,6 +530,9 @@ public final class VulkanAsyncPresenter {
 			awaitCondition(COND_SUBMITTED, targetSubmitIndex);
 		}
 		checkAsyncError();
+		if (submitFailed && lastSubmittedIndex < targetSubmitIndex) {
+			throw new IllegalStateException("Async Vulkan queue submission failed before submit index " + targetSubmitIndex);
+		}
 	}
 
 	/** Waits until every queued job on both lanes has finished touching its queue and the swapchain. */
