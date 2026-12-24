@@ -16,6 +16,7 @@ Add each name below to the client mixin list. Names are relative to `com.ephemer
 | `backend.SeparateVertexArrayCacheMixin` | `backendGlDispatchCache` | `sodium`, `vulkanmod` | `VertexArrayCache$Separate` |
 | `backend.MinecraftGlDebugOptionsMixin` | `backendGlNoErrorContext` | `iris`, `oculus`, `vulkanmod` | `Minecraft` |
 | `backend.WindowGlNoErrorMixin` | `backendGlNoErrorContext` | `iris`, `oculus`, `vulkanmod` | `Window` |
+| `backend.VulkanSubmitRetryMixin` | `backendVulkanModernGpu` or `terrainVulkanMeshShaders` | `vulkanmod` | `VulkanCommandEncoder` on 26.2 and 26.3 |
 | `backend.VulkanRenderPassMixin` | `backendVulkanDispatchCache` | `vulkanmod` | `VulkanRenderPass` |
 | `backend.VulkanTextureBindingAccess` | `backendVulkanDispatchCache` | `vulkanmod` | `VulkanRenderPass$TextureViewAndSampler` |
 | `backend.VulkanBufferViewMixin` | `backendVulkanBufferViewCache` | `vulkanmod` | `VulkanRenderPass` |
@@ -31,6 +32,10 @@ Add each name below to the client mixin list. Names are relative to `com.ephemer
 | `fastwrite.PoseStackPoseAccess` | Either dispatch cache | `sodium`, `iris`, `oculus`, `vulkanmod`, `immediatelyfast` | `PoseStack$Pose` |
 
 “Either dispatch cache” means `backendGlDispatchCache || backendVulkanDispatchCache` at mixin registration. During emission the active vanilla backend selects its own flag when the flags differ. There are no static `init()` hooks for this module. The existing `EphemeraApi` shader service supplies the live external-pack check for GL dispatch.
+
+## Vulkan frame timeouts
+
+On 26.2 and 26.3, if the five-second frame wait expires, Ephemera checks the same submission again for up to one second. The normal wait checks the worker and timeline counter before blocking. Only confirmed completion lets Minecraft reuse the command pool. A second timeout still takes Minecraft's crash path, and device or worker errors propagate immediately. The log records the submission number and retry outcome. Fence polls, input pacing and the built-in retry on 26.4 and later are unchanged.
 
 ## State and lifetime
 
