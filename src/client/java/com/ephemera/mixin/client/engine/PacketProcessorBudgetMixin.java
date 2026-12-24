@@ -2,9 +2,6 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.util.Queue;
 import java.util.function.BooleanSupplier;
 import net.minecraft.network.PacketProcessor;
@@ -26,6 +23,10 @@ import org.spongepowered.asm.mixin.Unique;
  * callers while leaving vanilla {@link PacketProcessor#processQueuedPackets()} completely
  * untouched for the integrated/dedicated server thread and all non-gameplay callers.
  *
+ * <p>Uses the remappable {@link PacketProcessorEntryAccess} mixin instead of reflective Mojang
+ * names so budgeting remains active in intermediary-remapped production jars (e.g. 1.21.11) and
+ * degrades cleanly to vanilla drain if the companion mixin did not apply.
+ *
  * <p>After the deadline, yield at chunk boundaries. On a simulation tick finish the contiguous
  * gameplay batch. Between ticks, also yield before spawning another entity and limit the tail
  * of lightweight packets. No packet can bypass a deferred entry.
@@ -36,51 +37,16 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	@Shadow private boolean closed;
 	@Shadow public abstract void processQueuedPackets();
 
-	@Unique
-	private static final MethodHandle EPHEMERA$HANDLE = ephemera$resolveHandle();
-	@Unique
-	private static final MethodHandle EPHEMERA$PACKET = ephemera$resolvePacketGetter();
-
-	@Unique
-	private static MethodHandle ephemera$resolveHandle() {
-		try {
-			Class<?> entryClass = Class.forName("net.minecraft.network.PacketProcessor$ListenerAndPacket");
-			MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(entryClass, MethodHandles.lookup());
-			MethodHandle mh = lookup.findVirtual(entryClass, "handle", MethodType.methodType(void.class));
-			return mh.asType(MethodType.methodType(void.class, Object.class));
-		} catch (Throwable t) {
-			return null;
-		}
-	}
-
-	@Unique
-	private static MethodHandle ephemera$resolvePacketGetter() {
-		try {
-			Class<?> entryClass = Class.forName("net.minecraft.network.PacketProcessor$ListenerAndPacket");
-			MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(entryClass, MethodHandles.lookup());
-			MethodHandle mh = lookup.findVirtual(entryClass, "packet", MethodType.methodType(Packet.class));
-			return mh.asType(MethodType.methodType(Object.class, Object.class));
-		} catch (Throwable t) {
-			return null;
-		}
-	}
-
 	@Unique private static final int EPHEMERA$PKT_LIGHT = 0;
 	@Unique private static final int EPHEMERA$PKT_HEAVY = 1;
 	@Unique private static final int EPHEMERA$PKT_EXEMPT = 2;
 
 	@Unique
 	private static int ephemera$classifyPacket(Object entry, boolean tick) {
-		MethodHandle getter = EPHEMERA$PACKET;
-		if (getter == null || entry == null) {
+		if (!(entry instanceof PacketProcessorEntryAccess access)) {
 			return EPHEMERA$PKT_HEAVY;
 		}
-		Object packet;
-		try {
-			packet = getter.invokeExact(entry);
-		} catch (Throwable t) {
-			return EPHEMERA$PKT_HEAVY;
-		}
+		Packet<?> packet = access.ephemera$packet();
 		// Never defer an immediately-ready chunk batch terminator past the frame boundary:
 		// acknowledging it promptly prevents artificial inflation of server chunk-batch timing
 		// while preserving strict FIFO ordering.
@@ -104,8 +70,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 
 	@Override
 	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
-		MethodHandle handle = EPHEMERA$HANDLE;
-		if (handle == null || deadlineNs == Long.MAX_VALUE) {
+		if (deadlineNs == Long.MAX_VALUE) {
 			this.processQueuedPackets();
 			return false;
 		}
@@ -114,17 +79,21 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 		}
 		int gameplayTailPackets = 0;
 		while (!this.closed) {
+			Object peeked = this.packetsToBeHandled.peek();
+			if (peeked == null) {
+				return false;
+			}
+			// Guard before polling: if the companion accessor mixin did not apply or a foreign
+			// entry was queued, fall back to vanilla processQueuedPackets() without dropping it.
+			if (!(peeked instanceof PacketProcessorEntryAccess)) {
+				this.processQueuedPackets();
+				return false;
+			}
 			Object entry = this.packetsToBeHandled.poll();
 			if (entry == null) {
 				return false;
 			}
-			try {
-				handle.invokeExact(entry);
-			} catch (RuntimeException | Error e) {
-				throw e;
-			} catch (Throwable t) {
-				throw new RuntimeException(t);
-			}
+			((PacketProcessorEntryAccess) entry).ephemera$handle();
 			if (this.closed || this.packetsToBeHandled.isEmpty()) {
 				return false;
 			}

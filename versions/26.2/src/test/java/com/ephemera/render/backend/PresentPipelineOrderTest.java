@@ -360,6 +360,29 @@ final class PresentPipelineOrderTest {
 	}
 
 	@Test
+	void blockedWorkerHitsBoundedDeadlineInsteadOfHangingForever() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(80);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 20L);
+		long start = System.nanoTime();
+		try {
+			IllegalStateException ex = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(20L));
+			long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+			assertTrue(elapsedMs < 1500L, "awaitSubmitted waited too long: " + elapsedMs + " ms");
+			assertTrue(ex.getMessage().contains("Timed out") && ex.getMessage().contains("lane0="), ex.getMessage());
+			assertFalse(VulkanAsyncPresenter.isIdle(), "worker is still blocked inside submit");
+			assertFalse(VulkanAsyncPresenter.isSubmitted(20L), "timed-out submit must not be reported submitted");
+		} finally {
+			submitGate.countDown();
+		}
+		// Once unblocked, the lane drains cleanly and still does not publish the failed index.
+		VulkanAsyncPresenter.awaitIdle();
+		assertTrue(VulkanAsyncPresenter.isIdle());
+		assertFalse(VulkanAsyncPresenter.isSubmitted(20L), "sticky submitFailed must keep empty queue unpublished");
+	}
+
+	@Test
 	void longWaitStreakNeedsConsecutiveLongWaits() {
 		int streak = 0;
 		for (int i = 0; i < VulkanAsyncPresenter.LONG_WAIT_STREAK + 3; i++) {

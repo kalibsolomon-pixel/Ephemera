@@ -1,14 +1,19 @@
 package com.ephemera.network;
 
 import com.ephemera.core.network.FastVarInt;
+import com.ephemera.engine.network.VarIntFastWriter;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import java.nio.ByteOrder;
 import net.minecraft.network.VarInt;
 import net.minecraft.network.VarLong;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Parity harness for the VarInt/VarLong fast paths in {@code VarIntFastMixin}/
@@ -211,6 +216,59 @@ final class Wave3CommonVarCodecTest {
 			fastWrite(b, value);
 		}
 		assertEquals(a, b);
+	}
+
+	@Test
+	@SuppressWarnings("deprecation")
+	void fastIntWriteMatchesVanillaAcrossBufferTypesAndSwappedOrder() {
+		for (int value : INT_CORPUS) {
+			ByteBuf expected = Unpooled.buffer();
+			VarInt.write(expected, value);
+			byte[] expectedBytes = new byte[expected.readableBytes()];
+			expected.getBytes(0, expectedBytes);
+
+			// Heap, direct, sliced, composite (big-endian): packed fast path must match vanilla byte-for-byte.
+			ByteBuf heap = Unpooled.buffer();
+			assertTrue(VarIntFastWriter.tryWrite(heap, value), "heap big-endian should use fast path for " + value);
+			assertBufEquals(expectedBytes, heap, "heap " + value);
+
+			ByteBuf direct = Unpooled.directBuffer();
+			try {
+				assertTrue(VarIntFastWriter.tryWrite(direct, value), "direct big-endian should use fast path for " + value);
+				assertBufEquals(expectedBytes, direct, "direct " + value);
+			} finally {
+				direct.release();
+			}
+
+			ByteBuf backing = Unpooled.buffer(16);
+			backing.writeInt(0xCAFEBABE);
+			ByteBuf sliced = backing.slice(4, 12).writerIndex(0);
+			assertTrue(VarIntFastWriter.tryWrite(sliced, value), "sliced big-endian should use fast path for " + value);
+			assertBufEquals(expectedBytes, sliced, "sliced " + value);
+
+			CompositeByteBuf composite = Unpooled.compositeBuffer();
+			try {
+				assertTrue(VarIntFastWriter.tryWrite(composite, value), "composite big-endian should use fast path for " + value);
+				assertBufEquals(expectedBytes, composite, "composite " + value);
+			} finally {
+				composite.release();
+			}
+
+			// Little-endian swapped buffer: must decline packed write and fall back to vanilla without reversing bytes.
+			ByteBuf swapped = Unpooled.buffer().order(ByteOrder.LITTLE_ENDIAN);
+			assertFalse(VarIntFastWriter.tryWrite(swapped, value), "swapped little-endian must decline packed write for " + value);
+			assertEquals(0, swapped.writerIndex(), "declined write must leave writerIndex untouched");
+			VarInt.write(swapped, value);
+			assertBufEquals(expectedBytes, swapped, "swapped fallback " + value);
+			assertEquals(value, fastRead(swapped.duplicate()), "fastRead must decode swapped-order buffer for " + value);
+		}
+	}
+
+	private static void assertBufEquals(byte[] expected, ByteBuf actual, String label) {
+		assertEquals(expected.length, actual.readableBytes(), "length mismatch for " + label);
+		for (int i = 0; i < expected.length; i++) {
+			assertEquals(expected[i], actual.getByte(actual.readerIndex() + i), "byte[" + i + "] mismatch for " + label);
+		}
 	}
 
 	private static void assertTrueWithin(int actual, int min, int max, String message) {

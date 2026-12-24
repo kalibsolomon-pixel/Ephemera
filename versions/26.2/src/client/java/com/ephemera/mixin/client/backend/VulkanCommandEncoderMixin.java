@@ -1248,8 +1248,24 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$pendingClearColorTex = null;
 		ephemera$pendingClearDepthTex = null;
 		VulkanLowLatencyRuntime.unregisterEncoder(this);
-		VulkanAsyncPresenter.awaitIdle();
-		VulkanAsyncPresenter.resetSubmittedIndex();
+		Throwable drainErr = null;
+		try {
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (Throwable t) {
+			drainErr = t;
+		} finally {
+			if (VulkanAsyncPresenter.isIdle()) {
+				VulkanAsyncPresenter.resetSubmittedIndex();
+			}
+		}
+		if (drainErr != null) {
+			if (!VulkanAsyncPresenter.isIdle()) {
+				if (drainErr instanceof RuntimeException re) throw re;
+				if (drainErr instanceof Error e) throw e;
+				throw new IllegalStateException("Vulkan async presenter did not go idle before encoder destroy", drainErr);
+			}
+			EphemeraCommon.LOGGER.warn("Vulkan encoder destroy observed prior async failure after lanes idled: {}", drainErr.toString());
+		}
 	}
 
 	@Inject(method = "getTimestampNow", at = @At("HEAD"))

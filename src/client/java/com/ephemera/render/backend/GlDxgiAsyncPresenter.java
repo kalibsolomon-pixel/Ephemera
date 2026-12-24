@@ -384,7 +384,6 @@ public final class GlDxgiAsyncPresenter {
 	}
 
 	private static boolean initForWindow(long windowHandle, int width, int height) {
-		destroyInternal(false);
 		if (permanentFallback) {
 			return false;
 		}
@@ -411,6 +410,12 @@ public final class GlDxgiAsyncPresenter {
 			if (hwnd == 0L) {
 				permanentFallback = true;
 				return false;
+			}
+			if (core != null || glSharedTex != null || glMemObjs != null || glSrcFbo != 0) {
+				destroyInternal(false);
+				if (permanentFallback) {
+					return false;
+				}
 			}
 
 			drainGlErrors();
@@ -574,10 +579,13 @@ public final class GlDxgiAsyncPresenter {
 				permanentFallback = true;
 			}
 		}
+		boolean hadGlResources = c != null || glSharedTex != null || glMemObjs != null || glSrcFbo != 0;
 		boolean hasGl = false;
-		try {
-			hasGl = GL.getCapabilities() != null;
-		} catch (Throwable ignored) {
+		if (hadGlResources) {
+			try {
+				hasGl = GL.getCapabilities() != null;
+			} catch (Throwable ignored) {
+			}
 		}
 		if (hasGl) {
 			try {

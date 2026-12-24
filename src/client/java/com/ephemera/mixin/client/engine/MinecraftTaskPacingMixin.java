@@ -52,7 +52,7 @@ abstract class MinecraftTaskPacingMixin {
 
 	@Unique
 	private boolean ephemera$pollOneTask() {
-		return ((BlockableEventLoopInvoker) (Object) this).ephemera$pollTask();
+		return (Object) this instanceof BlockableEventLoopInvoker loop && loop.ephemera$pollTask();
 	}
 
 	@ModifyExpressionValue(
@@ -76,7 +76,8 @@ abstract class MinecraftTaskPacingMixin {
 			|| this.pendingReload != null
 			|| mc.gui == null
 			|| mc.gui.overlay() != null
-			|| ((BlockableEventLoopInvoker) (Object) this).ephemera$shouldRunAllTasks()) {
+			|| !((Object) this instanceof BlockableEventLoopInvoker loop)
+			|| loop.ephemera$shouldRunAllTasks()) {
 			return false;
 		}
 		Screen screen = mc.gui.screen();
@@ -177,7 +178,11 @@ abstract class MinecraftTaskPacingMixin {
 			original.call(instance);
 			return;
 		}
-		BlockableEventLoopInvoker loop = (BlockableEventLoopInvoker) (Object) instance;
+		if (!((Object) instance instanceof BlockableEventLoopInvoker loop)) {
+			packetBudget.clearBacklog();
+			original.call(instance);
+			return;
+		}
 		boolean measure = frameBudget.sharingOptionalWork() && !loop.ephemera$pendingRunnables().isEmpty();
 		long start = measure ? System.nanoTime() : 0;
 		try {

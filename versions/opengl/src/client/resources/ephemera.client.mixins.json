@@ -80,6 +80,7 @@
     "engine.MouseBufferedRawInputMixin",
     "engine.NumericAddressMixin",
     "engine.PacketProcessorBudgetMixin",
+    "engine.PacketProcessorEntryAccess",
     "engine.TransferReadOnlyMixin",
     "engine.PerformanceRecorderMixin",
     "engine.QuadCollectionDedupMixin",

@@ -108,6 +108,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Shadow private boolean swapchainOutOfDate;
 	@Shadow @Final private long surface;
 	@Shadow @Final private Set<GpuSurface.PresentMode> supportedPresentModes;
+	@Shadow public abstract void acquireNextTexture() throws SurfaceException;
 
 	@Unique private static final long EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS = 150_000L;
 	@Unique private static final long EPHEMERA$SUBOPTIMAL_COOLDOWN_NS = 2_000_000_000L;
@@ -157,6 +158,7 @@ abstract class VulkanGpuSurfaceMixin {
 	// Windows Vulkan -> DXGI Flip-Model async presentation state + off-heap external-release scratch.
 	@Unique private boolean ephemera$dxgiActiveThisFrame;
 	@Unique private boolean ephemera$dxgiBlitRecorded;
+	@Unique private boolean ephemera$forceNativeAcquire;
 	@Unique private int ephemera$dxgiSlot = -1;
 	@Unique private long ephemera$dxgiTimelineSem;
 	@Unique private long ephemera$dxgiSubmitIndex;
@@ -291,17 +293,36 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$dxgiActiveThisFrame = false;
 		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
-		VulkanDxgiAsyncPresenter.hideAndDrain();
-		ephemera$drainAcquire();
-		VulkanAsyncPresenter.setDualQueue(null);
-		ephemera$skipPresent = false;
-		ephemera$lastRequestedImageCount = 0;
-		ephemera$overlap.reset();
-		ephemera$uncappedMode = false;
-		ephemera$effectiveFifoLatestReady = false;
-		VulkanModernCapabilities.setPresentMode(VulkanModernCapabilities.PresentMode.UNKNOWN);
-		VulkanAsyncPresenter.setSurfaceActive(false, false);
-		VulkanNativeLowLatency.onSwapchainDestroyed();
+		Throwable failure = null;
+		try {
+			VulkanDxgiAsyncPresenter.hideAndDrain();
+		} catch (Throwable t) {
+			failure = t;
+		}
+		try {
+			ephemera$drainAcquire();
+		} catch (Throwable t) {
+			if (failure == null) failure = t;
+		}
+		try {
+			VulkanAsyncPresenter.setDualQueue(null);
+		} catch (Throwable t) {
+			if (failure == null) failure = t;
+		} finally {
+			ephemera$skipPresent = false;
+			ephemera$lastRequestedImageCount = 0;
+			ephemera$overlap.reset();
+			ephemera$uncappedMode = false;
+			ephemera$effectiveFifoLatestReady = false;
+			VulkanModernCapabilities.setPresentMode(VulkanModernCapabilities.PresentMode.UNKNOWN);
+			VulkanAsyncPresenter.setSurfaceActive(false, false);
+			VulkanNativeLowLatency.onSwapchainDestroyed();
+		}
+		if (failure != null) {
+			if (failure instanceof RuntimeException re) throw re;
+			if (failure instanceof Error e) throw e;
+			throw new IllegalStateException("Failed to drain async Vulkan surface state before destroy", failure);
+		}
 	}
 
 	@Inject(method = "close", at = @At("TAIL"))
@@ -531,7 +552,8 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private boolean ephemera$canUseDxgiPresent() {
-		if (!VulkanDxgiAsyncPresenter.isEnabled()
+		if (ephemera$forceNativeAcquire
+			|| !VulkanDxgiAsyncPresenter.isEnabled()
 			|| !ephemera$uncappedMode
 			|| ephemera$effectiveFifoLatestReady
 			|| eatenException != null
@@ -850,12 +872,13 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$dxgiBlitRecorded = false;
 			VulkanDxgiAsyncPresenter.pollReadyFrames();
 			long dxImg = VulkanDxgiAsyncPresenter.vkImage(ephemera$dxgiSlot);
-			if (dxImg != 0L
-				&& encoderBackend instanceof VulkanEncoderBridge bridge
-				&& source != null
-				&& source.texture() instanceof VulkanGpuTexture vkSource
+			boolean extentMatches = source != null
 				&& source.getWidth(0) == swapchainWidth
-				&& source.getHeight(0) == swapchainHeight
+				&& source.getHeight(0) == swapchainHeight;
+			if (dxImg != 0L
+				&& extentMatches
+				&& encoderBackend instanceof VulkanEncoderBridge bridge
+				&& source.texture() instanceof VulkanGpuTexture vkSource
 				&& ephemera$ensureBlitScratch()
 				&& ephemera$ensureDxBlitScratch(device.graphicsQueue().queueFamilyIndex())) {
 				long tlSem = bridge.ephemera$submitSemaphore();
@@ -901,17 +924,28 @@ abstract class VulkanGpuSurfaceMixin {
 					ci.cancel();
 					return;
 				}
+			} else if (dxImg == 0L || extentMatches) {
+				// Extent mismatch (e.g. mod-resized render target during video export) is transient:
+				// fall back to native WSI for this frame only without permanently disabling DXGI.
+				VulkanDxgiAsyncPresenter.failAndDisable("blit preconditions not met");
 			}
 			ephemera$dxgiActiveThisFrame = false;
 			ephemera$dxgiBlitRecorded = false;
 			ephemera$dxgiSlot = -1;
 			VulkanDxgiAsyncPresenter.noteNativeFrame();
-			ephemera$dxgiSlot = -1;
-			ephemera$skipPresent = true;
-			VulkanDxgiAsyncPresenter.failAndDisable("blit preconditions not met");
-			ephemera$recordFastBlitDiag();
-			ci.cancel();
-			return;
+			// Acquire a native swapchain image so this frame renders and presents cleanly instead of dropping.
+			ephemera$forceNativeAcquire = true;
+			try {
+				acquireNextTexture();
+			} catch (SurfaceException e) {
+				eatenException = e;
+				ephemera$skipPresent = true;
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
+			} finally {
+				ephemera$forceNativeAcquire = false;
+			}
 		}
 		if (ephemera$deferredAcquire) {
 			ephemera$deferredAcquire = false;

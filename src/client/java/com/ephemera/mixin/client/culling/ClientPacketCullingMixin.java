@@ -106,18 +106,23 @@ public abstract class ClientPacketCullingMixin {
 
 	@Inject(method = "handleChunkBlocksUpdate", at = @At("RETURN"))
 	private void ephemera$sectionBlocks(ClientboundSectionBlocksUpdatePacket packet, CallbackInfo ci) {
-		SectionPos pos = ((SectionBlocksUpdatePacketAccessor) packet).ephemera$sectionPos();
-		if (pos != null) {
-			EntityOcclusionManager.sectionChanged(pos.x(), pos.y(), pos.z());
-		} else {
-			EntityOcclusionManager.terrainChanged();
+		if ((Object) packet instanceof SectionBlocksUpdatePacketAccessor acc) {
+			SectionPos pos = acc.ephemera$sectionPos();
+			if (pos != null) {
+				EntityOcclusionManager.sectionChanged(pos.x(), pos.y(), pos.z());
+				return;
+			}
 		}
+		EntityOcclusionManager.terrainChanged();
 	}
 
 	@Inject(method = "handleLevelChunkWithLight", at = @At("RETURN"))
 	private void ephemera$chunkWithLight(ClientboundLevelChunkWithLightPacket packet, CallbackInfo ci) {
-		LevelChunkWithLightPacketAccessor acc = (LevelChunkWithLightPacketAccessor) (Object) packet;
-		EntityOcclusionManager.chunkChanged(acc.ephemera$x(), acc.ephemera$z());
+		if ((Object) packet instanceof LevelChunkWithLightPacketAccessor acc) {
+			EntityOcclusionManager.chunkChanged(acc.ephemera$x(), acc.ephemera$z());
+		} else {
+			EntityOcclusionManager.terrainChanged();
+		}
 	}
 
 	@Inject(method = "handleForgetLevelChunk", at = @At("RETURN"))

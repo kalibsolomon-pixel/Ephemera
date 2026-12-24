@@ -16,6 +16,7 @@ def shared = [
 		'engine/common/FastLightUpdateTarget', 'engine/common/LevelAccess', 'engine/common/LightMapStorageAccess',
 		'engine/common/EntityCustomNameCacheAccess',
 		'engine/common/PacketUtf8', 'engine/common/LightPacketOwnership', 'engine/common/GizmosTemporaryCollectionPool',
+		'engine/network/VarIntFastWriter',
 		'engine/worldgen/DensityScratchStack'],
 	client: ['mixin/*', 'startup/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
 		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess',

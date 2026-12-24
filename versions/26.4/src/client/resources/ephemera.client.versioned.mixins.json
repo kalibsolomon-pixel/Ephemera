@@ -48,6 +48,7 @@
     "backend.VulkanQueueMixin",
     "backend.VulkanQueueSubmissionMixin",
     "backend.VulkanSubmitDepthMixin",
+    "backend.VulkanSubmitRetryMixin",
     "backend.VulkanRenderPassFormatsMixin",
     "backend.VulkanRenderPassMixin",
     "backend.VulkanRenderPipelineCacheMixin",

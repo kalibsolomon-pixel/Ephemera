@@ -75,6 +75,8 @@ public final class InstancedModels {
 	private static final Identifier GLINT_SHADER = Identifier.withDefaultNamespace("core/glint");
 	private static final Identifier INSTANCED_ENTITY = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_entity");
 	private static final Identifier INSTANCED_GLINT = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_glint");
+	private static final Identifier INSTANCED_ENTITY_RESOURCE = Identifier.fromNamespaceAndPath("ephemera", "shaders/core/instanced_entity.vsh");
+	private static final Identifier INSTANCED_GLINT_RESOURCE = Identifier.fromNamespaceAndPath("ephemera", "shaders/core/instanced_glint.vsh");
 	private static final List<String> MIRRORED_SHADERS = List.of("core/entity.vsh", "core/entity.fsh", "core/glint.vsh",
 		"include/light.glsl", "include/fog.glsl", "include/dynamictransforms.glsl", "include/projection.glsl",
 		"include/sample_lightmap.glsl", "include/globals.glsl");
@@ -246,13 +248,20 @@ public final class InstancedModels {
 		if (!overridesChecked) {
 			overridesChecked = true;
 			overridden = false;
-			for (String path : MIRRORED_SHADERS) {
-				for (Resource resource : Minecraft.getInstance().getResourceManager()
-						.getResourceStack(Identifier.withDefaultNamespace("shaders/" + path))) {
-					overridden |= !"vanilla".equals(resource.sourcePackId());
+			var resources = Minecraft.getInstance().getResourceManager();
+			if (resources.getResource(INSTANCED_ENTITY_RESOURCE).isEmpty()
+				|| resources.getResource(INSTANCED_GLINT_RESOURCE).isEmpty()) {
+				overridden = true;
+				LOGGER.info("Ephemera instanced shader resources are unavailable (install Fabric API to load mod assets on this version); GPU instancing stands down");
+			} else {
+				for (String path : MIRRORED_SHADERS) {
+					for (Resource resource : resources
+							.getResourceStack(Identifier.withDefaultNamespace("shaders/" + path))) {
+						overridden |= !"vanilla".equals(resource.sourcePackId());
+					}
 				}
+				if (overridden) LOGGER.info("Resource packs replace the entity shaders; GPU instancing stands down");
 			}
-			if (overridden) LOGGER.info("Resource packs replace the entity shaders; GPU instancing stands down");
 		}
 		return !overridden;
 	}

@@ -56,9 +56,13 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final boolean FORCE_ALL_VENDORS = "force".equalsIgnoreCase(PROP);
 	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 3);
 	private static final long VK_DRAIN_DEADLINE_NS = 1_500_000_000L;
+	private static final long TRANSIENT_COOLDOWN_NS = 5_000_000_000L;
+	private static final int MAX_TRANSIENT_DRAIN_FAILURES = 3;
 	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.vulkan");
 
 	private static boolean permanentFallback;
+	private static long cooldownUntilNs;
+	private static int transientDrainFailures;
 	private static boolean owningCurrentFrame;
 	private static Win32DxgiFlipCore core;
 	private static long ownerWindow;
@@ -171,6 +175,13 @@ public final class VulkanDxgiAsyncPresenter {
 			|| CaptureOptimizationService.isCaptureActive()) {
 			noteNativeFrame();
 			return -1;
+		}
+		if (cooldownUntilNs != 0L) {
+			if (System.nanoTime() < cooldownUntilNs) {
+				noteNativeFrame();
+				return -1;
+			}
+			cooldownUntilNs = 0L;
 		}
 		Win32DxgiFlipCore c = core;
 		if (c != null && c.hasFailed()) {
@@ -290,13 +301,40 @@ public final class VulkanDxgiAsyncPresenter {
 			return;
 		}
 		c.disarmDeferredShow();
-		// Ensure Lane 0 has issued every queued vkQueueSubmit2KHR before waiting on timeline values.
-		VulkanAsyncPresenter.awaitIdle();
-		boolean ok = drainVulkanThrough(c, renderSeq) && c.quiesceAndDrain(renderSeq);
-		c.showChildNow(false);
-		if (!ok) {
-			LOGGER.warn("Vulkan->DXGI drain failed ({}); disabling DXGI presenter", c.failureReason());
+		Throwable idleErr = null;
+		boolean ok = false;
+		try {
+			// Ensure Lane 0 has issued every queued vkQueueSubmit2KHR before waiting on timeline values.
+			VulkanAsyncPresenter.awaitIdle();
+			ok = drainVulkanThrough(c, renderSeq) && c.quiesceAndDrain(renderSeq);
+		} catch (Throwable t) {
+			idleErr = t;
+		} finally {
+			// Always hide the child window even if an async submit error or timeout occurred.
+			c.showChildNow(false);
+		}
+		if (idleErr != null) {
+			LOGGER.warn("Vulkan->DXGI drain interrupted by async error ({}); disabling DXGI presenter", idleErr.toString());
 			destroyInternal(true);
+			if (idleErr instanceof RuntimeException re) throw re;
+			if (idleErr instanceof Error e) throw e;
+			throw new IllegalStateException("Vulkan->DXGI drain interrupted by async error", idleErr);
+		}
+		if (!ok) {
+			boolean fatal = c.hasFailed();
+			transientDrainFailures++;
+			if (fatal || transientDrainFailures >= MAX_TRANSIENT_DRAIN_FAILURES) {
+				LOGGER.warn("Vulkan->DXGI drain failed ({}); disabling DXGI presenter (failures={})",
+					c.failureReason(), transientDrainFailures);
+				destroyInternal(true);
+			} else {
+				LOGGER.warn("Vulkan->DXGI transient drain timeout ({}); cooling down for {} ms ({}/{})",
+					c.failureReason(), TRANSIENT_COOLDOWN_NS / 1_000_000L, transientDrainFailures, MAX_TRANSIENT_DRAIN_FAILURES);
+				cooldownUntilNs = System.nanoTime() + TRANSIENT_COOLDOWN_NS;
+				destroyInternal(false);
+			}
+		} else {
+			transientDrainFailures = 0;
 		}
 	}
 
@@ -660,7 +698,13 @@ public final class VulkanDxgiAsyncPresenter {
 			permanentFallback = true;
 		}
 		owningCurrentFrame = false;
-		VulkanAsyncPresenter.awaitIdle();
+		Throwable idleErr = null;
+		try {
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (Throwable t) {
+			idleErr = t;
+		}
+		boolean asyncIdle = VulkanAsyncPresenter.isIdle();
 		Win32DxgiFlipCore c = core;
 		core = null;
 		boolean workerExited = true;
@@ -673,12 +717,19 @@ public final class VulkanDxgiAsyncPresenter {
 		VulkanDevice od = ownerDevice;
 		VkDevice dev = vkDevice;
 		if (od != null && dev != null) {
-			try {
-				od.graphicsQueue().waitIdle();
-			} catch (Throwable ignored) {
+			boolean queueIdle = false;
+			if (asyncIdle) {
+				try {
+					od.graphicsQueue().waitIdle();
+					queueIdle = true;
+				} catch (Throwable ignored) {
+				}
 			}
-			if (workerExited) {
+			// Never destroy Vulkan handles while a hung worker or un-idled graphics queue may still reference them.
+			if (workerExited && asyncIdle && queueIdle) {
 				releaseVulkanImports(dev);
+			} else {
+				permanentFallback = true;
 			}
 		}
 		freeRenderScratch();
@@ -694,6 +745,9 @@ public final class VulkanDxgiAsyncPresenter {
 		ownerDevice = null;
 		vkDevice = null;
 		ownerWindow = 0L;
+		if (idleErr != null) {
+			LOGGER.warn("Vulkan->DXGI teardown observed async presenter error: {}", idleErr.toString());
+		}
 	}
 
 	private static void allocRenderScratch() {
