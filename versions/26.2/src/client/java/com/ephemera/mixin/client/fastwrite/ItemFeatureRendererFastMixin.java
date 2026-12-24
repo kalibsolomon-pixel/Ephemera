@@ -53,9 +53,27 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		PoseStack.Pose pose = submit.pose();
 		int[] tintLayers = submit.tintLayers();
 		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
-		if (trackSprites && quads instanceof CachedItemQuadList cached) {
-			cached.stampAllSprites();
-			trackSprites = false;
+		if (quads instanceof CachedItemQuadList cached) {
+			if (trackSprites) {
+				cached.stampAllSprites();
+			}
+			CachedItemQuadList.MaterialRuns runs = cached.itemRuns();
+			for (int r = 0; r < runs.count; r++) {
+				int runStart = runs.starts[r];
+				int runEnd = runs.ends[r];
+				VertexConsumer consumer = this.getVertexBuilder(runs.types[r]);
+				if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, tintLayers, lightCoords, overlayCoords, false)) {
+					BakedQuad[] arr = cached.array;
+					for (int j = runStart; j < runEnd; j++) {
+						BakedQuad quad = arr[j];
+						this.quadInstance.setColor(getLayerColorSafe(tintLayers, quad.materialInfo()));
+						consumer.putBakedQuad(pose, quad, this.quadInstance);
+					}
+				}
+			}
+			// Keep quadInstance.color consistent with vanilla's final quad for any subsequent foil pass.
+			this.quadInstance.setColor(getLayerColorSafe(tintLayers, cached.array[size - 1].materialInfo()));
+			return;
 		}
 
 		int i = 0;
@@ -100,6 +118,22 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		PoseStack.Pose foilPose = foilType == ItemStackRenderState.FoilType.SPECIAL
 			? computeFoilDecalPose(submit.displayContext(), pose)
 			: null;
+
+		if (quads instanceof CachedItemQuadList cached) {
+			CachedItemQuadList.MaterialRuns runs = cached.itemRuns();
+			for (int r = 0; r < runs.count; r++) {
+				int runStart = runs.starts[r];
+				int runEnd = runs.ends[r];
+				VertexConsumer foilConsumer = this.getFoilBuffer(runs.types[r], foilPose);
+				if (!FastQuadWriter.writeFoilRun(foilConsumer, pose, cached, runStart, runEnd, this.quadInstance)) {
+					BakedQuad[] arr = cached.array;
+					for (int j = runStart; j < runEnd; j++) {
+						foilConsumer.putBakedQuad(pose, arr[j], this.quadInstance);
+					}
+				}
+			}
+			return;
+		}
 
 		int i = 0;
 		while (i < size) {

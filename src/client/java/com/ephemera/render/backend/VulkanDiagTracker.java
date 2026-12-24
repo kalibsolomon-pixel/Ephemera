@@ -15,14 +15,22 @@ public final class VulkanDiagTracker {
 
 	private static long frames;
 	private static long acquireNs;
+	private static long harvestNs;
 	private static long blitNs;
 	private static long submitNs;
 	private static long waitSemNs;
 	private static long presentNs;
 	private static long workerSubNs;
+	private static long workerSubCyc;
+	private static long workerPreWaitNs;
 	private static long workerPresNs;
+	private static long workerPresCyc;
 	private static long workerAcqNs;
+	private static long workerAcqCyc;
 	private static long workerJobs;
+	private static long workerECoreHits;
+	private static int workerCoreMin = Integer.MAX_VALUE;
+	private static int workerCoreMax = -1;
 	private static long lastReportNs;
 	private static String lastPresentMode = "?";
 	private static long reflexSamples;
@@ -55,25 +63,66 @@ public final class VulkanDiagTracker {
 		workerSubNs += ns;
 	}
 
+	public static synchronized void recordWorkerSubmit(long ns, long cycles, int core) {
+		workerSubNs += ns;
+		workerSubCyc += cycles;
+		noteWorkerCore(core);
+	}
+
 	public static synchronized void recordWorkerPresentAcquire(long presNs, long acqNs) {
 		workerPresNs += presNs;
 		workerAcqNs += acqNs;
 		workerJobs++;
 	}
 
-	record WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs) {}
+	public static synchronized void recordWorkerPresentAcquire(long preWaitNs, long presNs, long presCyc, long acqNs, long acqCyc, int core) {
+		workerPreWaitNs += preWaitNs;
+		workerPresNs += presNs;
+		workerPresCyc += presCyc;
+		workerAcqNs += acqNs;
+		workerAcqCyc += acqCyc;
+		workerJobs++;
+		noteWorkerCore(core);
+	}
+
+	private static void noteWorkerCore(int core) {
+		if (core >= 0) {
+			if (core < workerCoreMin) workerCoreMin = core;
+			if (core > workerCoreMax) workerCoreMax = core;
+			if (core >= 16) workerECoreHits++;
+		}
+	}
+
+	record WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs,
+		long submitCyc, long preWaitNs, long presentCyc, long acquireCyc, int coreMin, int coreMax, long eCoreHits) {
+		WorkerTimings(long submitNs, long presentNs, long acquireNs, long jobs) {
+			this(submitNs, presentNs, acquireNs, jobs, 0L, 0L, 0L, 0L, Integer.MAX_VALUE, -1, 0L);
+		}
+	}
 
 	static synchronized WorkerTimings takeWorkerTimings() {
-		WorkerTimings timings = new WorkerTimings(workerSubNs, workerPresNs, workerAcqNs, workerJobs);
+		WorkerTimings timings = new WorkerTimings(workerSubNs, workerPresNs, workerAcqNs, workerJobs,
+			workerSubCyc, workerPreWaitNs, workerPresCyc, workerAcqCyc, workerCoreMin, workerCoreMax, workerECoreHits);
 		workerSubNs = 0L;
+		workerSubCyc = 0L;
+		workerPreWaitNs = 0L;
 		workerPresNs = 0L;
+		workerPresCyc = 0L;
 		workerAcqNs = 0L;
+		workerAcqCyc = 0L;
 		workerJobs = 0L;
+		workerECoreHits = 0L;
+		workerCoreMin = Integer.MAX_VALUE;
+		workerCoreMax = -1;
 		return timings;
 	}
 
 	public static void recordAcquire(long ns) {
 		acquireNs += ns;
+	}
+
+	public static void recordHarvest(long ns) {
+		harvestNs += ns;
 	}
 
 	public static void recordBlit(long ns) {
@@ -122,6 +171,7 @@ public final class VulkanDiagTracker {
 			double inv = 1.0 / (frames * 1000.0); // ns -> avg us/frame
 			double totalFrameUs = (elapsed / 1000.0) / frames;
 			double acqUs = acquireNs * inv;
+			double harvUs = harvestNs * inv;
 			double bltUs = blitNs * inv;
 			double subUs = submitNs * inv;
 			double waitUs = waitSemNs * inv;
@@ -131,22 +181,35 @@ public final class VulkanDiagTracker {
 			WorkerTimings worker = takeWorkerTimings();
 			long wj = Math.max(1L, worker.jobs());
 			double wSubUs = worker.submitNs() / (wj * 1000.0);
+			double wPreWUs = worker.preWaitNs() / (wj * 1000.0);
 			double wPresUs = worker.presentNs() / (wj * 1000.0);
 			double wAcqUs = worker.acquireNs() / (wj * 1000.0);
+			double wSubKc = worker.submitCyc() / (wj * 1000.0);
+			double wPresKc = worker.presentCyc() / (wj * 1000.0);
+			double wAcqKc = worker.acquireCyc() / (wj * 1000.0);
+			String coreInfo = worker.coreMax() >= 0
+				? String.format("core=%d..%d(e=%.0f%%)", worker.coreMin(), worker.coreMax(), 50.0 * worker.eCoreHits() / wj)
+				: "core=?";
 			LOGGER.info(
-				"VkDiag [{}]: fps={} frame={}us | render={}us acq={}us blit={}us qsub={}us waitSem={}us pres={}us | worker[sub={}us pres={}us acq={}us]",
+				"VkDiag [{}]: fps={} frame={}us | render={}us acq={}us blit={}us(harv={}us) qsub={}us waitSem={}us pres={}us | worker[sub={}us({}kc) preW={}us pres={}us({}kc) acq={}us({}kc) {}]",
 				lastPresentMode,
 				String.format("%.1f", frames * 1e9 / elapsed),
 				String.format("%.0f", totalFrameUs),
 				String.format("%.0f", cpuRenderUs),
 				String.format("%.0f", acqUs),
 				String.format("%.0f", bltUs),
+				String.format("%.0f", harvUs),
 				String.format("%.0f", qsubUs),
 				String.format("%.0f", waitUs),
 				String.format("%.0f", presUs),
 				String.format("%.0f", wSubUs),
+				String.format("%.0f", wSubKc),
+				String.format("%.0f", wPreWUs),
 				String.format("%.0f", wPresUs),
-				String.format("%.0f", wAcqUs)
+				String.format("%.0f", wPresKc),
+				String.format("%.0f", wAcqUs),
+				String.format("%.0f", wAcqKc),
+				coreInfo
 			);
 			if (reflexSamples > 0L || passesTotal > 0L) {
 				long rs = Math.max(1L, reflexSamples);
@@ -164,6 +227,7 @@ public final class VulkanDiagTracker {
 			}
 			frames = 0L;
 			acquireNs = 0L;
+			harvestNs = 0L;
 			blitNs = 0L;
 			submitNs = 0L;
 			waitSemNs = 0L;

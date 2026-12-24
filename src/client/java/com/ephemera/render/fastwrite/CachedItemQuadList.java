@@ -5,6 +5,7 @@ import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.RandomAccess;
+import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import org.joml.Vector3fc;
 import org.jspecify.annotations.Nullable;
@@ -16,6 +17,45 @@ import org.jspecify.annotations.Nullable;
  * {@link FastQuadWriter} skip per-quad scans and {@code List.get} bounds checks.
  */
 public final class CachedItemQuadList extends AbstractList<BakedQuad> implements RandomAccess {
+	/** Precomputed contiguous {@link RenderType} run boundaries for {@code itemRenderType()}. */
+	public static final class MaterialRuns {
+		public final RenderType[] types;
+		public final int[] starts;
+		public final int[] ends;
+		public final int count;
+
+		MaterialRuns(RenderType[] types, int[] starts, int[] ends, int count) {
+			this.types = types;
+			this.starts = starts;
+			this.ends = ends;
+			this.count = count;
+		}
+	}
+
+	/**
+	 * Precomputed immutable per-quad metadata paired with live {@link Vector3fc} references so
+	 * {@link FastQuadWriter} avoids dereferencing {@link BakedQuad}, {@link BakedQuad.MaterialInfo},
+	 * and {@code Direction} inside hot vertex loops.
+	 */
+	static final class FastMeta {
+		final Vector3fc[] positions;
+		final long[] packedUvs;
+		final byte[] dirOrdinals;
+		final int dirMask;
+		final int @Nullable [] tintIndices;
+		final byte @Nullable [] emissions;
+
+		FastMeta(Vector3fc[] positions, long[] packedUvs, byte[] dirOrdinals, int dirMask,
+				int @Nullable [] tintIndices, byte @Nullable [] emissions) {
+			this.positions = positions;
+			this.packedUvs = packedUvs;
+			this.dirOrdinals = dirOrdinals;
+			this.dirMask = dirMask;
+			this.tintIndices = tintIndices;
+			this.emissions = emissions;
+		}
+	}
+
 	public final BakedQuad[] array;
 	public final boolean hasTranslucency;
 	public final boolean allPositionsNonNull;
@@ -35,26 +75,103 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 
 	// Only the baked immutable list takes this path. Keep live vector references for model
 	// integrations that adjust a position in place. Never retain pose, light, tint or foil state.
-	private volatile org.joml.Vector3fc[] positions;
+	private volatile FastMeta fastMeta;
+	private volatile MaterialRuns itemRuns;
 	private static final int[] NO_ANIMATED_SPRITES = new int[0];
 	private int[] animatedSpriteIds = NO_ANIMATED_SPRITES;
 	private int spriteGeneration = -1;
 	private long stampedTick = Long.MIN_VALUE;
 
-	org.joml.Vector3fc[] positions() {
-		var result = positions;
+	public MaterialRuns itemRuns() {
+		MaterialRuns result = this.itemRuns;
 		if (result == null) {
-			result = new org.joml.Vector3fc[array.length * 4];
-			for (int i = 0; i < array.length; i++) {
-				BakedQuad q = array[i];
-				result[i * 4] = q.position0();
-				result[i * 4 + 1] = q.position1();
-				result[i * 4 + 2] = q.position2();
-				result[i * 4 + 3] = q.position3();
+			int len = array.length;
+			if (len == 0) {
+				result = new MaterialRuns(new RenderType[0], new int[0], new int[0], 0);
+			} else {
+				int cap = 1;
+				RenderType prev = array[0].materialInfo().itemRenderType();
+				for (int i = 1; i < len; i++) {
+					RenderType cur = array[i].materialInfo().itemRenderType();
+					if (cur != prev) {
+						cap++;
+						prev = cur;
+					}
+				}
+				RenderType[] types = new RenderType[cap];
+				int[] starts = new int[cap];
+				int[] ends = new int[cap];
+				int run = 0;
+				int i = 0;
+				while (i < len) {
+					RenderType type = array[i].materialInfo().itemRenderType();
+					int end = i + 1;
+					while (end < len && array[end].materialInfo().itemRenderType() == type) {
+						end++;
+					}
+					types[run] = type;
+					starts[run] = i;
+					ends[run] = end;
+					run++;
+					i = end;
+				}
+				result = new MaterialRuns(types, starts, ends, run);
 			}
-			positions = result;
+			this.itemRuns = result;
 		}
 		return result;
+	}
+
+	FastMeta fastMeta() {
+		FastMeta result = this.fastMeta;
+		if (result == null) {
+			int len = array.length;
+			Vector3fc[] pos = new Vector3fc[len * 4];
+			long[] uvs = new long[len * 4];
+			byte[] dirs = new byte[len];
+			int dirMask = 0;
+			int[] tints = null;
+			byte[] emissions = null;
+			for (int i = 0; i < len; i++) {
+				BakedQuad q = array[i];
+				int base = i << 2;
+				pos[base] = q.position0();
+				pos[base + 1] = q.position1();
+				pos[base + 2] = q.position2();
+				pos[base + 3] = q.position3();
+				uvs[base] = q.packedUV0();
+				uvs[base + 1] = q.packedUV1();
+				uvs[base + 2] = q.packedUV2();
+				uvs[base + 3] = q.packedUV3();
+				int dirOrd = q.direction().ordinal();
+				dirs[i] = (byte) dirOrd;
+				dirMask |= 1 << dirOrd;
+				BakedQuad.MaterialInfo info = q.materialInfo();
+				if (info.isTinted()) {
+					if (tints == null) {
+						tints = new int[len];
+						Arrays.fill(tints, 0, i, -1);
+					}
+					tints[i] = info.tintIndex();
+				} else if (tints != null) {
+					tints[i] = -1;
+				}
+				int em = info.lightEmission();
+				if (em != 0) {
+					if (emissions == null) {
+						emissions = new byte[len];
+					}
+					emissions[i] = (byte) em;
+				}
+			}
+			result = new FastMeta(pos, uvs, dirs, dirMask, tints, emissions);
+			this.fastMeta = result;
+		}
+		return result;
+	}
+
+	org.joml.Vector3fc[] positions() {
+		return fastMeta().positions;
 	}
 
 	public void stampAllSprites() {

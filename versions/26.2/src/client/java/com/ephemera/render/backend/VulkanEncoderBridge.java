@@ -72,4 +72,12 @@ public interface VulkanEncoderBridge {
 	default long ephemera$submitWaitDepth() {
 		return com.ephemera.core.render.SubmitDepth.VANILLA;
 	}
+
+	/**
+	 * Non-blocking check whether at least two submitted frames remain incomplete on the GPU.
+	 * Used to engage Radeon Anti-Lag 2 only when a GPU submission queue is actually forming.
+	 */
+	default boolean ephemera$isGpuBacklogged() {
+		return false;
+	}
 }

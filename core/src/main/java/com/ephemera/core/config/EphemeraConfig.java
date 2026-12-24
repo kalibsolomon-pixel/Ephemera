@@ -49,10 +49,11 @@ public final class EphemeraConfig {
 	/** Uncapped OpenGL frames keep three submits in flight instead of two. */
 	public boolean backendGlThroughputQueue = true;
 	/**
-	 * Experimental: present and acquire on a second Vulkan queue so they overlap the next submit.
-	 * Needs a present-capable compute queue; swapchain images are then shared concurrently.
+	 * Present and acquire on a second Vulkan queue so they overlap the next graphics submission.
+	 * Uses a present-capable compute queue on uncapped IMMEDIATE/MAILBOX surfaces (skipped in Ultra
+	 * or VSync modes, and cleanly disengages Radeon Anti-Lag 2); swapchain images are shared concurrently.
 	 */
-	public boolean backendVulkanDualQueuePresent = false;
+	public boolean backendVulkanDualQueuePresent = true;
 
 	// --- Entity, Block Entity & Block State Culling ---
 	public boolean entityOcclusionCulling = true;

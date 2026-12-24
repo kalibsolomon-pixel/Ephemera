@@ -21,6 +21,7 @@ import com.mojang.blaze3d.opengl.GlProgram;
 import com.mojang.blaze3d.opengl.GlRenderPass;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.opengl.GlTexture;
+import com.mojang.blaze3d.opengl.GlTransientMemory;
 import com.mojang.blaze3d.opengl.Uniform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.systems.ScissorState;
@@ -55,8 +56,29 @@ import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 @Mixin(targets = "com.mojang.blaze3d.opengl.GlCommandEncoder")
 abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBridge.EncoderPool {
 	@Shadow @Final private long[] fences;
+	@Shadow @Final private GlTransientMemory transientMemory;
 	@Shadow private long currentSubmitIndex;
+	@Unique private static final boolean EPHEMERA$DIAG_GL = Boolean.getBoolean("ephemera.diag.gl");
+	@Unique private static final boolean EPHEMERA$DEFER_RETIREMENT = !"false".equals(System.getProperty("ephemera.gl.deferWait"));
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
+	@Unique private boolean ephemera$deferRetirementArmed;
+	@Unique private boolean ephemera$hasDeferredRetirement;
+	@Unique private long ephemera$deferredWaitIndex;
+	@Unique private int[] ephemera$glTsQueries;
+	@Unique private final long[] ephemera$glTsSubmit = {-1L, -1L, -1L, -1L};
+	@Unique private final boolean[] ephemera$glTsEnd = new boolean[4];
+	@Unique private boolean ephemera$glTsStartWritten;
+	@Unique private long ephemera$glLastEndNs;
+	@Unique private long ephemera$glLastRetired = Long.MIN_VALUE;
+	@Unique private long ephemera$glDiagLastReportNs;
+	@Unique private long ephemera$glDiagFrames;
+	@Unique private long ephemera$glDiagWaitNs;
+	@Unique private long ephemera$glDiagSwapNs;
+	@Unique private long ephemera$glDiagGpuNs;
+	@Unique private long ephemera$glDiagIdleNs;
+	@Unique private long ephemera$glDiagIdleHits;
+	@Unique private long ephemera$glDiagSamples;
+	@Unique private long ephemera$glSubmitStartNs;
 	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to three.
 	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L, -1L};
 	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L, 0L};
@@ -82,6 +104,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
 			ephemera$frameWait = new GlFrameWait(GlStateManager::_glClientWaitSync, System::nanoTime);
 		}
+		if (EPHEMERA$DIAG_GL) {
+			ephemera$glTsQueries = new int[8];
+			org.lwjgl.opengl.GL15C.glGenQueries(ephemera$glTsQueries);
+		}
 		GlStateCache.invalidateAll();
 		GlRenderPassPool.clearTextureCache();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
@@ -89,6 +115,8 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
+		ephemera$deferRetirementArmed = false;
+		ephemera$hasDeferredRetirement = false;
 		GlRenderPass parked = this.ephemera$pooledRenderPass;
 		if (parked != null) {
 			this.ephemera$pooledRenderPass = null;
@@ -98,6 +126,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		}
 		this.ephemera$cachedFence = null;
 		this.ephemera$cachedFenceSubmitIndex = -1L;
+		if (this.ephemera$glTsQueries != null) {
+			org.lwjgl.opengl.GL15C.glDeleteQueries(this.ephemera$glTsQueries);
+			this.ephemera$glTsQueries = null;
+		}
 		for (int i = 0; i < this.fences.length; i++) {
 			long f = this.fences[i];
 			if (f != 0L) {
@@ -107,14 +139,174 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		}
 	}
 
+	@Override
+	public void ephemera$armDeferredRetirement() {
+		if (EPHEMERA$DEFER_RETIREMENT && RenderSystem.isOnRenderThread()) {
+			ephemera$deferRetirementArmed = true;
+		}
+	}
+
+	@Override
+	public void ephemera$drainDeferredRetirement() {
+		ephemera$deferRetirementArmed = false;
+		ephemera$finishPendingRetirement();
+	}
+
+	@Unique
+	private void ephemera$finishPendingRetirement() {
+		if (!ephemera$hasDeferredRetirement) {
+			return;
+		}
+		ephemera$hasDeferredRetirement = false;
+		long waitIdx = ephemera$deferredWaitIndex;
+		long t0 = EPHEMERA$DIAG_GL ? System.nanoTime() : 0L;
+		if (!awaitSubmit(waitIdx, Long.MAX_VALUE)) {
+			throw new IllegalStateException("Failed to wait for frame completion");
+		}
+		transientMemory.rotate();
+		if (EPHEMERA$DIAG_GL) {
+			ephemera$recordGlDiagSample(System.nanoTime() - t0, waitIdx);
+		}
+	}
+
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
+		// Retire any prior deferred frame before starting another submit while preserving a fresh arm.
+		ephemera$finishPendingRetirement();
+		if (EPHEMERA$DIAG_GL) {
+			ephemera$glSubmitStartNs = System.nanoTime();
+			if (ephemera$glTsStartWritten && ephemera$glTsQueries != null) {
+				int slot = (int) (currentSubmitIndex & 3L);
+				GL33C.glQueryCounter(ephemera$glTsQueries[slot * 2 + 1], GL33C.GL_TIMESTAMP);
+				ephemera$glTsEnd[slot] = true;
+				ephemera$glTsStartWritten = false;
+			}
+		}
 		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		ephemera$drawBuffersPass = null;
 		ephemera$setupPass = null;
 		// Reset per-frame so any raw GL calls made by third-party mods between frames never linger.
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	@WrapOperation(
+		method = "submit",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/opengl/GlCommandEncoder;awaitSubmit(JJ)Z")
+	)
+	private boolean ephemera$deferMandatoryWaitInSubmit(GlCommandEncoder self, long submitIndex, long timeoutNs,
+														Operation<Boolean> original) {
+		if (ephemera$deferRetirementArmed && timeoutNs == Long.MAX_VALUE) {
+			ephemera$deferRetirementArmed = false;
+			ephemera$hasDeferredRetirement = true;
+			ephemera$deferredWaitIndex = submitIndex;
+			return true;
+		}
+		ephemera$deferRetirementArmed = false;
+		return original.call(self, submitIndex, timeoutNs);
+	}
+
+	@WrapOperation(
+		method = "submit",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/opengl/GlTransientMemory;rotate()V")
+	)
+	private void ephemera$deferRotateWithWait(GlTransientMemory memory, Operation<Void> original) {
+		if (ephemera$hasDeferredRetirement) {
+			return;
+		}
+		original.call(memory);
+	}
+
+	@Inject(
+		method = {
+			"transientMemory", "writeToBuffer", "copyToBuffer", "writeToTexture",
+			"copyBufferToTexture", "copyTextureToBuffer", "copyTextureToTexture",
+			"clearColorTexture", "clearDepthTexture", "clearColorAndDepthTextures",
+			"presentTexture", "writeTimestamp"
+		},
+		at = @At("HEAD")
+	)
+	private void ephemera$drainBeforeEncoderUse(CallbackInfo ci) {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
+	}
+
+	@Inject(method = "submit", at = @At("RETURN"))
+	private void ephemera$diagGlSubmitReturn(CallbackInfo ci) {
+		if (!EPHEMERA$DIAG_GL || ephemera$hasDeferredRetirement) return;
+		ephemera$recordGlDiagSample(System.nanoTime() - ephemera$glSubmitStartNs, currentSubmitIndex - fences.length);
+	}
+
+	@Override
+	public void ephemera$recordDiagSwap(long swapNs) {
+		if (EPHEMERA$DIAG_GL) {
+			ephemera$glDiagSwapNs += swapNs;
+		}
+	}
+
+	@Unique
+	private void ephemera$recordGlDiagSample(long waitNs, long retired) {
+		long now = System.nanoTime();
+		ephemera$glDiagWaitNs += waitNs;
+		ephemera$glDiagFrames++;
+		if (retired > 0L && ephemera$glTsQueries != null) {
+			int slot = (int) (retired & 3L);
+			if (ephemera$glTsEnd[slot] && ephemera$glTsSubmit[slot] == retired) {
+				ephemera$glTsEnd[slot] = false;
+				int avail = org.lwjgl.opengl.GL15C.glGetQueryObjecti(ephemera$glTsQueries[slot * 2 + 1], org.lwjgl.opengl.GL15C.GL_QUERY_RESULT_AVAILABLE);
+				if (avail != 0) {
+					long t0 = GL33C.glGetQueryObjecti64(ephemera$glTsQueries[slot * 2], org.lwjgl.opengl.GL15C.GL_QUERY_RESULT);
+					long t1 = GL33C.glGetQueryObjecti64(ephemera$glTsQueries[slot * 2 + 1], org.lwjgl.opengl.GL15C.GL_QUERY_RESULT);
+					if (t1 > t0) {
+						long idle = 0L;
+						long start = t0;
+						if (ephemera$glLastRetired == retired - 1L) {
+							if (t0 > ephemera$glLastEndNs) idle = t0 - ephemera$glLastEndNs;
+							else if (ephemera$glLastEndNs > t0) start = ephemera$glLastEndNs;
+						}
+						ephemera$glLastEndNs = t1;
+						ephemera$glLastRetired = retired;
+						if (t1 > start) {
+							ephemera$glDiagGpuNs += (t1 - start);
+							ephemera$glDiagIdleNs += idle;
+							if (idle > 15_000L) ephemera$glDiagIdleHits++;
+							ephemera$glDiagSamples++;
+						}
+					}
+				}
+			}
+		}
+		if (ephemera$glDiagLastReportNs == 0L) {
+			ephemera$glDiagLastReportNs = now;
+		} else if (now - ephemera$glDiagLastReportNs >= 2_000_000_000L && ephemera$glDiagFrames > 0L) {
+			long elapsed = now - ephemera$glDiagLastReportNs;
+			long s = Math.max(1L, ephemera$glDiagSamples);
+			double frameUs = (elapsed / 1000.0) / ephemera$glDiagFrames;
+			double swapUs = ephemera$glDiagSwapNs / (ephemera$glDiagFrames * 1000.0);
+			double waitUs = ephemera$glDiagWaitNs / (ephemera$glDiagFrames * 1000.0);
+			double renderUs = Math.max(0.0, frameUs - swapUs - waitUs);
+			org.slf4j.LoggerFactory.getLogger("Ephemera/GlDiag").info(
+				"GlDiag: fps={} frame={}us | render={}us swap={}us submitWait={}us | gpu={}us idle={}us ({}% >15us, n={})",
+				String.format("%.1f", ephemera$glDiagFrames * 1e9 / elapsed),
+				String.format("%.0f", frameUs),
+				String.format("%.0f", renderUs),
+				String.format("%.0f", swapUs),
+				String.format("%.0f", waitUs),
+				String.format("%.0f", ephemera$glDiagGpuNs / (s * 1000.0)),
+				String.format("%.1f", ephemera$glDiagIdleNs / (s * 1000.0)),
+				String.format("%.1f", 100.0 * ephemera$glDiagIdleHits / s),
+				ephemera$glDiagSamples
+			);
+			ephemera$glDiagFrames = 0L;
+			ephemera$glDiagWaitNs = 0L;
+			ephemera$glDiagSwapNs = 0L;
+			ephemera$glDiagGpuNs = 0L;
+			ephemera$glDiagIdleNs = 0L;
+			ephemera$glDiagIdleHits = 0L;
+			ephemera$glDiagSamples = 0L;
+			ephemera$glDiagLastReportNs = now;
+		}
 	}
 
 	@Override
@@ -215,6 +407,16 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
+		if (EPHEMERA$DIAG_GL && !ephemera$glTsStartWritten && ephemera$glTsQueries != null) {
+			int slot = (int) (currentSubmitIndex & 3L);
+			GL33C.glQueryCounter(ephemera$glTsQueries[slot * 2], GL33C.GL_TIMESTAMP);
+			ephemera$glTsSubmit[slot] = currentSubmitIndex;
+			ephemera$glTsEnd[slot] = false;
+			ephemera$glTsStartWritten = true;
+		}
 		ephemera$hadOpenPass = ephemera$passOpen;
 		ephemera$passOpen = true;
 		GlStateCache.invalidateAll();

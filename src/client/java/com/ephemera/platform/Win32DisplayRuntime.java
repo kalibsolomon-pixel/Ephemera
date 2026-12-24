@@ -213,6 +213,7 @@ public final class Win32DisplayRuntime {
 	private static long pSetThreadPriority;
 	private static long pGetCurrentProcessorNumber;
 	private static long pSetThreadIdealProcessor;
+	private static long pQueryThreadCycleTime;
 	private static volatile int renderThreadProcessor = -1;
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
@@ -359,6 +360,7 @@ public final class Win32DisplayRuntime {
 			pSetThreadPriority = kernel32Lib.getFunctionAddress("SetThreadPriority");
 			pGetCurrentProcessorNumber = kernel32Lib.getFunctionAddress("GetCurrentProcessorNumber");
 			pSetThreadIdealProcessor = kernel32Lib.getFunctionAddress("SetThreadIdealProcessor");
+			pQueryThreadCycleTime = kernel32Lib.getFunctionAddress("QueryThreadCycleTime");
 			pCreateWaitableTimerExW = kernel32Lib.getFunctionAddress("CreateWaitableTimerExW");
 			pSetWaitableTimer = kernel32Lib.getFunctionAddress("SetWaitableTimer");
 			pWaitForSingleObject = kernel32Lib.getFunctionAddress("WaitForSingleObject");
@@ -524,6 +526,40 @@ public final class Win32DisplayRuntime {
 				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
 			}
 		} catch (Throwable ignored) {
+		}
+	}
+
+	/** Current Windows logical processor index, or -1 if unavailable. */
+	public static int currentProcessorNumber() {
+		if (!IS_WINDOWS) {
+			return -1;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentProcessorNumber == 0L) {
+			return -1;
+		}
+		try {
+			return JNI.invokeI(pGetCurrentProcessorNumber);
+		} catch (Throwable ignored) {
+			return -1;
+		}
+	}
+
+	/** Current thread's hardware CPU cycle counter via {@code QueryThreadCycleTime}, or 0 if unavailable. */
+	public static long currentThreadCycles() {
+		if (!IS_WINDOWS) {
+			return 0L;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentThread == 0L || pQueryThreadCycleTime == 0L) {
+			return 0L;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long hThread = JNI.invokeP(pGetCurrentThread);
+			LongBuffer out = stack.mallocLong(1);
+			return JNI.invokePPI(hThread, MemoryUtil.memAddress(out), pQueryThreadCycleTime) != 0 ? out.get(0) : 0L;
+		} catch (Throwable ignored) {
+			return 0L;
 		}
 	}
 

@@ -837,6 +837,7 @@ public final class VulkanAsyncPresenter {
 		long submitIndex = JOBS.submitIndex[i];
 		JOBS.submission[i] = null;
 		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
+		long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 		try {
 			backend.submit(submission);
 		} catch (Throwable t) {
@@ -846,7 +847,9 @@ public final class VulkanAsyncPresenter {
 			}
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerSubmit(System.nanoTime() - t0);
+			long dt = System.nanoTime() - t0;
+			long dc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c0);
+			VulkanDiagTracker.recordWorkerSubmit(dt, dc, Win32DisplayRuntime.currentProcessorNumber());
 		}
 		// Publishing the arrival costs two fences plus a nanoTime(); skip entirely unless an
 		// emulated Reflex/Ultra consumer is anchored to these timestamps. Slots hold past
@@ -928,23 +931,33 @@ public final class VulkanAsyncPresenter {
 		jobs.queue[i] = null;
 		long acquireSem = jobs.acquireSem[i];
 		long presNs = 0L;
+		long presCyc = 0L;
 		long acqNs = 0L;
+		long acqCyc = 0L;
 		try {
 			int presRes;
 			if (presentLane && !awaitSubmitIssued(jobs.requiredSubmit[i])) {
 				presRes = VK12.VK_ERROR_DEVICE_LOST;
 			} else {
 				long t0 = System.nanoTime();
+				long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 				presRes = backend.present(jobs, queue, jobs.swapchain[i], jobs.presentSem[i], jobs.imageIndex[i], jobs.presentId[i]);
 				presNs = System.nanoTime() - t0;
+				if (VulkanDiagTracker.ENABLED) {
+					presCyc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c0);
+				}
 			}
 			outPresentNs = presNs;
 			recordPresentStatus(presRes);
 			if (acquireSem != 0L) {
 				if (usable(presRes)) {
 					long t1 = System.nanoTime();
+					long c1 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 					long packed = backend.acquire(jobs, device, jobs.swapchain[i], acquireSem);
 					acqNs = System.nanoTime() - t1;
+					if (VulkanDiagTracker.ENABLED) {
+						acqCyc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c1);
+					}
 					ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
 				} else {
 					ACQUIRES.publish(false, presRes, -1);
@@ -959,7 +972,7 @@ public final class VulkanAsyncPresenter {
 			}
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerPresentAcquire(presNs, acqNs);
+			VulkanDiagTracker.recordWorkerPresentAcquire(0L, presNs, presCyc, acqNs, acqCyc, Win32DisplayRuntime.currentProcessorNumber());
 		}
 		presentDoneSeq = presentDoneSeq + 1L;
 	}

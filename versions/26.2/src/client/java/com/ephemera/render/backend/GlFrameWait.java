@@ -6,13 +6,16 @@ import java.util.function.LongSupplier;
 import static org.lwjgl.opengl.GL32C.GL_SYNC_FLUSH_COMMANDS_BIT;
 import static org.lwjgl.opengl.GL32C.GL_TIMEOUT_EXPIRED;
 
-/** Render-thread state for the previous frame's mandatory completion wait. */
+/**
+ * Render-thread wait helper for the oldest in-flight frame's mandatory completion fence.
+ *
+ * <p>On Windows AMD OpenGL drivers, repeated zero-timeout {@code glClientWaitSync(0)} spin-polling
+ * stalls command submission and inflates {@code SwapBuffers} duration (~26% throughput loss).
+ * Instead, issue one zero-timeout poll with {@code GL_SYNC_FLUSH_COMMANDS_BIT} (fast path when the
+ * fence has already retired) and fall straight through to a single blocking driver wait.
+ */
 public final class GlFrameWait {
-	private static final long PROBE_NS = 64_000L;
-	private static final int BACKOFF_FRAMES = 16;
 	private final WaitSync sync;
-	private final LongSupplier clock;
-	private int backoff;
 
 	@FunctionalInterface
 	public interface WaitSync {
@@ -21,7 +24,6 @@ public final class GlFrameWait {
 
 	public GlFrameWait(WaitSync sync, LongSupplier clock) {
 		this.sync = sync;
-		this.clock = clock;
 	}
 
 	/** The submit's mandatory wait: two frames back, or three when GlSubmitDepthMixin queues deeper. */
@@ -41,25 +43,8 @@ public final class GlFrameWait {
 		}
 		int status = sync.waitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0L);
 		if (status != GL_TIMEOUT_EXPIRED) {
-			backoff = 0;
 			return status;
 		}
-		if (backoff > 0) {
-			backoff--;
-			return sync.waitSync(fence, 0, timeoutNs);
-		}
-
-		// A short wait can finish before the driver would wake the render thread.
-		// The first poll already flushed this context. Never advance on timeout.
-		long start = clock.getAsLong();
-		do {
-			for (int i = 0; i < 16; i++) Thread.onSpinWait();
-			status = sync.waitSync(fence, 0, 0L);
-			if (status != GL_TIMEOUT_EXPIRED) return status;
-		} while (clock.getAsLong() - start < PROBE_NS);
-
-		// Avoid paying the probe budget every frame in GPU-bound scenes.
-		backoff = BACKOFF_FRAMES;
 		return sync.waitSync(fence, 0, timeoutNs);
 	}
 }

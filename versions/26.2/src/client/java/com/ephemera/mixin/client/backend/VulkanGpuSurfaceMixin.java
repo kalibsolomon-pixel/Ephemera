@@ -550,7 +550,9 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private VkQueue ephemera$findDualQueue(GpuSurface.Configuration config) {
-		if (!EphemeraCommon.config().backendVulkanDualQueuePresent || !VulkanModernCapabilities.modernSyncActive()) {
+		EphemeraConfig cfg = EphemeraCommon.config();
+		if (!cfg.backendVulkanDualQueuePresent || !VulkanModernCapabilities.modernSyncActive()
+			|| cfg.backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) {
 			return null;
 		}
 		GpuSurface.PresentMode mode = config.presentMode();
@@ -583,7 +585,12 @@ abstract class VulkanGpuSurfaceMixin {
 			&& (mode == GpuSurface.PresentMode.IMMEDIATE || mode == GpuSurface.PresentMode.MAILBOX);
 		VulkanAsyncPresenter.setSurfaceActive(ephemera$uncappedMode, swapchain != 0L && !swapchainOutOfDate);
 		VkQueue lane = ephemera$plannedDualQueue;
-		VulkanAsyncPresenter.setDualQueue(ephemera$uncappedMode && !ephemera$effectiveFifoLatestReady ? lane : null);
+		VkQueue activeDual = ephemera$uncappedMode && !ephemera$effectiveFifoLatestReady ? lane : null;
+		if (activeDual != null) {
+			VulkanAsyncPresenter.awaitIdle();
+			com.ephemera.render.backend.VulkanAntiLag.disengageSync();
+		}
+		VulkanAsyncPresenter.setDualQueue(activeDual);
 		if (lane != null && VulkanAsyncPresenter.isDualQueueActive()) {
 			VulkanModernCapabilities.LOGGER.info("Vulkan dual-queue present active on queue family {}", device.computeQueue().queueFamilyIndex());
 		}
@@ -658,6 +665,9 @@ abstract class VulkanGpuSurfaceMixin {
 				ephemera$semaphores().acquired(acquiredSem, signaled);
 			}
 			long harvestWaitNs = System.nanoTime() - harvestStartNs;
+			if (VulkanDiagTracker.ENABLED) {
+				VulkanDiagTracker.recordHarvest(harvestWaitNs);
+			}
 			if (harvestWaitNs >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
 				EphemeraPacerRuntime.recordSurfaceAcquireWait(harvestWaitNs);
 			}

@@ -18,6 +18,13 @@ import org.lwjgl.vulkan.VkDevice;
  * presented, so each thread has its own structs.
  */
 public final class VulkanAntiLag {
+	private static final boolean ALWAYS_ACTIVE = Boolean.getBoolean("ephemera.vulkan.alwaysAntiLag");
+	/** Consecutive GPU-backlogged frames required before engaging Radeon Anti-Lag 2 on uncapped throughput frames. */
+	private static final int BACKLOG_ENGAGE_STREAK = 16;
+	/** Consecutive unbacklogged frames required before disengaging Radeon Anti-Lag 2. */
+	private static final int BACKLOG_RELEASE_STREAK = 32;
+	/** Minimum Anti-Lag STAGE_INPUT wait duration that counts as meaningful GPU-bound pacing (vs fixed ~50 us driver call cost). */
+	private static final long ACTIVE_PACING_THRESHOLD_NS = 250_000L;
 	private static volatile VkDevice device;
 	private static volatile boolean failed;
 	/** Handed to the present after the last paced one: the driver has to stop, but only once that one is through. */
@@ -26,6 +33,9 @@ public final class VulkanAntiLag {
 	private static boolean logged;
 	private static long frame;
 	private static boolean frameOpen;
+	private static boolean backlogEngaged;
+	private static int backlogStreak;
+	private static int idleStreak;
 
 	private static final class Data {
 		final VkAntiLagDataAMD data = VkAntiLagDataAMD.calloc().sType$Default();
@@ -49,9 +59,16 @@ public final class VulkanAntiLag {
 
 	private VulkanAntiLag() {}
 
-	/** Whether the driver paces frames now. */
+	/** Whether the driver supports Anti-Lag for the current configuration (never active alongside dual-queue present). */
 	public static boolean available() {
-		return device != null && !failed && EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.REFLEX;
+		return device != null && !failed
+			&& !VulkanAsyncPresenter.isDualQueueActive()
+			&& EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.REFLEX;
+	}
+
+	/** Whether Radeon Anti-Lag 2 is actively pacing frames right now (engaged on a GPU-backlogged stream). */
+	public static boolean pacingActive() {
+		return available() && (ALWAYS_ACTIVE || engaged || backlogEngaged);
 	}
 
 	/** Called for every new swapchain. */
@@ -64,6 +81,9 @@ public final class VulkanAntiLag {
 		failed = false;
 		engaged = false;
 		frameOpen = false;
+		backlogEngaged = false;
+		backlogStreak = 0;
+		idleStreak = 0;
 		device = vkDevice;
 	}
 
@@ -71,14 +91,39 @@ public final class VulkanAntiLag {
 		device = null;
 		engaged = false;
 		frameOpen = false;
+		backlogEngaged = false;
+		backlogStreak = 0;
+		idleStreak = 0;
 	}
 
-	/** Render thread, right before input is read. */
-	static boolean sleep() {
+	/**
+	 * Render thread, right before input is read. When the GPU has no submission backlog (CPU or
+	 * presentation bound uncapped throughput), standing down avoids Radeon Anti-Lag 2's ~40-60 us
+	 * driver-side input stall while automatically engaging with hysteresis whenever the GPU queue
+	 * starts building up.
+	 */
+	static boolean sleep(boolean gpuBacklogged) {
 		VkDevice current = device;
-		if (current == null) return false;
+		if (current == null || VulkanAsyncPresenter.isDualQueueActive()) return false;
+		boolean gated = !ALWAYS_ACTIVE && EphemeraCommon.config().backendVulkanThroughputQueue;
+		if (gated && !backlogEngaged) {
+			if (gpuBacklogged) {
+				idleStreak = 0;
+				if (++backlogStreak >= BACKLOG_ENGAGE_STREAK) {
+					backlogEngaged = true;
+				}
+			} else {
+				backlogStreak = 0;
+			}
+			if (!backlogEngaged) {
+				// Leaving frameOpen false makes takeFrame() emit a clean VK_ANTI_LAG_MODE_OFF_AMD
+				// transition on the next present if Anti-Lag was previously engaged.
+				return false;
+			}
+		}
 		// An earlier request to stop may still wait for its present.
 		if (!engaged) VulkanAsyncPresenter.awaitPresentDone();
+		long inputStartNs = gated ? System.nanoTime() : 0L;
 		try {
 			DATA.get().update(current, AMDAntiLag.VK_ANTI_LAG_MODE_ON_AMD, AMDAntiLag.VK_ANTI_LAG_STAGE_INPUT_AMD, ++frame);
 		} catch (RuntimeException e) {
@@ -87,11 +132,43 @@ public final class VulkanAntiLag {
 		}
 		frameOpen = true;
 		engaged = true;
+		if (gated) {
+			long inputWaitNs = System.nanoTime() - inputStartNs;
+			if (gpuBacklogged || inputWaitNs >= ACTIVE_PACING_THRESHOLD_NS) {
+				idleStreak = 0;
+			} else if (++idleStreak >= BACKLOG_RELEASE_STREAK) {
+				backlogEngaged = false;
+				backlogStreak = 0;
+				idleStreak = 0;
+				if (VulkanDiagTracker.ENABLED) {
+					VulkanModernCapabilities.LOGGER.info("Radeon Anti-Lag 2 standing down (GPU unbacklogged)");
+				}
+			}
+		}
 		if (!logged) {
 			logged = true;
 			VulkanModernCapabilities.LOGGER.info("Radeon Anti-Lag 2 (VK_AMD_anti_lag) active");
 		}
 		return true;
+	}
+
+	/** Render thread: immediately sends OFF to the driver while lanes are idle (before switching to dual-queue). */
+	public static void disengageSync() {
+		VkDevice current = device;
+		backlogEngaged = false;
+		backlogStreak = 0;
+		idleStreak = 0;
+		frameOpen = false;
+		if (current == null || failed || !engaged) {
+			engaged = false;
+			return;
+		}
+		engaged = false;
+		try {
+			DATA.get().off(current);
+		} catch (RuntimeException e) {
+			fail(e.toString());
+		}
 	}
 
 	/** Render thread, before input of every frame: a frame that was never presented is over. */
