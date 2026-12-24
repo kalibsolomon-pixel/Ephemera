@@ -153,11 +153,16 @@ Ephemera accelerates terrain compilation off-thread and submits visible geometry
 
 ### 4. GUI, Text &amp; Item Rendering
 
+- **GUI layer reuse** on 26.2 and later keeps disconnected child nodes for one skipped frame. Only the same parent can reclaim a child. Each GUI state holds at most 512 pooled nodes across both frames, and reuse switches off for unrecognized node layouts.
+
 - **`IndexedRectList` &amp; `GuiBoundsIndex`**: Replaces linear GUI intersection scans (`~12%` of frame time in HUD-heavy scenes) with an incremental flat-`int[]` bounds index + union bounding box, turning misses into 4 integer comparisons with zero `IdentityHashMap` overhead.
 - **Text &amp; Font Pipeline**: Pure left-to-right `FastLtrDetector` / `FastBidi` bypasses ICU `Bidi` for standard text, `TextDecorationRunMerger` merges contiguous underline/strikethrough runs, `GuiTextBatcher` batches text runs (preserving linear SDF filtering for Aurora Client), and font atlas pages resize to `1024&times;1024` to stop texture thrashing.
 - **Tick-Cached `GuiItemAtlas`**: Keeps animated sprite slots alive across frames (redrawing only on `TextureManager.tick()`), optionally rate-limits enchantment glint redraws, caches resolved `ItemStack` render states copy-free via `PatchedDataComponentMap` copy-on-write tokens, and memoizes atlas slots on hash-caching `ModelIdentityKey`s.
 
 ### 5. Frame Pacing, Unified Streaming Budget &amp; Display Presentation
+
+- **Server transfers** skip disabling reads on an already closed connection. This avoids scheduling read cleanup after Netty has removed its registration.
+- **Vulkan frame retirement** on 26.2 and 26.3 rechecks the same submission in waits of up to 16 ms. A timeout gets one extra second to finish. Persistent stalls and device errors still reach Minecraft's error handling.
 
 - **Unified Per-Frame Chunk-Streaming Budget (`FrameBudgetPacer`)**: Shares one 3.0 ms uncapped budget (75% snapshot reserve) and a hard display-period deadline on capped frames across both section snapshots and Vulkan mesh uploads, backed by an O(1) two-tier nearby/distant pending upload queue so chunk streaming never tanks 1% / 0.1% lows.
 - **Precision Frame Pacer (`EphemeraFramePacer`)**: Double-precision nanosecond cadence (no integer drift at 144/165/240/360 Hz), fast-attack/slow-decay adaptive OS wakeup overshoot estimation, bounded interrupt-safe re-park + `Thread.onSpinWait()` tail, and anti-sawtooth soft phase recovery.

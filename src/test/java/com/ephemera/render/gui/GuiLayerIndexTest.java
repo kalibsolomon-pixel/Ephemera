@@ -121,6 +121,43 @@ final class GuiLayerIndexTest {
 	}
 
 	@Test
+	void nodePoolReusesAlternatingDepthAndExpiresUnusedLinks() {
+		var pool = new GuiNodePool<Object>();
+		Object[] chain = new Object[8];
+		for (int i = 0; i < chain.length; i++) chain[i] = new Object();
+		for (int frame = 0; frame < 1000; frame++) {
+			pool.beginRecycle();
+			for (int i = 0; i < (frame % 2 == 0 ? 8 : 2); i++) {
+				pool.recycle(i == 0 ? null : chain[i - 1], chain[i]);
+			}
+			for (int i = 0; i < (frame % 2 == 0 ? 2 : 8); i++) {
+				assertSame(chain[i], pool.take(i == 0 ? null : chain[i - 1]));
+			}
+		}
+		pool.recycle(chain[0], chain[1]);
+		pool.beginRecycle();
+		assertNull(pool.take(new Object()));
+		pool.beginRecycle();
+		assertNull(pool.take(chain[0]));
+	}
+
+	@Test
+	void recentNodesHavePriorityWithinOneCombinedLimit() {
+		var pool = new GuiNodePool<Object>();
+		Object parent = new Object();
+		pool.recycle(parent, new Object());
+		pool.beginRecycle();
+		for (int i = 0; i < GuiNodePool.LIMIT; i++) pool.recycle(null, new Object());
+		assertNull(pool.take(parent));
+		for (int i = 0; i < GuiNodePool.LIMIT; i++) assertNotNull(pool.take(null));
+		assertNull(pool.take(null));
+		pool.recycle(parent, new Object());
+		pool.beginRecycle();
+		pool.clear();
+		assertNull(pool.take(parent));
+	}
+
+	@Test
 	void nodePoolSeparatesRootsAndExactParentsAndCapsRetention() {
 		var hud = new GuiNodePool<Object>();
 		var offscreen = new GuiNodePool<Object>();
