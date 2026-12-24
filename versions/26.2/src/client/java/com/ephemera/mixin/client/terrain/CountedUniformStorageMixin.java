@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.terrain;
 
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.render.backend.UniformTransformSnapshot;
 import com.ephemera.render.backend.VulkanPersistentWriteAccess;
 import com.ephemera.render.terrain.CountedUniformStorage;
@@ -42,8 +43,8 @@ abstract class CountedUniformStorageMixin implements CountedUniformStorage {
 	@Shadow private DynamicUniformStorage.DynamicUniform lastUniform;
 	@Shadow private void resizeBuffers(int size) { throw new AssertionError(); }
 
-	// MappableRingBufferDepthMixin can give the uniform ring a fourth buffer.
-	@Unique private static final int EPHEMERA$RING_SLOTS = 4;
+	// MappableRingBufferDepthMixin expands the uniform ring to SubmitDepth.MAX + 1 buffers.
+	@Unique private static final int EPHEMERA$RING_SLOTS = SubmitDepth.MAX + 1;
 	@Unique private static final int EPHEMERA$MAX_CACHED_BLOCKS = 1024;
 	@Unique private final GpuBuffer[] ephemera$sliceBuffers = new GpuBuffer[EPHEMERA$RING_SLOTS];
 	@Unique private final GpuBufferSlice[][] ephemera$sliceTables = new GpuBufferSlice[EPHEMERA$RING_SLOTS][];
