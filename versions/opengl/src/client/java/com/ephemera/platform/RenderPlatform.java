@@ -2,6 +2,7 @@ package com.ephemera.platform;
 
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.culling.FastShadowCache;
 import com.mojang.blaze3d.platform.Monitor;
 import com.mojang.blaze3d.platform.Window;
@@ -11,6 +12,7 @@ import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.AABB;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.glfw.GLFWNativeWin32;
 import org.lwjgl.glfw.GLFWVidMode;
 import org.lwjgl.system.MemoryStack;
 
@@ -29,6 +31,11 @@ public final class RenderPlatform {
 	public static boolean hasVulkanEncoder() { return false; }
 	public static boolean isVulkanFifoLatestReadyActive() { return false; }
 	public static void invalidateSurfaceConfiguration(Minecraft mc) {}
+
+	/** Resolves the native Win32 HWND for a GLFW window handle, or 0 outside Windows. */
+	public static long nativeWindowHandle(long window) {
+		return Win32DisplayRuntime.IS_WINDOWS && window != 0L ? GLFWNativeWin32.glfwGetWin32Window(window) : 0L;
+	}
 
 	public static boolean supportsRawMouseInput() {
 		return Win32DisplayRuntime.IS_WINDOWS;
@@ -104,12 +111,23 @@ public final class RenderPlatform {
 	/** The game's own sampler settings stay in charge of the block textures. */
 	public static void refreshBlockAtlasAnisotropy() {}
 
-	public static void onFrameHead() {}
+	public static void onFrameHead() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		}
+	}
 
-	public static void onRenderFrameEnd() {}
+	public static void onRenderFrameEnd() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		}
+	}
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
+		}
 		FastShadowCache.invalidate();
 	}
 

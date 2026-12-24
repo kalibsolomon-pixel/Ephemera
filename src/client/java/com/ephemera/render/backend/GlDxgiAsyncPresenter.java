@@ -4,7 +4,6 @@ import com.ephemera.core.render.GlVendor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import java.nio.ByteBuffer;
-import java.nio.IntBuffer;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.opengl.EXTMemoryObject;
 import org.lwjgl.opengl.EXTMemoryObjectWin32;

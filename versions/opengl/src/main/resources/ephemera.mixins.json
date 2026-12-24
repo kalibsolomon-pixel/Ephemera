@@ -6,6 +6,7 @@
   "plugin": "com.ephemera.mixin.EphemeraCommonMixinPlugin",
   "mixins": [
     "ArrayVoxelShapeMixin",
+    "AttributeMapFastMixin",
     "BlockCollisionsFastMixin",
     "BlockGetterFastMixin",
     "BlockLightMapCopyMixin",
@@ -31,6 +32,7 @@
     "CollisionGetterFastMixin",
     "ConnectionFlushMixin",
     "CubeVoxelShapeFastMixin",
+    "EntityCustomNameCacheMixin",
     "EntityEquipmentFastMixin",
     "EntitySectionStorageFastMixin",
     "FlowingFluidFastMixin",
@@ -68,6 +70,7 @@
     "SkyLightMapCopyMixin",
     "StructureReferenceMixin",
     "StyleFastHashMixin",
+    "SynchedEntityDataCustomNameMixin",
     "TrackedEntityFastMixin",
     "Utf8StringFastMixin",
     "UtilWorkerPriorityMixin",

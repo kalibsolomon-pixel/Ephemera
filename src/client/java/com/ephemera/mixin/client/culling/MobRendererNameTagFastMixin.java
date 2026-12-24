@@ -31,7 +31,7 @@ abstract class MobRendererNameTagFastMixin<T extends Mob, S extends LivingEntity
 	 * @reason Short-circuits unnamed mobs before invoking team/visibility lookups in super.shouldShowName.
 	 */
 	@Overwrite
-	protected boolean shouldShowName(T mob, double distanceToCameraSq) {
+	public boolean shouldShowName(T mob, double distanceToCameraSq) {
 		if (!mob.shouldShowName() && (mob != this.entityRenderDispatcher.crosshairPickEntity || !mob.hasCustomName())) {
 			return false;
 		}
