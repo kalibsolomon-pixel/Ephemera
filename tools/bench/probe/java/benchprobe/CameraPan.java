@@ -10,7 +10,7 @@ import java.util.PriorityQueue;
 /** Actual camera steps during a steady pan at 20 TPS. Display intervals are measured separately. */
 final class CameraPan {
 	private static final double DEGREES_PER_SECOND = 36.0;
-	private final float[] steps = new float[200_000];
+	private final float[] steps = new float[1_000_000];
 	private final long[] inputIntervals = new long[steps.length];
 	private final long[] inputAge = new long[steps.length + 1];
 	private int completions;

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.render.SubmitDepth;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlRingDepth;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import org.lwjgl.opengl.GL33C;
@@ -56,9 +57,10 @@ abstract class GlSubmitDepthMixin {
 			GL33C.glDeleteSync(stale);
 			ring[slot] = 0L;
 		}
-		int depth = SubmitDepth.select(EphemeraCommon.config().backendGlThroughputQueue,
-			EphemeraPacerRuntime.allowGlDeepQueue(), false);
-		ephemera$waitDepth = Math.min(depth, ring.length);
+		int desired = SubmitDepth.select(EphemeraCommon.config().backendGlThroughputQueue,
+			EphemeraPacerRuntime.allowGlDeepQueue(), false, GlDxgiAsyncPresenter.ownsCurrentFrame());
+		int ramped = SubmitDepth.ramp(ephemera$waitDepth, desired);
+		ephemera$waitDepth = Math.min(ramped, ring.length);
 		if (EPHEMERA$BENCH && !ephemera$reportedScreenDepth && EphemeraPacerRuntime.allowGlDeepQueue()) {
 			var screen = net.minecraft.client.Minecraft.getInstance().gui.screen();
 			if (screen != null) {

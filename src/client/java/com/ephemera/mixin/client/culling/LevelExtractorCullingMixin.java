@@ -8,9 +8,6 @@ import com.ephemera.render.culling.RenderStatePool;
 import com.ephemera.visuals.DynamicLightTracker;
 import com.ephemera.visuals.HeldWorldLightTracker;
 import com.ephemera.visuals.VisualsRuntime;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
-import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -35,13 +32,17 @@ public abstract class LevelExtractorCullingMixin {
     @Shadow @Final private LevelRenderer levelRenderer;
     @Shadow protected abstract boolean isEntityVisible(Entity entity, Frustum frustum, double camX, double camY, double camZ);
     @Unique private Frustum ephemera$particleFrustum;
+    @Unique private Entity ephemera$extractCamEntity;
+    @Unique private boolean ephemera$extractSkipCamEntity;
 
     /**
      * Evaluates vanilla's first-person camera-entity and non-camera local-player exclusions BEFORE
      * calling {@code isEntityVisible}, avoiding {@code EntityRenderDispatcher.getRenderer(localPlayer)}
      * and {@code AbstractClientPlayer.getSkin()} lookups for an entity that will immediately be skipped.
+     * Uses primitive {@code @Redirect} + cached camera fields to avoid MixinExtras boxing/array
+     * allocations ({@code Double}, {@code Object[]}, {@code LocalRefImpl}) on every entity every frame.
      */
-    @WrapOperation(
+    @Redirect(
         method = "extractVisibleEntities",
         at = @At(
             value = "INVOKE",
@@ -49,19 +50,16 @@ public abstract class LevelExtractorCullingMixin {
         )
     )
     private boolean ephemera$skipUnrenderedCameraEntity(
-        LevelExtractor self, Entity entity, Frustum frustum, double camX, double camY, double camZ,
-        Operation<Boolean> original,
-        @Local(argsOnly = true) Camera camera
+        LevelExtractor self, Entity entity, Frustum frustum, double camX, double camY, double camZ
     ) {
-        Entity camEntity = camera.entity();
-        if (entity == camEntity && !camera.isDetached()
-            && !(camEntity instanceof LivingEntity living && living.isSleeping())) {
+        Entity camEntity = this.ephemera$extractCamEntity;
+        if (entity == camEntity && this.ephemera$extractSkipCamEntity) {
             return false;
         }
         if (entity instanceof LocalPlayer && camEntity != entity) {
             return false;
         }
-        return original.call(self, entity, frustum, camX, camY, camZ);
+        return this.isEntityVisible(entity, frustum, camX, camY, camZ);
     }
 
     @Redirect(
@@ -113,6 +111,10 @@ public abstract class LevelExtractorCullingMixin {
     @Inject(method = "extractVisibleEntities", at = @At("HEAD"))
     private void ephemera$beginEntityExtractPass(Camera camera, Frustum frustum, DeltaTracker tracker,
                                                  LevelRenderState state, CallbackInfo ci) {
+        Entity camEntity = camera != null ? camera.entity() : null;
+        this.ephemera$extractCamEntity = camEntity;
+        this.ephemera$extractSkipCamEntity = camEntity != null && !camera.isDetached()
+            && !(camEntity instanceof LivingEntity living && living.isSleeping());
         RenderStatePool.beginEntityExtract();
         if (EphemeraCommon.config().entityRendererDirectCache
             && this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
@@ -121,6 +123,8 @@ public abstract class LevelExtractorCullingMixin {
     }
     @Inject(method = "extractVisibleEntities", at = @At("RETURN"))
     private void ephemera$endEntityExtractPass(CallbackInfo ci) {
+        this.ephemera$extractCamEntity = null;
+        this.ephemera$extractSkipCamEntity = false;
         RenderStatePool.endEntityExtract();
         if (this.levelRenderer.entityRenderDispatcher() instanceof EntityExtractPassCache passCache) {
             passCache.ephemera$endExtractPass();

@@ -156,6 +156,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private boolean ephemera$blitDiagRecorded;
 	// Windows Vulkan -> DXGI Flip-Model async presentation state + off-heap external-release scratch.
 	@Unique private boolean ephemera$dxgiActiveThisFrame;
+	@Unique private boolean ephemera$dxgiBlitRecorded;
 	@Unique private int ephemera$dxgiSlot = -1;
 	@Unique private long ephemera$dxgiTimelineSem;
 	@Unique private long ephemera$dxgiSubmitIndex;
@@ -288,6 +289,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
 	private void ephemera$drainAsyncBeforeDestroy(CallbackInfo ci) {
 		ephemera$dxgiActiveThisFrame = false;
+		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
 		VulkanDxgiAsyncPresenter.hideAndDrain();
 		ephemera$drainAcquire();
@@ -772,6 +774,7 @@ abstract class VulkanGpuSurfaceMixin {
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = startNs;
 		ephemera$skipPresent = false;
 		ephemera$dxgiActiveThisFrame = false;
+		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
 		// Coalesce capture transitions on the render thread and reconfigure only if desired image count changes.
 		boolean captureNow = CaptureOptimizationService.isCaptureActive();
@@ -791,12 +794,13 @@ abstract class VulkanGpuSurfaceMixin {
 		if (ephemera$canUseDxgiPresent()) {
 			Minecraft mc = Minecraft.getInstance();
 			long winHandle = mc != null && mc.getWindow() != null ? mc.getWindow().handle() : 0L;
-			if (!VulkanDxgiAsyncPresenter.isActive() && com.ephemera.render.backend.VulkanAntiLag.pacingActive()) {
+			if (!VulkanDxgiAsyncPresenter.ownsCurrentFrame()) {
+				// Finish in-flight WSI worker ops without discarding pre-acquired WSI images;
+				// SwapchainAcquireQueue retains them so returning to WSI never strands images.
 				VulkanAsyncPresenter.awaitIdle();
-				com.ephemera.render.backend.VulkanAntiLag.disengageSync();
-			}
-			if (VulkanAsyncPresenter.hasPendingAcquire()) {
-				ephemera$drainAcquire();
+				if (com.ephemera.render.backend.VulkanAntiLag.pacingActive()) {
+					com.ephemera.render.backend.VulkanAntiLag.disengageSync();
+				}
 			}
 			int slot = VulkanDxgiAsyncPresenter.prepareFrame(winHandle, device, swapchainWidth, swapchainHeight);
 			if (slot >= 0) {
@@ -810,6 +814,7 @@ abstract class VulkanGpuSurfaceMixin {
 				return;
 			}
 		}
+		VulkanDxgiAsyncPresenter.noteNativeFrame();
 		if (eatenException == null && !swapchainOutOfDate && !swapchainSuboptimal
 			&& VulkanAsyncPresenter.hasPendingAcquire()) {
 			// Image is already pre-acquired (or being pre-acquired) off-thread;
@@ -842,19 +847,22 @@ abstract class VulkanGpuSurfaceMixin {
 			VulkanAsyncPresenter.preWakeSubmitLane();
 		}
 		if (ephemera$dxgiActiveThisFrame && ephemera$dxgiSlot >= 0) {
+			ephemera$dxgiBlitRecorded = false;
 			VulkanDxgiAsyncPresenter.pollReadyFrames();
 			long dxImg = VulkanDxgiAsyncPresenter.vkImage(ephemera$dxgiSlot);
 			if (dxImg != 0L
 				&& encoderBackend instanceof VulkanEncoderBridge bridge
 				&& source != null
 				&& source.texture() instanceof VulkanGpuTexture vkSource
+				&& source.getWidth(0) == swapchainWidth
+				&& source.getHeight(0) == swapchainHeight
 				&& ephemera$ensureBlitScratch()
 				&& ephemera$ensureDxBlitScratch(device.graphicsQueue().queueFamilyIndex())) {
 				bridge.ephemera$prepareForBlit();
 				ephemera$encoder = bridge;
 				VkCommandBuffer cmd = bridge.ephemera$commandBuffer();
-				int w = Math.min(swapchainWidth, source.getWidth(0));
-				int h = Math.min(swapchainHeight, source.getHeight(0));
+				int w = swapchainWidth;
+				int h = swapchainHeight;
 				int mip = source.baseMipLevel();
 				if (w != ephemera$lastBlitW || h != ephemera$lastBlitH || mip != ephemera$lastBlitMip) {
 					VkImageBlit region = ephemera$blitRegion;
@@ -883,13 +891,16 @@ abstract class VulkanGpuSurfaceMixin {
 				bridge.ephemera$writeFrameEndTimestamp(cmd);
 				ephemera$dxgiSubmitIndex = bridge.ephemera$currentSubmitIndex();
 				ephemera$dxgiTimelineSem = bridge.ephemera$submitSemaphore();
+				ephemera$dxgiBlitRecorded = ephemera$dxgiTimelineSem != 0L && ephemera$dxgiSubmitIndex > 0L;
 				ephemera$recordFastBlitDiag();
 				ci.cancel();
 				return;
 			}
 			ephemera$dxgiActiveThisFrame = false;
+			ephemera$dxgiBlitRecorded = false;
 			ephemera$dxgiSlot = -1;
 			ephemera$skipPresent = true;
+			VulkanDxgiAsyncPresenter.failAndDisable("blit preconditions not met");
 			ephemera$recordFastBlitDiag();
 			ci.cancel();
 			return;
@@ -1099,8 +1110,15 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$dxgiActiveThisFrame = false;
 			int slot = ephemera$dxgiSlot;
 			ephemera$dxgiSlot = -1;
-			VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex);
-			VulkanAsyncPresenter.setDeepPipeline(true);
+			boolean recorded = ephemera$dxgiBlitRecorded;
+			ephemera$dxgiBlitRecorded = false;
+			if (recorded && slot >= 0 && ephemera$dxgiTimelineSem != 0L && ephemera$dxgiSubmitIndex > 0L) {
+				VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex);
+				VulkanAsyncPresenter.setDeepPipeline(true);
+			} else {
+				VulkanDxgiAsyncPresenter.noteNativeFrame();
+				VulkanAsyncPresenter.setDeepPipeline(false);
+			}
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;
@@ -1156,7 +1174,7 @@ abstract class VulkanGpuSurfaceMixin {
 				outstanding++;
 			}
 			VulkanAsyncPresenter.setDeepPipeline(desired >= 2 && outstanding >= 2);
-			if (VulkanDxgiAsyncPresenter.isChildVisible()) {
+			if (VulkanDxgiAsyncPresenter.needsDrainForNative()) {
 				VulkanAsyncPresenter.awaitPresentDone();
 				VulkanDxgiAsyncPresenter.hideAndDrain();
 			}
@@ -1208,7 +1226,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "present", at = @At("RETURN"))
 	private void ephemera$diagPresentEnd(CallbackInfo ci) {
-		if (!ephemera$dxgiActiveThisFrame && VulkanDxgiAsyncPresenter.isChildVisible()) {
+		if (!ephemera$dxgiActiveThisFrame && VulkanDxgiAsyncPresenter.needsDrainForNative()) {
 			// Native WSI just updated the parent window; hide DXGI child cleanly with zero flash.
 			VulkanDxgiAsyncPresenter.hideAndDrain();
 		}

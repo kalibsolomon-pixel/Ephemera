@@ -20,6 +20,16 @@ public interface GlEncoderBridge {
 	/** Flushes deferred clears, FBO unbinds, and pass caches before an external present blit. */
 	default void ephemera$flushBeforeExternalPresent() {}
 
+	/** Returns the encoder's current (not-yet-submitted) submit index on the render thread. */
+	default long ephemera$currentSubmitIndex() { return 0L; }
+
+	/**
+	 * Records that an external OpenGL fence inserted strictly AFTER submit {@code submitIndex}
+	 * in the same FIFO context has already signaled, proving all submits {@code <= submitIndex}
+	 * are GPU-complete so {@code awaitSubmit} can retire them without a duplicate wait syscall.
+	 */
+	default void ephemera$markSubmitCompletedThrough(long submitIndex) {}
+
 	/** Optional zero-overhead GlDiag hook: records {@code GpuSurface.present()} duration when {@code -Dephemera.diag.gl=true}. */
 	default void ephemera$recordDiagSwap(long swapNs) {}
 }

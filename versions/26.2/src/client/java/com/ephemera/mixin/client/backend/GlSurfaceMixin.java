@@ -54,14 +54,20 @@ abstract class GlSurfaceMixin {
 		boolean allow = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
 			// Defer hiding child HWND until after WGL swap in present() TAIL so no stale WGL buffer flashes.
+			GlDxgiAsyncPresenter.noteNativeFrame();
 			return;
 		}
 		boolean exclusiveFs = ephemera$isExclusiveFullscreen();
 		if (exclusiveFs) {
+			GlDxgiAsyncPresenter.noteNativeFrame();
 			return;
 		}
+		GlEncoderBridge glBridge = null;
+		long priorSubmitIdx = 0L;
 		if (encoder instanceof GlEncoderBridge bridge) {
+			glBridge = bridge;
 			bridge.ephemera$flushBeforeExternalPresent();
+			priorSubmitIdx = bridge.ephemera$currentSubmitIndex() - 1L;
 		}
 		GlStateManager._disableScissorTest();
 		GlStateManager._colorMask(15);
@@ -74,10 +80,16 @@ abstract class GlSurfaceMixin {
 			this.swapchainWidth,
 			this.swapchainHeight,
 			true,
-			false
+			false,
+			priorSubmitIdx
 		)) {
+			if (glBridge != null) {
+				glBridge.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());
+			}
 			this.ephemera$dxgiPresentedThisFrame = true;
 			ci.cancel();
+		} else {
+			GlDxgiAsyncPresenter.noteNativeFrame();
 		}
 	}
 
@@ -92,8 +104,10 @@ abstract class GlSurfaceMixin {
 	@Inject(method = "present", at = @At("TAIL"))
 	private void ephemera$hideDxgiAfterWglSwap(CallbackInfo ci) {
 		// Stock WGL SwapBuffers just updated the parent window; now drain and hide DXGI child cleanly (zero flash).
-		if (GlDxgiAsyncPresenter.isChildVisible()) {
+		if (GlDxgiAsyncPresenter.needsDrainForNative()) {
 			GlDxgiAsyncPresenter.hideAndDrain();
+		} else {
+			GlDxgiAsyncPresenter.noteNativeFrame();
 		}
 	}
 

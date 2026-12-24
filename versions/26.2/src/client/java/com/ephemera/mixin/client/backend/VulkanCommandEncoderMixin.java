@@ -1178,7 +1178,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	)
 	private void ephemera$asyncQueueSubmit(VulkanQueue.Submission submission, Operation<Void> original) {
 		if (VulkanAsyncPresenter.isAsyncSubmitEnabled()
-			&& (EPHEMERA$DXGI_ASYNC_SUBMIT || !VulkanDxgiAsyncPresenter.isActive())) {
+			&& (EPHEMERA$DXGI_ASYNC_SUBMIT || !VulkanDxgiAsyncPresenter.ownsCurrentFrame())) {
 			VulkanAsyncPresenter.enqueueSubmit(submission, currentSubmitIndex);
 			return;
 		}

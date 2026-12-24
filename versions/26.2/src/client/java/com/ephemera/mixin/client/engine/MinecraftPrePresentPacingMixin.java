@@ -89,6 +89,10 @@ abstract class MinecraftPrePresentPacingMixin {
 				if (EPHEMERA$DIAG_GL && swapStartNs != 0L) {
 					gl.ephemera$recordDiagSwap(System.nanoTime() - swapStartNs);
 				}
+				if (GlDxgiAsyncPresenter.isActive()) {
+					GlDxgiAsyncPresenter.pollReadyFrames();
+					gl.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());
+				}
 				gl.ephemera$drainDeferredRetirement();
 			}
 		}
@@ -100,6 +104,10 @@ abstract class MinecraftPrePresentPacingMixin {
 		GlEncoderBridge gl = ephemera$deferredGlEncoder;
 		if (gl != null) {
 			ephemera$deferredGlEncoder = null;
+			if (GlDxgiAsyncPresenter.isActive()) {
+				GlDxgiAsyncPresenter.pollReadyFrames();
+				gl.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());
+			}
 			gl.ephemera$drainDeferredRetirement();
 		}
 	}

@@ -63,7 +63,7 @@ public final class VulkanAntiLag {
 	public static boolean available() {
 		return device != null && !failed
 			&& !VulkanAsyncPresenter.isDualQueueActive()
-			&& !VulkanDxgiAsyncPresenter.isActive()
+			&& !VulkanDxgiAsyncPresenter.ownsCurrentFrame()
 			&& EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.REFLEX;
 	}
 
@@ -105,7 +105,7 @@ public final class VulkanAntiLag {
 	 */
 	static boolean sleep(boolean gpuBacklogged) {
 		VkDevice current = device;
-		if (current == null || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.isActive()) return false;
+		if (current == null || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.ownsCurrentFrame()) return false;
 		boolean gated = !ALWAYS_ACTIVE && EphemeraCommon.config().backendVulkanThroughputQueue;
 		if (gated && !backlogEngaged) {
 			if (gpuBacklogged) {

@@ -13,10 +13,13 @@ package com.ephemera.core.render;
 public final class SubmitDepth {
 	/** Vanilla depth and the only one used under VSync, frame caps, Ultra and capture. */
 	public static final int VANILLA = 2;
-	/** Ring size for every submit-indexed resource, and the deepest wait. */
-	public static final int MAX = 3;
+	/** Default uncapped throughput depth for Vulkan and WGL OpenGL. */
+	public static final int DEEP = 3;
+	/** Ring size for every submit-indexed resource, and the deepest wait (OpenGL DXGI async present). */
+	public static final int MAX = 4;
 	/** Opt-out ({@code -Dephemera.render.deepQueue=false}) that keeps every submit at vanilla depth. */
 	public static final boolean ALLOWED = !"false".equals(System.getProperty("ephemera.render.deepQueue"));
+	private static final boolean GL_DXGI_DEPTH_4 = Integer.getInteger("ephemera.gl.dxgiSubmitDepth", 4) >= 4;
 
 	private SubmitDepth() {}
 
@@ -30,7 +33,26 @@ public final class SubmitDepth {
 	 * frame at vanilla depth, so the queue cannot grow while the pacer is trying to drain it.
 	 */
 	public static int select(boolean enabled, boolean uncappedThroughput, boolean lowLatencyWaited) {
-		return ALLOWED && enabled && uncappedThroughput && !lowLatencyWaited ? MAX : VANILLA;
+		return ALLOWED && enabled && uncappedThroughput && !lowLatencyWaited ? DEEP : VANILLA;
+	}
+
+	/**
+	 * Depth for OpenGL submits: uses {@link #MAX} (4) only when asynchronous DXGI presentation owns
+	 * the uncapped frame (absorbing OpenGL driver-thread command translation without blocking the
+	 * render thread), and {@link #DEEP} (3) on stock WGL uncapped frames.
+	 */
+	public static int select(boolean enabled, boolean uncappedThroughput, boolean lowLatencyWaited, boolean glDxgiAsync) {
+		if (!ALLOWED || !enabled || !uncappedThroughput || lowLatencyWaited) {
+			return VANILLA;
+		}
+		return glDxgiAsync && GL_DXGI_DEPTH_4 ? MAX : DEEP;
+	}
+
+	/** Ramps submit depth upward by at most one per submit so waited indices stay monotonically non-decreasing. */
+	public static int ramp(int previousDepth, int targetDepth) {
+		int clampedPrev = Math.max(VANILLA, Math.min(MAX, previousDepth));
+		int clampedTarget = Math.max(VANILLA, Math.min(MAX, targetDepth));
+		return clampedTarget > clampedPrev ? Math.min(clampedTarget, clampedPrev + 1) : clampedTarget;
 	}
 
 	/**

@@ -244,7 +244,7 @@ public final class Win32DisplayRuntime {
 	private static final int QS_POLL_MASK = 0x1DFF;
 	private static final long POLL_FORCE_INTERVAL_NS = 4_000_000L; // Force a full glfwPollEvents() at least every 4 ms (250 Hz)
 	private static final long POLL_QUEUE_CHECK_INTERVAL_NS = Math.max(0L,
-		Integer.getInteger("ephemera.win32.pollQueueIntervalUs", 500) * 1_000L);
+		Integer.getInteger("ephemera.win32.pollQueueIntervalUs", 250) * 1_000L);
 
 	private static long pCreateWaitableTimerExW;
 	private static long pSetWaitableTimer;
@@ -1009,6 +1009,34 @@ public final class Win32DisplayRuntime {
 			}
 			if (pSetThreadPriority != 0L) {
 				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
+			}
+			if (!cpuTopologyProbed) {
+				initHybridCpuSets();
+			}
+			applyForegroundCpuSet(stack, hThread);
+		} catch (Throwable ignored) {
+		}
+	}
+
+	/**
+	 * Marks the current thread as HighQoS on foreground P-cores while preserving
+	 * {@code THREAD_PRIORITY_NORMAL} (for testing scheduler contention against background workers).
+	 */
+	public static void boostCurrentThreadNormalPrioHighQoS() {
+		if (!IS_WINDOWS || !EphemeraCommon.config().windowsLowLatencyRuntime) {
+			return;
+		}
+		ensureLibrariesLoaded();
+		if (pGetCurrentThread == 0L) {
+			return;
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long hThread = JNI.invokeP(pGetCurrentThread);
+			if (pSetThreadInformation != 0L) {
+				setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
+			}
+			if (pSetThreadPriority != 0L) {
+				JNI.invokePI(hThread, THREAD_PRIORITY_NORMAL, pSetThreadPriority);
 			}
 			if (!cpuTopologyProbed) {
 				initHybridCpuSets();

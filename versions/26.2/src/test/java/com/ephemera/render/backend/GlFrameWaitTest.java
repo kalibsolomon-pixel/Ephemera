@@ -12,7 +12,8 @@ final class GlFrameWaitTest {
 		assertFalse(GlFrameWait.eligible(42, 40, Long.MAX_VALUE, false));
 		assertFalse(GlFrameWait.eligible(42, 41, Long.MAX_VALUE, true));
 		assertTrue(GlFrameWait.eligible(42, 39, Long.MAX_VALUE, true), "three submits in flight");
-		assertFalse(GlFrameWait.eligible(42, 38, Long.MAX_VALUE, true));
+		assertTrue(GlFrameWait.eligible(42, 38, Long.MAX_VALUE, true), "four submits in flight");
+		assertFalse(GlFrameWait.eligible(42, 37, Long.MAX_VALUE, true));
 		assertFalse(GlFrameWait.eligible(42, 40, 0, true));
 		assertFalse(GlFrameWait.eligible(42, 40, 1000, true));
 	}

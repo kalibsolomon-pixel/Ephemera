@@ -9,10 +9,10 @@ import static org.junit.jupiter.api.Assertions.*;
 final class RegionSlotsTest {
 	@Test
 	void nearbyRegionsOnAllThreeAxesUseDistinctSlots() {
-		boolean[] used = new boolean[256];
-		for (int x = -3; x < 5; x++) {
+		boolean[] used = new boolean[1024];
+		for (int x = -8; x < 8; x++) {
 			for (int y = -1; y < 3; y++) {
-				for (int z = -7; z < 1; z++) {
+				for (int z = -8; z < 8; z++) {
 					int index = RegionSlots.index(RegionKey.pack(x, y, z));
 					assertFalse(used[index], "overlap at region " + x + ", " + y + ", " + z);
 					used[index] = true;
@@ -24,8 +24,8 @@ final class RegionSlotsTest {
 	@Test
 	void collidingRegionsKeepTheirOwnSlotIncludingZeroAndNegativeCoordinates() {
 		RegionSlots slots = new RegionSlots();
-		long[] keys = {0L, RegionKey.pack(-8, 0, 0), RegionKey.pack(0, -4, 0),
-			RegionKey.pack(0, 0, 8), Long.MIN_VALUE, Long.MAX_VALUE, -1L};
+		long[] keys = {0L, RegionKey.pack(-16, 0, 0), RegionKey.pack(0, -4, 0),
+			RegionKey.pack(0, 0, 16), Long.MIN_VALUE, Long.MAX_VALUE, -1L};
 		for (int i = 0; i < keys.length; i++) {
 			assertEquals(-1, slots.get(keys[i]));
 			slots.put(keys[i], i);

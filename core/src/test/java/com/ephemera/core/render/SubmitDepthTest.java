@@ -19,10 +19,13 @@ final class SubmitDepthTest {
 
 	@Test
 	void onlyUncappedThroughputFramesQueueDeeper() {
-		assertEquals(SubmitDepth.MAX, SubmitDepth.select(true, true, false));
+		assertEquals(SubmitDepth.DEEP, SubmitDepth.select(true, true, false));
+		assertEquals(SubmitDepth.MAX, SubmitDepth.select(true, true, false, true));
+		assertEquals(SubmitDepth.DEEP, SubmitDepth.select(true, true, false, false));
 		assertEquals(SubmitDepth.VANILLA, SubmitDepth.select(false, true, false));
 		assertEquals(SubmitDepth.VANILLA, SubmitDepth.select(true, false, false));
 		assertEquals(SubmitDepth.VANILLA, SubmitDepth.select(true, true, true), "Reflex is draining the queue");
+		assertEquals(SubmitDepth.VANILLA, SubmitDepth.select(true, false, false, true));
 	}
 
 	@Test
@@ -46,13 +49,16 @@ final class SubmitDepthTest {
 		long lastWait = Long.MIN_VALUE;
 		long[] slotUser = new long[SubmitDepth.MAX];
 		Arrays.fill(slotUser, Long.MIN_VALUE);
-		for (long next = 3L; next < 10_000L; next++) {
+		int prevDepth = SubmitDepth.VANILLA;
+		for (long next = SubmitDepth.MAX; next < 10_000L; next++) {
 			// Record into the slot of submit "next - 1", then submit it and advance to "next".
 			long submitted = next - 1L;
 			int slot = (int) (submitted % SubmitDepth.MAX);
 			assertTrue(slotUser[slot] <= completed, "slot reused while submit " + slotUser[slot] + " runs");
 			slotUser[slot] = submitted;
-			int depth = SubmitDepth.select(true, random.nextInt(3) != 0, random.nextInt(5) == 0);
+			int desired = SubmitDepth.select(true, random.nextInt(3) != 0, random.nextInt(5) == 0, random.nextBoolean());
+			int depth = SubmitDepth.ramp(prevDepth, desired);
+			prevDepth = depth;
 			long wait = SubmitDepth.retireIndex(next, depth);
 			assertTrue(wait >= lastWait, "wait moved back from " + lastWait + " to " + wait);
 			lastWait = wait;
@@ -68,8 +74,8 @@ final class SubmitDepthTest {
 	void retiresBySubmitIndexWithoutAskingTheGpu() {
 		assertFalse(SubmitDepth.retired(-1L, 100L, 99L), "never stamped");
 		assertFalse(SubmitDepth.retired(100L, 100L, Long.MIN_VALUE), "still recording");
-		assertFalse(SubmitDepth.retired(97L, 100L, Long.MIN_VALUE), "within the deepest queue");
-		assertTrue(SubmitDepth.retired(96L, 100L, Long.MIN_VALUE), "past every depth's wait");
+		assertFalse(SubmitDepth.retired(100L - SubmitDepth.MAX, 100L, Long.MIN_VALUE), "within the deepest queue");
+		assertTrue(SubmitDepth.retired(100L - SubmitDepth.MAX - 1L, 100L, Long.MIN_VALUE), "past every depth's wait");
 		assertTrue(SubmitDepth.retired(99L, 100L, 99L), "backend saw it complete");
 		assertFalse(SubmitDepth.retired(99L, 100L, 98L));
 	}

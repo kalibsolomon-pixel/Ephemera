@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.core.render.GlVendor;
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlEncoderBridge;
@@ -104,6 +105,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	@Unique private boolean ephemera$deferRetirementArmed;
 	@Unique private boolean ephemera$hasDeferredRetirement;
 	@Unique private long ephemera$deferredWaitIndex;
+	@Unique private long ephemera$externallyCompletedSubmit = -1L;
 	@Unique private int[] ephemera$glTsQueries;
 	@Unique private final long[] ephemera$glTsSubmit = {-1L, -1L, -1L, -1L};
 	@Unique private final boolean[] ephemera$glTsEnd = new boolean[4];
@@ -119,9 +121,9 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	@Unique private long ephemera$glDiagIdleHits;
 	@Unique private long ephemera$glDiagSamples;
 	@Unique private long ephemera$glSubmitStartNs;
-	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to three.
-	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L, -1L};
-	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L, 0L};
+	// One entry per fence slot; GlSubmitDepthMixin can grow the ring up to SubmitDepth.MAX.
+	@Unique private final long[] ephemera$zeroPollChecked = new long[SubmitDepth.MAX];
+	@Unique private final long[] ephemera$zeroPollNs = new long[SubmitDepth.MAX];
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private GlSharedFence ephemera$cachedFence;
 	@Unique private GlFrameWait ephemera$frameWait;
@@ -141,6 +143,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
+		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
 			ephemera$frameWait = new GlFrameWait(GlStateManager::_glClientWaitSync, System::nanoTime);
 		}
@@ -157,6 +160,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
 		ephemera$deferRetirementArmed = false;
 		ephemera$hasDeferredRetirement = false;
+		ephemera$externallyCompletedSubmit = -1L;
 		ephemera$pendingClearColorTex = null;
 		ephemera$pendingClearDepthTex = null;
 		ephemera$deferredFboUnbind = false;
@@ -522,6 +526,18 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	}
 
 	@Override
+	public long ephemera$currentSubmitIndex() {
+		return this.currentSubmitIndex;
+	}
+
+	@Override
+	public void ephemera$markSubmitCompletedThrough(long submitIndex) {
+		if (submitIndex < this.currentSubmitIndex && submitIndex > this.ephemera$externallyCompletedSubmit) {
+			this.ephemera$externallyCompletedSubmit = submitIndex;
+		}
+	}
+
+	@Override
 	public boolean ephemera$awaitSubmit(long submitIndex, long timeoutNs) {
 		return awaitSubmit(submitIndex, timeoutNs);
 	}
@@ -784,6 +800,11 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		int slot = (int) (submitIndex % fences.length);
 		long fence = fences[slot];
 		if (fence == 0L) {
+			return true;
+		}
+		if (submitIndex <= ephemera$externallyCompletedSubmit) {
+			GL33C.glDeleteSync(fence);
+			fences[slot] = 0L;
 			return true;
 		}
 		boolean coalesceZero = timeoutNs == 0L && DispatchSettings.glDispatch();

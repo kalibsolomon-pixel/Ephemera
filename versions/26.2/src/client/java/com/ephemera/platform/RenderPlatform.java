@@ -4,6 +4,7 @@ import com.ephemera.EphemeraClient;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.render.backend.GlDxgiAsyncPresenter;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlRenderPassPool;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
@@ -317,7 +318,11 @@ public final class RenderPlatform {
 
 	/** The per-frame caches of this version's renderer. */
 	public static void onFrameHead() {
-		GlDxgiAsyncPresenter.pollReadyFrames();
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		GuiItemBakingManager.beginFrame();
 		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
@@ -325,6 +330,11 @@ public final class RenderPlatform {
 	}
 
 	public static void onRenderFrameEnd() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		FrameSubmitMatrixPool.resetFrame();
 	}
 

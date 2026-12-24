@@ -98,11 +98,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long phaseStartNs = 0L;
 	private static int phaseTicks = 0;
 
-	// Pre-allocated frame timing buffers (handles up to 200,000 frames without resizing)
-	private static final long[] FRAME_DELTAS = new long[200_000];
-	private static final long[] RENDER_DURATIONS = new long[200_000];
+	// Pre-allocated frame timing buffers (handles up to 1,000,000 frames without resizing: >33,000 FPS for 30s)
+	private static final long[] FRAME_DELTAS = new long[1_000_000];
+	private static final long[] RENDER_DURATIONS = new long[1_000_000];
 	private static int frameCount = 0;
 	private static int renderCount = 0;
+	private static int truncatedFrames = 0;
 	private static long lastFrameNs = 0L;
 	private static long currentRenderStartNs = 0L;
 	private static boolean measuringFrames = false;
@@ -254,11 +255,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 		}
 		currentRenderStartNs = 0L;
-		if (lastFrameNs != 0L && frameCount < FRAME_DELTAS.length) {
+		if (lastFrameNs != 0L) {
 			long dt = now - lastFrameNs;
 			if (dt > 0L) {
-				FRAME_DELTAS[frameCount++] = dt;
-				if (AbSwitch.ENABLED) AbSwitch.frame(now, dt, renderCount > 0 ? RENDER_DURATIONS[renderCount - 1] : 0L, currentRenderAllocBytes());
+				if (frameCount < FRAME_DELTAS.length) {
+					FRAME_DELTAS[frameCount++] = dt;
+					if (AbSwitch.ENABLED) AbSwitch.frame(now, dt, renderCount > 0 ? RENDER_DURATIONS[renderCount - 1] : 0L, currentRenderAllocBytes());
+				} else {
+					truncatedFrames++;
+				}
 				if (gcDuringFrame && dt > gcFrameMaxNs) {
 					gcFrameMaxNs = dt;
 				}
@@ -1082,6 +1087,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		unfocusedFrames = 0;
 		frameCount = 0;
 		renderCount = 0;
+		truncatedFrames = 0;
 		lastFrameNs = 0L;
 		currentRenderStartNs = 0L;
 		sceneMeasureStartNs = now;
@@ -1169,6 +1175,9 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 		Map<String, Object> row = new LinkedHashMap<>();
 		row.put("samples", n);
+		if (truncatedFrames > 0) {
+			row.put("samplesTruncated", truncatedFrames);
+		}
 		row.put("osFocusedStart", focusedAtStart);
 		row.put("osFocusedEnd", osFocused());
 		if (GpuPassTimer.ENABLED) row.put("gpuPassMicros", GpuPassTimer.report());
@@ -1182,6 +1191,29 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("startRelSec", round3((sceneMeasureStartNs - PROBE_INIT_NS) / 1e9));
 		row.put("endRelSec", round3((now - PROBE_INIT_NS) / 1e9));
 		if (n > 0) {
+			int over1Ms = 0, over2Ms = 0, over4Ms = 0, over8Ms = 0, over16Ms = 0;
+			int consecOver2 = 0, maxConsecOver2 = 0;
+			for (int i = 0; i < n; i++) {
+				long dt = FRAME_DELTAS[i];
+				if (dt > 1_000_000L) {
+					over1Ms++;
+					if (dt > 2_000_000L) {
+						over2Ms++;
+						if (++consecOver2 > maxConsecOver2) maxConsecOver2 = consecOver2;
+						if (dt > 4_000_000L) {
+							over4Ms++;
+							if (dt > 8_000_000L) {
+								over8Ms++;
+								if (dt > 16_000_000L) over16Ms++;
+							}
+						}
+					} else {
+						consecOver2 = 0;
+					}
+				} else {
+					consecOver2 = 0;
+				}
+			}
 			long[] sorted = Arrays.copyOf(FRAME_DELTAS, n);
 			Arrays.sort(sorted);
 			long totalNs = 0L;
@@ -1210,6 +1242,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 			row.put("maxMs", round3(maxMs));
 			row.put("onePercentLowFps", round2(onePctLow));
 			row.put("pointOnePercentLowFps", round2(pointOnePctLow));
+			row.put("framesOver1Ms", over1Ms);
+			row.put("framesOver2Ms", over2Ms);
+			row.put("framesOver4Ms", over4Ms);
+			row.put("framesOver8Ms", over8Ms);
+			row.put("framesOver16Ms", over16Ms);
+			row.put("maxConsecutiveOver2Ms", maxConsecOver2);
 			if (FPS_CAP > 0 || REFRESH_HZ > 0) {
 				row.put("targetFps", FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ);
 				row.put("lateFrameCount", lateFrames);

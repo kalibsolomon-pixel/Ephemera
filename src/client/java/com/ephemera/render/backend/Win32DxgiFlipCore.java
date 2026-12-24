@@ -47,9 +47,11 @@ public final class Win32DxgiFlipCore {
 	private static final long BACKPRESSURE_DEADLINE_NS = 1_000_000_000L;
 	private static final long QUIESCE_DEADLINE_NS = 1_500_000_000L;
 	private static final long WORKER_MAX_PARK_NS = 5_000_000L;
-	private static final long LOW_FPS_FRAME_NS = 2_000_000L; // > 2 ms (< 500 FPS) sustained triggers low-latency mode
+	private static final long LOW_FPS_ENTER_NS = 2_000_000L; // > 2.0 ms (< 500 FPS) sustained enters low-latency mode
+	private static final long LOW_FPS_EXIT_NS = 1_500_000L; // < 1.5 ms (> 666 FPS) sustained exits low-latency mode
 	private static final int LOW_FPS_STREAK_THRESHOLD = 8;
-	private static final int SWAPCHAIN_BUFFERS = 4;
+	private static final int SWAPCHAIN_BUFFERS_PROP = Integer.getInteger("ephemera.dxgi.swapBuffers", 0);
+	private static final int MAX_FRAME_LATENCY = Math.max(0, Math.min(16, Integer.getInteger("ephemera.dxgi.maxFrameLatency", 6)));
 
 	private static final String DUMP_BMP_PATH = System.getProperty(
 		"ephemera.dxgi.dumpBmp",
@@ -133,6 +135,15 @@ public final class Win32DxgiFlipCore {
 		return libsAvailable;
 	}
 
+	/** Picks swapchain buffer count scaled by pixel area (6 up to 1440p to absorb DWM bursts, 4 at 4K+). */
+	public static int chooseSwapBuffers(int width, int height) {
+		if (SWAPCHAIN_BUFFERS_PROP > 0) {
+			return Math.max(3, Math.min(8, SWAPCHAIN_BUFFERS_PROP));
+		}
+		long pixels = (long) Math.max(1, width) * (long) Math.max(1, height);
+		return pixels <= 4_000_000L ? 6 : 4;
+	}
+
 	/** Chooses ring size based on resolution to keep VRAM usage bounded (~135 MB max even at 1080p/4K). */
 	public static int chooseRingSize(int width, int height) {
 		if (RING_SIZE_PROP == 4 || RING_SIZE_PROP == 8 || RING_SIZE_PROP == 16) {
@@ -159,6 +170,7 @@ public final class Win32DxgiFlipCore {
 	private int height;
 	private int ringSize;
 	private int ringMask;
+	private int swapBufferCount;
 	private int signalInterval;
 	private int signalMask;
 
@@ -196,8 +208,9 @@ public final class Win32DxgiFlipCore {
 	private final AtomicBoolean workerFailed = new AtomicBoolean(false);
 	private volatile String failureReason;
 	private Thread workerThread;
-	private long lastEnqueueNs;
+	private long lastPrepareNs;
 	private int lowFpsStreak;
+	private int highFpsStreak;
 	private boolean lowFpsMode;
 	private boolean bmpDumped;
 
@@ -226,6 +239,7 @@ public final class Win32DxgiFlipCore {
 		this.height = h;
 		this.ringSize = chooseRingSize(w, h);
 		this.ringMask = ringSize - 1;
+		this.swapBufferCount = chooseSwapBuffers(w, h);
 		int defaultSigInt = ringSize >= 16 ? 8 : (ringSize >= 8 ? 4 : 2);
 		int sigInt = (SIGNAL_INTERVAL_PROP == 1 || SIGNAL_INTERVAL_PROP == 2
 				|| SIGNAL_INTERVAL_PROP == 4 || SIGNAL_INTERVAL_PROP == 8)
@@ -303,6 +317,20 @@ public final class Win32DxgiFlipCore {
 			if (hr < 0) throw new IllegalStateException("QI ID3D11DeviceContext4 hr=0x" + Integer.toHexString(hr));
 			d3dContext4 = pp.get(0);
 
+			if (MAX_FRAME_LATENCY > 0) {
+				long iidDxgiDev1 = makeGuid(stack, 0x77db970f, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c);
+				int lhr = JNI.callPPPI(d3dDevice, iidDxgiDev1, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
+				if (lhr >= 0 && pp.get(0) != 0L) {
+					long dxgiDev1 = pp.get(0);
+					try {
+						// IDXGIDevice1::SetMaximumFrameLatency (vtable slot 12)
+						JNI.callPI(dxgiDev1, MAX_FRAME_LATENCY, vtbl(dxgiDev1, 12));
+					} finally {
+						comRelease(dxgiDev1);
+					}
+				}
+			}
+
 			// Child HWND starts hidden; shown on render thread only after first Present() completes (zero flash).
 			long hInst = JNI.callPP(0L, pGetModuleHandleW);
 			ByteBuffer cls = stack.UTF16("STATIC", true);
@@ -319,7 +347,7 @@ public final class Win32DxgiFlipCore {
 			scDesc.putInt(8, DXGI_FORMAT_R8G8B8A8_UNORM);
 			scDesc.putInt(16, 1); // SampleDesc.Count
 			scDesc.putInt(24, DXGI_USAGE_RENDER_TARGET_OUTPUT);
-			scDesc.putInt(28, SWAPCHAIN_BUFFERS);
+			scDesc.putInt(28, swapBufferCount);
 			scDesc.putInt(32, 0); // DXGI_SCALING_STRETCH
 			scDesc.putInt(36, DXGI_SWAP_EFFECT_FLIP_DISCARD);
 			scDesc.putInt(40, DXGI_ALPHA_MODE_IGNORE);
@@ -434,6 +462,11 @@ public final class Win32DxgiFlipCore {
 		return JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
 	}
 
+	/** Disarms any pending deferred child-window show (call whenever native presentation takes over). */
+	public void disarmDeferredShow() {
+		showAfterSeq = Long.MAX_VALUE;
+	}
+
 	/** Arms showing the child HWND once {@code seq} has actually been presented (eliminates stale flash). */
 	public void armShowAfter(long seq) {
 		if (!childVisible && showAfterSeq == Long.MAX_VALUE) {
@@ -469,16 +502,29 @@ public final class Win32DxgiFlipCore {
 	 */
 	public boolean awaitSlotReady(long seq, long prevSeq, int maxQueued, Runnable onSpin) {
 		long now = System.nanoTime();
-		if (lastEnqueueNs != 0L) {
-			if ((now - lastEnqueueNs) > LOW_FPS_FRAME_NS) {
-				if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
-					lowFpsMode = true;
+		if (lastPrepareNs != 0L) {
+			long delta = now - lastPrepareNs;
+			if (!lowFpsMode) {
+				if (delta > LOW_FPS_ENTER_NS) {
+					if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+						lowFpsMode = true;
+						highFpsStreak = 0;
+					}
+				} else {
+					lowFpsStreak = 0;
 				}
 			} else {
-				lowFpsStreak = 0;
-				lowFpsMode = false;
+				if (delta < LOW_FPS_EXIT_NS) {
+					if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+						lowFpsMode = false;
+						lowFpsStreak = 0;
+					}
+				} else {
+					highFpsStreak = 0;
+				}
 			}
 		}
+		lastPrepareNs = now;
 		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
 		long neededFence = coveringFenceFor(prevSeq);
 		long waitStart = now;
@@ -528,7 +574,7 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (elapsed > 2_000_000L) {
-					LockSupport.parkNanos(50_000L);
+					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
 		}
@@ -542,7 +588,6 @@ public final class Win32DxgiFlipCore {
 		queueTokens[qIdx] = token;
 		// Full volatile write before reading workerParked eliminates StoreLoad lost-wakeup risk.
 		enqueuedSeq.set(seq);
-		lastEnqueueNs = System.nanoTime();
 		if (workerParked.get()) {
 			Thread t = workerThread;
 			if (t != null) {
@@ -604,7 +649,7 @@ public final class Win32DxgiFlipCore {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			releaseSizedTextures();
 			ffiSetWindowPos(stack, childHwnd, 0L, 0, 0, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
-			int hr = ffiResizeBuffers(stack, dxgiSwapChain, SWAPCHAIN_BUFFERS, newW, newH,
+			int hr = ffiResizeBuffers(stack, dxgiSwapChain, swapBufferCount, newW, newH,
 				DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
 			if (hr < 0) {
 				throw new IllegalStateException("ResizeBuffers hr=0x" + Integer.toHexString(hr));
@@ -623,8 +668,11 @@ public final class Win32DxgiFlipCore {
 	 * Stops the worker thread and releases all native COM/Win32 resources ONLY if the worker
 	 * thread has confirmed exit. If a hung driver keeps the worker alive past 1.5 s, hides the
 	 * child window and safely retains the generation's COM handles instead of causing UAF.
+	 *
+	 * @return {@code true} if the worker exited and all native handles were released; {@code false}
+	 *         if the worker stayed alive and the caller must also retain its imported backend objects.
 	 */
-	public void destroy() {
+	public boolean destroy() {
 		showChildNow(false);
 		Thread t = workerThread;
 		boolean workerExited = true;
@@ -642,7 +690,7 @@ public final class Win32DxgiFlipCore {
 			} else {
 				LOGGER.warn("Ephemera-DxgiPresent ({}) did not exit within 1.5s; leaking generation safely to avoid native UAF",
 					backendTag);
-				return;
+				return false;
 			}
 		}
 		releaseSizedTextures();
@@ -658,6 +706,7 @@ public final class Win32DxgiFlipCore {
 			childHwnd = 0L;
 		}
 		childVisible = false;
+		return true;
 	}
 
 	public long[] consumeDiagTotals() {
@@ -680,7 +729,7 @@ public final class Win32DxgiFlipCore {
 	private void workerLoop() {
 		try {
 			if (WORKER_NORMAL_PRIO) {
-				Win32DisplayRuntime.boostCurrentThreadHighQoS();
+				Win32DisplayRuntime.boostCurrentThreadNormalPrioHighQoS();
 			} else {
 				Win32DisplayRuntime.boostPresentLaneHighQoS();
 			}
