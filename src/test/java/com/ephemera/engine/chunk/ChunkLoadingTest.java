@@ -40,4 +40,15 @@ final class ChunkLoadingTest {
 		assertFalse(ChunkResave.upToDate(false, true, true, true, true, false, none));
 		assertFalse(ChunkResave.upToDate(false, true, true, true, true, true, new Object[] {null, "water"}));
 	}
+
+	@Test
+	void disablingAnyChunkResaveCompanionBlocksSkippingSaves() {
+		assertTrue(ChunkResave.companionsApplied(name -> true));
+		for (String missing : ChunkResave.REQUIRED_MIXINS) {
+			assertFalse(
+				ChunkResave.companionsApplied(name -> !name.equals(missing)),
+				"ChunkResave must stand down when companion mixin " + missing + " is absent"
+			);
+		}
+	}
 }

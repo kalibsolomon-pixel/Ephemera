@@ -77,6 +77,35 @@ final class VulkanSubmitGuardTest {
 	}
 
 	@Test
+	void sleepClockJumpDoesNotExhaustRetirementBudget() {
+		long[] fakeClock = {1_000_000_000L};
+		AtomicInteger slices = new AtomicInteger();
+		boolean done = VulkanSubmitGuard.awaitFrameRetirement(
+			101L,
+			sliceNs -> {
+				int n = slices.incrementAndGet();
+				if (n == 2) {
+					// Simulate 20-second PC sleep/resume during slice 2.
+					fakeClock[0] += TimeUnit.SECONDS.toNanos(20);
+					return false;
+				}
+				fakeClock[0] += sliceNs;
+				return n == 5;
+			},
+			() -> 100L,
+			() -> {},
+			() -> "sleep-test",
+			() -> fakeClock[0],
+			TimeUnit.SECONDS.toNanos(5),
+			TimeUnit.SECONDS.toNanos(15),
+			TimeUnit.MILLISECONDS.toNanos(16),
+			VulkanSubmitGuard.CLOCK_JUMP_THRESHOLD_NS
+		);
+		assertTrue(done, "PC sleep jump must charge only one slice and let retirement succeed");
+		assertEquals(5, slices.get());
+	}
+
+	@Test
 	void submitPreservesInterruptStatusDuringRetry() {
 		AtomicInteger calls = new AtomicInteger();
 		Thread.currentThread().interrupt();

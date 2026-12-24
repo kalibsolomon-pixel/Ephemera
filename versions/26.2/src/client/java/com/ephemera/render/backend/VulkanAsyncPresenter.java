@@ -93,9 +93,17 @@ public final class VulkanAsyncPresenter {
 	private static final long DEFAULT_WORKER_WAIT_WARN_NS = 5_000_000_000L;
 	/** Default hard timeout when waiting on a live async Vulkan worker stuck in a driver call (15 s). */
 	private static final long DEFAULT_WORKER_WAIT_TIMEOUT_NS = 15_000_000_000L;
+	/** Short timeout for subsequent teardown waits once a worker has already hit a hard timeout. */
+	private static final long DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS = 100_000_000L;
+	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms instead. */
+	private static final long SLEEP_JUMP_THRESHOLD_NS = 1_000_000_000L;
+	private static final long SLEEP_JUMP_CHARGE_NS = 100_000_000L;
 	/** Package-private for deterministic timeout tests. */
 	static volatile long workerWaitWarnNs = DEFAULT_WORKER_WAIT_WARN_NS;
 	static volatile long workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
+	static volatile long hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
+	/** Set on first hard worker timeout so chained teardown awaits fail fast instead of multiplying 15 s waits. */
+	private static volatile boolean workerTimedOut;
 	/**
 	 * With {@link #SMART_WAIT}: present waits this long, several frames in a row, mean the GPU or
 	 * the presentation engine is the limit, so the render thread spins briefly and parks; the
@@ -520,6 +528,7 @@ public final class VulkanAsyncPresenter {
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
 		submitFailed = false;
+		workerTimedOut = false;
 		lastSubmittedIndex = Long.MIN_VALUE;
 		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
@@ -549,6 +558,7 @@ public final class VulkanAsyncPresenter {
 			+ ", lastEnq=" + lastEnqueuedSubmitIndex
 			+ ", lastSub=" + lastSubmittedIndex
 			+ ", submitFailed=" + submitFailed
+			+ ", timedOut=" + workerTimedOut
 			+ ", presRes=" + latestPresentResult
 			+ ", acqOutstanding=" + ACQUIRES.outstanding()
 			+ (err != null ? ", err=" + err.getClass().getSimpleName() + ": " + err.getMessage() : "");
@@ -756,24 +766,31 @@ public final class VulkanAsyncPresenter {
 			}
 			int spins = 0;
 			boolean warned = false;
+			long accountedWaitNs = 0L;
+			long lastTickNs = start;
 			while (!conditionMet(cond, arg)) {
 				if (park) {
 					if (!workersAlive(cond, arg)) {
 						// Crash instead of freezing the render thread forever on a dead worker.
 						submitFailed = true;
+						workerTimedOut = true;
 						throw new IllegalStateException("Ephemera Vulkan submit worker is not running (" + describeState() + ")", asyncError);
 					}
-					long elapsed = System.nanoTime() - start;
+					long nowNs = System.nanoTime();
+					long deltaNs = Math.max(0L, nowNs - lastTickNs);
+					lastTickNs = nowNs;
+					accountedWaitNs += deltaNs > SLEEP_JUMP_THRESHOLD_NS ? SLEEP_JUMP_CHARGE_NS : deltaNs;
 					long warnThreshold = workerWaitWarnNs;
-					if (!warned && elapsed >= warnThreshold) {
+					if (!warned && !workerTimedOut && accountedWaitNs >= warnThreshold) {
 						warned = true;
 						LOGGER.warn("Waiting {} ms for Vulkan async worker (cond={}, arg={}, {})",
-							elapsed / 1_000_000L, cond, arg, describeState());
+							accountedWaitNs / 1_000_000L, cond, arg, describeState());
 					}
-					long hardTimeout = workerWaitTimeoutNs;
-					if (elapsed >= hardTimeout) {
+					long hardTimeout = workerTimedOut ? hungTeardownTimeoutNs : workerWaitTimeoutNs;
+					if (accountedWaitNs >= hardTimeout) {
 						submitFailed = true;
-						String msg = "Timed out after " + (elapsed / 1_000_000L)
+						workerTimedOut = true;
+						String msg = "Timed out after " + (accountedWaitNs / 1_000_000L)
 							+ " ms waiting for Vulkan async worker (cond=" + cond + ", arg=" + arg + ", " + describeState() + ")";
 						LOGGER.error(msg);
 						throw new IllegalStateException(msg, asyncError);
@@ -787,13 +804,18 @@ public final class VulkanAsyncPresenter {
 							// after publication, before the first park can consume a permit.
 							renderWaiter = Thread.currentThread();
 						}
+						lastTickNs = System.nanoTime();
+						accountedWaitNs = Math.min(Math.max(0L, lastTickNs - start), spinBudget + SLEEP_JUMP_CHARGE_NS);
 						park = true;
 					}
 				}
 			}
+			if (idle()) {
+				workerTimedOut = false;
+			}
 			if (warned) {
 				LOGGER.warn("Vulkan async worker wait recovered after {} ms (cond={}, {})",
-					(System.nanoTime() - start) / 1_000_000L, cond, describeState());
+					accountedWaitNs / 1_000_000L, cond, describeState());
 			}
 			if (presentWait && !LOW_CORE_CPU) {
 				long waited = System.nanoTime() - start;
@@ -1216,6 +1238,8 @@ public final class VulkanAsyncPresenter {
 		longWaitStreak = 0;
 		workerWaitWarnNs = DEFAULT_WORKER_WAIT_WARN_NS;
 		workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
+		hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
+		workerTimedOut = false;
 		resetSubmittedIndex();
 	}
 }

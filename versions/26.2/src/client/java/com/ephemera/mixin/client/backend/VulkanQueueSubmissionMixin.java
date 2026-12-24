@@ -31,6 +31,16 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 
 	@Unique private boolean ephemera$coalesceWait;
 	@Unique private boolean ephemera$hasSignals;
+	@Unique private boolean ephemera$submitFailed;
+
+	@Inject(method = "close", at = @At("HEAD"), cancellable = true)
+	private void ephemera$skipDuplicateClose(CallbackInfo ci) {
+		// Vanilla Submission.close() does not check `closed` on entry; if a direct submit threw
+		// and VulkanCommandEncoder retained the builder, destroy() must not submit it a second time.
+		if (this.closed || this.ephemera$submitFailed) {
+			ci.cancel();
+		}
+	}
 
 	@Inject(method = "signalSemaphore", at = @At("HEAD"))
 	private void ephemera$noteSignal(long semaphore, long value, long stageMask, CallbackInfo ci) {
@@ -60,6 +70,7 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 		try {
 			return VulkanSubmitGuard.submit(() -> original.call(queue, submits, fence));
 		} catch (Throwable t) {
+			this.ephemera$submitFailed = true;
 			this.closed = true;
 			throw t;
 		}

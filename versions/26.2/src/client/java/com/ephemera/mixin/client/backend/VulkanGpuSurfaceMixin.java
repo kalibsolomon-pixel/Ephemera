@@ -159,6 +159,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private boolean ephemera$dxgiActiveThisFrame;
 	@Unique private boolean ephemera$dxgiBlitRecorded;
 	@Unique private boolean ephemera$forceNativeAcquire;
+	@Unique private int ephemera$dxgiMismatchStreak;
 	@Unique private int ephemera$dxgiSlot = -1;
 	@Unique private long ephemera$dxgiTimelineSem;
 	@Unique private long ephemera$dxgiSubmitIndex;
@@ -303,12 +304,15 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$drainAcquire();
 		} catch (Throwable t) {
 			if (failure == null) failure = t;
+			else failure.addSuppressed(t);
 		}
 		try {
 			VulkanAsyncPresenter.setDualQueue(null);
 		} catch (Throwable t) {
 			if (failure == null) failure = t;
+			else failure.addSuppressed(t);
 		} finally {
+			ephemera$dxgiMismatchStreak = 0;
 			ephemera$skipPresent = false;
 			ephemera$lastRequestedImageCount = 0;
 			ephemera$overlap.reset();
@@ -920,6 +924,7 @@ abstract class VulkanGpuSurfaceMixin {
 					ephemera$dxgiSubmitIndex = tlIdx;
 					ephemera$dxgiTimelineSem = tlSem;
 					ephemera$dxgiBlitRecorded = true;
+					ephemera$dxgiMismatchStreak = 0;
 					ephemera$recordFastBlitDiag();
 					ci.cancel();
 					return;
@@ -927,7 +932,16 @@ abstract class VulkanGpuSurfaceMixin {
 			} else if (dxImg == 0L || extentMatches) {
 				// Extent mismatch (e.g. mod-resized render target during video export) is transient:
 				// fall back to native WSI for this frame only without permanently disabling DXGI.
+				ephemera$dxgiMismatchStreak = 0;
 				VulkanDxgiAsyncPresenter.failAndDisable("blit preconditions not met");
+			} else {
+				// After 3 consecutive mismatched frames (sustained resize like video export), enter
+				// a transient cooldown so subsequent frames stay directly on native WSI without
+				// paying per-frame DXGI slot setup/drain overhead.
+				if (++ephemera$dxgiMismatchStreak >= 3) {
+					ephemera$dxgiMismatchStreak = 0;
+					VulkanDxgiAsyncPresenter.enterTransientCooldown("sustained render target extent mismatch");
+				}
 			}
 			ephemera$dxgiActiveThisFrame = false;
 			ephemera$dxgiBlitRecorded = false;
@@ -997,8 +1011,17 @@ abstract class VulkanGpuSurfaceMixin {
 
 			int acqRes = VulkanAsyncPresenter.acquireResult();
 			if (acqRes == VK12.VK_TIMEOUT) {
-				List<CheckpointExtension.QueueCheckpoints> cps = device.checkpointExtension().retrieveCheckpoints(false);
-				throw new IllegalStateException("Timeout acquiring swapchain image: " + VulkanUtils.formatCheckpoints(cps));
+				// Match 26.4+ vanilla recovery: mark swapchain out of date instead of crashing on transient acquire timeout.
+				EphemeraCommon.LOGGER.warn("Timed out acquiring Vulkan swapchain image; marking swapchain out of date for recovery");
+				swapchainSuboptimal = true;
+				swapchainOutOfDate = true;
+				VulkanAsyncPresenter.setSurfaceActive(false, false);
+				eatenException = new SurfaceException("Timed out whilst acquiring next image");
+				currentImageIndex = -1;
+				ephemera$skipPresent = true;
+				ephemera$recordFastBlitDiag();
+				ci.cancel();
+				return;
 			}
 			currentImageIndex = VulkanAsyncPresenter.acquiredImageIndex();
 			currentAcquireSemaphore = acquiredSem;

@@ -1,13 +1,14 @@
 package com.ephemera.mixin.common;
 
 import com.ephemera.engine.common.EntityCustomNameCacheAccess;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import java.util.Optional;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -18,6 +19,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * Replaces repeated {@code SynchedEntityData.get(DATA_CUSTOM_NAME_VISIBLE)} and
  * {@code SynchedEntityData.get(DATA_CUSTOM_NAME)} lookups inside hot per-entity name-tag checks
  * with direct boolean field reads maintained on every {@code SynchedEntityData} write/sync.
+ *
+ * <p>Uses {@code @WrapMethod} gated on {@link EntityCustomNameCacheAccess.Accessors#updaterActive}
+ * so if {@code SynchedEntityDataCustomNameMixin} did not apply, vanilla getters remain active.
  */
 @Mixin(Entity.class)
 abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess {
@@ -43,21 +47,13 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 		this.ephemera$customNameVisible = visible;
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Direct boolean field read kept in sync by {@link SynchedEntityDataCustomNameMixin}.
-	 */
-	@Overwrite
-	public boolean hasCustomName() {
-		return this.ephemera$hasCustomName;
+	@WrapMethod(method = "hasCustomName")
+	private boolean ephemera$fastHasCustomName(Operation<Boolean> original) {
+		return Accessors.updaterActive ? this.ephemera$hasCustomName : original.call();
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Direct boolean field read kept in sync by {@link SynchedEntityDataCustomNameMixin}.
-	 */
-	@Overwrite
-	public boolean isCustomNameVisible() {
-		return this.ephemera$customNameVisible;
+	@WrapMethod(method = "isCustomNameVisible")
+	private boolean ephemera$fastIsCustomNameVisible(Operation<Boolean> original) {
+		return Accessors.updaterActive ? this.ephemera$customNameVisible : original.call();
 	}
 }

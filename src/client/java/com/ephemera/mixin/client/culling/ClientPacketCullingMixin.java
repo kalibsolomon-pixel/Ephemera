@@ -2,101 +2,77 @@ package com.ephemera.mixin.client.culling;
 
 import com.ephemera.engine.common.LightPacketOwnership;
 import com.ephemera.render.culling.EntityOcclusionManager;
-import java.util.BitSet;
-import java.util.Iterator;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.SectionPos;
+import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityLinkPacket;
-import net.minecraft.world.level.LightLayer;
-import net.minecraft.world.level.chunk.DataLayer;
-import net.minecraft.world.level.lighting.LevelLightEngine;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
- * Targeted occlusion invalidation on multiplayer chunk/section packets: avoids wiping the entire
- * section opacity cache and particle light cache on every incoming chunk stream or multi-block
- * update packet.
+ * Targeted occlusion invalidation on multiplayer chunk/section packets and zero-copy light section
+ * byte-array ownership transfer when exclusivity is guaranteed (never when replay mods may retain
+ * packet references or on published LAN servers).
  */
 @Mixin(ClientPacketListener.class)
 public abstract class ClientPacketCullingMixin {
-	@Shadow
-	private ClientLevel level;
+	@Unique
+	private static final boolean EPHEMERA$REPLAY_MOD_LOADED =
+		FabricLoader.getInstance().isModLoaded("replaymod")
+			|| FabricLoader.getInstance().isModLoaded("flashback");
 
 	@Unique
 	private boolean ephemera$canTakeLightBytes;
 
-	@Inject(method = "applyLightData", at = @At("HEAD"))
-	private void ephemera$claimLightPacketBytes(
-		int x, int z, ClientboundLightUpdatePacketData lightData, boolean trustEdges, CallbackInfo ci
+	@WrapMethod(method = "applyLightData")
+	private void ephemera$scopeLightPacketBytes(
+		int x, int z, ClientboundLightUpdatePacketData lightData, boolean trustEdges, Operation<Void> original
 	) {
-		if ((Object) lightData instanceof LightPacketOwnership own) {
-			IntegratedServer server = Minecraft.getInstance().getSingleplayerServer();
-			boolean allowLocal = server == null || !server.isPublished();
-			this.ephemera$canTakeLightBytes = own.ephemera$claimByteOwnership(allowLocal);
-		} else {
-			this.ephemera$canTakeLightBytes = false;
+		boolean prev = this.ephemera$canTakeLightBytes;
+		boolean claimed = false;
+		if (!EPHEMERA$REPLAY_MOD_LOADED && (Object) lightData instanceof LightPacketOwnership own) {
+			Connection conn = ((ClientPacketListener) (Object) this).getConnection();
+			boolean memoryConn = conn != null && conn.isMemoryConnection();
+			boolean allowNetwork = conn != null && !memoryConn;
+			IntegratedServer server = memoryConn ? Minecraft.getInstance().getSingleplayerServer() : null;
+			boolean allowLocal = memoryConn && server != null
+				&& !server.isDedicatedServer()
+				&& server.isSingleplayer()
+				&& !server.isPublished();
+			claimed = own.ephemera$claimByteOwnership(allowNetwork, allowLocal);
 		}
-	}
-
-	@Inject(method = "applyLightData", at = @At("RETURN"))
-	private void ephemera$releaseLightPacketBytes(
-		int x, int z, ClientboundLightUpdatePacketData lightData, boolean trustEdges, CallbackInfo ci
-	) {
-		this.ephemera$canTakeLightBytes = false;
+		this.ephemera$canTakeLightBytes = claimed;
+		try {
+			original.call(x, z, lightData, trustEdges);
+		} finally {
+			this.ephemera$canTakeLightBytes = prev;
+		}
 	}
 
 	/**
-	 * @author Ephemera
-	 * @reason Transfers exclusively owned packet nibble {@code byte[]} buffers directly into
-	 *         {@link DataLayer} without cloning 2 KB per section on the render thread (~13.9 MB/6 s
-	 *         saved during chunk/light streaming) while falling back to {@code raw.clone()} whenever
-	 *         a packet may be shared (e.g. published LAN server or replay).
+	 * Skips the redundant 2 KB {@code byte[].clone()} inside {@code readSectionList} when exclusive
+	 * ownership was claimed for the enclosing {@code applyLightData} call, without overwriting
+	 * {@code readSectionList} so other mods' injections stay intact.
 	 */
-	@Overwrite
-	private void readSectionList(
-		int chunkX,
-		int chunkZ,
-		LevelLightEngine lightEngine,
-		LightLayer layer,
-		BitSet yMask,
-		BitSet emptyYMask,
-		Iterator<byte[]> updates,
-		boolean trustEdges
-	) {
-		boolean takeOwned = this.ephemera$canTakeLightBytes;
-		int count = lightEngine.getLightSectionCount();
-		int minSection = lightEngine.getMinLightSection();
-		for (int i = 0; i < count; i++) {
-			int sectionY = minSection + i;
-			boolean hasData = yMask.get(i);
-			boolean isEmpty = emptyYMask.get(i);
-			if (hasData || isEmpty) {
-				DataLayer dataLayer;
-				if (hasData) {
-					byte[] raw = updates.next();
-					dataLayer = new DataLayer(takeOwned ? raw : raw.clone());
-				} else {
-					dataLayer = new DataLayer();
-				}
-				lightEngine.queueSectionData(layer, SectionPos.of(chunkX, sectionY, chunkZ), dataLayer);
-				if (trustEdges) {
-					this.level.setSectionDirtyWithNeighbors(chunkX, sectionY, chunkZ);
-				}
-			}
-		}
+	@WrapOperation(
+		method = "readSectionList",
+		at = @At(value = "INVOKE", target = "clone()Ljava/lang/Object;")
+	)
+	private Object ephemera$skipOwnedLightClone(byte[] raw, Operation<Object> original) {
+		return this.ephemera$canTakeLightBytes ? raw : original.call(raw);
 	}
 
 	@Inject(method = "handleEntityLinkPacket", at = @At("RETURN"))

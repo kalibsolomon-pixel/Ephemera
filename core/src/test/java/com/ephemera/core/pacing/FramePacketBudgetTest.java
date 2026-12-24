@@ -132,14 +132,19 @@ final class FramePacketBudgetTest {
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 2L, budget.computeBudgetNs(0, 0L, t0 + 15_000_000L));
 		// >= 30 ms -> 4x
 		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 4L, budget.computeBudgetNs(0, 0L, t0 + 30_000_000L));
-		// >= 40 ms -> unbounded catch-up drain
-		assertEquals(Long.MAX_VALUE, budget.computeBudgetNs(0, 0L, t0 + 40_000_000L));
+		// >= 40 ms -> bounded catch-up slice (no sudden unbounded cliff under steady streaming)
+		assertEquals(
+			Math.max(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS * 4L, FramePacketBudget.BACKLOG_CATCHUP_BUDGET_NS),
+			budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_CATCHUP_AGE_NS));
+		// >= 120 ms -> hard anti-starvation unbounded catch-up drain
+		assertEquals(Long.MAX_VALUE, budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_DRAIN_AGE_NS));
 
 		// Recording escalation drain increments counter and resets backlog age immediately
 		budget.recordEscalationDrain();
 		assertEquals(1L, budget.escalationDrains());
-		assertEquals(0L, budget.backlogAgeNs(t0 + 47_000_000L));
-		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS, budget.computeBudgetNs(0, 0L, t0 + 47_000_000L));
+		assertEquals(0L, budget.backlogAgeNs(t0 + FramePacketBudget.BACKLOG_DRAIN_AGE_NS + 7_000_000L));
+		assertEquals(FramePacketBudget.UNCAPPED_BASE_BUDGET_NS,
+			budget.computeBudgetNs(0, 0L, t0 + FramePacketBudget.BACKLOG_DRAIN_AGE_NS + 7_000_000L));
 	}
 
 	@Test
@@ -209,5 +214,57 @@ final class FramePacketBudgetTest {
 			false, FramePacketBudget.MAX_GAMEPLAY_TAIL_PACKETS, deadline, deadline));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(
 			false, 0, deadline + FramePacketBudget.GAMEPLAY_TAIL_EXTRA_NS, deadline));
+	}
+
+	@Test
+	void tickFrameBudgetPreventsChunkPacketFromDelayingQueuedCombatMovementUpdates() {
+		FramePacketBudget packets = new FramePacketBudget();
+		FrameBudgetPacer frame = new FrameBudgetPacer();
+		frame.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, 0);
+		long t = 1_000_000_000L;
+		for (int i = 0; i < 20; i++) {
+			frame.beginFrameWork(t + i * 500_000L);
+		}
+		long now = t + 20 * 500_000L;
+
+		// Non-tick uncapped frame stays tight (~0.4-0.5 ms); tick frame grants at least 4 ms.
+		long nonTickBudget = packets.computeBudgetNs(frame, now);
+		long tickBudget = packets.computeTickBudgetNs(frame, now);
+		assertTrue(nonTickBudget <= 500_000L, "non-tick budget should track fast frame time: " + nonTickBudget);
+		assertTrue(tickBudget >= FramePacketBudget.TICK_BURST_BUDGET_NS, "tick budget must cover mixed chunk+combat queue");
+
+		// Simulate FIFO queue on a tick frame: [heavy chunk (1.2 ms), move1 (0.05 ms), move2 (0.05 ms), hit (0.05 ms)].
+		// All four must execute in strict FIFO order within the tick frame without missing the tick.
+		record SimPacket(String name, boolean heavy, long costNs) {}
+		ArrayDeque<SimPacket> queue = new ArrayDeque<>(List.of(
+			new SimPacket("chunk1", true, 1_200_000L),
+			new SimPacket("move1", false, 50_000L),
+			new SimPacket("move2", false, 50_000L),
+			new SimPacket("attack", false, 50_000L)
+		));
+		List<String> handled = new java.util.ArrayList<>();
+		long deadline = now + tickBudget;
+		long clock = now;
+		int tail = 0;
+		while (!queue.isEmpty()) {
+			SimPacket p = queue.poll();
+			handled.add(p.name());
+			clock += p.costNs();
+			if (!queue.isEmpty() && clock >= deadline) {
+				SimPacket next = queue.peek();
+				if (FramePacketBudget.shouldYieldAtDeadline(next.heavy(), tail, clock, deadline, true)) {
+					break;
+				}
+				tail++;
+			}
+		}
+		assertEquals(List.of("chunk1", "move1", "move2", "attack"), handled, "FIFO order preserved and zero combat packets missed tick");
+		assertTrue(queue.isEmpty());
+
+		// Sustained 50 ms streaming between ticks must use bounded catch-up, not unbounded Long.MAX_VALUE.
+		packets.observeDrainResult(true, now);
+		long catchup = packets.computeBudgetNs(frame, now + 50_000_000L);
+		assertNotEquals(Long.MAX_VALUE, catchup, "steady 50 ms streaming must not trigger unbounded drain cliff");
+		assertTrue(catchup >= FramePacketBudget.BACKLOG_CATCHUP_BUDGET_NS && catchup <= 10_000_000L);
 	}
 }

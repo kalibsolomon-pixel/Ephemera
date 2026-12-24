@@ -11,6 +11,8 @@ public interface EntityCustomNameCacheAccess {
 	final class Accessors {
 		public static volatile EntityDataAccessor<?> customName;
 		public static volatile EntityDataAccessor<?> customNameVisible;
+		/** Set true only once SynchedEntityDataCustomNameMixin has actually instrumented SynchedEntityData. */
+		public static volatile boolean updaterActive;
 
 		private Accessors() {}
 	}

@@ -141,19 +141,27 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		long nowNs = System.nanoTime();
-		long budgetNs = packetBudget.computeBudgetNs(frameBudget, nowNs);
+		long budgetNs = tick
+			? packetBudget.computeTickBudgetNs(frameBudget, nowNs)
+			: packetBudget.computeBudgetNs(frameBudget, nowNs);
 		if (budgetNs == Long.MAX_VALUE) {
 			this.ephemera$escalatedThisFrame = true;
 			packetBudget.recordEscalationDrain();
 			original.call(processor);
+			packetBudget.observeDrainDuration(System.nanoTime() - nowNs);
 			return;
 		}
 		long deadlineNs = nowNs + budgetNs;
 		this.ephemera$taskDeadlineNs = deadlineNs;
 		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting, tick);
+		long endNs = System.nanoTime();
+		packetBudget.observeDrainDuration(endNs - nowNs);
 		this.ephemera$packetsDeferredThisFrame = hasRemaining;
 		if (hasRemaining) {
-			packetBudget.observeDrainResult(true, System.nanoTime());
+			packetBudget.observeDrainResult(true, endNs);
+			if (tick) {
+				packetBudget.observeTickDeferred();
+			}
 		}
 	}
 

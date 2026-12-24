@@ -34,6 +34,8 @@ public final class VulkanSubmitGuard {
 	/** Real PvP server-transfer stalls can last 5-6+ s before recovering; allow 15 s total. */
 	static final long TOTAL_RETIREMENT_BUDGET_NS = 15_000_000_000L;
 	static final long SLICE_NS = 16_000_000L;
+	/** Any single 16 ms slice jumping more than 1 s is treated as OS sleep/resume, not a GPU stall. */
+	static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
 
 	private VulkanSubmitGuard() {}
 
@@ -133,9 +135,27 @@ public final class VulkanSubmitGuard {
 		long totalBudgetNs,
 		long sliceNs
 	) {
-		long startNs = System.nanoTime();
-		// Track max(requestedSlice, actualWallElapsed) so real oversleeps never stretch past the
-		// monotonic wall-clock budget, and spurious zero-time VK_TIMEOUT returns never spin forever.
+		return awaitFrameRetirement(
+			submitIndex, waitSlice, completedCounter, ensureSubmitted, stateSupplier,
+			System::nanoTime, warnNs, totalBudgetNs, sliceNs, CLOCK_JUMP_THRESHOLD_NS
+		);
+	}
+
+	static boolean awaitFrameRetirement(
+		long submitIndex,
+		LongPredicate waitSlice,
+		LongSupplier completedCounter,
+		Runnable ensureSubmitted,
+		java.util.function.Supplier<String> stateSupplier,
+		LongSupplier clock,
+		long warnNs,
+		long totalBudgetNs,
+		long sliceNs,
+		long clockJumpThresholdNs
+	) {
+		// Track max(requestedSlice, non-jump wall elapsed) so real oversleeps never stretch past
+		// the 15 s budget, spurious zero-time VK_TIMEOUT returns never spin, and PC sleep/resume
+		// jumps never burn the entire retirement budget in a single wake.
 		long accountedNs = 0L;
 		boolean warned = false;
 		while (accountedNs < totalBudgetNs) {
@@ -149,41 +169,47 @@ public final class VulkanSubmitGuard {
 					long completed = completedCounter.getAsLong();
 					if (completed >= submitIndex) {
 						LOGGER.warn("Vulkan frame submit {} completed on counter recheck after {} ms (counter {})",
-							submitIndex, (System.nanoTime() - startNs) / 1_000_000L, completed);
+							submitIndex, accountedNs / 1_000_000L, completed);
 						return true;
 					}
 					LOGGER.warn("Vulkan frame submit {} has not finished after {} ms (GPU reached {}, {}); continuing wait up to {} ms",
-						submitIndex, Math.max(accountedNs, System.nanoTime() - startNs) / 1_000_000L,
+						submitIndex, accountedNs / 1_000_000L,
 						completed, stateSupplier.get(), totalBudgetNs / 1_000_000L);
 				}
 				continue;
 			}
 			long slice = Math.min(remainingNs, sliceNs);
-			long beforeNs = System.nanoTime();
+			long beforeNs = clock.getAsLong();
 			if (waitSlice.test(slice)) {
 				if (warned) {
-					long totalMs = Math.max(accountedNs, System.nanoTime() - startNs) / 1_000_000L;
+					long afterNs = clock.getAsLong();
+					long step = clampSleepJump(Math.max(0L, afterNs - beforeNs), slice, clockJumpThresholdNs);
 					LOGGER.warn("Vulkan frame submit {} recovered after {} ms (counter {})",
-						submitIndex, totalMs, completedCounter.getAsLong());
+						submitIndex, (accountedNs + step) / 1_000_000L, completedCounter.getAsLong());
 				}
 				return true;
 			}
-			long afterNs = System.nanoTime();
+			long afterNs = clock.getAsLong();
 			long sliceWallNs = Math.max(0L, afterNs - beforeNs);
-			accountedNs = Math.max(accountedNs + Math.max(slice, sliceWallNs), afterNs - startNs);
+			accountedNs += clampSleepJump(sliceWallNs, slice, clockJumpThresholdNs);
 		}
 		// Final real timeline counter recheck before declaring timeout.
 		ensureSubmitted.run();
 		long completed = completedCounter.getAsLong();
 		if (completed >= submitIndex) {
-			long totalMs = Math.max(accountedNs, System.nanoTime() - startNs) / 1_000_000L;
 			LOGGER.warn("Vulkan frame submit {} completed on final counter recheck after {} ms (counter {})",
-				submitIndex, totalMs, completed);
+				submitIndex, accountedNs / 1_000_000L, completed);
 			return true;
 		}
-		long totalMs = Math.max(accountedNs, System.nanoTime() - startNs) / 1_000_000L;
 		LOGGER.error("Vulkan frame submit {} still incomplete after {} ms (GPU reached {}, {})",
-			submitIndex, totalMs, completed, stateSupplier.get());
+			submitIndex, accountedNs / 1_000_000L, completed, stateSupplier.get());
 		return false;
+	}
+
+	private static long clampSleepJump(long wallNs, long sliceNs, long jumpThresholdNs) {
+		if (jumpThresholdNs > 0L && wallNs > Math.max(jumpThresholdNs, sliceNs * 4L)) {
+			return sliceNs;
+		}
+		return Math.max(sliceNs, wallNs);
 	}
 }

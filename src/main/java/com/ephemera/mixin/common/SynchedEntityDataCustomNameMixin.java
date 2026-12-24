@@ -26,6 +26,9 @@ abstract class SynchedEntityDataCustomNameMixin {
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$initCustomNameCache(CallbackInfo ci) {
+		if (!EntityCustomNameCacheAccess.Accessors.updaterActive) {
+			EntityCustomNameCacheAccess.Accessors.updaterActive = true;
+		}
 		if (!(this.entity instanceof EntityCustomNameCacheAccess cache)) {
 			return;
 		}

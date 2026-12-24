@@ -30,8 +30,9 @@ abstract class StyleFastHashMixin {
 	@Shadow @Final @Nullable HoverEvent hoverEvent;
 	@Shadow @Final @Nullable String insertion;
 
+	// Single-int benign-race cache (String.hashCode pattern): another thread can never observe a
+	// "computed=true" flag ahead of a zero cachedHash. True zero hashes recompute without allocation.
 	@Unique private int ephemera$cachedHash;
-	@Unique private boolean ephemera$hashComputed;
 
 	/**
 	 * @author Ephemera
@@ -40,10 +41,11 @@ abstract class StyleFastHashMixin {
 	 */
 	@Overwrite
 	public int hashCode() {
-		if (this.ephemera$hashComputed) {
-			return this.ephemera$cachedHash;
+		int h = this.ephemera$cachedHash;
+		if (h != 0) {
+			return h;
 		}
-		int h = 1;
+		h = 1;
 		h = 31 * h + Objects.hashCode(this.color);
 		h = 31 * h + Objects.hashCode(this.shadowColor);
 		h = 31 * h + Objects.hashCode(this.bold);
@@ -54,8 +56,9 @@ abstract class StyleFastHashMixin {
 		h = 31 * h + Objects.hashCode(this.clickEvent);
 		h = 31 * h + Objects.hashCode(this.hoverEvent);
 		h = 31 * h + Objects.hashCode(this.insertion);
-		this.ephemera$cachedHash = h;
-		this.ephemera$hashComputed = true;
+		if (h != 0) {
+			this.ephemera$cachedHash = h;
+		}
 		return h;
 	}
 }

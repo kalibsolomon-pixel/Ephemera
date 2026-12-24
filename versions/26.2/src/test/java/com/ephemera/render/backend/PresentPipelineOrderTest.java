@@ -383,6 +383,30 @@ final class PresentPipelineOrderTest {
 	}
 
 	@Test
+	void chainedTeardownAfterWorkerTimeoutFailsFast() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(80);
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(25);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 21L);
+		try {
+			// First wait hits the normal timeout and arms workerTimedOut.
+			assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+			// Three chained teardown waits must fail fast using hungTeardownTimeoutNs instead of 3x normal timeout.
+			long chainedStart = System.nanoTime();
+			for (int i = 0; i < 3; i++) {
+				assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+			}
+			long chainedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - chainedStart);
+			assertTrue(chainedMs < 500L, "chained teardown waits took too long: " + chainedMs + " ms");
+		} finally {
+			submitGate.countDown();
+		}
+		VulkanAsyncPresenter.awaitIdle();
+		assertTrue(VulkanAsyncPresenter.isIdle());
+	}
+
+	@Test
 	void longWaitStreakNeedsConsecutiveLongWaits() {
 		int streak = 0;
 		for (int i = 0; i < VulkanAsyncPresenter.LONG_WAIT_STREAK + 3; i++) {

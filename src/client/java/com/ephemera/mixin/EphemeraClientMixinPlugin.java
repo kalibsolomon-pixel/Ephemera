@@ -180,12 +180,15 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
 			"VulkanDevicePipelineInvoker",
 			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanQueueSubmissionMixin",
-			"VulkanSubmitDepthMixin", "VulkanTransientMemoryMixin",
+			"VulkanSubmitDepthMixin", "VulkanRenderPipelineCacheMixin", "VulkanDevicePipelineCacheSaveMixin",
+			"VulkanTransientMemoryMixin",
 			"VulkanRenderPassMixin", "VulkanRenderPassFormatsMixin",
 			"VulkanTextureBindingAccess", "VulkanBufferViewMixin", "VulkanDirectBufferMixin"
 		}) {
 			registerYield(m, "vulkanmod");
 		}
+		registerYield("DynamicUniformStorageMixin", "sodium", "iris", "oculus", "vulkanmod");
+		registerYield("CountedUniformStorageMixin", "sodium", "iris", "oculus", "vulkanmod");
 		for (String m : new String[] {
 			"BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
 			"BlitRenderStateFastWriteMixin", "ColoredRectangleRenderStateFastWriteMixin",
@@ -312,8 +315,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("LightmapShaderReloadMixin", "badoptimizations");
 		registerYield("LightmapExtractorZeroAllocRgbMixin", "badoptimizations");
 		registerYield("DebugEntryMixin", "badoptimizations");
-		// Replay renderers step ticks and frames themselves.
+		// Replay renderers step ticks, packets and frames themselves.
 		registerYield("MinecraftTickSpreadMixin", "asyncparticles", "replaymod", "flashback");
+		registerYield("PacketProcessorBudgetMixin", "replaymod", "flashback");
+		registerYield("PacketProcessorEntryAccess", "replaymod", "flashback");
+		registerYield("MinecraftTaskPacingMixin", "replaymod", "flashback");
 		registerYield("SoundEngineTickMixin", "badoptimizations");
 		registerYield("SoundListenerMixin", "badoptimizations");
 		registerYield("ToastIdleMixin", "badoptimizations");
@@ -330,8 +336,8 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ScreenEffectRendererFastMixin", "badoptimizations");
 		registerYield("CameraFluidFastMixin", "badoptimizations");
 		registerYield("LevelRendererOutlineFastMixin", "iris", "oculus", "vulkanmod");
-		registerYield("SkyRendererBatchMixin", "iris", "oculus", "vulkanmod", "sodium");
-		registerYield("SkyRendererAccessor", "iris", "oculus", "vulkanmod", "sodium");
+		registerYield("SkyRendererBatchMixin", "aurora", "iris", "oculus", "vulkanmod", "sodium", "fabricskyboxes", "skyboxify", "polytone");
+		registerYield("SkyRendererAccessor", "aurora", "iris", "oculus", "vulkanmod", "sodium", "fabricskyboxes", "skyboxify", "polytone");
 		registerYield("TextureTransformFastMixin", "iris", "oculus", "optifabric");
 		registerYield("PostChainDepthMixin", "iris", "oculus", "vulkanmod");
 

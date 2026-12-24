@@ -18,10 +18,16 @@ public final class FramePacketBudget {
 	public static final long UNCAPPED_BASE_BUDGET_NS = 2_500_000L;  // 2.50 ms: lets normal 20 Hz ticks finish in 1 frame, slices multi-ms storms
 	public static final long CAPPED_MIN_BUDGET_NS = 400_000L;       // 0.40 ms
 	public static final long CAPPED_MAX_BUDGET_NS = 1_500_000L;     // 1.50 ms
+	/** Dedicated minimum tick-frame slice so mixed chunk+combat tick batches finish without delaying PvP movement by 50 ms. */
+	public static final long TICK_BURST_BUDGET_NS = 4_000_000L;     // 4.00 ms
 
 	public static final long BACKLOG_STEP1_AGE_NS = 15_000_000L;    // 15 ms -> 2x
 	public static final long BACKLOG_STEP2_AGE_NS = 30_000_000L;    // 30 ms -> 4x
-	public static final long BACKLOG_DRAIN_AGE_NS = 40_000_000L;    // 40 ms -> unbounded catch-up drain
+	/** Bounded catch-up slice at 40 ms prevents sustained streaming from triggering sudden unbounded spikes. */
+	public static final long BACKLOG_CATCHUP_AGE_NS = 40_000_000L;  // 40 ms -> bounded 6 ms catch-up
+	public static final long BACKLOG_CATCHUP_BUDGET_NS = 6_000_000L;
+	/** Hard anti-starvation safety valve if queue remains continuously non-empty for 120 ms. */
+	public static final long BACKLOG_DRAIN_AGE_NS = 120_000_000L;   // 120 ms -> unbounded catch-up drain
 
 	/**
 	 * Extra tail budget granted after {@code deadlineNs} so lightweight gameplay/combat/entity
@@ -70,7 +76,9 @@ public final class FramePacketBudget {
 
 	private long backlogSinceNs;
 	private long deferredFrames;
+	private long tickDeferredFrames;
 	private long escalationDrains;
+	private long maxDrainNs;
 
 	/**
 	 * Drain at least one poll for forward progress and vanilla's delayed-crash check.
@@ -113,7 +121,30 @@ public final class FramePacketBudget {
 	public void reset() {
 		backlogSinceNs = 0L;
 		deferredFrames = 0L;
+		tickDeferredFrames = 0L;
 		escalationDrains = 0L;
+		maxDrainNs = 0L;
+	}
+
+	/** Records observed packet-drain wall time for pacing diagnostics. */
+	public void observeDrainDuration(long elapsedNs) {
+		if (elapsedNs > maxDrainNs) {
+			maxDrainNs = elapsedNs;
+		}
+	}
+
+	/** Records when a simulation tick frame still had packets left after its tick budget. */
+	public void observeTickDeferred() {
+		tickDeferredFrames++;
+	}
+
+	/** Budget for simulation tick frames: grants at least {@link #TICK_BURST_BUDGET_NS} so combat/movement behind a chunk finishes in the same tick. */
+	public long computeTickBudgetNs(FrameBudgetPacer frame, long nowNs) {
+		long normal = computeBudgetNs(frame, nowNs);
+		if (normal == Long.MAX_VALUE) {
+			return Long.MAX_VALUE;
+		}
+		return Math.max(normal, scaleForBacklog(TICK_BURST_BUDGET_NS, nowNs));
 	}
 
 	/** Clears backlog tracking when pacing is bypassed (loading screen, pause, disconnect, or empty queues). */
@@ -167,6 +198,9 @@ public final class FramePacketBudget {
 		if (ageNs >= BACKLOG_DRAIN_AGE_NS) {
 			return Long.MAX_VALUE;
 		}
+		if (ageNs >= BACKLOG_CATCHUP_AGE_NS) {
+			return Math.max(base * 4L, BACKLOG_CATCHUP_BUDGET_NS);
+		}
 		if (ageNs >= BACKLOG_STEP2_AGE_NS) {
 			return base * 4L;
 		}
@@ -205,7 +239,15 @@ public final class FramePacketBudget {
 		return deferredFrames;
 	}
 
+	public long tickDeferredFrames() {
+		return tickDeferredFrames;
+	}
+
 	public long escalationDrains() {
 		return escalationDrains;
+	}
+
+	public long maxDrainNs() {
+		return maxDrainNs;
 	}
 }

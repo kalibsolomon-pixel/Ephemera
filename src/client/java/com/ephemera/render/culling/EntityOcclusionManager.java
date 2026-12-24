@@ -328,16 +328,6 @@ public final class EntityOcclusionManager {
         if (hit && memo.visible()) return false;
         boolean shadowsOn = frameActive ? entityShadowsEnabled : Minecraft.getInstance().options.entityShadows().get();
         if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
-        // Between 20 Hz ticks (and intervening team/leash/entity-data/attribute packets which bump
-        // exclusionEpoch), an already-proven occluded non-Display entity with identical live
-        // coordinates, bounding dimensions, and shadow setting skips bounds quantization + sweep.
-        if (hit && !isDisplay
-                && memo.matchesExactHidden(entity.getX(), entity.getY(), entity.getZ(),
-                    entity.xOld, entity.yOld, entity.zOld,
-                    entity.getBbWidth(), entity.getBbHeight(), shadowsOn)) {
-            occludedEntities++;
-            return true;
-        }
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (isDisplay) {
             Display display = (Display) entity;
@@ -416,11 +406,6 @@ public final class EntityOcclusionManager {
         boolean hidden = cached(ENTITIES, entity.getId(), BOUNDS.x0, BOUNDS.y0, BOUNDS.z0,
                 BOUNDS.x1, BOUNDS.y1, BOUNDS.z1, memo, block, hit);
         if (hidden) {
-            if (memo != null && !isDisplay) {
-                memo.stampExact(entity.getX(), entity.getY(), entity.getZ(),
-                        entity.xOld, entity.yOld, entity.zOld,
-                        entity.getBbWidth(), entity.getBbHeight(), shadowsOn);
-            }
             occludedEntities++;
         }
         return hidden;
