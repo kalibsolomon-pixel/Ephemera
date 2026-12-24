@@ -72,6 +72,7 @@ public final class VulkanModernCapabilities {
 	private static volatile String bypassedCheckpointExt;
 	private static volatile boolean surfaceCapabilities2Enabled;
 	private static volatile boolean externalMemoryWin32Enabled;
+	private static volatile boolean addedExternalMemoryWin32;
 	private static volatile boolean meshEngineActive;
 	private static volatile PresentMode presentMode = PresentMode.UNKNOWN;
 	private static volatile boolean canSwitchMailbox;
@@ -237,6 +238,7 @@ public final class VulkanModernCapabilities {
 		boolean drawIndirectCount = false;
 		boolean fullScreenExclusive = false;
 		boolean extMemWin32 = false;
+		boolean extMemAdded = false;
 		boolean fifoLatestReady = false;
 		boolean nvLowLatency = false;
 		boolean amdAntiLag = false;
@@ -354,7 +356,11 @@ public final class VulkanModernCapabilities {
 
 			if (Win32DisplayRuntime.IS_WINDOWS && EXTERNAL_MEMORY_WIN32_ALLOWED
 				&& physicalDevice.hasDeviceExtension(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
-				extensions.add(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+				// Avoid duplicating VK_KHR_external_memory_win32 when Minecraft 26.4+'s own DXGI path already requests it.
+				if (!extensions.contains(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
+					extensions.add(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+					extMemAdded = true;
+				}
 				extMemWin32 = true;
 			}
 
@@ -405,7 +411,10 @@ public final class VulkanModernCapabilities {
 			LOGGER.warn("Failed to probe modern Vulkan GPU extensions; continuing with standard Vulkan 1.2: {}", t.toString());
 			extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 			extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
-			extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+			if (extMemAdded) {
+				extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+				extMemAdded = false;
+			}
 			extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -437,6 +446,7 @@ public final class VulkanModernCapabilities {
 		);
 		current = snap;
 		externalMemoryWin32Enabled = extMemWin32;
+		addedExternalMemoryWin32 = extMemAdded;
 		meshEngineActive = false;
 		setPresentMode(PresentMode.UNKNOWN);
 
@@ -453,7 +463,10 @@ public final class VulkanModernCapabilities {
 	public static void rollbackOptionalExtensions(Collection<String> extensions, Set<VulkanFeature> features) {
 		extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 		extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
-		extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+		if (addedExternalMemoryWin32) {
+			extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+			addedExternalMemoryWin32 = false;
+		}
 		extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);

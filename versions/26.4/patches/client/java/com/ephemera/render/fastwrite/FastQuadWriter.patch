@@ -1,19 +1,24 @@
 --- client/java/com/ephemera/render/fastwrite/FastQuadWriter.java
 +++ client/java/com/ephemera/render/fastwrite/FastQuadWriter.java
-@@ -374,7 +374,7 @@
- 			FastVertexBuffer.finish(builder, address - stride, count * 4);
- 			return true;
- 		}
--		int packedColor = FastVertexBuffer.packColor(instance.getColor(0));
-+		int packedColor = FastVertexBuffer.packColor(net.minecraft.util.ARGB.scaleRGB(instance.getColor(), instance.getBrightness(0)));
- 		int baseLight = instance.getLightCoords(0);
- 		int packedBaseLight = FastVertexBuffer.packUv(baseLight);
- 		int packedOverlay = FastVertexBuffer.packUv(instance.overlayCoords());
-@@ -474,10 +474,11 @@
- 		return true;
- 	}
+@@ -598,7 +598,7 @@
+ 				? writeFoilPosTexCached(address, stride, pose.pose(), cached, meta, start, end)
+ 				: writeFoilPosTexGeneric(address, stride, pose.pose(), quads, cached != null ? cached.array : null, start, end);
+ 		} else {
+-			int packedColor = FastVertexBuffer.packColor(instance.getColor(0));
++			int packedColor = FastVertexBuffer.packColor(net.minecraft.util.ARGB.scaleRGB(instance.getColor(), instance.getBrightness(0)));
+ 			int baseLight = instance.getLightCoords(0);
+ 			int packedBaseLight = FastVertexBuffer.packUv(baseLight);
+ 			int packedOverlay = FastVertexBuffer.packUv(instance.overlayCoords());
+@@ -763,7 +763,7 @@
  
-+	// In 26.4 UVPair.pack puts U in the low word, matching little-endian vertex data.
+ 	private static void writePosTexUvOnly(long address, long uv) {
+ 		if (FastVertexBuffer.LITTLE_ENDIAN) {
+-			FastVertexLayout.putLongUnaligned(address + 12, Long.rotateLeft(uv, 32));
++			FastVertexLayout.putLongUnaligned(address + 12, uv);
+ 		} else {
+ 			org.lwjgl.system.MemoryUtil.memPutFloat(address + 12, UVPair.unpackU(uv));
+ 			org.lwjgl.system.MemoryUtil.memPutFloat(address + 16, UVPair.unpackV(uv));
+@@ -820,7 +820,7 @@
  	private static void writeEntityPackedUv(long address, int packedColor, long uv,
  			int packedOverlay, int packedLight, long overlayAndLight, int normal) {
  		if (FastVertexBuffer.LITTLE_ENDIAN) {
@@ -22,7 +27,7 @@
  		} else {
  			FastVertexBuffer.attributesEntity(address, packedColor, UVPair.unpackU(uv), UVPair.unpackV(uv), packedOverlay, packedLight, normal);
  		}
-@@ -486,7 +487,7 @@
+@@ -829,7 +829,7 @@
  	private static void writePosTex(long address, float x, float y, float z, long uv) {
  		FastVertexBuffer.position(address, x, y, z);
  		if (FastVertexBuffer.LITTLE_ENDIAN) {
@@ -31,7 +36,7 @@
  		} else {
  			org.lwjgl.system.MemoryUtil.memPutFloat(address + 12, UVPair.unpackU(uv));
  			org.lwjgl.system.MemoryUtil.memPutFloat(address + 16, UVPair.unpackV(uv));
-@@ -823,14 +824,14 @@
+@@ -1166,14 +1166,14 @@
  			}
  			if (isEntity) {
  				int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);
@@ -49,7 +54,7 @@
  				int packedLight = hasLight ? FastVertexBuffer.packUv(
  					emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission)) : 0;
  				FastVertexBuffer.attributes(address, layout, packedColor, u, v, packedLight, packedOverlay, normal);
-@@ -916,7 +917,7 @@
+@@ -1259,7 +1259,7 @@
  	private static void writeEntityAttrs(long address, long uv, QuadInstance instance, int i,
  			int emission, int packedOverlay, int normal) {
  		int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);
@@ -58,7 +63,7 @@
  			UVPair.unpackU(uv), UVPair.unpackV(uv), packedOverlay, FastVertexBuffer.packUv(rawLight), normal);
  	}
  
-@@ -924,7 +925,7 @@
+@@ -1267,7 +1267,7 @@
  			int emission, float x, float y, float z) {
  		FastVertexBuffer.position(address, pos.x() + x, pos.y() + y, pos.z() + z);
  		int rawLight = emission == 0 ? instance.getLightCoords(i) : instance.getLightCoordsWithEmission(i, emission);

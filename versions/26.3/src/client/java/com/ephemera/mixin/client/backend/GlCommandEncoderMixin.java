@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.core.render.GlVendor;
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.render.backend.DispatchSettings;
 import com.ephemera.render.backend.GlFrameWait;
 import com.ephemera.render.backend.GlEncoderBridge;
@@ -20,6 +21,7 @@ import com.mojang.blaze3d.systems.ScissorState;
 import com.mojang.renderpearl.api.commands.GpuFence;
 import com.mojang.renderpearl.backend.opengl.GlStateManager;
 import com.mojang.renderpearl.backend.opengl.GlTexture;
+import com.mojang.renderpearl.backend.opengl.GlTransientMemory;
 import java.util.Arrays;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL33C;
@@ -48,11 +50,17 @@ import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 @Mixin(targets = "com.mojang.renderpearl.backend.opengl.GlCommandEncoder")
 abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	@Shadow @Final private long[] fences;
+	@Shadow @Final private GlTransientMemory transientMemory;
 	@Shadow private long currentSubmitIndex;
 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
-	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to three.
-	@Unique private final long[] ephemera$zeroPollChecked = {-1L, -1L, -1L};
-	@Unique private final long[] ephemera$zeroPollNs = {0L, 0L, 0L};
+	@Unique private static final boolean EPHEMERA$DEFER_RETIREMENT = !"false".equalsIgnoreCase(System.getProperty("ephemera.gl.deferWait"));
+	// One entry per fence slot; GlSubmitDepthMixin can grow the ring to SubmitDepth.MAX.
+	@Unique private final long[] ephemera$zeroPollChecked = new long[SubmitDepth.MAX];
+	@Unique private final long[] ephemera$zeroPollNs = new long[SubmitDepth.MAX];
+	@Unique private boolean ephemera$deferRetirementArmed;
+	@Unique private boolean ephemera$hasDeferredRetirement;
+	@Unique private long ephemera$deferredWaitIndex;
+	@Unique private long ephemera$externallyCompletedSubmit = -1L;
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private GlSharedFence ephemera$cachedFence;
 	@Unique private GlFrameWait ephemera$frameWait;
@@ -67,6 +75,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$resetDispatchCache(CallbackInfo ci) {
+		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
 			ephemera$frameWait = new GlFrameWait(GL33C::glClientWaitSync, System::nanoTime);
 		}
@@ -76,6 +85,9 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
+		ephemera$deferRetirementArmed = false;
+		ephemera$hasDeferredRetirement = false;
+		ephemera$externallyCompletedSubmit = -1L;
 		this.ephemera$cachedFence = null;
 		this.ephemera$cachedFenceSubmitIndex = -1L;
 		this.ephemera$parkedPass = null;
@@ -91,11 +103,99 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 		}
 	}
 
+	@Override
+	public void ephemera$armDeferredRetirement() {
+		if (EPHEMERA$DEFER_RETIREMENT && RenderSystem.isOnRenderThread()) {
+			ephemera$deferRetirementArmed = true;
+		}
+	}
+
+	@Override
+	public void ephemera$drainDeferredRetirement() {
+		ephemera$deferRetirementArmed = false;
+		ephemera$finishPendingRetirement();
+	}
+
+	@Unique
+	private void ephemera$finishPendingRetirement() {
+		if (!ephemera$hasDeferredRetirement) {
+			return;
+		}
+		ephemera$hasDeferredRetirement = false;
+		long waitIdx = ephemera$deferredWaitIndex;
+		if (!awaitSubmit(waitIdx, -1L)) {
+			throw new IllegalStateException("Failed to wait for frame completion");
+		}
+		transientMemory.rotate();
+	}
+
+	@Override
+	public void ephemera$flushBeforeExternalPresent() {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
+	}
+
+	@Override
+	public long ephemera$currentSubmitIndex() {
+		return this.currentSubmitIndex;
+	}
+
+	@Override
+	public void ephemera$markSubmitCompletedThrough(long submitIndex) {
+		if (submitIndex < this.currentSubmitIndex && submitIndex > this.ephemera$externallyCompletedSubmit) {
+			this.ephemera$externallyCompletedSubmit = submitIndex;
+		}
+	}
+
 	@Inject(method = "submit", at = @At("HEAD"))
 	private void ephemera$checkDispatchAtSubmit(CallbackInfo ci) {
+		ephemera$finishPendingRetirement();
 		Arrays.fill(ephemera$zeroPollChecked, -1L);
 		GlStateCache.invalidateAll();
 		ephemera$observeDispatch(DispatchSettings.refreshGlDispatch());
+	}
+
+	@WrapOperation(
+		method = "submit",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/backend/opengl/GlCommandEncoder;awaitSubmit(JJ)Z")
+	)
+	private boolean ephemera$deferMandatoryWaitInSubmit(GlCommandEncoder self, long submitIndex, long timeoutNs,
+														Operation<Boolean> original) {
+		if (ephemera$deferRetirementArmed && (timeoutNs == -1L || timeoutNs == Long.MAX_VALUE)) {
+			ephemera$deferRetirementArmed = false;
+			ephemera$hasDeferredRetirement = true;
+			ephemera$deferredWaitIndex = submitIndex;
+			return true;
+		}
+		ephemera$deferRetirementArmed = false;
+		return original.call(self, submitIndex, timeoutNs);
+	}
+
+	@WrapOperation(
+		method = "submit",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/renderpearl/backend/opengl/GlTransientMemory;rotate()V")
+	)
+	private void ephemera$deferRotateWithWait(GlTransientMemory memory, Operation<Void> original) {
+		if (ephemera$hasDeferredRetirement) {
+			return;
+		}
+		original.call(memory);
+	}
+
+	@Inject(
+		method = {
+			"transientMemory", "writeToBuffer", "copyToBuffer", "writeToTexture",
+			"copyBufferToTexture", "copyTextureToBuffer", "copyTextureToTexture",
+			"clearColorTexture", "clearColorAndDepthTextures", "presentTexture", "writeTimestamp"
+		},
+		at = @At("HEAD"),
+		require = 0
+	)
+	private void ephemera$drainBeforeResourceUse(CallbackInfo ci) {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
 	}
 
 	@Override
@@ -137,6 +237,9 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 	 */
 	@Inject(method = "createRenderPass", at = @At("HEAD"))
 	private void ephemera$invalidateCacheAtPass(CallbackInfoReturnable<?> cir) {
+		if (ephemera$hasDeferredRetirement) {
+			ephemera$drainDeferredRetirement();
+		}
 		ephemera$hadOpenPass = ephemera$openPasses != 0;
 		if (ephemera$hadOpenPass) ephemera$activePass = null;
 		GlStateCache.invalidateAll();
@@ -224,6 +327,11 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 		int slot = (int) (submitIndex % fences.length);
 		long fence = fences[slot];
 		if (fence == 0L) {
+			return true;
+		}
+		if (submitIndex <= ephemera$externallyCompletedSubmit) {
+			GL33C.glDeleteSync(fence);
+			fences[slot] = 0L;
 			return true;
 		}
 		boolean coalesceZero = timeoutNs == 0L && DispatchSettings.glDispatch();

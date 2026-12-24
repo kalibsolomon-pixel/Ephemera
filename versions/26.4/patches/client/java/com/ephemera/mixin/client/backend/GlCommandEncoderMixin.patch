@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/mixin/client/backend/GlCommandEncoderMixin.java
 +++ client/java/com/ephemera/mixin/client/backend/GlCommandEncoderMixin.java
-@@ -15,6 +15,7 @@
+@@ -16,6 +16,7 @@
  import com.mojang.renderpearl.backend.opengl.GlCommandEncoder;
  import com.mojang.renderpearl.backend.opengl.GlDevice;
  import com.mojang.renderpearl.backend.opengl.GlRenderPass;
@@ -8,31 +8,31 @@
  import com.mojang.blaze3d.systems.RenderSystem;
  import com.mojang.renderpearl.util.ScissorState;
  import com.mojang.renderpearl.api.commands.GpuFence;
-@@ -47,6 +48,7 @@
+@@ -49,6 +50,7 @@
   */
  @Mixin(targets = "com.mojang.renderpearl.backend.opengl.GlCommandEncoder")
  abstract class GlCommandEncoderMixin implements GlEncoderBridge {
 +	@Shadow @Final private com.mojang.renderpearl.backend.opengl.GlDevice device;
  	@Shadow @Final private long[] fences;
+ 	@Shadow @Final private GlTransientMemory transientMemory;
  	@Shadow private long currentSubmitIndex;
- 	@Unique private static final long EPHEMERA$ZERO_POLL_COALESCE_NS = 50_000L;
-@@ -67,6 +69,7 @@
+@@ -75,6 +77,7 @@
  
  	@Inject(method = "<init>", at = @At("TAIL"))
  	private void ephemera$resetDispatchCache(CallbackInfo ci) {
 +		device.ensureCurrent();
+ 		Arrays.fill(ephemera$zeroPollChecked, -1L);
  		if (Platform.get() == Platform.WINDOWS && GlVendor.isAmdOrAtiVendor(GL11C.glGetString(GL11C.GL_VENDOR))) {
  			ephemera$frameWait = new GlFrameWait(GL33C::glClientWaitSync, System::nanoTime);
- 		}
-@@ -76,6 +79,7 @@
+@@ -85,6 +88,7 @@
  
  	@Inject(method = "close", at = @At("HEAD"))
  	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
 +		device.ensureCurrent();
- 		this.ephemera$cachedFence = null;
- 		this.ephemera$cachedFenceSubmitIndex = -1L;
- 		this.ephemera$parkedPass = null;
-@@ -178,17 +182,17 @@
+ 		ephemera$deferRetirementArmed = false;
+ 		ephemera$hasDeferredRetirement = false;
+ 		ephemera$externallyCompletedSubmit = -1L;
+@@ -281,17 +285,17 @@
  	@Redirect(method = "createRenderPass",
  		at = @At(value = "NEW", target = "com/mojang/renderpearl/backend/opengl/GlRenderPass"))
  	private GlRenderPass ephemera$borrowPass(GlCommandEncoder encoder, GlDevice device,
@@ -54,7 +54,15 @@
  		}
  		ephemera$activePass = pass;
  		return pass;
-@@ -235,6 +239,7 @@
+@@ -330,6 +334,7 @@
+ 			return true;
+ 		}
+ 		if (submitIndex <= ephemera$externallyCompletedSubmit) {
++			device.ensureCurrent();
+ 			GL33C.glDeleteSync(fence);
+ 			fences[slot] = 0L;
+ 			return true;
+@@ -343,6 +348,7 @@
  				return false;
  			}
  		}
@@ -62,7 +70,7 @@
  		int status = timeoutNs == -1L && ephemera$frameWait != null
  				&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe())
  			? ephemera$frameWait.await(fence, timeoutNs)
-@@ -247,7 +252,7 @@
+@@ -355,7 +361,7 @@
  			return false;
  		}
  		if (status == GL_WAIT_FAILED) {
@@ -71,7 +79,7 @@
  		}
  		GL33C.glDeleteSync(fence);
  		fences[slot] = 0L;
-@@ -304,7 +309,7 @@
+@@ -412,7 +418,7 @@
  	}
  
  	@WrapOperation(method = "setupDraw", at = @At(value = "INVOKE",
@@ -80,7 +88,7 @@
  	private void ephemera$setMipParameter(int target, int parameter, int level, Operation<Void> original,
  			@Local GlTexture texture) {
  		if (ephemera$isSetupDispatchActive() && texture instanceof GlTextureMipState state) {
-@@ -319,7 +324,7 @@
+@@ -427,7 +433,7 @@
  	}
  
  	@WrapOperation(method = "executeDrawIndirect", at = @At(value = "INVOKE",

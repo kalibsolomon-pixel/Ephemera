@@ -39,6 +39,17 @@ abstract class GameRendererTransformMixin {
 	@Redirect(method = "renderItemInHand",
 		at = @At(value = "INVOKE", target = "Lorg/joml/Matrix4fc;invert(Lorg/joml/Matrix4f;)Lorg/joml/Matrix4f;"), require = 0)
 	private Matrix4f ephemera$cachedInvertModelView(Matrix4fc src, Matrix4f dest) {
+		return ephemera$cachedInvertImpl(src, dest);
+	}
+
+	@Redirect(method = "renderItemInHand",
+		at = @At(value = "INVOKE", target = "Lorg/joml/Matrix4f;invert(Lorg/joml/Matrix4f;)Lorg/joml/Matrix4f;"), require = 0)
+	private Matrix4f ephemera$cachedInvertConcreteModelView(Matrix4f src, Matrix4f dest) {
+		return ephemera$cachedInvertImpl(src, dest);
+	}
+
+	@Unique
+	private Matrix4f ephemera$cachedInvertImpl(Matrix4fc src, Matrix4f dest) {
 		Matrix4f prev = this.ephemera$handInvInput;
 		if (this.ephemera$handInvValid && ephemera$exactMatrixEquals(src, prev)) {
 			return dest.set(this.ephemera$handInvResult);

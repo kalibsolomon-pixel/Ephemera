@@ -886,7 +886,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	 * End any lazily suspended dynamic render pass first so the barrier is never recorded illegally
 	 * inside an open {@code vkCmdBeginRenderingKHR} (VUID-vkCmdPipelineBarrier-renderPass-06189).
 	 */
-	@Inject(method = "textureInitCommandBuffer", at = @At("HEAD"), require = 0)
+	@Inject(method = {"textureInitCommandBuffer", "objectInitCommandBuffer"}, at = @At("HEAD"), require = 0)
 	private void ephemera$finishSuspendedBeforeTextureInit(CallbackInfoReturnable<VkCommandBuffer> cir) {
 		ephemera$finishSuspendedPass();
 	}
@@ -1721,11 +1721,26 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	}
 
 	@Inject(
-		method = {"copyBufferToTexture", "copyTextureToTexture",
-			"clearColorAndDepthTextures(Lcom/mojang/blaze3d/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/blaze3d/textures/GpuTexture;DIIII)V"},
+		method = {"copyBufferToTexture", "copyTextureToTexture"},
 		at = @At("HEAD")
 	)
 	private void ephemera$syncBeforeDependentTransfer(CallbackInfo ci) {
+		ephemera$finishSuspendedPass();
+		ephemera$flushPendingClears(false);
+		if (VulkanModernCapabilities.modernSyncActive()) {
+			ephemera$flushBarriers();
+		}
+	}
+
+	@Inject(
+		method = {
+			"clearColorAndDepthTextures(Lcom/mojang/blaze3d/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/blaze3d/textures/GpuTexture;DIIII)V",
+			"clearColorAndDepthTextures(Lcom/mojang/blaze3d/textures/GpuTexture;Lorg/joml/Vector4fc;Lcom/mojang/blaze3d/textures/GpuTexture;DIIIII)V"
+		},
+		at = @At("HEAD"),
+		require = 0
+	)
+	private void ephemera$syncBeforeRectClear(CallbackInfo ci) {
 		ephemera$finishSuspendedPass();
 		ephemera$flushPendingClears(false);
 		if (VulkanModernCapabilities.modernSyncActive()) {

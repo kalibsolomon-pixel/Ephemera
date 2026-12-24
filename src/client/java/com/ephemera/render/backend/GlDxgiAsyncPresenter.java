@@ -432,14 +432,6 @@ public final class GlDxgiAsyncPresenter {
 					permanentFallback = true;
 					return false;
 				}
-				IntBuffer nodeMaskBuf = stack.ints(0);
-				GL11.glGetIntegerv(EXTMemoryObjectWin32.GL_DEVICE_NODE_MASK_EXT, nodeMaskBuf);
-				int nodeErr = GL11.glGetError();
-				if (nodeErr == GL11.GL_NO_ERROR && nodeMaskBuf.get(0) == 0) {
-					LOGGER.info("GL_DEVICE_NODE_MASK_EXT returned 0; using stock WGL presentation");
-					permanentFallback = true;
-					return false;
-				}
 			}
 
 			core = new Win32DxgiFlipCore("OpenGL", hwnd, glLuid, width, height, DIAG, null);

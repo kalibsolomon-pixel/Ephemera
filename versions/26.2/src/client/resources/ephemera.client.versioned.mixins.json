@@ -71,6 +71,7 @@
     "culling.EntityOcclusionMixin",
     "culling.EntityRendererAccessor",
     "culling.EntityRendererFrustumFastMixin",
+    "culling.LevelExtractorCameraEntityFastMixin",
     "culling.ShadowFeatureRendererMixin",
     "engine.CameraFluidFastMixin",
     "engine.ClientLevelEntityTickMixin",

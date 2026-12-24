@@ -28,7 +28,7 @@ abstract class FeatureRenderDispatcherPrepareFastMixin {
 	@Unique
 	private final IdentityMapFastEntrySet<Object, Object> ephemera$featureEntryView = new IdentityMapFastEntrySet<>();
 
-	@Inject(method = "renderAllFeatures", at = @At("HEAD"), cancellable = true)
+	@Inject(method = "renderAllFeatures(Lnet/minecraft/client/renderer/SubmitNodeStorage;)V", at = @At("HEAD"), cancellable = true, require = 0)
 	private void ephemera$skipEmptyRenderAllFeatures(SubmitNodeStorage storage, CallbackInfo ci) {
 		if (storage.getSubmitsPerOrder().isEmpty()) {
 			ci.cancel();

@@ -65,9 +65,29 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 			: null;
 		int[] tintLayers = submit.tintLayers();
 		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
-		if (trackSprites && quads instanceof CachedItemQuadList cached) {
-			cached.stampAllSprites();
-			trackSprites = false;
+		if (quads instanceof CachedItemQuadList cached) {
+			if (trackSprites) {
+				cached.stampAllSprites();
+				trackSprites = false;
+			}
+			if (foilType == ItemStackRenderState.FoilType.NONE) {
+				CachedItemQuadList.MaterialRuns runs = cached.itemRuns();
+				for (int r = 0; r < runs.count; r++) {
+					int runStart = runs.starts[r];
+					int runEnd = runs.ends[r];
+					VertexConsumer consumer = this.getVertexBuilder(runs.types[r]);
+					if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, runs.dirMasks[r], tintLayers, lightCoords, overlayCoords)) {
+						BakedQuad[] arr = cached.array;
+						for (int j = runStart; j < runEnd; j++) {
+							BakedQuad quad = arr[j];
+							this.quadInstance.setColor(getLayerColorSafe(tintLayers, quad.materialInfo()));
+							consumer.putBakedQuad(pose, quad, this.quadInstance);
+						}
+					}
+				}
+				this.quadInstance.setColor(getLayerColorSafe(tintLayers, cached.array[size - 1].materialInfo()));
+				return;
+			}
 		}
 
 		int i = 0;

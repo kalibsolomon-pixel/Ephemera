@@ -5,15 +5,18 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.mixin.client.engine.MinecraftSdlEventHandlerAccessor;
 import com.ephemera.mixin.client.engine.SdlMouseMotionInvoker;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.RenderThreadTextureBindings;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
+import com.ephemera.render.fastwrite.FastQuadWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.TextureSetupCache;
@@ -52,6 +55,8 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.lwjgl.sdl.SDLProperties;
+import org.lwjgl.sdl.SDLVideo;
 
 /**
  * Minecraft 26.3 side of the version seam (RenderPearl GPU layer, SDL3 window, native
@@ -79,6 +84,10 @@ public final class RenderPlatform {
 	public static void onWorldUnload() {
 		TextureSetupCache.clear();
 		RenderThreadTextureBindings.INSTANCE.clear();
+		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
+			FastQuadWriter.clearItemRunCache();
+		}
 		ChunkRenderBatcher.get().release();
 		InstancedGpu.onWorldUnload();
 	}
@@ -88,7 +97,9 @@ public final class RenderPlatform {
 		TextureSetupCache.clear();
 		RenderThreadTextureBindings.INSTANCE.clear();
 		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			VulkanDescriptorPlan.clearRenderThreadCache();
+			FastQuadWriter.clearItemRunCache();
 		}
 		AnisotropyService.clearCache();
 		ShaderPatchService.clearTextCache();
@@ -163,6 +174,15 @@ public final class RenderPlatform {
 		if (mc != null && mc.windowSurface() != null) {
 			mc.invalidateSurfaceConfiguration();
 		}
+	}
+
+	/** Resolves the native Win32 HWND for an SDL3 window handle, or 0 outside Windows. */
+	public static long nativeWindowHandle(long window) {
+		if (!Win32DisplayRuntime.IS_WINDOWS || window == 0L) {
+			return 0L;
+		}
+		int props = SDLVideo.SDL_GetWindowProperties(window);
+		return props == 0 ? 0L : SDLProperties.SDL_GetPointerProperty(props, SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
 	}
 
 	public static boolean supportsRawMouseInput() {
@@ -306,6 +326,11 @@ public final class RenderPlatform {
 
 	/** The per-frame caches of this version's renderer. */
 	public static void onFrameHead() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		GuiItemBakingManager.beginFrame();
 		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
@@ -313,11 +338,20 @@ public final class RenderPlatform {
 	}
 
 	public static void onRenderFrameEnd() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		FrameSubmitMatrixPool.resetFrame();
 	}
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
+			FastQuadWriter.clearItemRunCache();
+		}
 		FastShadowCache.invalidate();
 		WorldPreparedTextCache.invalidate();
 	}

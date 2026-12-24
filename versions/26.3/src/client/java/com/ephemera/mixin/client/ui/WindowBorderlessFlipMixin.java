@@ -2,12 +2,12 @@ package com.ephemera.mixin.client.ui;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.platform.BorderlessFlipWindow;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.Minecraft;
-import org.lwjgl.sdl.SDLProperties;
 import org.lwjgl.sdl.SDLVideo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -178,10 +178,6 @@ public abstract class WindowBorderlessFlipMixin implements BorderlessFlipWindow 
 
 	@Unique
 	private long ephemera$hwnd() {
-		if (!Win32DisplayRuntime.IS_WINDOWS) {
-			return 0L;
-		}
-		int props = SDLVideo.SDL_GetWindowProperties(handle());
-		return props == 0 ? 0L : SDLProperties.SDL_GetPointerProperty(props, SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
+		return RenderPlatform.nativeWindowHandle(handle());
 	}
 }

@@ -613,20 +613,26 @@ public final class ChunkRenderBatcher {
 				int spanOff = l * SectionDrawState.SPAN_STRIDE;
 				int n;
 				if ((state.validCamLayers & bit) != 0) {
-					n = state.cachedSpanCount[l];
+					n = state.cachedSpanCount(l);
 				} else {
 					int vm = buckets.visibleMask(cx - layout.sectionX, cy - layout.sectionY, cz - layout.sectionZ, CULL_MARGIN);
-					if (vm != state.cachedCullMask[l]) {
-						state.cachedCullMask[l] = vm;
-						state.cachedSpanCount[l] = buckets.spans(vm, state.cachedSpans, spanOff);
+					if (vm != state.cachedCullMask(l)) {
+						n = state.updateCachedSpans(l, vm, buckets, spanOff);
+					} else {
+						n = state.cachedSpanCount(l);
 					}
 					state.validCamLayers |= bit;
-					n = state.cachedSpanCount[l];
 				}
 				if (n == 1) {
-					int start = state.cachedSpans[spanOff];
-					plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
-						(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+					if (l == 0) {
+						plan.addSequential(0, vertexBuffer, baseVertex + state.singleStart0, state.singleIndices0, instIdx);
+					} else if (l == 1) {
+						plan.addSequential(1, vertexBuffer, baseVertex + state.singleStart1, state.singleIndices1, instIdx);
+					} else {
+						int start = state.cachedSpans[spanOff];
+						plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
+							(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+					}
 				} else if (n > 1) {
 					plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
 				}
@@ -1069,20 +1075,26 @@ public final class ChunkRenderBatcher {
 								int spanOff = l * SectionDrawState.SPAN_STRIDE;
 								int n;
 								if ((state.validCamLayers & bit) != 0) {
-									n = state.cachedSpanCount[l];
+									n = state.cachedSpanCount(l);
 								} else {
 									int vm = buckets.visibleMask(cx - layout.sectionX, cy - layout.sectionY, cz - layout.sectionZ, CULL_MARGIN);
-									if (vm != state.cachedCullMask[l]) {
-										state.cachedCullMask[l] = vm;
-										state.cachedSpanCount[l] = buckets.spans(vm, state.cachedSpans, spanOff);
+									if (vm != state.cachedCullMask(l)) {
+										n = state.updateCachedSpans(l, vm, buckets, spanOff);
+									} else {
+										n = state.cachedSpanCount(l);
 									}
 									state.validCamLayers |= bit;
-									n = state.cachedSpanCount[l];
 								}
 								if (n == 1) {
-									int start = state.cachedSpans[spanOff];
-									plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
-										(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+									if (l == 0) {
+										plan.addSequential(0, vertexBuffer, baseVertex + state.singleStart0, state.singleIndices0, instIdx);
+									} else if (l == 1) {
+										plan.addSequential(1, vertexBuffer, baseVertex + state.singleStart1, state.singleIndices1, instIdx);
+									} else {
+										int start = state.cachedSpans[spanOff];
+										plan.addSequential(l, vertexBuffer, baseVertex + (start << 2),
+											(state.cachedSpans[spanOff + 1] - start) * 6, instIdx);
+									}
 								} else if (n > 1) {
 									plan.addQuadSpans(l, vertexBuffer, baseVertex, state.cachedSpans, spanOff, n, instIdx);
 								}
