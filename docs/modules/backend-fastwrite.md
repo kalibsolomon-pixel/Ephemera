@@ -35,7 +35,9 @@ Add each name below to the client mixin list. Names are relative to `com.ephemer
 
 ## Vulkan frame timeouts
 
-On 26.2 and 26.3, Ephemera waits up to 16 ms for the frame submission. If it is still pending, the same submission gets the remaining 4,984 ms of the original wait. If the full five seconds expire, Ephemera checks it once more for up to one second. The normal wait checks the worker and timeline counter before blocking. Only confirmed completion lets Minecraft reuse the command pool. A second timeout still takes Minecraft's crash path, and device or worker errors propagate immediately. The log records the submission number and retry outcome. Fence polls, input pacing and the built-in retry on 26.4 and later are unchanged.
+On 26.2 and 26.3 the five-second frame retirement wait and the final one-second retry use slices of at most 16 ms. Each slice checks worker errors and the same timeline value. This avoids a single long native sleep after the first missed wakeup. At each budget boundary Ephemera reads the counter again before reporting a timeout. Only confirmed completion lets Minecraft reuse the command pool. A stalled timeline still fails after both budgets. Other waits, fence polls, input pacing and the built-in retry on 26.4 and later are unchanged.
+
+For a local Vulkan compatibility check, `-Dephemera.vulkan.syncPresent=true` puts queue submission, presentation and image acquisition on the render thread. This removes the worker and pre-acquisition overlap and can reduce uncapped throughput.
 
 After eight idle gaps that ended in a park, the Vulkan worker shortens its next idle spin to 20 microseconds. A job arriving during the spin resets the count. The full spin after submission and the existing frame hold still apply.
 

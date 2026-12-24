@@ -15,9 +15,9 @@ final class VulkanSubmitRetryMixinTest {
 		assertTrue(hook.ephemera$awaitFrame(null, 91L, 5_000_000_000L, args -> {
 			assertEquals(91L, args[1]);
 			waits.add((long) args[2]);
-			return waits.size() == 2;
+			return waits.size() == 4;
 		}));
-		assertEquals(List.of(16_000_000L, 4_984_000_000L), waits);
+		assertEquals(List.of(16_000_000L, 16_000_000L, 16_000_000L, 16_000_000L), waits);
 	}
 
 	@Test
@@ -26,9 +26,10 @@ final class VulkanSubmitRetryMixinTest {
 		assertTrue(hook.ephemera$awaitFrame(null, 91L, 5_000_000_000L, args -> {
 			assertEquals(91L, args[1]);
 			waits.add((long) args[2]);
-			return waits.size() == 3;
+			return waits.size() == 314;
 		}));
-		assertEquals(List.of(16_000_000L, 4_984_000_000L, 1_000_000_000L), waits);
+		assertEquals(5_000_000_000L, waits.subList(0, 313).stream().mapToLong(Long::longValue).sum());
+		assertEquals(16_000_000L, waits.getLast());
 		waits.clear();
 		for (long timeout : new long[] {0L, 500_000L, 16_000_000L}) {
 			assertFalse(hook.ephemera$awaitFrame(null, 92L, timeout, args -> {
@@ -46,7 +47,8 @@ final class VulkanSubmitRetryMixinTest {
 			waits.add((long) args[2]);
 			return false;
 		}));
-		assertEquals(List.of(16_000_000L, 4_984_000_000L, 1_000_000_000L), waits);
+		assertTrue(waits.stream().allMatch(ns -> ns > 0 && ns <= 16_000_000L));
+		assertEquals(6_000_000_000L, waits.stream().mapToLong(Long::longValue).sum());
 	}
 
 	@Test
