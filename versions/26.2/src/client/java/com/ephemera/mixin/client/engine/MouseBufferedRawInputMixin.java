@@ -77,16 +77,17 @@ abstract class MouseBufferedRawInputMixin {
 	@Inject(method = "handleAccumulatedMovement", at = @At("HEAD"))
 	private void ephemera$drainBufferedRawMouse(CallbackInfo ci) {
 		Win32BufferedRawMouse.onFrame();
+		boolean rawOpt = this.minecraft.options.rawMouseInput().get();
+		boolean windowActive = this.minecraft.isWindowActive();
 		if (!Win32BufferedRawMouse.isSupported()) {
-			if (Win32BufferedRawMouse.consumeNeedsGlfwRestore()) {
+			if (Win32BufferedRawMouse.tryCompletePendingGlfwRestore(
+					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
 				this.ignoreFirstMove = true;
-				this.minecraft.getWindow().updateRawMouseInput(this.minecraft.options.rawMouseInput().get());
 			}
 			return;
 		}
-		boolean rawOpt = this.minecraft.options.rawMouseInput().get();
 		boolean shouldBeActive = this.mouseGrabbed
-			&& this.minecraft.isWindowActive()
+			&& windowActive
 			&& rawOpt
 			&& EphemeraCommon.config().windowsBufferedRawMouseInput;
 		// isRequested() covers a registration still pending on the input thread, so neither branch
@@ -95,8 +96,14 @@ abstract class MouseBufferedRawInputMixin {
 			Win32BufferedRawMouse.activate();
 		} else if (!shouldBeActive && Win32BufferedRawMouse.isRequested()) {
 			this.ignoreFirstMove = true;
-			Win32BufferedRawMouse.deactivate();
-			this.minecraft.getWindow().updateRawMouseInput(rawOpt);
+			Win32BufferedRawMouse.deactivateAndRestoreGlfw(
+				this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive);
+			return;
+		} else if (!shouldBeActive) {
+			if (Win32BufferedRawMouse.tryCompletePendingGlfwRestore(
+					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
+				this.ignoreFirstMove = true;
+			}
 			return;
 		}
 		if (!Win32BufferedRawMouse.isActive()) {

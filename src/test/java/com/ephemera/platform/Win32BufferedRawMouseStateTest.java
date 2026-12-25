@@ -171,4 +171,56 @@ final class Win32BufferedRawMouseStateTest {
 		assertEquals(-58, Win32BufferedRawMouse.unpackDy(packed));
 		assertEquals(0L, Win32BufferedRawMouse.takePendingXY());
 	}
+
+	@Test
+	void glfwRawInputRestoreCyclesFalseThenTrueAfterWorkerUnregistersAndRunsOnce() {
+		var calls = new java.util.ArrayList<Boolean>();
+		// Worker still registered with pending deactivation gen 5 -> restore MUST wait.
+		Win32BufferedRawMouse.armPendingGlfwRestoreForTest(5L, true, true, false);
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty(), "Must not restore GLFW while worker RIDEV_REMOVE is still in flight");
+
+		// Worker completes RIDEV_REMOVE for gen 5 -> restore forces false -> true to bypass GLFW no-op.
+		Win32BufferedRawMouse.completeAppliedForTest(false, 5L);
+		assertTrue(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertEquals(java.util.List.of(false, true), calls);
+
+		// Second call is a no-op (exactly-once restoration).
+		calls.clear();
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty());
+	}
+
+	@Test
+	void glfwRawInputRestorePreservesDisabledOptionAndCancelsOnRapidRegrab() {
+		var calls = new java.util.ArrayList<Boolean>();
+		// Option disabled -> single false call (never toggles true).
+		Win32BufferedRawMouse.armPendingGlfwRestoreForTest(2L, true, false, false);
+		Win32BufferedRawMouse.completeAppliedForTest(false, 2L);
+		assertTrue(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, false, true, true));
+		assertEquals(java.util.List.of(false), calls);
+
+		// Rapid re-grab before worker finished -> cancels pending restore cleanly.
+		calls.clear();
+		Win32BufferedRawMouse.armPendingGlfwRestoreForTest(3L, true, true, true);
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty());
+		// Subsequent call after worker stops must stay silent because pending restore was cancelled.
+		Win32BufferedRawMouse.completeAppliedForTest(false, 3L);
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty());
+	}
+
+	@Test
+	void absolutePointerOrFailureFallbackRestoresGlfwExactlyOnce() {
+		var calls = new java.util.ArrayList<Boolean>();
+		Win32BufferedRawMouse.markUnavailableForTest(true);
+		assertFalse(Win32BufferedRawMouse.isSupported());
+		assertTrue(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertEquals(java.util.List.of(false, true), calls);
+
+		calls.clear();
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty());
+	}
 }

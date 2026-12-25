@@ -1083,7 +1083,8 @@ public final class EphemeraPacerRuntime {
 					expectedPeriodNs = 1_000_000_000L / targetFps;
 				}
 			}
-			FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs);
+			long ewmaFrameNs = foregroundGameplay ? Math.round(BUDGET.meanFrameMs() * 1_000_000.0) : 0L;
+			FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs, ewmaFrameNs);
 		} else {
 			FrameStallDiagnostics.clearFrame();
 		}

@@ -49,8 +49,11 @@ public final class FrameStallDiagnostics {
 	private static int preInReason;
 	private static long reflexNs;
 	private static long pollNs;
+	private static long pollCycles;
 	private static long pktNs;
 	private static long tickNs;
+	private static int tickDepth;
+	private static long tickNestedNs;
 	private static long acqNs;
 	private static long pipeNs;
 	private static int pipeCount;
@@ -89,8 +92,11 @@ public final class FrameStallDiagnostics {
 		preInReason = 0;
 		reflexNs = 0L;
 		pollNs = 0L;
+		pollCycles = 0L;
 		pktNs = 0L;
 		tickNs = 0L;
+		tickDepth = 0;
+		tickNestedNs = 0L;
 		acqNs = 0L;
 		pipeNs = 0L;
 		pipeCount = 0;
@@ -132,9 +138,35 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
+	public static void addPollCycles(long cycles) {
+		if (frameStartNs != 0L && cycles > 0L) {
+			pollCycles += cycles;
+		}
+	}
+
 	public static void addPacketNs(long ns) {
 		if (frameStartNs != 0L && ns > 0L) {
 			pktNs += ns;
+		}
+	}
+
+	public static void beginTick() {
+		if (frameStartNs != 0L) {
+			if (tickDepth++ == 0) {
+				tickNestedNs = 0L;
+			}
+		}
+	}
+
+	public static void endTick(long elapsedNs) {
+		if (frameStartNs != 0L && tickDepth > 0) {
+			if (--tickDepth == 0 && elapsedNs > 0L) {
+				long net = elapsedNs - tickNestedNs;
+				if (net > 0L) {
+					tickNs += net;
+				}
+				tickNestedNs = 0L;
+			}
 		}
 	}
 
@@ -154,6 +186,9 @@ public final class FrameStallDiagnostics {
 		if (frameStartNs != 0L && ns > 0L) {
 			pipeNs += ns;
 			pipeCount++;
+			if (tickDepth > 0) {
+				tickNestedNs += ns;
+			}
 		}
 	}
 
@@ -161,6 +196,9 @@ public final class FrameStallDiagnostics {
 		if (frameStartNs != 0L && ns > 0L) {
 			bufNs += ns;
 			bufCount++;
+			if (tickDepth > 0) {
+				tickNestedNs += ns;
+			}
 		}
 	}
 
@@ -168,6 +206,9 @@ public final class FrameStallDiagnostics {
 		if (frameStartNs != 0L && ns > 0L) {
 			fenceNs += ns;
 			fenceCount++;
+			if (tickDepth > 0) {
+				tickNestedNs += ns;
+			}
 		}
 	}
 
@@ -175,6 +216,9 @@ public final class FrameStallDiagnostics {
 		if (frameStartNs != 0L && ns > 0L) {
 			submitNs += ns;
 			submitCount++;
+			if (tickDepth > 0) {
+				tickNestedNs += ns;
+			}
 		}
 	}
 
@@ -195,6 +239,8 @@ public final class FrameStallDiagnostics {
 	public static void clearFrame() {
 		frameStartNs = 0L;
 		afterPrePollNs = 0L;
+		tickDepth = 0;
+		tickNestedNs = 0L;
 	}
 
 	/**
@@ -202,7 +248,7 @@ public final class FrameStallDiagnostics {
 	 * registered backend snapshotter ONLY when a foreground gameplay frame exceeds threshold.
 	 */
 	public static boolean finishFrame(long nowNs, boolean foregroundGameplay) {
-		return finishFrame(nowNs, foregroundGameplay, 0L);
+		return finishFrame(nowNs, foregroundGameplay, 0L, 0L);
 	}
 
 	/**
@@ -210,16 +256,27 @@ public final class FrameStallDiagnostics {
 	 * normal 60/120 FPS frames never log false-positive stalls while genuine overruns still do.
 	 */
 	public static boolean finishFrame(long nowNs, boolean foregroundGameplay, long expectedFramePeriodNs) {
-		long thresh = effectiveThresholdNs(expectedFramePeriodNs);
+		return finishFrame(nowNs, foregroundGameplay, expectedFramePeriodNs, 0L);
+	}
+
+	/**
+	 * Full variant scaling the outlier floor by both intentional cap/VSync period and sustained
+	 * moving-average frame time ({@code ewmaFrameNs}) so low-FPS uncapped systems never log
+	 * normal frames repeatedly while high-FPS systems still catch every genuine {@code >= 8 ms} hitch.
+	 */
+	public static boolean finishFrame(long nowNs, boolean foregroundGameplay, long expectedFramePeriodNs, long ewmaFrameNs) {
+		long thresh = effectiveThresholdNs(expectedFramePeriodNs, ewmaFrameNs);
 		long start = frameStartNs;
 		if (thresh <= 0L || start == 0L) {
 			frameStartNs = 0L;
 			afterPrePollNs = 0L;
+			tickDepth = 0;
 			return false;
 		}
 		if (!foregroundGameplay || (nowNs - start) < thresh) {
 			frameStartNs = 0L;
 			afterPrePollNs = 0L;
+			tickDepth = 0;
 			return false;
 		}
 		long[] snap = SNAPSHOT_BUF;
@@ -234,15 +291,29 @@ public final class FrameStallDiagnostics {
 		return finishOutlierFrame(nowNs, true, thresh, snap[0], snap[1], snap[2], snap[3], snap[4], snap[5]);
 	}
 
-	private static long effectiveThresholdNs(long expectedFramePeriodNs) {
+	private static long effectiveThresholdNs(long expectedFramePeriodNs, long ewmaFrameNs) {
 		long base = thresholdNs;
-		if (base <= 0L || expectedFramePeriodNs <= 0L) {
-			return base;
+		if (base <= 0L) {
+			return 0L;
 		}
-		// Normal capped/VSync frames intentionally last ~expectedFramePeriodNs; only flag genuine
-		// overruns past 1.5x the target period + 2 ms (at least base threshold).
-		long capFloor = expectedFramePeriodNs + (expectedFramePeriodNs >>> 1) + 2_000_000L;
-		return Math.max(base, capFloor);
+		long floor = base;
+		if (expectedFramePeriodNs > 0L) {
+			// Normal capped/VSync frames intentionally last ~expectedFramePeriodNs; only flag genuine
+			// overruns past 1.5x the target period + 2 ms.
+			long capFloor = expectedFramePeriodNs + (expectedFramePeriodNs >>> 1) + 2_000_000L;
+			if (capFloor > floor) {
+				floor = capFloor;
+			}
+		}
+		if (ewmaFrameNs > 0L) {
+			// On lower-FPS uncapped rigs (<125 FPS), scale threshold to 3x average frame time + 4 ms
+			// so only genuine multi-frame hitches are logged (at >250 FPS this stays below the 8 ms base).
+			long adaptiveFloor = ewmaFrameNs * 3L + 4_000_000L;
+			if (adaptiveFloor > floor) {
+				floor = adaptiveFloor;
+			}
+		}
+		return floor;
 	}
 
 	/**
@@ -304,13 +375,14 @@ public final class FrameStallDiagnostics {
 		tokens--;
 		long measured = preInNs + reflexNs + pollNs + pktNs + tickNs + acqNs + pipeNs + bufNs + fenceNs + submitNs + commitNs;
 		long otherNs = Math.max(0L, totalNs - measured);
-		StringBuilder sb = new StringBuilder(224);
+		StringBuilder sb = new StringBuilder(240);
+		String pollSuffix = pollCycles > 0L ? String.format(Locale.ROOT, "(%.1fMcyc)", pollCycles / 1e6) : "";
 		sb.append(String.format(Locale.ROOT,
-			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms pkt=%.2fms tick=%.2fms acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%d) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
+			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms tick=%.2fms acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%d) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
 			totalNs / 1e6,
 			preInNs / 1e6, preInReason,
 			reflexNs / 1e6,
-			pollNs / 1e6,
+			pollNs / 1e6, pollSuffix,
 			pktNs / 1e6,
 			tickNs / 1e6,
 			acqNs / 1e6,

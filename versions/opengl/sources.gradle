@@ -19,7 +19,7 @@ def shared = [
 		'engine/network/VarIntFastWriter',
 		'engine/worldgen/DensityScratchStack'],
 	client: ['mixin/*', 'startup/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
-		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess',
+		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/FrameStallDiagnostics', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess',
 		'render/pacing/SubMsDeltaTrackerBridge', 'render/gui/GuiFeatures', 'render/gui/UnfocusedFpsController', 'render/gui/GuiRetainedFrameInvalidator',
 		'engine/client/TickSpreader', 'engine/client/ReleasableSprite', 'engine/client/ModelInterning', 'engine/client/LightmapInputs',
 		'engine/client/DebugEntryText', 'render/model/SinglePartModel', 'render/backend/FrameGraphPool',
@@ -38,7 +38,7 @@ def shared = [
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/InstanceStaging'],
-	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
+	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'render/pacing/FrameStallDiagnosticsTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/client/engine/TransferReadOnlyTest', 'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]

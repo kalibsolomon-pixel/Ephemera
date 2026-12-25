@@ -57,6 +57,7 @@ abstract class MinecraftFramePacingMixin {
 	private void ephemera$onGameTick(CallbackInfo ci) {
 		if (FrameStallDiagnostics.isEnabled()) {
 			ephemera$tickStartNs = System.nanoTime();
+			FrameStallDiagnostics.beginTick();
 		} else {
 			ephemera$tickStartNs = 0L;
 		}
@@ -68,7 +69,7 @@ abstract class MinecraftFramePacingMixin {
 		long start = ephemera$tickStartNs;
 		ephemera$tickStartNs = 0L;
 		if (start != 0L) {
-			FrameStallDiagnostics.addTickNs(System.nanoTime() - start);
+			FrameStallDiagnostics.endTick(System.nanoTime() - start);
 		}
 	}
 

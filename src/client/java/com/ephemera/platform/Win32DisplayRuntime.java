@@ -54,6 +54,7 @@ public final class Win32DisplayRuntime {
 	private static final int THREAD_PRIORITY_BELOW_NORMAL = -1;
 	private static final int THREAD_PRIORITY_NORMAL = 0;
 	private static final int THREAD_PRIORITY_ABOVE_NORMAL = 1;
+	private static final int THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF;
 	private static final int THREAD_SET_LIMITED_INFORMATION = 0x0400;
 	private static final int THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
 	private static final boolean HYBRID_CPU_SETS_ENABLED = !"false".equals(System.getProperty("ephemera.win32.cpuSets"));
@@ -223,6 +224,7 @@ public final class Win32DisplayRuntime {
 	private static long pOpenThread;
 	private static long pSetThreadInformation;
 	private static long pSetThreadPriority;
+	private static long pGetThreadPriority;
 	private static long pGetCurrentProcessorNumber;
 	private static long pSetThreadIdealProcessor;
 	private static long pQueryThreadCycleTime;
@@ -240,9 +242,6 @@ public final class Win32DisplayRuntime {
 	private static volatile int[] backgroundCpuSetIds;
 	private static volatile boolean[] logicalEfficiencyCore;
 	private static final boolean POLL_EVENTS_GATE = !"false".equals(System.getProperty("ephemera.win32.pollEventsGate"));
-	// QS_ALLINPUT (0x04FF) | QS_ALLPOSTMESSAGE (0x0100) | QS_SENDMESSAGE (0x0040) | QS_RAWINPUT (0x0400) | QS_TOUCH (0x0800) | QS_POINTER (0x1000)
-	private static final int QS_POLL_MASK = 0x1DFF;
-	private static final long POLL_FORCE_INTERVAL_NS = 4_000_000L; // Force a full glfwPollEvents() at least every 4 ms (250 Hz)
 	private static final long POLL_QUEUE_CHECK_INTERVAL_NS = Math.max(0L,
 		Integer.getInteger("ephemera.win32.pollQueueIntervalUs", 250) * 1_000L);
 
@@ -250,10 +249,10 @@ public final class Win32DisplayRuntime {
 	private static long pSetWaitableTimer;
 	private static long pWaitForSingleObject;
 	private static long pCloseHandle;
-	private static long pGetQueueStatus;
 	private static boolean pollEventsGateArmed;
 	private static long lastFullPollEventsNs;
-	private static long lastQueueCheckNs;
+	private static LongBuffer renderCycleBuf;
+	private static long renderCycleAddr;
 
 	private static volatile Thread renderThread;
 	private static volatile boolean runtimeEnabled;
@@ -261,6 +260,7 @@ public final class Win32DisplayRuntime {
 	private static volatile boolean powerThrottlingOptedOut;
 	private static volatile boolean renderThreadHighQosActive;
 	private static volatile boolean renderThreadPriorityBoosted;
+	private static volatile int savedRenderThreadPriority = Integer.MIN_VALUE;
 	private static volatile boolean borderlessActive;
 	private static volatile boolean exactBorderlessActive;
 	private static volatile boolean shutdownHookRegistered;
@@ -405,6 +405,7 @@ public final class Win32DisplayRuntime {
 			}
 			pSetThreadInformation = kernel32Lib.getFunctionAddress("SetThreadInformation");
 			pSetThreadPriority = kernel32Lib.getFunctionAddress("SetThreadPriority");
+			pGetThreadPriority = kernel32Lib.getFunctionAddress("GetThreadPriority");
 			pGetCurrentProcessorNumber = kernel32Lib.getFunctionAddress("GetCurrentProcessorNumber");
 			pSetThreadIdealProcessor = kernel32Lib.getFunctionAddress("SetThreadIdealProcessor");
 			pQueryThreadCycleTime = kernel32Lib.getFunctionAddress("QueryThreadCycleTime");
@@ -417,58 +418,43 @@ public final class Win32DisplayRuntime {
 			pCloseHandle = kernel32Lib.getFunctionAddress("CloseHandle");
 		}
 		user32Lib = tryLoad("user32");
-		if (user32Lib != null) {
-			pGetQueueStatus = user32Lib.getFunctionAddress("GetQueueStatus");
-		}
 	}
 
 	/**
-	 * Arms or disarms Win32 {@code GetQueueStatus} gating for {@code RenderSystem.pollEvents()}.
+	 * Arms or disarms the pure user-mode 250 us throttle for {@code RenderSystem.pollEvents()}.
 	 * Any state transition forces the next poll to run {@code glfwPollEvents()} immediately.
 	 */
 	public static void setPollEventsGateArmed(boolean armed) {
 		if (pollEventsGateArmed != armed) {
 			pollEventsGateArmed = armed;
 			lastFullPollEventsNs = 0L;
-			lastQueueCheckNs = 0L;
 		}
 	}
 
 	/** Forces the next {@code RenderSystem.pollEvents()} call to run {@code glfwPollEvents()}. */
 	public static void forceNextPollEvents() {
 		lastFullPollEventsNs = 0L;
-		lastQueueCheckNs = 0L;
 	}
 
 	/**
 	 * Returns {@code true} when {@code GLFW.glfwPollEvents()} should execute on this frame.
 	 *
-	 * <p>On Windows, {@code GetQueueStatus(0x1DFF)} checks the thread's queue flags for any queued
-	 * or newly arrived input, mouse, raw-input, keyboard, posted, paint, timer, touch, pointer, or
-	 * cross-thread {@code SendMessage} immediately. A 4 ms forced-poll ceiling keeps GLFW
-	 * stuck-key/cursor-recenter housekeeping and Windows hang detection continuously active.
+	 * <p>Uses a pure user-mode {@code System.nanoTime()} interval (default 250 us = up to 4 kHz)
+	 * with zero Win32 kernel syscalls (avoiding {@code GetQueueStatus}, which takes ~330-435 ns
+	 * and acquires win32k's shared USER lock), while still letting Windows coalesce high-rate
+	 * legacy {@code WM_MOUSEMOVE} messages between polls at 4,000-6,000 FPS.
 	 */
 	public static boolean shouldRunGlfwPollEvents() {
-		if (!IS_WINDOWS || !POLL_EVENTS_GATE || !pollEventsGateArmed || pGetQueueStatus == 0L
+		if (!IS_WINDOWS || !POLL_EVENTS_GATE || !pollEventsGateArmed || POLL_QUEUE_CHECK_INTERVAL_NS <= 0L
 			|| Thread.currentThread() != renderThread) {
 			return true;
 		}
 		long now = System.nanoTime();
-		if (now - lastFullPollEventsNs >= POLL_FORCE_INTERVAL_NS) {
-			lastFullPollEventsNs = now;
-			lastQueueCheckNs = now;
-			return true;
-		}
-		if (POLL_QUEUE_CHECK_INTERVAL_NS > 0L && now - lastQueueCheckNs < POLL_QUEUE_CHECK_INTERVAL_NS) {
+		if (lastFullPollEventsNs != 0L && now - lastFullPollEventsNs < POLL_QUEUE_CHECK_INTERVAL_NS) {
 			return false;
 		}
-		lastQueueCheckNs = now;
-		// High word = messages currently present; low word = messages arrived since last check.
-		if (JNI.invokeI(QS_POLL_MASK, pGetQueueStatus) != 0) {
-			lastFullPollEventsNs = now;
-			return true;
-		}
-		return false;
+		lastFullPollEventsNs = now;
+		return true;
 	}
 
 	private static WindowsLibrary tryLoad(String name) {
@@ -566,14 +552,20 @@ public final class Win32DisplayRuntime {
 				}
 			}
 			if (!renderThreadPriorityBoosted && pSetThreadPriority != 0L) {
-				if (JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority) != 0) {
-					renderThreadPriorityBoosted = true;
+				int curPrio = pGetThreadPriority != 0L ? JNI.invokePI(hThread, pGetThreadPriority) : THREAD_PRIORITY_NORMAL;
+				// Never downgrade an already-higher priority (e.g. Minecraft's Thread.setPriority(10) -> HIGHEST).
+				if (curPrio != THREAD_PRIORITY_ERROR_RETURN && curPrio < THREAD_PRIORITY_ABOVE_NORMAL) {
+					if (JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority) != 0) {
+						savedRenderThreadPriority = curPrio;
+						renderThreadPriorityBoosted = true;
+					}
 				}
 			}
 			applyForegroundCpuSet(stack, hThread);
 			if (renderThreadHighQosActive || renderThreadPriorityBoosted) {
-				LOGGER.info("Enabled render-thread HighQoS P-core scheduling (threadHighQoS={}, aboveNormalPriority={}, hybridCpuSets={})",
-					renderThreadHighQosActive, renderThreadPriorityBoosted, hybridCpuSetsActive);
+				int finalPrio = pGetThreadPriority != 0L ? JNI.invokePI(hThread, pGetThreadPriority) : Integer.MIN_VALUE;
+				LOGGER.info("Enabled render-thread HighQoS P-core scheduling (threadHighQoS={}, aboveNormalPriority={}, nativePriority={}, hybridCpuSets={})",
+					renderThreadHighQosActive, renderThreadPriorityBoosted, finalPrio, hybridCpuSetsActive);
 			}
 		} catch (Throwable t) {
 			LOGGER.debug("Render-thread HighQoS scheduling unavailable: {}", t.toString());
@@ -593,9 +585,14 @@ public final class Win32DisplayRuntime {
 				}
 			}
 			if (renderThreadPriorityBoosted && pSetThreadPriority != 0L) {
-				if (JNI.invokePI(hThread, THREAD_PRIORITY_NORMAL, pSetThreadPriority) != 0) {
-					renderThreadPriorityBoosted = false;
+				int curPrio = pGetThreadPriority != 0L ? JNI.invokePI(hThread, pGetThreadPriority) : THREAD_PRIORITY_ABOVE_NORMAL;
+				int restoreTo = savedRenderThreadPriority != Integer.MIN_VALUE ? savedRenderThreadPriority : THREAD_PRIORITY_NORMAL;
+				// Only restore a priority Ephemera still owns; leave Minecraft's HIGHEST priority untouched.
+				if (curPrio == THREAD_PRIORITY_ABOVE_NORMAL) {
+					JNI.invokePI(hThread, restoreTo, pSetThreadPriority);
 				}
+				savedRenderThreadPriority = Integer.MIN_VALUE;
+				renderThreadPriorityBoosted = false;
 			}
 		} catch (Throwable ignored) {
 		}
@@ -1115,6 +1112,24 @@ public final class Win32DisplayRuntime {
 		} catch (Throwable ignored) {
 			return 0L;
 		}
+	}
+
+	/**
+	 * Allocation-free, zero-stack-push render-thread cycle read for stall attribution.
+	 * Distinguishes blocked/preempted native waits (~0.5M cycles/20ms) from CPU spinning (~40M cycles/20ms).
+	 */
+	public static long renderThreadCyclesFast() {
+		if (!IS_WINDOWS || pQueryThreadCycleTime == 0L || Thread.currentThread() != renderThread) {
+			return 0L;
+		}
+		long addr = renderCycleAddr;
+		if (addr == 0L) {
+			renderCycleBuf = MemoryUtil.memAllocLong(1);
+			addr = MemoryUtil.memAddress(renderCycleBuf);
+			renderCycleAddr = addr;
+		}
+		// (HANDLE)-2 is the documented Win32 pseudo-handle for the current thread (no GetCurrentThread call needed).
+		return JNI.invokePPI(-2L, addr, pQueryThreadCycleTime) != 0 ? MemoryUtil.memGetLong(addr) : 0L;
 	}
 
 	/** Render thread: remembers the logical processor it is running on for {@link #preferCoreAwayFromRenderThread}. */

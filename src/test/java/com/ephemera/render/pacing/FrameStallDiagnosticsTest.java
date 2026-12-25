@@ -114,4 +114,37 @@ class FrameStallDiagnosticsTest {
 		assertEquals(1, logged.size());
 		assertTrue(logged.get(0).contains("Frame stall 16.00ms"), logged.get(0));
 	}
+
+	@Test
+	void tracksPollCyclesSubtractsNestedTickWorkAndScalesForLowFpsUncapped() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+
+		// 1. Poll cycles + disjoint nested tick work (2ms buf + 3ms pipe inside 7ms tick -> net tick=2ms, other=1ms)
+		long t0 = 9_000_000_000L;
+		FrameStallDiagnostics.beginFrame(t0);
+		FrameStallDiagnostics.markBeforePollEvents(t0);
+		FrameStallDiagnostics.addPollCycles(1_500_000L);
+		FrameStallDiagnostics.markAfterPollEvents(t0 + 12_000_000L);
+		FrameStallDiagnostics.beginTick();
+		FrameStallDiagnostics.addBufferCreateNs(2_000_000L);
+		FrameStallDiagnostics.addPipelineCompileNs(3_000_000L);
+		FrameStallDiagnostics.endTick(7_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t0 + 20_000_000L, true, 0L, 400_000L));
+		assertEquals(1, logged.size());
+		String line = logged.get(0);
+		assertTrue(line.contains("poll=12.00ms(1.5Mcyc)"), line);
+		assertTrue(line.contains("tick=2.00ms"), line);
+		assertTrue(line.contains("pipe=3.00ms(1)"), line);
+		assertTrue(line.contains("buf=2.00ms(1)"), line);
+		assertTrue(line.contains("other=1.00ms"), line);
+
+		// 2. Low-FPS uncapped rig (~60 FPS, 16.7ms EWMA): normal 17ms frame suppressed (threshold = 54ms), 60ms hitch logged
+		long t1 = t0 + 50_000_000L;
+		FrameStallDiagnostics.beginFrame(t1);
+		assertFalse(FrameStallDiagnostics.finishFrame(t1 + 17_000_000L, true, 0L, 16_700_000L));
+		FrameStallDiagnostics.beginFrame(t1 + 25_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t1 + 85_000_000L, true, 0L, 16_700_000L));
+		assertEquals(2, logged.size());
+	}
 }
