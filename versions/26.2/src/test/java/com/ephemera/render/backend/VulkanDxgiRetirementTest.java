@@ -312,6 +312,139 @@ final class VulkanDxgiRetirementTest {
 		assertFalse(pool.busy(semB, 0L));
 	}
 
+	@Test
+	void nullDeviceReturnsInvalidStateWithoutClearingDrainBufferAndTransientWaitOomRecoversOnReap() throws Exception {
+		VkDevice fakeDev = allocate(VkDevice.class);
+		VkQueue fakeQueue = allocate(VkQueue.class);
+		long[] rawSemaphores = {2001L, 2002L};
+		AcquireSemaphorePool pool = new AcquireSemaphorePool(rawSemaphores.length);
+		int sem = pool.reserve(0L);
+		pool.acquired(sem, true);
+
+		AtomicLong nextFence = new AtomicLong(700L);
+		AtomicInteger waitRes = new AtomicInteger(VK10.VK_ERROR_OUT_OF_HOST_MEMORY);
+		AtomicInteger statusRes = new AtomicInteger(VK10.VK_NOT_READY);
+		AtomicInteger destroyed = new AtomicInteger();
+		AtomicLong clock = new AtomicLong(10_000_000L);
+
+		VulkanQueueWait.useTestOps(new VulkanQueueWait.Ops() {
+			@Override public long createFence(VkDevice dev) { return nextFence.incrementAndGet(); }
+			@Override public int submit(VkQueue q, VkSubmitInfo2.Buffer s, long f) { return VK10.VK_SUCCESS; }
+			@Override public int waitFence(VkDevice d, long f, long timeoutNs) {
+				clock.addAndGet(timeoutNs);
+				return waitRes.get();
+			}
+			@Override public int getFenceStatus(VkDevice d, long f) { return statusRes.get(); }
+			@Override public void destroyFence(VkDevice d, long f) { destroyed.incrementAndGet(); }
+			@Override public long nanoTime() { return clock.get(); }
+		});
+
+		// 1. Missing VkDevice returns INVALID_STATE (wasSubmitted == false) and preserves drain buffer indices.
+		assertEquals(VulkanQueueWait.Result.INVALID_STATE,
+			VulkanQueueWait.waitQueueBounded(null, fakeQueue, null, 100_000_000L, "null-dev"));
+		assertFalse(VulkanQueueWait.Result.INVALID_STATE.wasSubmitted());
+		VulkanQueueWait.AcquireDrainBuffer buf = new VulkanQueueWait.AcquireDrainBuffer();
+		buf.record(sem);
+		assertEquals(-1, buf.drain(null, fakeQueue, rawSemaphores, 100_000_000L, pool));
+		assertEquals(1, buf.pendingCount(), "INVALID_STATE must retain unsubmitted semaphore indices");
+		assertFalse(VulkanQueueWait.hasPendingFences());
+
+		// 2. Transient wait OOM retains fence in PENDING_FENCES without permanently poisoning unrecoverableFencePending.
+		assertEquals(VulkanQueueWait.Result.ERROR,
+			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "transient-oom"));
+		assertEquals(0, destroyed.get());
+		assertTrue(VulkanQueueWait.hasPendingFences());
+		assertEquals(1, VulkanQueueWait.pendingFenceCountForTest());
+
+		// Transient OOM during reap/await leaves fence tracked and recoverable.
+		statusRes.set(VK10.VK_ERROR_OUT_OF_DEVICE_MEMORY);
+		VulkanQueueWait.reapPendingFences();
+		assertEquals(1, VulkanQueueWait.pendingFenceCountForTest());
+		assertFalse(VulkanQueueWait.awaitPendingFences(50_000_000L));
+		assertEquals(1, VulkanQueueWait.pendingFenceCountForTest());
+
+		// Once memory pressure clears and GPU finishes, reap destroys the fence and clears hasPendingFences().
+		statusRes.set(VK10.VK_SUCCESS);
+		VulkanQueueWait.reapPendingFences();
+		assertEquals(1, destroyed.get(), "transient-OOM fence must be reaped and destroyed after recovery");
+		assertFalse(VulkanQueueWait.hasPendingFences());
+	}
+
+	@Test
+	void cumulativeTeardownBudgetBoundsSequentialWaitsAndPreservesUnsubmittedAcquireIndices() throws Exception {
+		VkDevice fakeDev = allocate(VkDevice.class);
+		VkQueue fakeQueue = allocate(VkQueue.class);
+		long[] rawSemaphores = {3001L, 3002L};
+		AcquireSemaphorePool pool = new AcquireSemaphorePool(rawSemaphores.length);
+		int sem = pool.reserve(0L);
+		pool.acquired(sem, true);
+
+		AtomicLong nextFence = new AtomicLong(900L);
+		AtomicInteger createCalls = new AtomicInteger();
+		AtomicInteger submitCalls = new AtomicInteger();
+		AtomicInteger waitRes = new AtomicInteger(VK10.VK_TIMEOUT);
+		AtomicLong clock = new AtomicLong(50_000_000L);
+
+		VulkanQueueWait.useTestOps(new VulkanQueueWait.Ops() {
+			@Override public long createFence(VkDevice dev) {
+				createCalls.incrementAndGet();
+				return nextFence.incrementAndGet();
+			}
+			@Override public int submit(VkQueue q, VkSubmitInfo2.Buffer s, long f) {
+				submitCalls.incrementAndGet();
+				return VK10.VK_SUCCESS;
+			}
+			@Override public int waitFence(VkDevice d, long f, long timeoutNs) {
+				clock.addAndGet(timeoutNs);
+				return waitRes.get();
+			}
+			@Override public int getFenceStatus(VkDevice d, long f) { return VK10.VK_NOT_READY; }
+			@Override public void destroyFence(VkDevice d, long f) {}
+			@Override public long nanoTime() { return clock.get(); }
+		});
+
+		boolean outer = VulkanQueueWait.beginTeardownBudget(100_000_000L);
+		assertTrue(outer);
+		try {
+			// Nested teardown scope inherits the outer deadline.
+			boolean inner = VulkanQueueWait.beginTeardownBudget(100_000_000L);
+			assertFalse(inner);
+			try {
+				// Step 1 consumes the entire 100 ms budget and times out.
+				assertEquals(VulkanQueueWait.Result.TIMEOUT,
+					VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "step1"));
+				assertEquals(150_000_000L, clock.get());
+				assertEquals(1, createCalls.get());
+				assertEquals(1, submitCalls.get());
+
+				// Step 2 immediately fails with BUDGET_EXHAUSTED (wasSubmitted == false) without creating a fence.
+				assertEquals(VulkanQueueWait.Result.BUDGET_EXHAUSTED,
+					VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "step2"));
+				assertFalse(VulkanQueueWait.Result.BUDGET_EXHAUSTED.wasSubmitted());
+				assertEquals(150_000_000L, clock.get(), "exhausted budget must not burn additional time");
+				assertEquals(1, createCalls.get(), "exhausted budget must not allocate a fence");
+				assertEquals(1, submitCalls.get());
+
+				// AcquireDrainBuffer retains unsubmitted semaphore indices when budget is exhausted.
+				VulkanQueueWait.AcquireDrainBuffer buf = new VulkanQueueWait.AcquireDrainBuffer();
+				buf.record(sem);
+				assertEquals(-1, buf.drain(fakeDev, fakeQueue, rawSemaphores, 100_000_000L, pool));
+				assertEquals(1, buf.pendingCount(), "BUDGET_EXHAUSTED must retain unsubmitted semaphore indices");
+			} finally {
+				VulkanQueueWait.endTeardownBudget(inner);
+			}
+			// Inner endTeardownBudget(false) must leave the outer exhausted budget intact.
+			assertEquals(0L, VulkanQueueWait.remainingTimeoutNs(100_000_000L));
+		} finally {
+			VulkanQueueWait.endTeardownBudget(outer);
+		}
+		// After outer scope ends, normal waits receive their full requested timeout again.
+		assertEquals(100_000_000L, VulkanQueueWait.remainingTimeoutNs(100_000_000L));
+		waitRes.set(VK10.VK_SUCCESS);
+		assertEquals(VulkanQueueWait.Result.OK,
+			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "post-teardown"));
+	}
+
 	@SuppressWarnings("unchecked")
 	private static <T> T allocate(Class<T> type) throws Exception {
 		Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");

@@ -20,6 +20,7 @@ import com.ephemera.render.backend.VulkanDiagTracker;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanQueueWait;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -301,8 +302,32 @@ abstract class VulkanGpuSurfaceMixin {
 		return count;
 	}
 
-	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
-	private void ephemera$drainAsyncBeforeDestroy(CallbackInfo ci) {
+	@WrapMethod(method = "destroySwapchain")
+	private void ephemera$wrapDestroySwapchain(Operation<Void> original) {
+		boolean ownsBudget = VulkanQueueWait.beginTeardownBudget(VulkanQueueWait.TEARDOWN_WAIT_NS);
+		try {
+			ephemera$drainAsyncBeforeDestroy();
+			original.call();
+			ephemera$afterDestroySwapchain();
+		} finally {
+			VulkanQueueWait.endTeardownBudget(ownsBudget);
+		}
+	}
+
+	@WrapMethod(method = "close")
+	private void ephemera$wrapClose(Operation<Void> original) {
+		boolean ownsBudget = VulkanQueueWait.beginTeardownBudget(VulkanQueueWait.TEARDOWN_WAIT_NS);
+		try {
+			ephemera$drainAsyncBeforeDestroy();
+			original.call();
+			ephemera$releaseNativeLowLatency();
+		} finally {
+			VulkanQueueWait.endTeardownBudget(ownsBudget);
+		}
+	}
+
+	@Unique
+	private void ephemera$drainAsyncBeforeDestroy() {
 		ephemera$dxgiActiveThisFrame = false;
 		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
@@ -343,16 +368,16 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 	}
 
-	@Inject(method = "destroySwapchain", at = @At("TAIL"))
-	private void ephemera$afterDestroySwapchain(CallbackInfo ci) {
+	@Unique
+	private void ephemera$afterDestroySwapchain() {
 		VulkanQueueWait.reapPendingFences();
 		if (ephemera$acquireDrainBuffer().canIdlePool()) {
 			ephemera$semaphores().idle();
 		}
 	}
 
-	@Inject(method = "close", at = @At("TAIL"))
-	private void ephemera$releaseNativeLowLatency(CallbackInfo ci) {
+	@Unique
+	private void ephemera$releaseNativeLowLatency() {
 		VulkanDxgiAsyncPresenter.destroy();
 		VulkanNativeLowLatency.onSurfaceClosed();
 		long dxScratch = ephemera$dxBlitScratch;

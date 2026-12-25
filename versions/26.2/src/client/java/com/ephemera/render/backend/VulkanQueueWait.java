@@ -30,6 +30,8 @@ public final class VulkanQueueWait {
 	public enum Result {
 		OK,
 		TIMEOUT,
+		BUDGET_EXHAUSTED,
+		INVALID_STATE,
 		FENCE_CREATE_FAILED,
 		SUBMIT_FAILED,
 		ERROR;
@@ -194,14 +196,58 @@ public final class VulkanQueueWait {
 	private static final List<PendingFence> PENDING_FENCES = new ArrayList<>();
 	/** Set when any pending fence hit a non-timeout Vulkan error (e.g. device lost) and cannot be safely destroyed. */
 	private static volatile boolean unrecoverableFencePending;
+	/** Re-entrant cumulative teardown deadline shared across swapchain drain + dual-queue + waitIdle on the owning thread. */
+	private static volatile Thread activeTeardownThread;
+	private static long activeTeardownDeadlineNs;
 
 	private VulkanQueueWait() {}
 
 	/**
+	 * Establishes a cumulative teardown wait budget on the current thread if one is not already
+	 * active. Nested calls (e.g. {@code close()} calling {@code destroySwapchain()}) inherit the
+	 * outer deadline and return {@code false} so only the outermost frame clears it in {@code finally}.
+	 */
+	public static boolean beginTeardownBudget(long totalBudgetNs) {
+		Thread cur = Thread.currentThread();
+		if (activeTeardownThread == cur) {
+			return false;
+		}
+		activeTeardownDeadlineNs = ops.nanoTime() + Math.max(1L, totalBudgetNs);
+		activeTeardownThread = cur;
+		return true;
+	}
+
+	/** Ends a cumulative teardown budget started by {@link #beginTeardownBudget}. */
+	public static void endTeardownBudget(boolean ownsBudget) {
+		if (ownsBudget && activeTeardownThread == Thread.currentThread()) {
+			activeTeardownThread = null;
+			activeTeardownDeadlineNs = 0L;
+		}
+	}
+
+	/** Clamps {@code requestedNs} against any active teardown budget on the current thread (may return {@code <= 0}). */
+	public static long remainingTimeoutNs(long requestedNs) {
+		long cap = Math.max(0L, requestedNs);
+		if (activeTeardownThread != Thread.currentThread()) {
+			return cap;
+		}
+		long rem = activeTeardownDeadlineNs - ops.nanoTime();
+		if (rem <= 0L) {
+			return 0L;
+		}
+		return Math.min(cap, rem);
+	}
+
+	private static boolean isTransientWaitError(int vkResult) {
+		return vkResult == VK10.VK_ERROR_OUT_OF_HOST_MEMORY
+			|| vkResult == VK10.VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
+
+	/**
 	 * Submits an optional {@link VkSubmitInfo2} batch (or an empty queue-idle barrier when
 	 * {@code submitOrNull == null}) on {@code queue} with a temporary fence and waits up to
-	 * {@code timeoutNs}. Never throws on Vulkan error codes; callers inspect the returned
-	 * {@link Result}.
+	 * {@code timeoutNs} (clamped to any active cumulative teardown budget on this thread). Never
+	 * throws on Vulkan error codes; callers inspect the returned {@link Result}.
 	 */
 	public static Result waitQueueBounded(VkDevice dev, VkQueue queue, VkSubmitInfo2.Buffer submitOrNull,
 			long timeoutNs, String label) {
@@ -210,7 +256,13 @@ public final class VulkanQueueWait {
 		}
 		VkDevice effectiveDev = dev != null ? dev : queue.getDevice();
 		if (effectiveDev == null) {
-			return Result.ERROR;
+			EphemeraCommon.LOGGER.warn("Missing VkDevice for {}", label);
+			return Result.INVALID_STATE;
+		}
+		long effectiveTimeoutNs = remainingTimeoutNs(timeoutNs);
+		if (effectiveTimeoutNs <= 0L) {
+			EphemeraCommon.LOGGER.warn("Teardown wait budget exhausted before submitting {}", label);
+			return Result.BUDGET_EXHAUSTED;
 		}
 		Ops activeOps = ops;
 		long fence = activeOps.createFence(effectiveDev);
@@ -224,7 +276,7 @@ public final class VulkanQueueWait {
 			EphemeraCommon.LOGGER.warn("Failed to submit {} (VkResult {})", label, subRes);
 			return Result.SUBMIT_FAILED;
 		}
-		long deadlineNs = Math.max(1L, timeoutNs);
+		long deadlineNs = Math.max(1L, effectiveTimeoutNs);
 		long accountedNs = 0L;
 		int clockJumps = 0;
 		while (true) {
@@ -251,17 +303,22 @@ public final class VulkanQueueWait {
 				return Result.OK;
 			}
 			if (waitRes != VK10.VK_TIMEOUT) {
-				unrecoverableFencePending = true;
-				EphemeraCommon.LOGGER.warn("vkWaitForFences failed for {} (VkResult {}; retaining fence safely)", label, waitRes);
+				if (isTransientWaitError(waitRes)) {
+					trackPendingFence(effectiveDev, fence);
+					EphemeraCommon.LOGGER.warn("Transient vkWaitForFences OOM for {} (VkResult {}; retaining fence for deferred reap)", label, waitRes);
+				} else {
+					unrecoverableFencePending = true;
+					EphemeraCommon.LOGGER.warn("vkWaitForFences failed for {} (VkResult {}; retaining fence safely)", label, waitRes);
+				}
 				return Result.ERROR;
 			}
 		}
 	}
 
 	/**
-	 * Waits up to {@code timeoutNs} for any previously timed-out fences to signal and destroys each
-	 * one upon confirmed {@code VK_SUCCESS}. Returns {@code true} iff no pending or errored fences
-	 * remain afterwards.
+	 * Waits up to {@code timeoutNs} (clamped to any active cumulative teardown budget) for any
+	 * previously timed-out fences to signal and destroys each one upon confirmed
+	 * {@code VK_SUCCESS}. Returns {@code true} iff no pending or errored fences remain afterwards.
 	 */
 	public static boolean awaitPendingFences(long timeoutNs) {
 		reapPendingFences();
@@ -275,8 +332,12 @@ public final class VulkanQueueWait {
 			}
 			snapshot = new ArrayList<>(PENDING_FENCES);
 		}
+		long effectiveTimeoutNs = remainingTimeoutNs(timeoutNs);
+		if (effectiveTimeoutNs <= 0L) {
+			return false;
+		}
 		Ops activeOps = ops;
-		long deadlineNs = Math.max(1L, timeoutNs);
+		long deadlineNs = Math.max(1L, effectiveTimeoutNs);
 		long accountedNs = 0L;
 		int clockJumps = 0;
 		for (PendingFence pf : snapshot) {
@@ -306,10 +367,12 @@ public final class VulkanQueueWait {
 					break;
 				}
 				if (waitRes != VK10.VK_TIMEOUT) {
-					synchronized (PENDING_FENCES) {
-						PENDING_FENCES.remove(pf);
+					if (!isTransientWaitError(waitRes)) {
+						synchronized (PENDING_FENCES) {
+							PENDING_FENCES.remove(pf);
+						}
+						unrecoverableFencePending = true;
 					}
-					unrecoverableFencePending = true;
 					return false;
 				}
 			}
@@ -327,7 +390,7 @@ public final class VulkanQueueWait {
 				if (status == VK10.VK_SUCCESS) {
 					PENDING_FENCES.remove(i);
 					activeOps.destroyFence(pf.dev(), pf.fence());
-				} else if (status != VK10.VK_NOT_READY) {
+				} else if (status != VK10.VK_NOT_READY && !isTransientWaitError(status)) {
 					// Device lost or invalid state: stop polling and retain handle safely until process exit.
 					PENDING_FENCES.remove(i);
 					unrecoverableFencePending = true;
@@ -367,6 +430,8 @@ public final class VulkanQueueWait {
 			PENDING_FENCES.clear();
 		}
 		unrecoverableFencePending = false;
+		activeTeardownThread = null;
+		activeTeardownDeadlineNs = 0L;
 	}
 
 	static int pendingFenceCountForTest() {
