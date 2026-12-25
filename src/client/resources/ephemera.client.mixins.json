@@ -76,6 +76,7 @@
     "engine.ClientChunkCacheStorageMixin",
     "engine.ClientLevelAnimateTickFastMixin",
     "engine.ClientLevelTickFastMixin",
+    "engine.ClientPackSourceMixin",
     "engine.DebugEntryMixin",
     "engine.DebugRendererIdleMixin",
     "engine.DeltaTrackerTimerAccessor",

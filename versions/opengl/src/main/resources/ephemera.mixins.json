@@ -1,6 +1,9 @@
 {
   "required": false,
   "minVersion": "0.8",
+  "mixinextras": {
+    "minVersion": "0.5.0"
+  },
   "package": "com.ephemera.mixin.common",
   "compatibilityLevel": "JAVA_${java_release}",
   "plugin": "com.ephemera.mixin.EphemeraCommonMixinPlugin",
@@ -17,6 +20,7 @@
     "BulkSectionAccessFastMixin",
     "ChatFormattingFastLookupMixin",
     "ChunkHolderLightMixin",
+    "ChunkInhabitedTimeMixin",
     "ChunkLightFlagMixin",
     "ChunkModuloMixin",
     "ChunkResaveMixin",

@@ -91,7 +91,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 				 "SamplerContextCacheCellAccessor", "SamplerContextCloseMixin",
 				 "StateTestingPredicateFastMixin", "MonsterRoomFeatureFastMixin" -> cfg.engineFastWorldgenNoise;
 			case "BiomeManagerFastMixin", "ClimateRTreeFastMixin", "ClimateRTreeNodeFastMixin" -> cfg.engineFastBiomeLookup;
-			case "ChunkHolderLightMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin", "LitChunkFlagMixin",
+			case "ChunkHolderLightMixin", "ChunkInhabitedTimeMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin", "LitChunkFlagMixin",
 				 "ServerLightUpdatesMixin", "SilentChunkChangesMixin", "StructureReferenceMixin" -> cfg.engineSkipUnchangedChunkSaves;
 			case "StructureRingsMixin" -> cfg.engineParallelChunkLoading;
 			case "ChunkTaskPriorityQueueAccessor", "ChunkTicketBacklogMixin", "ChunkTicketThrottleMixin" -> cfg.engineParallelChunkLoading;
@@ -146,7 +146,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("BlockCollisionsFastMixin", "lithium", "radium", "canary", "moonrise");
 		registerYield("BlockGetterFastMixin", "lithium", "radium", "canary", "moonrise");
 		registerYield("CollisionGetterFastMixin", "lithium", "radium", "canary", "moonrise");
-		registerYield("EntityFastTickMixin", "lithium", "radium", "canary");
+		registerYield("EntityFastTickMixin", "lithium", "radium", "canary", "moonrise");
 		registerYield("InsideBlockEffectCollectorFastMixin", "lithium", "radium", "canary");
 		registerYield("ServerLevelFastChunkLookupMixin", "lithium", "radium", "canary", "moonrise");
 		registerYield("ServerLevelTickChunkFastMixin", "lithium", "radium", "canary");
@@ -181,7 +181,7 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		registerYield("ChunkTaskPriorityQueueAccessor", "c2me", "moonrise", "vmp");
 		registerYield("ChunkTicketBacklogMixin", "c2me", "moonrise", "vmp");
 		registerYield("ChunkTicketThrottleMixin", "c2me", "moonrise", "vmp");
-		for (String m : new String[] {"ChunkHolderLightMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin",
+		for (String m : new String[] {"ChunkHolderLightMixin", "ChunkInhabitedTimeMixin", "ChunkLightFlagMixin", "ChunkResaveMixin", "ChunkTicksChangedMixin", "ChunkUpgradeMarkMixin",
 				"LitChunkFlagMixin", "ServerLightUpdatesMixin", "SilentChunkChangesMixin", "StructureReferenceMixin"}) {
 			registerYield(m, "c2me", "moonrise", "scalablelux", "starlight");
 		}
@@ -259,6 +259,18 @@ public class EphemeraCommonMixinPlugin implements IMixinConfigPlugin {
 		}
 		if ("SynchedEntityDataCustomNameMixin".equals(simple) && disabledViaProp.contains("EntityCustomNameCacheMixin")) {
 			MixinHealth.recordStoodDown(simple, "EntityCustomNameCacheMixin disabled");
+			return false;
+		}
+		if ("NoiseChunkFastMixin".equals(simple) && disabledViaProp.contains("NoiseInterpolatorAccess")) {
+			MixinHealth.recordStoodDown(simple, "NoiseInterpolatorAccess disabled");
+			return false;
+		}
+		if ("BlenderFastMixin".equals(simple) && disabledViaProp.contains("BlendingDataFastMixin")) {
+			MixinHealth.recordStoodDown(simple, "BlendingDataFastMixin disabled");
+			return false;
+		}
+		if ("EntityFluidInteractionFastMixin".equals(simple) && disabledViaProp.contains("EntityFluidTrackerMixin")) {
+			MixinHealth.recordStoodDown(simple, "EntityFluidTrackerMixin disabled");
 			return false;
 		}
 		if (MC_26_2_ONLY.contains(simple) && !IS_MC_26_2) {

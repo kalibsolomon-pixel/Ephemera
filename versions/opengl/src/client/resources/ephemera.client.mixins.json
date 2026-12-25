@@ -57,6 +57,7 @@
     "engine.ClientChunkCacheStorageMixin",
     "engine.ClientLevelAnimateTickFastMixin",
     "engine.ClientLevelTickFastMixin",
+    "engine.ClientPackSourceMixin",
     "engine.CrashReportPreloadMixin",
     "engine.DebugEntryMixin",
     "engine.DebugRendererIdleMixin",

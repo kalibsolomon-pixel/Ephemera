@@ -23,6 +23,7 @@ public final class BlenderDensityAccumulator implements LongObjectBiConsumer<Ble
 	public double totalWeight;
 	public double weightedDensity;
 	public double closestDist;
+	public boolean missingAccess;
 
 	public static BlenderDensityAccumulator resetFor(int quartX, int cellY, int quartZ) {
 		BlenderDensityAccumulator acc = THREAD_LOCAL.get();
@@ -32,12 +33,17 @@ public final class BlenderDensityAccumulator implements LongObjectBiConsumer<Ble
 		acc.totalWeight = 0.0;
 		acc.weightedDensity = 0.0;
 		acc.closestDist = Double.POSITIVE_INFINITY;
+		acc.missingAccess = false;
 		return acc;
 	}
 
 	@Override
 	public void accept(long chunkKey, BlendingData data) {
-		if (data == null) {
+		if (data == null || this.missingAccess) {
+			return;
+		}
+		if (!((Object) data instanceof BlendingDataFastAccess access)) {
+			this.missingAccess = true;
 			return;
 		}
 		int baseQX = QuartPos.fromSection(ChunkPos.getX(chunkKey));
@@ -47,7 +53,7 @@ public final class BlenderDensityAccumulator implements LongObjectBiConsumer<Ble
 			|| this.quartZ < baseQZ - 2 || this.quartZ > baseQZ + 6) {
 			return;
 		}
-		((BlendingDataFastAccess) (Object) data).ephemera$accumulateDensities(
+		access.ephemera$accumulateDensities(
 			baseQX, baseQZ, this.cellY - 1, this.cellY + 1, this);
 	}
 

@@ -28,13 +28,18 @@ abstract class SilentChunkChangesMixin implements ChunkResave.Chunk {
 	@Override
 	public void ephemera$skippedSave() {
 		ephemera$skipped = true;
+		if ((Object) this instanceof ChunkResave.Inhabited inhabited) {
+			inhabited.ephemera$clearInhabitedChanged();
+		}
 	}
 
 	@Override
 	public boolean ephemera$takeSilentChanges() {
 		if (!ephemera$skipped) return false;
+		boolean inhabitedChanged = (Object) this instanceof ChunkResave.Inhabited inhabited
+			&& inhabited.ephemera$takeInhabitedChanged();
 		// Without changes it may still get some after this, for example when the game was only paused.
-		if (tickersInLevel.isEmpty() && !ephemera$changed(blockTicks) && !ephemera$changed(fluidTicks)) return false;
+		if (!inhabitedChanged && tickersInLevel.isEmpty() && !ephemera$changed(blockTicks) && !ephemera$changed(fluidTicks)) return false;
 		ephemera$skipped = false;
 		return true;
 	}

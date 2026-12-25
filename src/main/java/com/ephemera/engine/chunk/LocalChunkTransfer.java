@@ -53,17 +53,28 @@ public final class LocalChunkTransfer {
 
 	private record Scope(Connection connection, MinecraftServer server, LevelChunk chunk) {}
 
-	public static ClientboundLevelChunkWithLightPacket create(ServerGamePacketListenerImpl listener, ServerLevel level,
-			LevelChunk chunk, LevelLightEngine engine, BitSet sky, BitSet block) {
+	public static boolean beginCapture(ServerGamePacketListenerImpl listener, ServerLevel level, LevelChunk chunk) {
 		if (!((Object) listener instanceof LocalChunkTransferAccess.Listener access)
 				|| !eligible(access.ephemera$connection(), level.getServer()) || SCOPE.get() != null) {
-			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
+			return false;
 		}
 		SCOPE.set(new Scope(access.ephemera$connection(), level.getServer(), chunk));
+		return true;
+	}
+
+	public static void endCapture() {
+		SCOPE.remove();
+	}
+
+	public static ClientboundLevelChunkWithLightPacket create(ServerGamePacketListenerImpl listener, ServerLevel level,
+			LevelChunk chunk, LevelLightEngine engine, BitSet sky, BitSet block) {
+		if (!beginCapture(listener, level, chunk)) {
+			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
+		}
 		try {
 			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
 		} finally {
-			SCOPE.remove();
+			endCapture();
 		}
 	}
 

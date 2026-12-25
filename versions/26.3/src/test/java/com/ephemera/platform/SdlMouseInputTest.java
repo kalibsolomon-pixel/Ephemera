@@ -74,11 +74,17 @@ final class SdlMouseInputTest {
 			assertEquals(0, SdlMouseInput.sample(true, null, 2_510_000, 0).correctionX());
 			dispatch(event, 2_625_000, 1, 1);
 			assertEquals(0, SdlMouseInput.sample(true, null, 2_630_000, 0).correctionX());
+			// Click keeps the report clock, so report 2 enters the soft 3-report ramp (1/3 * 0.5).
 			dispatch(event, 2_750_000, 1, 1);
-			assertEquals(-0.5, SdlMouseInput.sample(true, null, 2_812_500, 0).correctionX());
-			dispatch(event, 2_875_000, 2, 1);
-			dispatch(event, 3_000_000, 2, 1);
-			assertEquals(0.5, SdlMouseInput.sample(true, null, 3_062_500, 0).correctionX());
+			assertEquals(-1.0 / 6.0, SdlMouseInput.sample(true, null, 2_812_500, 0).correctionX(), 1e-9);
+			// Two more steady reports complete the ramp to full 0.5 hold (delta = +1/6 - 0.5 = -1/3).
+			dispatch(event, 2_875_000, 1, 1);
+			dispatch(event, 3_000_000, 1, 1);
+			assertEquals(-1.0 / 3.0, SdlMouseInput.sample(true, null, 3_062_500, 0).correctionX(), 1e-9);
+			// Switching devices resets the cadence clock and releases the full 0.5 held motion.
+			dispatch(event, 3_125_000, 2, 1);
+			dispatch(event, 3_250_000, 2, 1);
+			assertEquals(0.5, SdlMouseInput.sample(true, null, 3_312_500, 0).correctionX(), 1e-9);
 		}
 	}
 

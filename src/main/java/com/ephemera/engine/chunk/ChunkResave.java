@@ -14,6 +14,7 @@ public final class ChunkResave {
 	/** Every companion mixin that tracks silent changes; all must apply before any save can be skipped. */
 	public static final String[] REQUIRED_MIXINS = {
 		"ChunkHolderLightMixin",
+		"ChunkInhabitedTimeMixin",
 		"ChunkLightFlagMixin",
 		"ChunkResaveMixin",
 		"ChunkTicksChangedMixin",
@@ -33,6 +34,13 @@ public final class ChunkResave {
 
 		/** Once: whether such a chunk holds something that changes without marking it. */
 		boolean ephemera$takeSilentChanges();
+	}
+
+	/** On any chunk whose {@code inhabitedTime} may advance without marking it unsaved. */
+	public interface Inhabited {
+		boolean ephemera$takeInhabitedChanged();
+
+		void ephemera$clearInhabitedChanged();
 	}
 
 	/** On a chunk's scheduled ticks. */
