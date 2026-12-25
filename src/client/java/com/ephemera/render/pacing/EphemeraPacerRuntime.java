@@ -267,7 +267,24 @@ public final class EphemeraPacerRuntime {
 		if (mc == null) {
 			return false;
 		}
-		if (mc.level == null || mc.isPaused() || !mc.isWindowActive()) {
+		if (mc.isPaused() || !mc.isWindowActive() || needsModalPromptDisplay(mc)) {
+			return true;
+		}
+		return mc.gui != null && mc.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen;
+	}
+
+	/**
+	 * True when the client is on an out-of-level or modal transition screen (disconnect, loading,
+	 * progress, overlay, or null level) that may render outside {@code runTick()} while
+	 * {@code frameUncappedThroughput} is still stale {@code true}, requiring prompt DXGI display.
+	 * Unlike {@link #isTransientDxgiState}, excludes plain unfocused gameplay so an uncapped
+	 * unfocused window never synchronously drains every frame.
+	 */
+	public static boolean needsModalPromptDisplay(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (mc.level == null) {
 			return true;
 		}
 		if (mc.gui != null && mc.gui.overlay() != null) {
@@ -275,8 +292,7 @@ public final class EphemeraPacerRuntime {
 		}
 		if (mc.gui != null && mc.gui.screen() != null) {
 			var screen = mc.gui.screen();
-			return screen instanceof net.minecraft.client.gui.screens.PauseScreen
-				|| screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen
+			return screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen
 				|| screen instanceof net.minecraft.client.gui.screens.ProgressScreen
 				|| screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen
 				|| screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen
@@ -290,19 +306,22 @@ public final class EphemeraPacerRuntime {
 		if (FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0) {
 			return true;
 		}
-		if (mc.options != null && mc.options.framerateLimit().get() < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF) {
+		int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+		if (mc.options != null && mc.options.framerateLimit().get() < unlimited) {
 			return true;
 		}
-		if (mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
-			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
-			if (managedAurora && auroraLimits.cap().applyAsInt(unlimited) > 0) {
-				return true;
-			}
-			long now = System.nanoTime();
-			if (!managedAurora && BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0) {
-				return true;
-			}
+		if (managedAurora) {
+			return auroraLimits.cap().applyAsInt(unlimited) > 0;
+		}
+		long now = System.nanoTime();
+		if (!BUDGET.isExternalPacerActive(now)) {
+			lastGameplayUserCapActive = false;
 			return false;
+		}
+		if (mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			boolean extCap = BUDGET.effectiveTargetFps(now, 0) > 0;
+			lastGameplayUserCapActive = extCap;
+			return extCap;
 		}
 		return lastGameplayUserCapActive;
 	}

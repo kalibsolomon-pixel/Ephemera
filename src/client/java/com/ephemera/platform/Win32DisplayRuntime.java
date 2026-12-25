@@ -66,10 +66,6 @@ public final class Win32DisplayRuntime {
 	private static final int TIMER_WAIT_ACCESS = 0x00100002; // SYNCHRONIZE | TIMER_MODIFY_STATE
 	private static final long WAIT_OBJECT_0 = 0L;
 	private static final long WAIT_TIMEOUT = 0x102L;
-	private static final int PM_NOREMOVE = 0x0000;
-	// PM_QS_SENDMESSAGE = QS_SENDMESSAGE (0x0040) << 16: services synchronous cross-thread SendMessage
-	// calls from DWM/Vulkan WSI/DXGI without dequeuing queued input/paint messages or re-entering GLFW/SDL.
-	private static final int PM_QS_SENDMESSAGE = 0x0040 << 16;
 
 	private static final long BORDERLESS_STRIP_STYLE =
 		(long) (User32.WS_CAPTION | User32.WS_THICKFRAME | User32.WS_BORDER | User32.WS_DLGFRAME
@@ -258,8 +254,6 @@ public final class Win32DisplayRuntime {
 	private static boolean pollEventsGateArmed;
 	private static long lastFullPollEventsNs;
 	private static long lastQueueCheckNs;
-	/** Render-thread-only MSG scratch for non-destructive synchronous SendMessage servicing during worker waits. */
-	private static org.lwjgl.system.windows.MSG sentMsgScratch;
 
 	private static volatile Thread renderThread;
 	private static volatile boolean runtimeEnabled;
@@ -444,26 +438,6 @@ public final class Win32DisplayRuntime {
 	public static void forceNextPollEvents() {
 		lastFullPollEventsNs = 0L;
 		lastQueueCheckNs = 0L;
-	}
-
-	/**
-	 * Render thread only: services pending synchronous cross-thread Win32 {@code SendMessage} calls
-	 * (such as DWM/Vulkan WSI/DXGI surface transitions from a worker thread) without removing any
-	 * queued input/paint/timer messages or invoking GLFW/SDL event callbacks.
-	 */
-	public static void pumpSentMessagesIfRenderThread() {
-		if (!IS_WINDOWS || Thread.currentThread() != renderThread) {
-			return;
-		}
-		try {
-			org.lwjgl.system.windows.MSG msg = sentMsgScratch;
-			if (msg == null) {
-				msg = org.lwjgl.system.windows.MSG.calloc();
-				sentMsgScratch = msg;
-			}
-			User32.PeekMessage(msg, 0L, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-		} catch (Throwable ignored) {
-		}
 	}
 
 	/**

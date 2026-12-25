@@ -224,7 +224,6 @@ public final class Win32DxgiFlipCore {
 	private Thread workerThread;
 	private long lastPrepareNs;
 	private long cachedCompletedFence;
-	private long lastWaitNs;
 	private int lowFpsStreak;
 	private int highFpsStreak;
 	private boolean lowFpsMode;
@@ -522,11 +521,6 @@ public final class Win32DxgiFlipCore {
 		return neededFence <= 0L || (pres >= neededFence && cachedCompletedFence >= neededFence);
 	}
 
-	/** Duration in nanoseconds of the most recent {@link #awaitSlotReady} spin/wait (0 on fast-path hit). */
-	public long lastWaitNs() {
-		return lastWaitNs;
-	}
-
 	/** Disarms any pending deferred child-window show (call whenever native presentation takes over). */
 	public void disarmDeferredShow() {
 		showAfterSeq = Long.MAX_VALUE;
@@ -641,7 +635,6 @@ public final class Win32DxgiFlipCore {
 					return Math.max(0L, nowCheck - startNs);
 				}
 				if (accountedNs > 2_000_000L) {
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
@@ -681,7 +674,6 @@ public final class Win32DxgiFlipCore {
 					LockSupport.unpark(t);
 				}
 				if (deadline - now > 1_000_000L) {
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			} else {
@@ -738,7 +730,6 @@ public final class Win32DxgiFlipCore {
 		long accountedNs = 0L;
 		int clockJumps = 0;
 		int spins = 0;
-		lastWaitNs = 0L;
 		while (true) {
 			if (workerFailed.get()) {
 				return false;
@@ -765,9 +756,6 @@ public final class Win32DxgiFlipCore {
 				}
 			}
 			if (queueOk && slotOk) {
-				if (spins > 0) {
-					lastWaitNs = Math.max(0L, System.nanoTime() - now);
-				}
 				return true;
 			}
 			if (onSpin != null && (spins & 63) == 0) {
@@ -797,7 +785,6 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
@@ -870,7 +857,6 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(100_000L);
 				}
 			}
@@ -921,12 +907,8 @@ public final class Win32DxgiFlipCore {
 		if (t != null) {
 			workerStop.set(true);
 			LockSupport.unpark(t);
-			long joinDeadline = System.nanoTime() + 1_500_000_000L;
 			try {
-				while (t.isAlive() && System.nanoTime() < joinDeadline) {
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
-					t.join(10L);
-				}
+				t.join(1_500L);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 			}

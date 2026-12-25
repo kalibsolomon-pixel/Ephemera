@@ -6,7 +6,6 @@ import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.core.render.SwapchainAcquireQueue;
 import com.ephemera.core.pacing.CapturePacingPolicy;
-import com.ephemera.core.pacing.DxgiOwnershipPolicy;
 import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -54,6 +53,7 @@ import org.lwjgl.vulkan.VkAllocationCallbacks;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkImageBlit;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkMemoryBarrier2;
@@ -74,6 +74,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyConstant;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -250,8 +251,69 @@ abstract class VulkanGpuSurfaceMixin {
 	}
 
 	/**
+	 * Submits an optional {@link VkSubmitInfo2} batch on the graphics queue with a temporary
+	 * {@link org.lwjgl.vulkan.VK10#vkCreateFence} and waits up to 1.5 s (with OS sleep-jump
+	 * forgiveness) instead of calling infinite-timeout {@code vkQueueWaitIdle}. Destroys the fence
+	 * ONLY on confirmed {@code VK_SUCCESS}; on timeout/error marks {@code gpuDrainTimedOut} and
+	 * retains the in-flight fence safely to avoid destroying a signaled-in-flight Vulkan object.
+	 */
+	@Unique
+	private boolean ephemera$waitQueueBounded(VkSubmitInfo2.Buffer submitOrNull, String label) {
+		VkDevice vkDev = device.vkDevice();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			VkFenceCreateInfo fenceInfo = VkFenceCreateInfo.calloc(stack).sType$Default();
+			LongBuffer pFence = stack.mallocLong(1);
+			int createRes = VK10.vkCreateFence(vkDev, fenceInfo, null, pFence);
+			if (createRes != VK10.VK_SUCCESS) {
+				EphemeraCommon.LOGGER.warn("Failed to create fence for {} (VkResult {})", label, createRes);
+				VulkanAsyncPresenter.markGpuDrainTimedOut();
+				return false;
+			}
+			long fence = pFence.get(0);
+			int subRes = KHRSynchronization2.vkQueueSubmit2KHR(device.graphicsQueue().vkQueue(), submitOrNull, fence);
+			if (subRes != VK10.VK_SUCCESS) {
+				VK10.vkDestroyFence(vkDev, fence, null);
+				VulkanUtils.crashIfFailure(device, subRes, "Failed to submit " + label);
+				return false;
+			}
+			long accountedNs = 0L;
+			int clockJumps = 0;
+			final long deadlineNs = 1_500_000_000L;
+			while (true) {
+				long remaining = deadlineNs - accountedNs;
+				if (remaining <= 0L) {
+					VulkanAsyncPresenter.markGpuDrainTimedOut();
+					EphemeraCommon.LOGGER.warn("Timed out after 1500 ms waiting for {} (retaining in-flight fence safely)", label);
+					return false;
+				}
+				long slice = Math.min(remaining, 50_000_000L);
+				long t0 = System.nanoTime();
+				int waitRes = VK10.vkWaitForFences(vkDev, fence, true, slice);
+				long step = Math.max(0L, System.nanoTime() - t0);
+				if (step > 1_000_000_000L && clockJumps < 2) {
+					clockJumps++;
+					accountedNs += slice;
+				} else {
+					accountedNs += waitRes == VK10.VK_TIMEOUT ? Math.max(slice, step) : step;
+				}
+				if (waitRes == VK10.VK_SUCCESS) {
+					VK10.vkDestroyFence(vkDev, fence, null);
+					return true;
+				}
+				if (waitRes != VK10.VK_TIMEOUT) {
+					VulkanAsyncPresenter.markGpuDrainTimedOut();
+					EphemeraCommon.LOGGER.warn("vkWaitForFences failed for {} (VkResult {}; retaining fence safely)", label, waitRes);
+					return false;
+				}
+			}
+		}
+	}
+
+	/**
 	 * Drains both presenter lanes and every pre-acquired image no blit will consume, then points
-	 * vanilla's acquire cursor at a semaphore nothing waits on.
+	 * vanilla's acquire cursor at a semaphore nothing waits on. Returns the number of drained stale
+	 * acquires ({@code >= 0}), or {@code -1} if a bounded queue wait timed out (leaving the
+	 * semaphore pool conservatively un-idled so in-flight semaphores are never reused).
 	 */
 	@Unique
 	private int ephemera$drainAcquire() {
@@ -261,11 +323,12 @@ abstract class VulkanGpuSurfaceMixin {
 		int count = ephemera$drainCount;
 		ephemera$drainCount = 0;
 		if (count > 0) {
-			// Waiting is the only way to unsignal a binary semaphore. Idle the queue so every
-			// earlier wait has completed too. Never run an unbounded wait or reset the pool if
-			// a worker already timed out or vkQueueWaitIdle fails.
+			// Waiting is the only way to unsignal a binary semaphore. Use a bounded fence wait
+			// instead of infinite vkQueueWaitIdle so a stalled GPU never freezes teardown/handoff,
+			// and only call pool.idle() after confirmed completion.
 			if (VulkanAsyncPresenter.isWorkerTimedOut() || VulkanAsyncPresenter.isGpuDrainTimedOut()) {
-				throw new IllegalStateException("Vulkan worker or GPU drain already timed out before acquire drain");
+				ephemera$deferredAcquire = false;
+				return -1;
 			}
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				VkSemaphoreSubmitInfo.Buffer wait = VkSemaphoreSubmitInfo.calloc(count, stack);
@@ -275,10 +338,10 @@ abstract class VulkanGpuSurfaceMixin {
 				}
 				VkSubmitInfo2.Buffer submit = VkSubmitInfo2.calloc(1, stack)
 					.sType$Default().pWaitSemaphoreInfos(wait);
-				int result = KHRSynchronization2.vkQueueSubmit2KHR(device.graphicsQueue().vkQueue(), submit, 0L);
-				VulkanUtils.crashIfFailure(device, result, "Failed to drain acquired image");
-				int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
-				VulkanUtils.crashIfFailure(device, waitRes, "Failed to idle graphics queue after acquire drain");
+				if (!ephemera$waitQueueBounded(submit, "Vulkan acquire semaphore drain")) {
+					ephemera$deferredAcquire = false;
+					return -1;
+				}
 			}
 			pool.idle();
 		}
@@ -288,10 +351,13 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 		if (free < 0) {
 			if (VulkanAsyncPresenter.isWorkerTimedOut() || VulkanAsyncPresenter.isGpuDrainTimedOut()) {
-				throw new IllegalStateException("Vulkan worker or GPU drain already timed out before semaphore pool idle");
+				ephemera$deferredAcquire = false;
+				return -1;
 			}
-			int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
-			VulkanUtils.crashIfFailure(device, waitRes, "Failed to idle graphics queue for free acquire semaphore");
+			if (!ephemera$waitQueueBounded(null, "Vulkan acquire semaphore pool idle")) {
+				ephemera$deferredAcquire = false;
+				return -1;
+			}
 			pool.idle();
 			free = 0;
 		}
@@ -586,7 +652,7 @@ abstract class VulkanGpuSurfaceMixin {
 		if (EphemeraPacerRuntime.isUncappedThroughputFrame()) {
 			return true;
 		}
-		return VulkanDxgiAsyncPresenter.isActive()
+		return VulkanDxgiAsyncPresenter.ownsCurrentFrame()
 			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(Minecraft.getInstance());
 	}
 
@@ -610,14 +676,21 @@ abstract class VulkanGpuSurfaceMixin {
 			&& !VulkanAsyncPresenter.isWorkerTimedOut()
 			&& !VulkanAsyncPresenter.isGpuDrainTimedOut()) {
 			drainedStale = ephemera$drainAcquire();
-			if (drainedStale > 0) {
+			if (drainedStale < 0) {
+				swapchainSuboptimal = true;
+				swapchainOutOfDate = true;
+				VulkanAsyncPresenter.setSurfaceActive(false, false);
+				if (eatenException == null) {
+					eatenException = new SurfaceException("Timed out draining stale Vulkan acquire semaphores during DXGI handoff");
+				}
+			} else if (drainedStale > 0) {
 				swapchainSuboptimal = true;
 				Minecraft mc = Minecraft.getInstance();
 				if (mc != null) {
 					mc.invalidateSurfaceConfiguration();
 				}
-				int spare = swapchainImages.size() - Math.max(1, ephemera$lastSurfaceMinImages);
-				if (drainedStale >= Math.max(1, spare)) {
+				if (VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(
+					drainedStale, swapchainImages.size(), ephemera$lastSurfaceMinImages)) {
 					swapchainOutOfDate = true;
 					VulkanAsyncPresenter.setSurfaceActive(false, false);
 					if (eatenException == null) {
@@ -932,7 +1005,39 @@ abstract class VulkanGpuSurfaceMixin {
 			ci.cancel();
 			return;
 		}
-		ephemera$drainAcquire();
+		if (ephemera$drainAcquire() < 0) {
+			swapchainSuboptimal = true;
+			swapchainOutOfDate = true;
+			VulkanAsyncPresenter.setSurfaceActive(false, false);
+			if (eatenException == null) {
+				eatenException = new SurfaceException("Timed out draining Vulkan acquire semaphores");
+			}
+		}
+	}
+
+	/**
+	 * Applies the same 1 s bounded timeout and recoverable {@link SurfaceException} recovery to
+	 * synchronous vanilla {@code vkAcquireNextImageKHR} calls (matching 26.4+ behavior on 26.2/26.3,
+	 * where vanilla otherwise throws fatal {@code IllegalStateException} after 5 s).
+	 */
+	@Redirect(
+		method = "acquireNextTexture",
+		at = @At(
+			value = "INVOKE",
+			target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkAcquireNextImageKHR(Lorg/lwjgl/vulkan/VkDevice;JJJJLjava/nio/IntBuffer;)I"
+		)
+	)
+	private int ephemera$boundedSyncAcquire(VkDevice vkDevice, long swapchainHandle, long timeoutNs,
+			long semaphore, long fence, IntBuffer pImageIndex) {
+		long boundedTimeout = Math.min(timeoutNs, VulkanAsyncPresenter.acquireTimeoutNs());
+		int res = KHRSwapchain.vkAcquireNextImageKHR(vkDevice, swapchainHandle, boundedTimeout, semaphore, fence, pImageIndex);
+		int mapped = VulkanAsyncPresenter.mapSyncAcquireResult(res);
+		if (res == VK12.VK_TIMEOUT) {
+			EphemeraCommon.LOGGER.warn("Timed out acquiring Vulkan swapchain image synchronously ({} ms); marking swapchain out of date for recovery",
+				boundedTimeout / 1_000_000L);
+			VulkanAsyncPresenter.setSurfaceActive(false, false);
+		}
+		return mapped;
 	}
 
 	@Inject(method = "acquireNextTexture", at = @At("RETURN"))
@@ -1258,8 +1363,8 @@ abstract class VulkanGpuSurfaceMixin {
 			boolean recorded = ephemera$dxgiBlitRecorded;
 			ephemera$dxgiBlitRecorded = false;
 			if (recorded && slot >= 0 && ephemera$dxgiTimelineSem != 0L && ephemera$dxgiSubmitIndex > 0L) {
-				boolean promptDisplay = DxgiOwnershipPolicy.needsPromptDisplayDrain(
-					EphemeraPacerRuntime.isUncappedThroughputFrame(), true);
+				boolean promptDisplay = !EphemeraPacerRuntime.isUncappedThroughputFrame()
+					|| EphemeraPacerRuntime.needsModalPromptDisplay(Minecraft.getInstance());
 				VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex, promptDisplay);
 				VulkanAsyncPresenter.setDeepPipeline(true);
 			} else {

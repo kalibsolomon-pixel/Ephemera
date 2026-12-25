@@ -8,7 +8,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkQueue;
 
@@ -102,6 +104,40 @@ final class VulkanDxgiRetirementTest {
 		VulkanAsyncPresenter.setDualQueue(null);
 		assertEquals(1, waitIdleCalls.get());
 		assertFalse(VulkanAsyncPresenter.isDualQueueActive());
+	}
+
+	@Test
+	void syncAcquireTimeoutMapsToRecoverableOutOfDateAndDefaultsToOneSecond() {
+		assertEquals(1_000_000_000L, VulkanAsyncPresenter.acquireTimeoutNs());
+		assertEquals(KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_TIMEOUT));
+		assertEquals(VK12.VK_SUCCESS, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_SUCCESS));
+		assertEquals(KHRSwapchain.VK_SUBOPTIMAL_KHR, VulkanAsyncPresenter.mapSyncAcquireResult(KHRSwapchain.VK_SUBOPTIMAL_KHR));
+		assertEquals(VK12.VK_ERROR_DEVICE_LOST, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_ERROR_DEVICE_LOST));
+	}
+
+	@Test
+	void handoffInvalidationTriggersWhenDrainFailsOrConsumesAllSpareImages() {
+		// Timed-out bounded semaphore drain (< 0) always invalidates swapchain.
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(-1, 6, 2));
+		// Zero drained stale images never invalidates.
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(0, 6, 2));
+		// 6 images, surface min 2 -> 4 spare: draining 1..3 keeps swapchain valid (suboptimal only), 4 invalidates.
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 6, 2));
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(3, 6, 2));
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(4, 6, 2));
+		// Tight swapchain (3 images, min 2 -> 1 spare; or 2 images, min 2 -> 0 spare clamped to 1): draining 1 invalidates.
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 3, 2));
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 2, 2));
+	}
+
+	@Test
+	void slowWsiWarningsAreRateLimitedToFiveSecondCooldown() {
+		long t0 = 10_000_000_000L;
+		assertTrue(VulkanAsyncPresenter.shouldLogSlowWsi(t0));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 1_000_000_000L));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 4_999_999_999L));
+		assertTrue(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 5_000_000_000L));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 5_000_000_001L));
 	}
 
 	@SuppressWarnings("unchecked")

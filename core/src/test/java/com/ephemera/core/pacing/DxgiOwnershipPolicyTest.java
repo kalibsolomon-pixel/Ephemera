@@ -32,4 +32,18 @@ final class DxgiOwnershipPolicyTest {
 		// Non-transient non-uncapped frame does not stay on DXGI
 		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(true, false, false, false, false));
 	}
+
+	@Test
+	void relinquishedOwnershipDoesNotReenterDuringPauseOrMenuUntilUncappedGameplayReturns() {
+		// Step 1: active uncapped gameplay enters DXGI
+		assertTrue(DxgiOwnershipPolicy.shouldUseDxgi(false, false, true, false, false));
+		// Step 2: user sets an FPS cap -> relinquishes DXGI immediately (ownsCurrentFrame becomes false)
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(true, false, false, true, false));
+		// Step 3: user opens PauseScreen while still capped -> must NOT re-enter DXGI
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(false, false, false, true, true));
+		// Step 4: user removes FPS cap while still paused -> still NOT uncapped gameplay, stays native
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(false, false, false, false, true));
+		// Step 5: user closes PauseScreen -> uncapped gameplay resumes -> re-enters DXGI cleanly
+		assertTrue(DxgiOwnershipPolicy.shouldUseDxgi(false, false, true, false, false));
+	}
 }

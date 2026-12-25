@@ -5,9 +5,12 @@ import com.ephemera.render.backend.SingletonObjectCollection;
 import it.unimi.dsi.fastutil.ints.Int2ObjectAVLTreeMap;
 import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
-import java.util.function.Consumer;
+import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -21,21 +24,19 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  * or single-order {@code submitsPerOrder} maps in {@code executeOpaque} /
  * {@code executeTranslucent} / {@code executeTranslucentAfterTerrain}.
  *
- * <p>In MC 26.2 and 26.3 {@code clearGroups} runs {@code removeIf} over the values of
- * {@code groupsByPhase} and {@code groupsByFeature} with {@code lambda$clearGroups$0}: an empty
- * list is removed, any other list is cleared and kept. The replacement loop keeps that exact
- * outcome and only adds the recycle; lists that stay in the map are cleared through
- * {@link RenderThreadListPool#clearForReuse} so an oversized one is trimmed before it can be parked.
+ * <p>In MC 26.2+ {@code close()} calls {@code clearGroups(map.values())} on {@code IdentityHashMap}
+ * fields {@code groupsByPhase} and {@code groupsByFeature}. Because {@code IdentityHashMap$Values}
+ * inherits {@code Iterable.forEach} (allocating {@code ValueIterator}), steady non-empty frames use
+ * {@link IdentityHashMap#forEach(BiConsumer)} directly on the owning map (zero-allocation array
+ * walk) and return {@link Collections#emptyList()} to {@code clearGroups}. Whenever any list is
+ * empty, we hand the real {@code map.values()} to {@code clearGroups} for single-pass removal and
+ * recycling through {@link RenderThreadListPool}.
  */
 @Mixin(targets = "net.minecraft.client.renderer.feature.FeatureRenderDispatcher$PreparedFrame")
 abstract class PreparedFrameListRecycleMixin {
-	@Unique private static boolean ephemera$sawEmptyList;
-	@Unique private static final Consumer<List<?>> EPHEMERA$CHECK_EMPTY = list -> {
-		if (list.isEmpty()) {
-			ephemera$sawEmptyList = true;
-		}
-	};
-	@Unique private static final Consumer<List<?>> EPHEMERA$CLEAR_ALL = RenderThreadListPool::clearForReuse;
+	@Unique private boolean ephemera$sawEmptyList;
+	@Unique private boolean ephemera$inForEach;
+	@Unique private BiConsumer<Object, List<?>> ephemera$checkEmpty;
 
 	@Redirect(
 		method = {"executeOpaque", "executeTranslucent", "executeTranslucentAfterTerrain"},
@@ -48,25 +49,52 @@ abstract class PreparedFrameListRecycleMixin {
 	}
 
 	@Redirect(
+		method = "close",
+		at = @At(value = "INVOKE", target = "Ljava/util/Map;values()Ljava/util/Collection;"),
+		require = 2
+	)
+	@SuppressWarnings({"rawtypes", "unchecked"})
+	private Collection ephemera$fastClearSteadyIdentityMap(Map map) {
+		if (!RenderThreadListPool.featureGroupPoolingAllowed() || map.isEmpty()) {
+			return map.isEmpty() ? Collections.emptyList() : map.values();
+		}
+		if (map instanceof IdentityHashMap && !this.ephemera$inForEach) {
+			BiConsumer<Object, List<?>> checkEmpty = this.ephemera$checkEmpty;
+			if (checkEmpty == null) {
+				checkEmpty = (k, list) -> {
+					if (list.isEmpty()) {
+						this.ephemera$sawEmptyList = true;
+					}
+				};
+				this.ephemera$checkEmpty = checkEmpty;
+			}
+			this.ephemera$inForEach = true;
+			try {
+				this.ephemera$sawEmptyList = false;
+				map.forEach(checkEmpty);
+				if (!this.ephemera$sawEmptyList) {
+					map.forEach(RenderThreadListPool.CLEAR_FOR_REUSE_ENTRY);
+					return Collections.emptyList();
+				}
+			} finally {
+				this.ephemera$inForEach = false;
+			}
+		}
+		return map.values();
+	}
+
+	@Redirect(
 		method = "clearGroups",
 		at = @At(value = "INVOKE", target = "Ljava/util/Collection;removeIf(Ljava/util/function/Predicate;)Z"),
 		require = 1
 	)
 	@SuppressWarnings({"rawtypes", "unchecked"})
 	private static boolean ephemera$recycleDroppedGroupLists(Collection lists, Predicate vanilla) {
-		if (!RenderThreadListPool.featureGroupPoolingAllowed()) {
-			return lists.removeIf(vanilla);
-		}
 		if (lists.isEmpty()) {
 			return false;
 		}
-		// IdentityHashMap$Values.forEach walks the backing array with zero ValueIterator allocation.
-		// On steady frames where no group list is empty, clear all lists without allocating an iterator.
-		ephemera$sawEmptyList = false;
-		lists.forEach(EPHEMERA$CHECK_EMPTY);
-		if (!ephemera$sawEmptyList) {
-			lists.forEach(EPHEMERA$CLEAR_ALL);
-			return false;
+		if (!RenderThreadListPool.featureGroupPoolingAllowed()) {
+			return lists.removeIf(vanilla);
 		}
 		boolean removed = false;
 		for (Iterator<List<?>> it = lists.iterator(); it.hasNext();) {

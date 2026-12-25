@@ -51,10 +51,11 @@ abstract class GlSurfaceMixin {
 		if (!GlDxgiAsyncPresenter.isEnabled()) {
 			return;
 		}
+		Minecraft mc = Minecraft.getInstance();
 		boolean uncappedGameplay = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
 		boolean stickyTransient = !uncappedGameplay && this.ephemera$uncappedMode
-			&& GlDxgiAsyncPresenter.isActive()
-			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(Minecraft.getInstance());
+			&& GlDxgiAsyncPresenter.ownsCurrentFrame()
+			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc);
 		boolean allow = uncappedGameplay || stickyTransient;
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
 			// Real handoff to native WGL: hide and drain DXGI BEFORE native blit/swap so WGL never presents under a visible child HWND.
@@ -94,7 +95,7 @@ abstract class GlSurfaceMixin {
 			true,
 			false,
 			priorSubmitIdx,
-			stickyTransient
+			stickyTransient || EphemeraPacerRuntime.needsModalPromptDisplay(mc)
 		)) {
 			if (glBridge != null) {
 				glBridge.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());

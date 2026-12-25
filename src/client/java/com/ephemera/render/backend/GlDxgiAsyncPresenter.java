@@ -2,9 +2,7 @@ package com.ephemera.render.backend;
 
 import com.ephemera.core.render.GlVendor;
 import com.ephemera.platform.RenderPlatform;
-import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
-import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import java.nio.ByteBuffer;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.opengl.EXTMemoryObject;
@@ -44,7 +42,6 @@ public final class GlDxgiAsyncPresenter {
 	private static final int BATCH_FLUSH_DEPTH = Math.max(1, Math.min(7, Integer.getInteger("ephemera.gl.dxgiBatchDepth", 1)));
 	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.gl");
 	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
-	private static final long ACQUIRE_WAIT_RECORD_THRESHOLD_NS = 150_000L;
 	private static final long GL_FENCE_DRAIN_DEADLINE_NS = 500_000_000L;
 	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
@@ -72,6 +69,8 @@ public final class GlDxgiAsyncPresenter {
 	private static Win32DxgiFlipCore spinCore;
 	private static boolean spinOk;
 	private static boolean spinFlushedOnce;
+	private static boolean spinForceFlushed;
+	private static int spinCalls;
 	private static final Runnable SPIN_POLL_HOOK = GlDxgiAsyncPresenter::onAwaitSlotSpin;
 
 	// Optional diagnostics
@@ -227,16 +226,14 @@ public final class GlDxgiAsyncPresenter {
 		spinCore = c;
 		spinOk = true;
 		spinFlushedOnce = false;
+		spinForceFlushed = false;
+		spinCalls = 0;
 		boolean ready = c.awaitSlotReady(seq, prevSeq, maxQueued, SPIN_POLL_HOOK);
 		spinCore = null;
 		if (!ready || !spinOk) {
 			LOGGER.warn("OpenGL->DXGI backpressure failed ({}); falling back to stock WGL", c.failureReason());
 			destroyInternal(true, true);
 			return false;
-		}
-		long slotWaitNs = c.lastWaitNs();
-		if (slotWaitNs >= ACQUIRE_WAIT_RECORD_THRESHOLD_NS) {
-			EphemeraPacerRuntime.recordSurfaceAcquireWait(slotWaitNs);
 		}
 		if (DIAG) {
 			diagGlWaitNs += System.nanoTime() - waitStart;
@@ -345,7 +342,7 @@ public final class GlDxgiAsyncPresenter {
 				c.enqueue(ks, nextToDxgi, 0L);
 				nextToDxgi++;
 			} else if (res == GL32C.GL_TIMEOUT_EXPIRED) {
-				Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+				Thread.onSpinWait();
 			} else {
 				return;
 			}
@@ -398,9 +395,15 @@ public final class GlDxgiAsyncPresenter {
 	private static void onAwaitSlotSpin() {
 		Win32DxgiFlipCore c = spinCore;
 		if (c != null && nextToDxgi <= renderSeq) {
-			boolean forceFlush = !spinFlushedOnce && !FLUSH_EVERY_FRAME;
+			boolean batchFlush = !spinFlushedOnce && !FLUSH_EVERY_FRAME;
 			spinFlushedOnce = true;
-			if (!pollReadyFramesInternal(c, true, forceFlush)) {
+			// Only force-flush a single pending frame if we actually spin past the first callback (~60 us),
+			// avoiding premature driver flushes on fast frames while breaking any single-frame unflushed stall.
+			boolean forceFlush = !spinForceFlushed && !FLUSH_EVERY_FRAME && ++spinCalls >= 2;
+			if (forceFlush) {
+				spinForceFlushed = true;
+			}
+			if (!pollReadyFramesInternal(c, batchFlush, forceFlush)) {
 				spinOk = false;
 			}
 		}

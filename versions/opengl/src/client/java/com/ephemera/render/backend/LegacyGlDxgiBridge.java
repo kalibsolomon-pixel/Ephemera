@@ -61,7 +61,7 @@ public final class LegacyGlDxgiBridge {
 		boolean vsync = vsyncKnown ? vsyncEnabled : (mc.options != null && mc.options.enableVsync().get());
 		boolean uncappedGameplay = !vsync && EphemeraPacerRuntime.allowGlDeepQueue();
 		boolean stickyTransient = !uncappedGameplay && !vsync
-			&& GlDxgiAsyncPresenter.isActive()
+			&& GlDxgiAsyncPresenter.ownsCurrentFrame()
 			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc);
 		if (!uncappedGameplay && !stickyTransient) {
 			beforeNativeSwap();
@@ -95,7 +95,7 @@ public final class LegacyGlDxgiBridge {
 			true,
 			false,
 			0L,
-			stickyTransient
+			stickyTransient || EphemeraPacerRuntime.needsModalPromptDisplay(mc)
 		)) {
 			if (!recordCurrentFrameFence()) {
 				return false;

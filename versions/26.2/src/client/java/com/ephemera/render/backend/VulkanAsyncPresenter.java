@@ -100,6 +100,46 @@ public final class VulkanAsyncPresenter {
 		Long.getLong("ephemera.vulkan.acquireTimeoutMs", 1_000L))) * 1_000_000L;
 	/** Threshold above which separate present/acquire native durations are logged for stall attribution. */
 	private static final long SLOW_WSI_CALL_NS = 50_000_000L;
+	/** Rate-limit slow-WSI warnings so a locked/occluded window never spams logs. */
+	private static final long SLOW_WSI_WARN_COOLDOWN_NS = 5_000_000_000L;
+	private static final java.util.concurrent.atomic.AtomicLong LAST_SLOW_WSI_WARN_NS = new java.util.concurrent.atomic.AtomicLong();
+
+	/** Returns the configured bounded timeout (ns) for both async and synchronous swapchain acquisition. */
+	public static long acquireTimeoutNs() {
+		return ACQUIRE_TIMEOUT_NS;
+	}
+
+	/**
+	 * Converts a synchronous {@code vkAcquireNextImageKHR} result for vanilla recovery: a bounded
+	 * {@code VK_TIMEOUT} is mapped to {@code VK_ERROR_OUT_OF_DATE_KHR} so every supported Vulkan
+	 * version (26.2–26.4.1) recovers via {@code SurfaceException} instead of throwing fatal
+	 * {@code IllegalStateException}.
+	 */
+	public static int mapSyncAcquireResult(int vkResult) {
+		return vkResult == VK12.VK_TIMEOUT ? KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR : vkResult;
+	}
+
+	/**
+	 * Returns {@code true} when a DXGI-to-WSI handoff that drained stale pre-acquired images must
+	 * immediately invalidate the swapchain (throwing recoverable {@code SurfaceException}) because
+	 * draining failed ({@code < 0}) or consumed all spare swapchain images.
+	 */
+	public static boolean shouldInvalidateSwapchainAfterDrain(int drainedStale, int swapchainImageCount, int surfaceMinImages) {
+		if (drainedStale < 0) {
+			return true;
+		}
+		if (drainedStale == 0) {
+			return false;
+		}
+		int spare = swapchainImageCount - Math.max(1, surfaceMinImages);
+		return drainedStale >= Math.max(1, spare);
+	}
+
+	static boolean shouldLogSlowWsi(long nowNs) {
+		long prev = LAST_SLOW_WSI_WARN_NS.get();
+		return (prev == 0L || nowNs - prev >= SLOW_WSI_WARN_COOLDOWN_NS)
+			&& LAST_SLOW_WSI_WARN_NS.compareAndSet(prev, nowNs);
+	}
 	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms (at most 2 per wait). */
 	private static final long SLEEP_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final long SLEEP_JUMP_CHARGE_NS = 100_000_000L;
@@ -837,9 +877,6 @@ public final class VulkanAsyncPresenter {
 						LOGGER.error(msg);
 						throw new IllegalStateException(msg, asyncError);
 					}
-					if (accountedWaitNs >= 2_000_000L) {
-						Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
-					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
 					Thread.onSpinWait();
@@ -1189,7 +1226,7 @@ public final class VulkanAsyncPresenter {
 				}
 				outAcquireNs = acqNs;
 			}
-			if (presNs >= SLOW_WSI_CALL_NS || acqNs >= SLOW_WSI_CALL_NS) {
+			if ((presNs >= SLOW_WSI_CALL_NS || acqNs >= SLOW_WSI_CALL_NS) && shouldLogSlowWsi(System.nanoTime())) {
 				LOGGER.warn("Slow Vulkan WSI worker op: present={} ms (res={}), acquire={} ms (res={}, sem={}, dual={}, acqOut={})",
 					String.format(java.util.Locale.ROOT, "%.1f", presNs / 1e6), presRes,
 					String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes,
@@ -1218,7 +1255,7 @@ public final class VulkanAsyncPresenter {
 				long packed = backend.acquire(jobs, device, jobs.swapchain[i], jobs.acquireSem[i]);
 				long acqNs = System.nanoTime() - t0;
 				int acqRes = (int) (packed >> 32);
-				if (acqNs >= SLOW_WSI_CALL_NS) {
+				if (acqNs >= SLOW_WSI_CALL_NS && shouldLogSlowWsi(System.nanoTime())) {
 					LOGGER.warn("Slow Vulkan WSI pre-acquire: acquire={} ms (res={}, acqOut={})",
 						String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes, ACQUIRES.outstanding());
 				}
@@ -1301,6 +1338,7 @@ public final class VulkanAsyncPresenter {
 		workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
 		hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
 		workerTimedOut = false;
+		LAST_SLOW_WSI_WARN_NS.set(0L);
 		resetSubmittedIndex();
 	}
 }

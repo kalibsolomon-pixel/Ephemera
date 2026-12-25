@@ -424,7 +424,6 @@ public final class VulkanDxgiAsyncPresenter {
 				break;
 			}
 			if ((++spins & 15) == 0) {
-				Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 				Win32DisplayRuntime.parkNanos(150_000L);
 			} else {
 				Thread.onSpinWait();
@@ -590,7 +589,6 @@ public final class VulkanDxgiAsyncPresenter {
 					if (r != VK10.VK_TIMEOUT) {
 						return DRAIN_FATAL;
 					}
-					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 				}
 			}
 			slotTimelineSems[ks] = 0L;
