@@ -441,6 +441,9 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
+		if (FrameStallDiagnostics.isEnabled()) {
+			FrameStallDiagnostics.beginFrame(System.nanoTime());
+		}
 		nativeReflexPacedFrame = false;
 		preInputAcquireWaitNs = 0L;
 		boolean cappedOrVsync = isCappedOrVsyncFrame(mc);
@@ -466,7 +469,12 @@ public final class EphemeraPacerRuntime {
 		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
 				&& LatestReadyOverlap.canWaitBeforeInput(mc.isWindowActive(), RenderPlatform.isWindowMinimized(mc))) {
 			long start = System.nanoTime();
-			if (RenderPlatform.awaitVulkanAcquireReady()) preInputAcquireWaitNs = System.nanoTime() - start;
+			if (RenderPlatform.awaitVulkanAcquireReady()) {
+				preInputAcquireWaitNs = System.nanoTime() - start;
+				if (FrameStallDiagnostics.isEnabled()) {
+					FrameStallDiagnostics.addAcquireNs(preInputAcquireWaitNs);
+				}
+			}
 		}
 		if (!cappedOrVsync && mc != null && mc.isWindowActive() && !RenderPlatform.isWindowMinimized(mc)) {
 			RenderPlatform.awaitDxgiSlotBeforeInput();
@@ -476,10 +484,17 @@ public final class EphemeraPacerRuntime {
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			// A capable swapchain still needs the OFF transition sent to the driver.
 			// Only a successful Reflex wait owns timing for the rest of this frame.
+			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
 			PerformanceRecorder.exit();
+			if (refStart != 0L) {
+				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);
+			}
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
+			if (FrameStallDiagnostics.isEnabled()) {
+				FrameStallDiagnostics.markBeforePollEvents(System.nanoTime());
+			}
 			return;
 		} else if (!cappedOrVsync) {
 			long untilTick = nsUntilNextGameTick(mc);
@@ -487,13 +502,19 @@ public final class EphemeraPacerRuntime {
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
+			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
 			PerformanceRecorder.exit();
+			if (refStart != 0L) {
+				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);
+			}
 		} else {
 			RenderPlatform.skipVulkanLowLatencyPreFrame();
 		}
-		runPollInputNs = System.nanoTime();
+		long afterPrePoll = System.nanoTime();
+		runPollInputNs = afterPrePoll;
+		FrameStallDiagnostics.markBeforePollEvents(afterPrePoll);
 	}
 
 	/** Only defer if the platform can collect movement across the surface wait. */
@@ -580,10 +601,12 @@ public final class EphemeraPacerRuntime {
 	 * Called at {@code Minecraft.runTick} HEAD before input and render work.
 	 */
 	public static void onFrameHead(Minecraft mc) {
+		long headNow = System.nanoTime();
+		FrameStallDiagnostics.markAfterPollEvents(headNow);
 		RenderPlatform.onFrameHead();
 		ReusableListIterators.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
-		long now = System.nanoTime();
+		long now = headNow;
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
 		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
@@ -1042,6 +1065,28 @@ public final class EphemeraPacerRuntime {
 	public static void onRenderFrameEnd() {
 		RenderPlatform.onRenderFrameEnd();
 		long now = System.nanoTime();
+		if (FrameStallDiagnostics.isOutlierFrame(now)) {
+			Minecraft mc = Minecraft.getInstance();
+			boolean foregroundGameplay = mc != null && mc.level != null && mc.isWindowActive()
+				&& !mc.isPaused() && (mc.gui == null || (mc.gui.screen() == null && mc.gui.overlay() == null));
+			long expectedPeriodNs = 0L;
+			if (foregroundGameplay) {
+				int targetFps = 0;
+				if (mc.options != null && mc.options.enableVsync().get()) {
+					targetFps = lastRefreshHz > 0 ? lastRefreshHz : 60;
+				}
+				int limit = resolveUserLimit(mc, mc.getFramerateLimitTracker().getFramerateLimit(), EphemeraCommon.config());
+				if (limit > 0 && (targetFps <= 0 || limit < targetFps)) {
+					targetFps = limit;
+				}
+				if (targetFps > 0) {
+					expectedPeriodNs = 1_000_000_000L / targetFps;
+				}
+			}
+			FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs);
+		} else {
+			FrameStallDiagnostics.clearFrame();
+		}
 		finishCpuWork(now);
 		externalBeforeWaitActive = false;
 

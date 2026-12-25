@@ -20,6 +20,7 @@ import com.ephemera.render.backend.VulkanSharedFence;
 import com.ephemera.render.backend.VulkanSubmissionSingleStage;
 import com.ephemera.render.backend.VulkanTransientMemoryFastAccess;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -187,7 +188,9 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Unique private long ephemera$cachedFenceSubmitIndex = -1L;
 	@Unique private VulkanSharedFence ephemera$cachedFence;
 	@Unique private long ephemera$submitStartNs;
+	@Unique private boolean ephemera$submitSawGpuBlock;
 	@Unique private boolean ephemera$lastSubmitGpuBacklogged;
+	@Unique private boolean ephemera$inPreFrameLowLatency;
 	@Unique private long ephemera$waitStartNs;
 	@Unique private long ephemera$scratch;
 	@Unique private long ephemera$tsPool;
@@ -909,9 +912,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			return;
 		}
 		if (!EPHEMERA$DIAG_TIMESTAMPS
-			&& (EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.REFLEX
-				|| VulkanLowLatencyRuntime.driverPacesFrame())) {
-			// Only the emulated Reflex and capped frames read these timestamps. Drivers time frames themselves.
+			&& !VulkanLowLatencyRuntime.wantsHardwareGpuTimestamps(EphemeraCommon.config().backendVulkanLowLatency)) {
+			// Skip hardware timestamp queries when no emulated Reflex path consumes them.
 			return;
 		}
 		if (cmd == null) {
@@ -1098,7 +1100,12 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		if (mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA) {
 			boolean waited = false;
 			if (!ephemera$isSubmitCompleteNonBlocking(lastSubmit)) {
-				awaitSubmitCompletion(lastSubmit, 5_000_000_000L);
+				ephemera$inPreFrameLowLatency = true;
+				try {
+					awaitSubmitCompletion(lastSubmit, 5_000_000_000L);
+				} finally {
+					ephemera$inPreFrameLowLatency = false;
+				}
 				waited = true;
 			}
 			if (VulkanAsyncPresenter.awaitPresentDone()) {
@@ -1190,6 +1197,10 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Inject(method = "submit", at = @At("RETURN"))
 	private void ephemera$diagSubmitEnd(CallbackInfo ci) {
 		VulkanNativeLowLatency.onRenderSubmitted();
+		// Publish aggregated blocking-wait status for this submit (so unrelated already-complete
+		// fence polls such as MappableRingBuffer.currentBuffer() never erase real GPU backlog).
+		ephemera$lastSubmitGpuBacklogged = ephemera$submitSawGpuBlock;
+		ephemera$submitSawGpuBlock = false;
 		if (ephemera$tsPool != 0L) {
 			// submit() just waited for this timeline value before recycling the command pool.
 			long retiredSubmit = currentSubmitIndex - ephemera$waitDepth;
@@ -1363,9 +1374,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private boolean awaitSubmitCompletion(long submitIndex, long timeoutNs) {
 		long waitStartNs = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
 		if (completedSubmitIndex >= submitIndex) {
-			if (timeoutNs != 0L) {
-				ephemera$lastSubmitGpuBacklogged = false;
-			}
 			return true;
 		}
 		if (submitIndex >= currentSubmitIndex) {
@@ -1388,7 +1396,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				completedSubmitIndex = completed;
 			}
 			if (completedSubmitIndex >= submitIndex) {
-				ephemera$lastSubmitGpuBacklogged = false;
 				if (VulkanDiagTracker.ENABLED) {
 					VulkanDiagTracker.recordWaitSemSplit(System.nanoTime() - waitStartNs, awaitSubNs, 0L);
 				}
@@ -1432,7 +1439,13 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			long vkDoneNs = (timeoutNs != 0L || VulkanDiagTracker.ENABLED) ? System.nanoTime() : 0L;
 			if (done) {
 				if (timeoutNs != 0L) {
-					ephemera$lastSubmitGpuBacklogged = (vkDoneNs - blockStartNs) >= 100_000L;
+					long blockedNs = vkDoneNs - blockStartNs;
+					if (blockedNs >= 100_000L && !ephemera$inPreFrameLowLatency) {
+						ephemera$submitSawGpuBlock = true;
+					}
+					if (!ephemera$inPreFrameLowLatency && FrameStallDiagnostics.isEnabled() && RenderSystem.isOnRenderThread()) {
+						FrameStallDiagnostics.addFenceWaitNs(blockedNs);
+					}
 					int wSlot = (int) (submitIndex & 3L);
 					ephemera$awaitBlockSubmitId[wSlot] = submitIndex;
 					ephemera$awaitBlockReturnNs[wSlot] = vkDoneNs;
@@ -1440,6 +1453,9 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				if (submitIndex > completedSubmitIndex) {
 					completedSubmitIndex = submitIndex;
 				}
+			} else if (timeoutNs != 0L && !ephemera$inPreFrameLowLatency
+					&& FrameStallDiagnostics.isEnabled() && RenderSystem.isOnRenderThread()) {
+				FrameStallDiagnostics.addFenceWaitNs(vkDoneNs - blockStartNs);
 			}
 			if (VulkanDiagTracker.ENABLED) {
 				long vkDur = timeoutNs != 0L ? (vkDoneNs - blockStartNs) : 0L;

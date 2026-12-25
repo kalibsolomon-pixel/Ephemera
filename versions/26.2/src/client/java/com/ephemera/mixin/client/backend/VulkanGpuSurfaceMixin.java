@@ -15,6 +15,7 @@ import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.backend.VulkanDiagTracker;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
@@ -121,6 +122,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique private long ephemera$t0;
 	@Unique private long ephemera$acquireStartNs;
+	@Unique private long ephemera$presentStartNs;
 	@Unique private boolean ephemera$uncappedMode;
 	@Unique private final LatestReadyOverlap ephemera$overlap = new LatestReadyOverlap();
 	/** Which acquire semaphores are free; sized lazily to {@code acquireSemaphores}. */
@@ -926,6 +928,9 @@ abstract class VulkanGpuSurfaceMixin {
 				ephemera$dxgiActiveThisFrame = true;
 				VulkanAsyncPresenter.setDeepPipeline(true);
 				long elapsed = System.nanoTime() - startNs;
+				if (FrameStallDiagnostics.isEnabled()) {
+					FrameStallDiagnostics.addAcquireNs(elapsed);
+				}
 				if (elapsed >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
 					EphemeraPacerRuntime.recordSurfaceAcquireWait(elapsed);
 				}
@@ -986,6 +991,9 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "acquireNextTexture", at = @At("RETURN"))
 	private void ephemera$diagAcquireEnd(CallbackInfo ci) {
 		long elapsed = System.nanoTime() - ephemera$acquireStartNs;
+		if (FrameStallDiagnostics.isEnabled()) {
+			FrameStallDiagnostics.addAcquireNs(elapsed);
+		}
 		if (elapsed >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
 			EphemeraPacerRuntime.recordSurfaceAcquireWait(elapsed);
 		}
@@ -1298,7 +1306,9 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "present", at = @At("HEAD"), cancellable = true)
 	private void ephemera$asyncPresentAndPreAcquire(CallbackInfo ci) {
-		if (VulkanDiagTracker.ENABLED) ephemera$t0 = System.nanoTime();
+		long presStart = (VulkanDiagTracker.ENABLED || FrameStallDiagnostics.isEnabled()) ? System.nanoTime() : 0L;
+		ephemera$presentStartNs = presStart;
+		if (VulkanDiagTracker.ENABLED) ephemera$t0 = presStart;
 		if (ephemera$dxgiActiveThisFrame) {
 			ephemera$dxgiActiveThisFrame = false;
 			int slot = ephemera$dxgiSlot;
@@ -1313,7 +1323,11 @@ abstract class VulkanGpuSurfaceMixin {
 				VulkanDxgiAsyncPresenter.noteNativeFrame();
 				VulkanAsyncPresenter.setDeepPipeline(false);
 			}
-			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
+			if (presStart != 0L) {
+				long elapsed = System.nanoTime() - presStart;
+				if (FrameStallDiagnostics.isEnabled()) FrameStallDiagnostics.addCommitNs(elapsed);
+				if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(elapsed);
+			}
 			ci.cancel();
 			return;
 		}
@@ -1322,7 +1336,11 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$skipPresent = false;
 			currentImageIndex = -1;
 			VulkanNativeLowLatency.skipPresent();
-			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
+			if (presStart != 0L) {
+				long elapsed = System.nanoTime() - presStart;
+				if (FrameStallDiagnostics.isEnabled()) FrameStallDiagnostics.addCommitNs(elapsed);
+				if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(elapsed);
+			}
 			ci.cancel();
 			return;
 		}
@@ -1368,7 +1386,11 @@ abstract class VulkanGpuSurfaceMixin {
 				outstanding++;
 			}
 			VulkanAsyncPresenter.setDeepPipeline(desired >= 2 && outstanding >= 2);
-			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
+			if (presStart != 0L) {
+				long elapsed = System.nanoTime() - presStart;
+				if (FrameStallDiagnostics.isEnabled()) FrameStallDiagnostics.addCommitNs(elapsed);
+				if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(elapsed);
+			}
 			ci.cancel();
 			return;
 		}
@@ -1420,7 +1442,12 @@ abstract class VulkanGpuSurfaceMixin {
 			// Native WSI just updated the parent window; hide DXGI child cleanly with zero flash.
 			VulkanDxgiAsyncPresenter.hideAndDrain();
 		}
-		if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
+		long presStart = ephemera$presentStartNs;
+		if (presStart != 0L) {
+			long elapsed = System.nanoTime() - presStart;
+			if (FrameStallDiagnostics.isEnabled()) FrameStallDiagnostics.addCommitNs(elapsed);
+			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(elapsed);
+		}
 	}
 
 	@WrapOperation(

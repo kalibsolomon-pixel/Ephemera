@@ -47,9 +47,9 @@ final class MotionStepPreview {
 		double[] smooth = new double[SAMPLES];
 		long packet = REPORT_NS;
 		double peak = 0;
-		// Start in the middle of a steady turn so the first, unfiltered report is off the chart.
-		for (int i = -2; i < SAMPLES; i++) {
-			long frame = Math.round((i + 3) * 1e9 / fps);
+		// Start in the middle of a steady turn so the onset ramp is off the chart even at 1000 FPS.
+		for (int i = -4; i < SAMPLES; i++) {
+			long frame = Math.round((i + 5) * 1e9 / fps);
 			int count = 0;
 			while (packet <= frame) {
 				sampler.add(1, 0, 1, packet);

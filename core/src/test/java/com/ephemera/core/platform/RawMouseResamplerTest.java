@@ -10,32 +10,79 @@ class RawMouseResamplerTest {
 	@Test
 	void uncertainCadenceReleasesTheRemainderWithoutHoldingMoreInput() {
 		var mouse = new RawMouseResampler();
-		mouse.addRelative(1, 0, 125_000, 125_000);
-		mouse.addRelative(1, 0, 250_000, 125_000);
-		mouse.sample(312_500);
+		for (int i = 1; i <= 5; i++) mouse.addRelative(1, 0, i * 125_000L, 125_000);
+		mouse.sample(687_500);
 		assertEquals(-0.5, mouse.correctionX());
-		mouse.addRelative(1, 0, 320_000, 0);
-		mouse.sample(350_000);
+		mouse.addRelative(1, 0, 700_000, 0);
+		mouse.sample(730_000);
 		assertEquals(0.5, mouse.correctionX());
-		mouse.sample(370_000);
+		mouse.sample(750_000);
 		assertEquals(0, mouse.correctionX());
 	}
 
 	@Test
 	void fractionalMotionAddsOnlyTheRemainderToVanillaAndFlushesAtButtons() {
 		var mouse = new RawMouseResampler();
-		mouse.addRelative(0.25, -0.125, 1_000_000, 1_000_000);
-		mouse.addRelative(0.25, -0.125, 2_000_000, 1_000_000);
-		mouse.sample(2_500_000);
-		assertEquals(0.375, 0.5 + mouse.correctionX());
-		assertEquals(-0.1875, -0.25 + mouse.correctionY());
+		for (int i = 1; i <= 5; i++) mouse.addRelative(0.25, -0.125, i * 1_000_000L, 1_000_000);
+		mouse.sample(5_500_000);
+		assertEquals(1.125, 1.25 + mouse.correctionX());
+		assertEquals(-0.5625, -0.625 + mouse.correctionY());
 		mouse.interruptTurn();
-		mouse.addRelative(0.5, -0.25, 2_600_000, 1_000_000);
-		mouse.sample(2_600_000);
+		mouse.addRelative(0.5, -0.25, 5_600_000, 1_000_000);
+		mouse.sample(5_600_000);
 		assertEquals(0.625, 0.5 + mouse.correctionX());
 		assertEquals(-0.3125, -0.25 + mouse.correctionY());
-		mouse.sample(3_000_000);
+		mouse.sample(6_000_000);
 		assertEquals(0.0, mouse.correctionX());
+	}
+
+	@Test
+	void flickStartAndReversalRampSmoothlyWithoutStallingOrOvershooting() {
+		for (long period : new long[]{1_000_000L, 250_000L, 125_000L}) {
+			var mouse = new RawMouseResampler();
+			double total = 0.0;
+			long t = period;
+			// Start of a fast flick (+8 per report): report 2 must never stall to zero.
+			for (int i = 0; i < 3; i++) {
+				mouse.add(8, 0, 1, t);
+				mouse.sample(t);
+				assertTrue(mouse.dx() >= 5.0, "period=" + period + " report=" + i + " dx=" + mouse.dx());
+				total += mouse.dx();
+				t += period;
+			}
+			// Reverse immediately (-8 per report): report 2 of the new direction must move strongly negative.
+			mouse.add(-8, 0, 1, t);
+			mouse.sample(t);
+			total += mouse.dx();
+			t += period;
+			mouse.add(-8, 0, 1, t);
+			mouse.sample(t);
+			assertTrue(mouse.dx() <= -5.0, "period=" + period + " reverse report 2 dx=" + mouse.dx());
+			total += mouse.dx();
+			t += period;
+			mouse.add(-8, 0, 1, t);
+			mouse.sample(t);
+			total += mouse.dx();
+			mouse.sample(t + 2_000_000L);
+			total += mouse.dx();
+			assertEquals(0.0, total, 1e-8, "exact net travel conservation");
+
+			// Unequal short flick + reversal (+8, +8, -2, -2): must never snap strongly in the old direction.
+			var unequal = new RawMouseResampler();
+			double uTotal = 0.0;
+			long ut = period;
+			unequal.add(8, 0, 1, ut); unequal.sample(ut); uTotal += unequal.dx(); ut += period;
+			unequal.add(8, 0, 1, ut); unequal.sample(ut); assertTrue(unequal.dx() >= 5.0); uTotal += unequal.dx(); ut += period;
+			unequal.add(-2, 0, 1, ut); unequal.sample(ut);
+			assertTrue(unequal.dx() <= 1.0, "unequal reversal must not lurch strongly in old direction: " + unequal.dx());
+			uTotal += unequal.dx(); ut += period;
+			unequal.add(-2, 0, 1, ut); unequal.sample(ut);
+			assertTrue(unequal.dx() <= -1.25, "unequal reversal report 2 must track new direction: " + unequal.dx());
+			uTotal += unequal.dx();
+			unequal.sample(ut + 2_000_000L);
+			uTotal += unequal.dx();
+			assertEquals(12.0, uTotal, 1e-8);
+		}
 	}
 
 	@Test

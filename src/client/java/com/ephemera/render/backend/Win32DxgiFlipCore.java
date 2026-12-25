@@ -485,6 +485,7 @@ public final class Win32DxgiFlipCore {
 	public String failureReason() { return failureReason; }
 	public long presentedSeq() { return presentedSeq.get(); }
 	public long enqueuedSeq() { return enqueuedSeq.get(); }
+	public long cachedCompletedFence() { return cachedCompletedFence; }
 	public boolean isChildVisible() { return childVisible; }
 	public boolean isLowFpsMode() { return lowFpsMode; }
 

@@ -5,6 +5,7 @@ import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -104,7 +105,8 @@ abstract class MinecraftTaskPacingMixin {
 		budget.beginOptionalWork(ephemera$ticksDueThisFrame, EphemeraCommon.config().framePacerAdaptiveUploadBudget
 			&& ephemera$canBudgetClientQueue());
 		boolean record = VisualsDiagnostics.recording();
-		boolean measure = record || (budget.sharingOptionalWork() && processor instanceof PacketProcessorBudgetAccess a
+		boolean stallTrack = FrameStallDiagnostics.isEnabled();
+		boolean measure = record || stallTrack || (budget.sharingOptionalWork() && processor instanceof PacketProcessorBudgetAccess a
 			&& a.ephemera$hasQueuedPackets());
 		long start = measure ? System.nanoTime() : 0L;
 		try {
@@ -114,6 +116,7 @@ abstract class MinecraftTaskPacingMixin {
 				long elapsed = System.nanoTime() - start;
 				budget.chargeOptional(elapsed);
 				if (record) VisualsDiagnostics.packetsProcessed(elapsed);
+				if (stallTrack) FrameStallDiagnostics.addPacketNs(elapsed);
 			}
 		}
 	}

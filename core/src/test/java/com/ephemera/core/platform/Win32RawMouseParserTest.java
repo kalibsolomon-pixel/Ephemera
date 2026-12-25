@@ -14,16 +14,15 @@ class Win32RawMouseParserTest {
 		var mouse = new RawMouseResampler();
 		var batch = new Win32RawMouseParser.BatchResult();
 		var buffer = ByteBuffer.allocate(48 * 18).order(ByteOrder.LITTLE_ENDIAN);
-		mouse.add(1, 0, 1, 125_000L);
-		mouse.add(1, 0, 1, 250_000L);
-		mouse.sample(250_000L);
-		assertEquals(1, mouse.dx());
+		for (int i = 1; i <= 4; i++) mouse.add(1, 0, 1, i * 125_000L);
+		mouse.sample(500_000L);
+		assertEquals(3, mouse.dx());
 		for (int i = 0; i < 18; i++) putMouseRecord(buffer, i * 48, 48, 0, i == 0 ? -3 : 1, 0);
 		Win32RawMouseParser.parseBuffer(buffer, buffer.capacity(), 18, batch);
-		mouse.add(batch, 2_500_000L);
-		mouse.sample(2_500_000L);
+		mouse.add(batch, 2_750_000L);
+		mouse.sample(2_750_000L);
 		assertEquals(15, mouse.dx());
-		mouse.sample(3_500_000L);
+		mouse.sample(3_750_000L);
 		assertEquals(0, mouse.dx());
 	}
 
@@ -101,17 +100,16 @@ class Win32RawMouseParserTest {
 		var batch = new Win32RawMouseParser.BatchResult();
 		for (int back : new int[]{-2, -4, -6}) {
 			var mouse = new RawMouseResampler();
-			mouse.add(3, 0, 1, 125_000);
-			mouse.add(3, 0, 1, 250_000);
-			mouse.sample(250_000, 1_000_000);
-			assertEquals(3, mouse.dx());
+			for (int i = 1; i <= 4; i++) mouse.add(3, 0, 1, i * 125_000L);
+			mouse.sample(500_000, 1_000_000);
+			assertEquals(9, mouse.dx());
 			putMouseRecord(buffer, 0, 48, 0, 4, 0);
 			putMouseRecord(buffer, 48, 48, 0, back, 0);
 			Win32RawMouseParser.parseBuffer(buffer, 96, 2, batch);
-			mouse.add(batch, 500_000);
-			mouse.sample(500_000, 1_010_000);
+			mouse.add(batch, 750_000);
+			mouse.sample(750_000, 1_010_000);
 			assertEquals(3 + 4 + back, mouse.dx(), "reversal " + back);
-			mouse.sample(2_000_000);
+			mouse.sample(2_250_000);
 			assertEquals(0, mouse.dx());
 		}
 	}
@@ -125,19 +123,18 @@ class Win32RawMouseParserTest {
 		Win32RawMouseParser.parseBuffer(buffer, 96, 2, batch);
 		for (long period : new long[]{1_000_000, 500_000, 250_000, 125_000}) {
 			var mouse = new RawMouseResampler();
-			mouse.add(1, -2, 1, period);
-			mouse.add(1, -2, 1, 2 * period);
-			mouse.sample(2 * period);
-			mouse.add(batch, 4 * period + period * 2 / 5);
-			mouse.sample(4 * period + period / 2);
+			for (int i = 1; i <= 4; i++) mouse.add(1, -2, 1, i * period);
+			mouse.sample(4 * period);
+			mouse.add(batch, 6 * period + period * 2 / 5);
+			mouse.sample(6 * period + period / 2);
 			assertEquals(2.5, mouse.dx(), 0.1, "period " + period);
 			assertEquals(-2 * mouse.dx(), mouse.dy(), 1e-8);
 			double travel = mouse.dx();
-			mouse.add(1, -2, 1, 5 * period);
-			mouse.sample(5 * period + period / 2);
+			mouse.add(1, -2, 1, 7 * period);
+			mouse.sample(7 * period + period / 2);
 			assertEquals(1, mouse.dx(), 0.1, "recovery at " + period);
 			travel += mouse.dx();
-			mouse.sample(5 * period + 1_000_000);
+			mouse.sample(7 * period + 1_000_000);
 			assertEquals(4, travel + mouse.dx(), 1e-8);
 		}
 	}
@@ -152,10 +149,9 @@ class Win32RawMouseParserTest {
 		for (long oldPeriod : new long[]{1_000_000, 500_000, 250_000, 125_000}) {
 			for (long newPeriod : new long[]{1_000_000, 500_000, 250_000, 125_000, 2_000_000}) {
 				var mouse = new RawMouseResampler();
-				mouse.add(1, -2, 1, oldPeriod);
-				mouse.add(1, -2, 1, 2 * oldPeriod);
-				mouse.sample(2 * oldPeriod);
-				long end = 2 * oldPeriod + 2 * newPeriod;
+				for (int i = 1; i <= 4; i++) mouse.add(1, -2, 1, i * oldPeriod);
+				mouse.sample(4 * oldPeriod);
+				long end = 4 * oldPeriod + 2 * newPeriod;
 				mouse.add(batch, end);
 				mouse.sample(end + newPeriod / 2);
 				assertEquals(newPeriod == 2_000_000 ? 3 : 2.5, mouse.dx(), 1e-8);

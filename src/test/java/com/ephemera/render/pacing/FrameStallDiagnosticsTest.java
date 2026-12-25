@@ -1,0 +1,117 @@
+package com.ephemera.render.pacing;
+
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class FrameStallDiagnosticsTest {
+	@AfterEach
+	void cleanup() {
+		FrameStallDiagnostics.setBackendSnapshotter(null);
+		FrameStallDiagnostics.restoreDefaultsForTest();
+	}
+
+	@Test
+	void attributesEachPhaseAndBackendTimelineOnOutlierFrame() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+		FrameStallDiagnostics.setBackendSnapshotter(out -> {
+			out[0] = 400L; // vkSub
+			out[1] = 398L; // vkDone
+			out[2] = 400L; // dxRen
+			out[3] = 399L; // dxEnq
+			out[4] = 398L; // dxPres
+			out[5] = 396L; // dxFence
+		});
+
+		long t0 = 1_000_000_000L;
+		FrameStallDiagnostics.beginFrame(t0);
+		FrameStallDiagnostics.recordPreInputWait(1_500_000L,
+			FrameStallDiagnostics.PREIN_QUEUE_LIMIT | FrameStallDiagnostics.PREIN_VK_TIMELINE);
+		FrameStallDiagnostics.addReflexWaitNs(250_000L);
+		FrameStallDiagnostics.markBeforePollEvents(t0 + 1_750_000L);
+		FrameStallDiagnostics.markAfterPollEvents(t0 + 2_250_000L); // 0.50ms poll
+		FrameStallDiagnostics.addPacketNs(400_000L);
+		FrameStallDiagnostics.addTickNs(600_000L);
+		FrameStallDiagnostics.addAcquireNs(300_000L);
+		FrameStallDiagnostics.addPipelineCompileNs(1_200_000L);
+		FrameStallDiagnostics.addBufferCreateNs(700_000L);
+		FrameStallDiagnostics.addFenceWaitNs(15_000_000L);
+		FrameStallDiagnostics.addSubmitNs(900_000L);
+		FrameStallDiagnostics.addCommitNs(100_000L);
+
+		// 22.00ms total -> 0.55ms unattributed "other"
+		boolean emitted = FrameStallDiagnostics.finishFrame(t0 + 22_000_000L, true);
+		assertTrue(emitted);
+		assertEquals(1, logged.size());
+		String line = logged.get(0);
+		assertTrue(line.contains("Frame stall 22.00ms"), line);
+		assertTrue(line.contains("preIn=1.50ms(3)"), line);
+		assertTrue(line.contains("reflex=0.25ms"), line);
+		assertTrue(line.contains("poll=0.50ms"), line);
+		assertTrue(line.contains("pkt=0.40ms"), line);
+		assertTrue(line.contains("tick=0.60ms"), line);
+		assertTrue(line.contains("acq=0.30ms"), line);
+		assertTrue(line.contains("pipe=1.20ms(1)"), line);
+		assertTrue(line.contains("buf=0.70ms(1)"), line);
+		assertTrue(line.contains("fence=15.00ms(1)"), line);
+		assertTrue(line.contains("submit=0.90ms(1)"), line);
+		assertTrue(line.contains("commit=0.10ms"), line);
+		assertTrue(line.contains("other=0.55ms"), line);
+		assertTrue(line.contains("vkSub=400 vkDone=398(behind=2)"), line);
+		assertTrue(line.contains("dx=400/399/398/396"), line);
+	}
+
+	@Test
+	void ignoresNormalAndBackgroundFramesAndRateLimitsBursts() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+
+		long t = 2_000_000_000L;
+		// Below threshold -> silent
+		FrameStallDiagnostics.beginFrame(t);
+		assertFalse(FrameStallDiagnostics.finishFrame(t + 7_900_000L, true));
+		// Background/paused -> silent
+		FrameStallDiagnostics.beginFrame(t + 10_000_000L);
+		assertFalse(FrameStallDiagnostics.finishFrame(t + 30_000_000L, false));
+		assertTrue(logged.isEmpty());
+
+		// Burst of 10 consecutive stalls within 100ms: logs first 8, suppresses 2, reports suppressed after refill
+		long cur = t + 50_000_000L;
+		for (int i = 0; i < 10; i++) {
+			FrameStallDiagnostics.beginFrame(cur);
+			FrameStallDiagnostics.finishFrame(cur + 10_000_000L + i * 1_000_000L, true);
+			cur += 11_000_000L;
+		}
+		assertEquals(8, logged.size());
+
+		// After 300ms token refill, next outlier logs and includes suppressed count + max
+		cur += 300_000_000L;
+		FrameStallDiagnostics.beginFrame(cur);
+		assertTrue(FrameStallDiagnostics.finishFrame(cur + 9_000_000L, true));
+		assertEquals(9, logged.size());
+		assertTrue(logged.get(8).contains("[+2 suppressed, max=19.00ms]"), logged.get(8));
+	}
+
+	@Test
+	void suppressesNormalCappedFramesWhileStillLoggingGenuineOverruns() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+
+		long period120FpsNs = 1_000_000_000L / 120; // 8.33ms
+		long t = 5_000_000_000L;
+		// Normal 8.33ms frame under a 120 FPS cap -> silent (threshold scales to ~14.5ms)
+		FrameStallDiagnostics.beginFrame(t);
+		assertFalse(FrameStallDiagnostics.finishFrame(t + 8_400_000L, true, period120FpsNs));
+		assertTrue(logged.isEmpty());
+
+		// Real 16.0ms hitch under a 120 FPS cap -> still logged
+		FrameStallDiagnostics.beginFrame(t + 20_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t + 36_000_000L, true, period120FpsNs));
+		assertEquals(1, logged.size());
+		assertTrue(logged.get(0).contains("Frame stall 16.00ms"), logged.get(0));
+	}
+}

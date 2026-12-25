@@ -2,8 +2,10 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.VulkanSubmissionSingleStage;
 import com.ephemera.render.backend.VulkanSubmitGuard;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import java.util.List;
 import org.lwjgl.vulkan.VkQueue;
@@ -67,12 +69,18 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 	)
 	private int ephemera$checkSubmitResult(VkQueue queue, VkSubmitInfo2.Buffer submits, long fence,
 										   Operation<Integer> original) {
+		boolean timeSubmit = FrameStallDiagnostics.isEnabled() && RenderSystem.isOnRenderThread();
+		long t0 = timeSubmit ? System.nanoTime() : 0L;
 		try {
 			return VulkanSubmitGuard.submit(() -> original.call(queue, submits, fence));
 		} catch (Throwable t) {
 			this.ephemera$submitFailed = true;
 			this.closed = true;
 			throw t;
+		} finally {
+			if (timeSubmit) {
+				FrameStallDiagnostics.addSubmitNs(System.nanoTime() - t0);
+			}
 		}
 	}
 

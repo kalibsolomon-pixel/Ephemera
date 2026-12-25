@@ -8,6 +8,9 @@ package com.ephemera.core.platform;
 public final class RawMouseResampler {
 	private static final long MAX_HOLD_NS = 1_000_000;
 	private static final long MAX_PHASE_CORRECTION_NS = 750_000;
+	// Gradually establish the interpolation hold after a turn starts or reverses so report 2 never
+	// stalls to zero and short flicks do not retain a full period of opposite-direction carry.
+	private static final int RAMP_REPORTS = 3;
 	// A late tick can span multiple 8 kHz reports. Only the most recent millisecond matters.
 	private static final int SLOTS = Win32RawMouseParser.BatchResult.TAIL_SIZE;
 	private final long[] times = new long[SLOTS];
@@ -22,6 +25,7 @@ public final class RawMouseResampler {
 	private double carryX, carryY;
 	private double dx, dy;
 	private double correctionX, correctionY;
+	private int steadyReports;
 	private boolean started;
 
 	/** GetRawInputBuffer can deliver several reports at once with one arrival timestamp. */
@@ -38,6 +42,7 @@ public final class RawMouseResampler {
 			if (batch.hasMotion()) {
 				size = 0;
 				periodNs = 0;
+				steadyReports = 0;
 				started = false;
 			}
 			return;
@@ -74,6 +79,7 @@ public final class RawMouseResampler {
 		started = false;
 		size = 0;
 		periodNs = 0;
+		steadyReports = 0;
 	}
 
 	private void add(double x, double y, int reports, long nowNs, Win32RawMouseParser.BatchResult batch,
@@ -103,6 +109,7 @@ public final class RawMouseResampler {
 		started = true;
 		if (!steady) {
 			size = 0;
+			steadyReports = 0;
 			// Emit the first delta immediately. SDL can already know the report spacing
 			// on the next event, even just after a click or reversal.
 			periodNs = spacingNs;
@@ -139,13 +146,17 @@ public final class RawMouseResampler {
 		}
 		int count = Math.min(reports, SLOTS);
 		while ((count - 1) * periodNs >= MAX_HOLD_NS) count--;
+		int baseSteady = steadyReports;
+		steadyReports = Math.min(RAMP_REPORTS, baseSteady + reports);
 		for (int i = count - 1; i >= 0; i--) {
 			head = (head + 1) & (SLOTS - 1);
 			size = Math.min(size + 1, SLOTS);
 			times[head] = latest - i * periodNs;
 			durations[head] = Math.min(periodNs, MAX_HOLD_NS);
-			xCounts[head] = batch == null ? lastX : batch.xFromEnd(i);
-			yCounts[head] = batch == null ? lastY : batch.yFromEnd(i);
+			int rampStep = Math.min(RAMP_REPORTS, baseSteady + reports - i);
+			double weight = rampStep >= RAMP_REPORTS ? 1.0 : (double) rampStep / RAMP_REPORTS;
+			xCounts[head] = (batch == null ? lastX : batch.xFromEnd(i)) * weight;
+			yCounts[head] = (batch == null ? lastY : batch.yFromEnd(i)) * weight;
 		}
 	}
 

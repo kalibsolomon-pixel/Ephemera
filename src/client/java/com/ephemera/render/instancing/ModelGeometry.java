@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import net.minecraft.client.model.geom.ModelPart;
 import org.joml.Vector3fc;
 import org.jspecify.annotations.Nullable;
@@ -246,31 +247,58 @@ public final class ModelGeometry {
 		int polygon = 0;
 		for (int i = 0; i < parts.length; i++) {
 			List<?> list = cubeLists[i];
-			if (list.size() + cube > cubes.length) {
+			int listSize = list.size();
+			if (listSize + cube > cubes.length) {
 				return false;
 			}
-			for (Object o : list) {
-				ModelPart.Cube current = cubes[cube];
-				if (o != current) {
-					return false;
-				}
-				ModelPart.Polygon[] array = current.polygons;
-				if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
-					return false;
-				}
-				for (ModelPart.Polygon p : array) {
-					if (p != polygons[polygon]) {
+			if (list instanceof RandomAccess) {
+				for (int j = 0; j < listSize; j++) {
+					ModelPart.Cube current = cubes[cube];
+					if (list.get(j) != current) {
 						return false;
 					}
-					ModelPart.Vertex[] verts = p.vertices();
-					int v = polygon * 4;
-					if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
-							|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+					ModelPart.Polygon[] array = current.polygons;
+					if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
 						return false;
 					}
-					polygon++;
+					for (ModelPart.Polygon p : array) {
+						if (p != polygons[polygon]) {
+							return false;
+						}
+						ModelPart.Vertex[] verts = p.vertices();
+						int v = polygon * 4;
+						if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
+								|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+							return false;
+						}
+						polygon++;
+					}
+					cube++;
 				}
-				cube++;
+			} else {
+				for (Object o : list) {
+					ModelPart.Cube current = cubes[cube];
+					if (o != current) {
+						return false;
+					}
+					ModelPart.Polygon[] array = current.polygons;
+					if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
+						return false;
+					}
+					for (ModelPart.Polygon p : array) {
+						if (p != polygons[polygon]) {
+							return false;
+						}
+						ModelPart.Vertex[] verts = p.vertices();
+						int v = polygon * 4;
+						if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
+								|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+							return false;
+						}
+						polygon++;
+					}
+					cube++;
+				}
 			}
 		}
 		if (cube != cubes.length || polygon != polygons.length) {

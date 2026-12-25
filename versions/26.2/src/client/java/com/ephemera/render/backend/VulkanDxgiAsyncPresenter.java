@@ -3,6 +3,7 @@ package com.ephemera.render.backend;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import java.nio.LongBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -161,6 +162,19 @@ public final class VulkanDxgiAsyncPresenter {
 		return c != null && c.isLowFpsMode();
 	}
 
+	/** Read-only sequence snapshots for outlier stall attribution (render thread). */
+	static long renderSeq() { return renderSeq; }
+	static long enqueuedSeq() { Win32DxgiFlipCore c = core; return c != null ? c.enqueuedSeq() : -1L; }
+	static long presentedSeq() { Win32DxgiFlipCore c = core; return c != null ? c.presentedSeq() : -1L; }
+	static long cachedCompletedD3dFence() { Win32DxgiFlipCore c = core; return c != null ? c.cachedCompletedFence() : -1L; }
+
+	private static void setOwningCurrentFrame(boolean owned) {
+		if (owningCurrentFrame != owned) {
+			owningCurrentFrame = owned;
+			VulkanLowLatencyRuntime.onPresentationPathChanged();
+		}
+	}
+
 	/**
 	 * Render thread: non-fatal pre-input slot wait executed BEFORE {@code pollEvents()}, game-clock
 	 * advance, and mouse consumption so copy-queue backpressure never makes aim or animation
@@ -185,16 +199,34 @@ public final class VulkanDxgiAsyncPresenter {
 		if (!pollReadyFramesInternal(c)) {
 			return 0L;
 		}
+		int reason = 0;
+		if (FrameStallDiagnostics.isEnabled()) {
+			long pres = c.presentedSeq();
+			int effMaxQ = c.isLowFpsMode() ? Math.min(2, maxQueued) : maxQueued;
+			if ((nextSeq - pres) > effMaxQ) {
+				reason |= FrameStallDiagnostics.PREIN_QUEUE_LIMIT;
+			}
+			long neededFence = c.coveringFenceFor(prevSeq);
+			if (neededFence > 0L && nextToDxgi <= neededFence) {
+				reason |= FrameStallDiagnostics.PREIN_VK_TIMELINE;
+			}
+			if (neededFence > 0L && (pres < neededFence || c.cachedCompletedFence() < neededFence)) {
+				reason |= FrameStallDiagnostics.PREIN_D3D_FENCE;
+			}
+		}
 		spinCore = c;
 		spinOk = true;
 		long waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
 		spinCore = null;
+		if (waitedNs > 0L && FrameStallDiagnostics.isEnabled()) {
+			FrameStallDiagnostics.recordPreInputWait(waitedNs, reason);
+		}
 		return waitedNs;
 	}
 
 	/** Marks the current frame as native WSI and disarms any pending DXGI child-window show. */
 	public static void noteNativeFrame() {
-		owningCurrentFrame = false;
+		setOwningCurrentFrame(false);
 		Win32DxgiFlipCore c = core;
 		if (c != null) {
 			c.disarmDeferredShow();
@@ -334,7 +366,7 @@ public final class VulkanDxgiAsyncPresenter {
 		if (DIAG) {
 			diagVkWaitNs += System.nanoTime() - t0;
 		}
-		owningCurrentFrame = true;
+		setOwningCurrentFrame(true);
 		return slot;
 	}
 
@@ -356,7 +388,7 @@ public final class VulkanDxgiAsyncPresenter {
 	public static void commitFrame(int slot, long timelineSem, long timelineVal, boolean promptDisplay) {
 		Win32DxgiFlipCore c = core;
 		if (c == null || permanentFallback || c.hasFailed() || slot < 0 || slot >= c.ringSize()) {
-			owningCurrentFrame = false;
+			setOwningCurrentFrame(false);
 			return;
 		}
 		if (timelineSem == 0L || timelineVal <= 0L) {
@@ -437,7 +469,7 @@ public final class VulkanDxgiAsyncPresenter {
 
 	/** Hides the DXGI child window immediately, then drains queued Vulkan submits and DXGI presents for native WSI. */
 	public static void hideAndDrain() {
-		owningCurrentFrame = false;
+		setOwningCurrentFrame(false);
 		Win32DxgiFlipCore c = core;
 		if (c == null) {
 			return;
@@ -1043,7 +1075,7 @@ public final class VulkanDxgiAsyncPresenter {
 		if (permanent) {
 			permanentFallback = true;
 		}
-		owningCurrentFrame = false;
+		setOwningCurrentFrame(false);
 		Throwable idleErr = null;
 		try {
 			VulkanAsyncPresenter.awaitIdle();

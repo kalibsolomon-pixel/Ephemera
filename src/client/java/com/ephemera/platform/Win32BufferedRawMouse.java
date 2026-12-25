@@ -53,6 +53,9 @@ public final class Win32BufferedRawMouse {
 	private static final int WM_QUIT = 0x0012;
 	private static final int WM_INPUT = 0x00FF;
 	private static final int WM_APP_SYNC = 0x8001;
+	// QS_POSTMESSAGE (0x0008) | QS_TIMER (0x0010) | QS_PAINT (0x0020) | QS_SENDMESSAGE (0x0040) | QS_ALLPOSTMESSAGE (0x0100)
+	private static final int QS_NON_RAW_CONTROL = 0x0178;
+	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.rawMouse");
 
 	private static final short HID_USAGE_PAGE_GENERIC = 0x01;
 	private static final short HID_USAGE_GENERIC_MOUSE = 0x02;
@@ -88,6 +91,15 @@ public final class Win32BufferedRawMouse {
 	private static final AtomicLong TARGET_GEN = new AtomicLong();
 	/** Set while a reassert {@code WM_APP_SYNC} is queued; the input thread clears it on receipt. */
 	private static final AtomicBoolean REASSERT_PENDING = new AtomicBoolean();
+	/** Set before posting WM_APP_SYNC or WM_QUIT so the input loop never skips control-message drains. */
+	private static final AtomicBoolean CONTROL_MSG_PENDING = new AtomicBoolean();
+	/** Optional wake/report telemetry (enabled only with -Dephemera.diag.rawMouse=true). */
+	private static long diagWakes;
+	private static long diagEmptyWakes;
+	private static long diagRawCalls;
+	private static long diagReports;
+	private static long diagReasserts;
+	private static long diagLastReportNs;
 	/** Coordinates bounded deactivate handoff so RIDEV_REMOVE finishes before GLFW re-configures cursor mode. */
 	private static final Object SYNC_LOCK = new Object();
 	/** Maximum time deactivate() waits for the MAX_PRIORITY input thread to finish RIDEV_REMOVE (~10-50 us typical). */
@@ -98,6 +110,7 @@ public final class Win32BufferedRawMouse {
 	private static WindowsLibrary user32Lib;
 	private static long pRegisterRawInputDevices;
 	private static long pGetRawInputBuffer;
+	private static long pGetQueueStatus;
 
 	private static volatile boolean unavailable;
 	private static volatile boolean sawAbsolutePointer;
@@ -248,6 +261,7 @@ public final class Win32BufferedRawMouse {
 			return;
 		}
 		TARGET_GEN.incrementAndGet();
+		CONTROL_MSG_PENDING.set(true);
 		if (!User32.PostMessage(null, hwnd, WM_APP_SYNC, 1L, 0L)) {
 			REASSERT_PENDING.set(false);
 		}
@@ -321,6 +335,7 @@ public final class Win32BufferedRawMouse {
 			user32Lib = new WindowsLibrary("user32");
 			pRegisterRawInputDevices = user32Lib.getFunctionAddress("RegisterRawInputDevices");
 			pGetRawInputBuffer = user32Lib.getFunctionAddress("GetRawInputBuffer");
+			pGetQueueStatus = user32Lib.getFunctionAddress("GetQueueStatus");
 			if (pRegisterRawInputDevices == 0L || pGetRawInputBuffer == 0L) {
 				unavailable = true;
 				return false;
@@ -376,6 +391,7 @@ public final class Win32BufferedRawMouse {
 		if (hwnd == 0L) {
 			return 0L;
 		}
+		CONTROL_MSG_PENDING.set(true);
 		return User32.PostMessage(null, hwnd, WM_APP_SYNC, 0L, 0L) ? gen : 0L;
 	}
 
@@ -405,6 +421,7 @@ public final class Win32BufferedRawMouse {
 	private static void shutdown() {
 		shutdownRequested = true;
 		desiredRegistered = false;
+		CONTROL_MSG_PENDING.set(true);
 		long hwnd = msgHwnd;
 		if (hwnd != 0L) {
 			User32.PostMessage(null, hwnd, WM_QUIT, 0L, 0L);
@@ -440,30 +457,42 @@ public final class Win32BufferedRawMouse {
 			msgHwnd = hwnd;
 			ready.countDown();
 
+			long wakeIter = 0L;
 			while (!shutdownRequested) {
 				boolean sawQuit = false;
 				boolean forceReassert = false;
-				// Drain thread + window messages below WM_INPUT (including WM_QUIT) without touching WM_INPUT.
-				while (User32.PeekMessage(msg, 0L, 0, WM_INPUT - 1, User32.PM_REMOVE)) {
-					int m = msg.message();
-					if (m == WM_QUIT) {
-						sawQuit = true;
-						break;
-					}
-					if (msg.hwnd() != 0L) {
-						User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
-					}
-				}
-				// Drain thread + window messages above WM_INPUT (including WM_APP_SYNC) without touching WM_INPUT.
-				while (!sawQuit && User32.PeekMessage(msg, 0L, WM_INPUT + 1, 0xFFFF, User32.PM_REMOVE)) {
-					int m = msg.message();
-					if (m == WM_APP_SYNC) {
-						if (msg.wParam() != 0L) {
-							forceReassert = true;
-							REASSERT_PENDING.set(false);
+				// Fast path on pure WM_INPUT wakes: skip both filtered PeekMessage syscalls when
+				// registered, no control message was posted, and GetQueueStatus confirms no non-raw
+				// window/thread messages are queued (with a periodic sweep every 64 wakes).
+				boolean needControlDrain = !registered
+					|| CONTROL_MSG_PENDING.getAndSet(false)
+					|| ((wakeIter++ & 63L) == 0L)
+					|| pGetQueueStatus == 0L
+					|| JNI.invokeI(QS_NON_RAW_CONTROL, pGetQueueStatus) != 0;
+				if (needControlDrain) {
+					// Drain thread + window messages below WM_INPUT (including WM_QUIT) without touching WM_INPUT.
+					while (User32.PeekMessage(msg, 0L, 0, WM_INPUT - 1, User32.PM_REMOVE)) {
+						int m = msg.message();
+						if (m == WM_QUIT) {
+							sawQuit = true;
+							break;
 						}
-					} else if (msg.hwnd() != 0L) {
-						User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
+						if (msg.hwnd() != 0L) {
+							User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
+						}
+					}
+					// Drain thread + window messages above WM_INPUT (including WM_APP_SYNC) without touching WM_INPUT.
+					while (!sawQuit && User32.PeekMessage(msg, 0L, WM_INPUT + 1, 0xFFFF, User32.PM_REMOVE)) {
+						int m = msg.message();
+						if (m == WM_APP_SYNC) {
+							if (msg.wParam() != 0L) {
+								forceReassert = true;
+								REASSERT_PENDING.set(false);
+								if (DIAG) diagReasserts++;
+							}
+						} else if (msg.hwnd() != 0L) {
+							User32.DefWindowProc(msg.hwnd(), m, msg.wParam(), msg.lParam());
+						}
 					}
 				}
 				if (sawQuit || shutdownRequested) {
@@ -479,7 +508,23 @@ public final class Win32BufferedRawMouse {
 					applyRegistration(hwnd, ridBuf, ridBufAddr, want, curTargetGen);
 				}
 				if (registered) {
-					drainRawInputBuffer(hwnd, rawBuf, rawBufAddr, cbSizeBuf, cbSizeAddr, ridBuf, ridBufAddr, batch);
+					int reportsRead = drainRawInputBuffer(hwnd, rawBuf, rawBufAddr, cbSizeBuf, cbSizeAddr, ridBuf, ridBufAddr, batch);
+					if (DIAG) {
+						diagWakes++;
+						if (reportsRead == 0) diagEmptyWakes++;
+						diagReports += reportsRead;
+						long now = System.nanoTime();
+						if (diagLastReportNs == 0L) {
+							diagLastReportNs = now;
+						} else if (now - diagLastReportNs >= 2_000_000_000L) {
+							double sec = (now - diagLastReportNs) / 1e9;
+							LOGGER.info("RawMouseDiag: wakes={}/s empty={}/s rawCalls={}/s reports={}/s reasserts={}",
+								Math.round(diagWakes / sec), Math.round(diagEmptyWakes / sec),
+								Math.round(diagRawCalls / sec), Math.round(diagReports / sec), diagReasserts);
+							diagWakes = diagEmptyWakes = diagRawCalls = diagReports = diagReasserts = 0L;
+							diagLastReportNs = now;
+						}
+					}
 				} else {
 					// Discard any stale WM_INPUT messages left in the queue right as we unregistered;
 					// leaving even one unread WM_INPUT causes WaitMessage() to return immediately in a
@@ -557,12 +602,14 @@ public final class Win32BufferedRawMouse {
 		}
 	}
 
-	private static void drainRawInputBuffer(long hwnd, ByteBuffer rawBuf, long rawBufAddr,
+	private static int drainRawInputBuffer(long hwnd, ByteBuffer rawBuf, long rawBufAddr,
 											IntBuffer cbSizeBuf, long cbSizeAddr,
 											ByteBuffer ridBuf, long ridBufAddr,
 											Win32RawMouseParser.BatchResult batch) {
+		int totalReports = 0;
 		for (int pass = 0; pass < 16; pass++) {
 			cbSizeBuf.put(0, RAW_BUFFER_BYTES);
+			if (DIAG) diagRawCalls++;
 			int count = JNI.invokePPI(rawBufAddr, cbSizeAddr, Win32RawMouseParser.HEADER_SIZE_X64, pGetRawInputBuffer);
 			if (count == 0) {
 				break;
@@ -575,6 +622,7 @@ public final class Win32BufferedRawMouse {
 				}
 				break;
 			}
+			totalReports += count;
 			int bytesRead = cbSizeBuf.get(0);
 			int limit = (bytesRead > 0 && bytesRead <= RAW_BUFFER_BYTES) ? bytesRead : RAW_BUFFER_BYTES;
 			RawMouseResampler active = resampler;
@@ -586,12 +634,13 @@ public final class Win32BufferedRawMouse {
 				applyRegistration(hwnd, ridBuf, ridBufAddr, false, TARGET_GEN.get());
 				needsGlfwRestore = true;
 				PENDING_XY.set(0L);
-				return;
+				return totalReports;
 			}
 			if (registered && desiredRegistered && appliedGen >= activationGen) {
 				deliverMotion(batch, active);
 			}
 		}
+		return totalReports;
 	}
 
 	static void deliverMotion(Win32RawMouseParser.BatchResult batch, RawMouseResampler active) {
@@ -626,6 +675,7 @@ public final class Win32BufferedRawMouse {
 			PENDING_XY.set(0L);
 			TARGET_GEN.set(0L);
 			REASSERT_PENDING.set(false);
+			CONTROL_MSG_PENDING.set(false);
 			reassertArmed = true;
 			unavailable = false;
 			sawAbsolutePointer = false;
