@@ -308,9 +308,10 @@ public final class VulkanAsyncPresenter {
 		@Override
 		public void waitQueueIdle(VkQueue queue) {
 			if (queue != null) {
-				int result = VK12.vkQueueWaitIdle(queue);
-				if (result != VK12.VK_SUCCESS) {
-					throw new IllegalStateException("vkQueueWaitIdle failed with VkResult " + result);
+				VulkanQueueWait.Result res = VulkanQueueWait.waitQueueBounded(
+					queue.getDevice(), queue, null, VulkanQueueWait.TEARDOWN_WAIT_NS, "Vulkan dual queue teardown");
+				if (res != VulkanQueueWait.Result.OK) {
+					throw new IllegalStateException("Bounded dual-queue wait failed (" + res + ")");
 				}
 			}
 		}
@@ -382,13 +383,13 @@ public final class VulkanAsyncPresenter {
 		}
 		awaitIdle();
 		if (prev != null) {
-			if (workerTimedOut || gpuDrainTimedOut) {
+			if (workerTimedOut) {
 				dualQueue = queue;
-				throw new IllegalStateException("Skipping unbounded vkQueueWaitIdle on dual queue after GPU/worker timeout");
+				throw new IllegalStateException("Skipping dual-queue teardown wait after async Vulkan worker timeout");
 			}
 			// Vanilla destroySwapchain() only idles graphicsQueue(); drain any pending present
-			// semaphore waits on the distinct presentation queue before releasing it or destroying
-			// swapchain resources.
+			// semaphore waits on the distinct presentation queue via bounded fence wait before
+			// releasing it or destroying swapchain resources.
 			try {
 				backend.waitQueueIdle(prev);
 			} catch (Throwable t) {

@@ -8,23 +8,29 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.lwjgl.vulkan.KHRSwapchain;
 import org.lwjgl.vulkan.VK10;
+import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkQueue;
+import org.lwjgl.vulkan.VkSubmitInfo2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanDxgiRetirementTest {
 	@BeforeEach
 	void setUp() {
+		VulkanQueueWait.useTestOps(null);
 		VulkanDxgiAsyncPresenter.resetForTest();
 		VulkanAsyncPresenter.resetForTest();
 	}
 
 	@AfterEach
 	void tearDown() throws Exception {
+		VulkanQueueWait.useTestOps(null);
 		VulkanDxgiAsyncPresenter.resetForTest();
 		VulkanAsyncPresenter.stopWorkersForTest();
 		VulkanAsyncPresenter.useTestHooks(null, null);
@@ -98,6 +104,121 @@ final class VulkanDxgiRetirementTest {
 		VulkanAsyncPresenter.setDualQueue(null);
 		assertEquals(1, waitIdleCalls.get());
 		assertFalse(VulkanAsyncPresenter.isDualQueueActive());
+	}
+
+	@Test
+	void syncAcquireTimeoutMapsToRecoverableOutOfDateAndDefaultsToOneSecond() {
+		assertEquals(1_000_000_000L, VulkanAsyncPresenter.acquireTimeoutNs());
+		assertEquals(KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_TIMEOUT));
+		assertEquals(VK12.VK_SUCCESS, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_SUCCESS));
+		assertEquals(KHRSwapchain.VK_SUBOPTIMAL_KHR, VulkanAsyncPresenter.mapSyncAcquireResult(KHRSwapchain.VK_SUBOPTIMAL_KHR));
+		assertEquals(VK12.VK_ERROR_DEVICE_LOST, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_ERROR_DEVICE_LOST));
+	}
+
+	@Test
+	void handoffInvalidationTriggersWhenDrainFailsOrConsumesAllSpareImages() {
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(-1, 6, 2));
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(0, 6, 2));
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 6, 2));
+		assertFalse(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(3, 6, 2));
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(4, 6, 2));
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 3, 2));
+		assertTrue(VulkanAsyncPresenter.shouldInvalidateSwapchainAfterDrain(1, 2, 2));
+	}
+
+	@Test
+	void slowWsiWarningsAreRateLimitedToFiveSecondCooldown() {
+		long t0 = 10_000_000_000L;
+		assertTrue(VulkanAsyncPresenter.shouldLogSlowWsi(t0));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 1_000_000_000L));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 4_999_999_999L));
+		assertTrue(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 5_000_000_000L));
+		assertFalse(VulkanAsyncPresenter.shouldLogSlowWsi(t0 + 5_000_000_001L));
+	}
+
+	@Test
+	void boundedQueueWaitRetainsTimedOutFenceReapsOnRecoveryAndDestroysUnusedFenceOnSubmitFailure() throws Exception {
+		VkDevice fakeDev = allocate(VkDevice.class);
+		VkQueue fakeQueue = allocate(VkQueue.class);
+		AtomicLong nextFence = new AtomicLong(100L);
+		AtomicInteger submitResult = new AtomicInteger(VK10.VK_SUCCESS);
+		AtomicInteger waitResult = new AtomicInteger(VK10.VK_TIMEOUT);
+		AtomicInteger statusResult = new AtomicInteger(VK10.VK_NOT_READY);
+		AtomicInteger destroyed = new AtomicInteger();
+		AtomicLong clock = new AtomicLong(1_000_000L);
+
+		VulkanQueueWait.useTestOps(new VulkanQueueWait.Ops() {
+			@Override public long createFence(VkDevice dev) { return nextFence.incrementAndGet(); }
+			@Override public int submit(VkQueue q, VkSubmitInfo2.Buffer s, long f) { return submitResult.get(); }
+			@Override public int waitFence(VkDevice d, long f, long timeoutNs) {
+				clock.addAndGet(timeoutNs);
+				return waitResult.get();
+			}
+			@Override public int getFenceStatus(VkDevice d, long f) { return statusResult.get(); }
+			@Override public void destroyFence(VkDevice d, long f) { destroyed.incrementAndGet(); }
+			@Override public long nanoTime() { return clock.get(); }
+		});
+
+		submitResult.set(VK10.VK_ERROR_OUT_OF_DEVICE_MEMORY);
+		assertEquals(VulkanQueueWait.Result.SUBMIT_FAILED,
+			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "test-oom"));
+		assertEquals(1, destroyed.get(), "unused fence must be destroyed on submit failure");
+		assertFalse(VulkanQueueWait.hasPendingFences());
+
+		submitResult.set(VK10.VK_SUCCESS);
+		waitResult.set(VK10.VK_TIMEOUT);
+		assertEquals(VulkanQueueWait.Result.TIMEOUT,
+			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "test-timeout"));
+		assertEquals(1, destroyed.get(), "timed-out in-flight fence must NOT be destroyed");
+		assertTrue(VulkanQueueWait.hasPendingFences());
+		assertEquals(1, VulkanQueueWait.pendingFenceCountForTest());
+
+		VulkanAsyncPresenter.markGpuDrainTimedOut();
+		VulkanAsyncPresenter.clearGpuDrainTimedOut();
+		assertTrue(VulkanQueueWait.hasPendingFences(), "DXGI timeout clear must not erase pending VulkanQueueWait fences");
+
+		waitResult.set(VK10.VK_SUCCESS);
+		statusResult.set(VK10.VK_SUCCESS);
+		assertTrue(VulkanQueueWait.awaitPendingFences(100_000_000L));
+		assertEquals(2, destroyed.get(), "reaped fence must be destroyed once VK_SUCCESS is confirmed");
+		assertFalse(VulkanQueueWait.hasPendingFences());
+
+		waitResult.set(VK10.VK_ERROR_DEVICE_LOST);
+		assertEquals(VulkanQueueWait.Result.ERROR,
+			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "test-devlost"));
+		assertEquals(2, destroyed.get(), "errored fence must NOT be destroyed");
+		assertTrue(VulkanQueueWait.hasPendingFences());
+		assertFalse(VulkanQueueWait.awaitPendingFences(100_000_000L));
+	}
+
+	@Test
+	void dualQueueTeardownRecoversAfterGpuStallWithoutCrashingAndFailsCleanlyOnlyIfStillWedged() throws Exception {
+		AtomicInteger waitCalls = new AtomicInteger();
+		AtomicInteger failWait = new AtomicInteger(0);
+		VulkanAsyncPresenter.useTestHooks(new VulkanAsyncPresenter.Backend() {
+			@Override public void submit(VulkanQueue.Submission submission) {}
+			@Override public int present(VulkanAsyncPresenter.Jobs lane, VkQueue q, long sc, long sem, int img, long id) { return VK10.VK_SUCCESS; }
+			@Override public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice dev, long sc, long sem) { return VulkanAsyncPresenter.pack(VK10.VK_SUCCESS, 0); }
+			@Override public void waitQueueIdle(VkQueue q) {
+				waitCalls.incrementAndGet();
+				if (failWait.get() != 0) {
+					throw new IllegalStateException("Bounded dual-queue wait failed (TIMEOUT)");
+				}
+			}
+		}, () -> {});
+
+		VkQueue dual = allocate(VkQueue.class);
+		VulkanAsyncPresenter.setDualQueue(dual);
+		VulkanAsyncPresenter.markGpuDrainTimedOut();
+		VulkanAsyncPresenter.setDualQueue(null);
+		assertEquals(1, waitCalls.get());
+		assertFalse(VulkanAsyncPresenter.isDualQueueActive());
+
+		VulkanAsyncPresenter.resetForTest();
+		VulkanAsyncPresenter.setDualQueue(dual);
+		failWait.set(1);
+		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.setDualQueue(null));
+		assertFalse(VulkanAsyncPresenter.isDualQueueActive(), "dualQueue must be cleared even after failed teardown wait");
 	}
 
 	@SuppressWarnings("unchecked")

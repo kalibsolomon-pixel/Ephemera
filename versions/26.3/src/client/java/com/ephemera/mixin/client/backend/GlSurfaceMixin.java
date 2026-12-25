@@ -54,9 +54,10 @@ abstract class GlSurfaceMixin {
 			return;
 		}
 		Minecraft mc = Minecraft.getInstance();
-		boolean uncappedGameplay = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
-		boolean stickyTransient = !uncappedGameplay && this.ephemera$uncappedMode
-			&& GlDxgiAsyncPresenter.ownsCurrentFrame()
+		boolean owns = GlDxgiAsyncPresenter.ownsCurrentFrame();
+		boolean uncappedGameplay = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue()
+			&& (owns || !EphemeraPacerRuntime.isTransientDxgiState(mc));
+		boolean stickyTransient = !uncappedGameplay && this.ephemera$uncappedMode && owns
 			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc);
 		boolean allow = uncappedGameplay || stickyTransient;
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
@@ -100,7 +101,7 @@ abstract class GlSurfaceMixin {
 			true,
 			false,
 			priorSubmitIdx,
-			stickyTransient || EphemeraPacerRuntime.needsModalPromptDisplay(mc)
+			EphemeraPacerRuntime.needsDxgiPromptDisplay(mc)
 		)) {
 			if (glBridge != null) {
 				glBridge.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());

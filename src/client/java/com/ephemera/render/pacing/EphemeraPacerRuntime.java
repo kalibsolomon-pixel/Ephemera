@@ -274,11 +274,41 @@ public final class EphemeraPacerRuntime {
 	}
 
 	/**
-	 * True when the client is on an out-of-level or modal transition screen (disconnect, loading,
-	 * progress, overlay, or null level) that may render outside {@code runTick()} while
-	 * {@code frameUncappedThroughput} is still stale {@code true}, requiring prompt DXGI display.
-	 * Unlike {@link #isTransientDxgiState}, excludes plain unfocused gameplay so an uncapped
-	 * unfocused window never synchronously drains every frame.
+	 * True when fresh DXGI window ownership may be entered on this frame: requires an active,
+	 * focused, uncapped gameplay frame (not paused, out-of-level, or on a modal/menu screen so
+	 * removing an FPS cap while paused never re-enters DXGI until gameplay resumes).
+	 */
+	public static boolean canEnterDxgiFresh(Minecraft mc) {
+		return frameUncappedThroughput && !isTransientDxgiState(mc);
+	}
+
+	/**
+	 * True when a DXGI-presented frame needs a brief bounded prompt-display drain so it appears
+	 * immediately without waiting for another render tick:
+	 * - Any modal/out-of-level transition screen (disconnect, server reconfig, loading, progress,
+	 *   overlay, or null level), even if rendered outside {@code runTick()}.
+	 * - Any paused frame ({@code mc.isPaused()} or {@code PauseScreen}).
+	 * - Any rate-limited transient frame (e.g. unfocused FPS limiter active, {@code targetFps > 0}).
+	 * Plain uncapped unfocused gameplay ({@code targetFps <= 0}, in-level, unpaused, no modal
+	 * screen) returns {@code false} so it never pays a synchronous per-frame GPU drain.
+	 */
+	public static boolean needsDxgiPromptDisplay(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (needsModalPromptDisplay(mc) || mc.isPaused()) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen) {
+			return true;
+		}
+		return !frameUncappedThroughput && BUDGET.effectiveTargetFps() > 0;
+	}
+
+	/**
+	 * True when the client is on an out-of-level or modal transition screen (disconnect, server
+	 * reconfig, loading, progress, overlay, or null level) that may render outside
+	 * {@code runTick()} while {@code frameUncappedThroughput} is still stale {@code true}.
 	 */
 	public static boolean needsModalPromptDisplay(Minecraft mc) {
 		if (mc == null) {
@@ -296,7 +326,8 @@ public final class EphemeraPacerRuntime {
 				|| screen instanceof net.minecraft.client.gui.screens.ProgressScreen
 				|| screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen
 				|| screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen
-				|| screen instanceof net.minecraft.client.gui.screens.ConnectScreen;
+				|| screen instanceof net.minecraft.client.gui.screens.ConnectScreen
+				|| screen instanceof net.minecraft.client.gui.screens.multiplayer.ServerReconfigScreen;
 		}
 		return false;
 	}

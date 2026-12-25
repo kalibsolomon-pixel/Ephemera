@@ -8,7 +8,7 @@
  import com.mojang.renderpearl.backend.opengl.GlSurface;
  import com.mojang.renderpearl.backend.opengl.GlTexture;
  import net.minecraft.client.Minecraft;
-@@ -85,10 +84,12 @@
+@@ -86,10 +85,12 @@
  			bridge.ephemera$flushBeforeExternalPresent();
  			priorSubmitIdx = bridge.ephemera$currentSubmitIndex() - 1L;
  		}

@@ -870,9 +870,11 @@ public final class VulkanDxgiAsyncPresenter {
 			if (!c.quiesceAndDrain(renderSeq)) {
 				throw new IllegalStateException("Quiesce before resize failed: " + c.failureReason());
 			}
-			int waitRes = VK10.vkQueueWaitIdle(device.graphicsQueue().vkQueue());
-			if (waitRes != VK10.VK_SUCCESS) {
-				throw new IllegalStateException("vkQueueWaitIdle before resize failed with VkResult " + waitRes);
+			VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(
+				device.vkDevice(), device.graphicsQueue().vkQueue(), null,
+				VulkanQueueWait.RESIZE_WAIT_NS, "Vulkan->DXGI resize queue idle");
+			if (waitRes != VulkanQueueWait.Result.OK) {
+				throw new IllegalStateException("Bounded queue idle before resize failed (" + waitRes + ")");
 			}
 			queueIdleConfirmed = true;
 			VkDevice dev = device.vkDevice();
@@ -1070,13 +1072,15 @@ public final class VulkanDxgiAsyncPresenter {
 			// and never block indefinitely on it if an earlier timeline/worker/backpressure wait timed out.
 			if (asyncIdle && !effectiveSkipQueueWait) {
 				try {
-					int waitRes = VK10.vkQueueWaitIdle(od.graphicsQueue().vkQueue());
-					queueIdle = waitRes == VK10.VK_SUCCESS;
+					VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(
+						dev, od.graphicsQueue().vkQueue(), null,
+						VulkanQueueWait.RESIZE_WAIT_NS, "Vulkan->DXGI teardown queue idle");
+					queueIdle = waitRes == VulkanQueueWait.Result.OK;
 					if (!queueIdle) {
-						LOGGER.warn("vkQueueWaitIdle during Vulkan->DXGI teardown returned VkResult {}; deferring/leaking imports safely", waitRes);
+						LOGGER.warn("Bounded queue idle during Vulkan->DXGI teardown failed ({}); deferring/leaking imports safely", waitRes);
 					}
 				} catch (Throwable t) {
-					LOGGER.warn("vkQueueWaitIdle during Vulkan->DXGI teardown failed ({}); deferring/leaking imports safely", t.toString());
+					LOGGER.warn("Bounded queue idle during Vulkan->DXGI teardown failed ({}); deferring/leaking imports safely", t.toString());
 				}
 			}
 			// Never destroy Vulkan handles while a hung worker or un-idled graphics queue may still reference them.

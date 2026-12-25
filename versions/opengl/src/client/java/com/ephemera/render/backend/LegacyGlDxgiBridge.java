@@ -59,9 +59,10 @@ public final class LegacyGlDxgiBridge {
 			return false;
 		}
 		boolean vsync = vsyncKnown ? vsyncEnabled : (mc.options != null && mc.options.enableVsync().get());
-		boolean uncappedGameplay = !vsync && EphemeraPacerRuntime.allowGlDeepQueue();
-		boolean stickyTransient = !uncappedGameplay && !vsync
-			&& GlDxgiAsyncPresenter.ownsCurrentFrame()
+		boolean owns = GlDxgiAsyncPresenter.ownsCurrentFrame();
+		boolean uncappedGameplay = !vsync && EphemeraPacerRuntime.allowGlDeepQueue()
+			&& (owns || !EphemeraPacerRuntime.isTransientDxgiState(mc));
+		boolean stickyTransient = !uncappedGameplay && !vsync && owns
 			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc);
 		if (!uncappedGameplay && !stickyTransient) {
 			beforeNativeSwap();
@@ -95,7 +96,7 @@ public final class LegacyGlDxgiBridge {
 			true,
 			false,
 			0L,
-			stickyTransient || EphemeraPacerRuntime.needsModalPromptDisplay(mc)
+			EphemeraPacerRuntime.needsDxgiPromptDisplay(mc)
 		)) {
 			if (!recordCurrentFrameFence()) {
 				return false;
