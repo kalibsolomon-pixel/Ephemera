@@ -127,7 +127,7 @@
 +		vanilla.add(r, vanilla.options.prioritizeChunkUpdates());
  	}
  
-@@ -317,17 +236,9 @@
+@@ -325,17 +244,9 @@
  		vanilla.add(r, vanilla.options.menuBackgroundBlurriness());
  		r.add(new SettingRow.Action("jumpHud", h -> h.jump(DIAGNOSTICS, "ephemera.section.overlay")));
 -		toggles(r, c, "guiHudRefreshPacing", "guiHudLayerReplay");
@@ -147,14 +147,14 @@
 -		toggles(r, c, "guiHudFrameCache");
  	}
  
-@@ -364,5 +275,5 @@
+@@ -372,5 +283,5 @@
  		toggles(r, c, "signTextBackfaceCulling", "itemFrameCulling", "paintingBackfaceCulling", "weatherCulling", "cloudFaceCulling");
  		r.add(new SettingRow.Header("ephemera.section.particles"));
 -		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache", "particleGpuInstancing");
 +		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache");
  		r.add(choice(c, "maxParticlesPerSheet", PARTICLE_CAPS, v -> String.format(Locale.ROOT, "%,d", v)));
  	}
-@@ -422,61 +333,4 @@
+@@ -430,61 +341,4 @@
  		r.add(cameraToggle(c, "visualSmoothEyeHeight", "CameraSmoothEyeHeightMixin"));
  		r.add(cameraToggle(c, "visualSmoothThirdPersonCamera", "CameraSmoothZoomMixin"));
 -
@@ -216,14 +216,14 @@
 -			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
  	}
  
-@@ -587,6 +441,4 @@
+@@ -595,6 +449,4 @@
  		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> colors.text));
 -		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 -			() -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.capture", CaptureOptimizationService::statusLabel,
  			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : colors.secondary));
-@@ -621,10 +473,4 @@
+@@ -629,10 +481,4 @@
  			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
  			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : colors.secondary));
 -		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", SettingsTab::dynamicLightsStatus,
@@ -234,7 +234,7 @@
 -				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : colors.secondary)));
  		r.add(new SettingRow.Action("healthDetails", h -> {
  			List<SettingRow> report = new ArrayList<>();
-@@ -828,8 +674,8 @@
+@@ -836,8 +682,8 @@
  			ft.fps(), ft.median(), ft.onePercentLow(), ft.pointOnePercentLow(), ft.p99(),
  			EphemeraPacerRuntime.statusLine(),
 -			RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
@@ -245,7 +245,7 @@
 +			text("ephemera.ui.off"), text("ephemera.ui.off")
  		) + String.format(Locale.ROOT, "\nGameplay window %.1f s (%d frames)",
  			snapshot.samples() * snapshot.meanMs() / 1000, snapshot.samples())
-@@ -930,33 +776,4 @@
+@@ -938,33 +784,4 @@
  	}
  
 -	private static Component standDownComponent(StandDownPolicy.Reason reason) {

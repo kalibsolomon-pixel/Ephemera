@@ -20,6 +20,7 @@ final class BoundedPumpPolicyTest {
 		long peekCostNs = 1_000L;
 		long dispatchCostNs = 1_000L;
 		Runnable onEmptyPeek;
+		Runnable onMoveDiscard;
 		Msg last;
 
 		void post(int id) {
@@ -43,7 +44,8 @@ final class BoundedPumpPolicyTest {
 			while (it.hasNext()) {
 				Msg m = it.next();
 				long uId = Integer.toUnsignedLong(m.id);
-				if (uId >= uMin && uId <= uMax) {
+				// Mirror Win32 PeekMessageW: WM_QUIT is always retrieved regardless of filter.
+				if (m.id == BoundedPumpPolicy.WM_QUIT || (uId >= uMin && uId <= uMax)) {
 					it.remove();
 					last = m;
 					return true;
@@ -74,16 +76,41 @@ final class BoundedPumpPolicyTest {
 		public void repostQuit(long exitCode) {
 			repostedQuits.add(exitCode);
 		}
+
+		@Override
+		public int discardPendingMouseMove() {
+			nowNs += peekCostNs;
+			if (onMoveDiscard != null) {
+				Runnable hook = onMoveDiscard;
+				onMoveDiscard = null;
+				hook.run();
+			}
+			var it = queue.iterator();
+			while (it.hasNext()) {
+				Msg m = it.next();
+				if (m.id == BoundedPumpPolicy.WM_QUIT) {
+					it.remove();
+					repostQuit(m.wParam);
+					return BoundedPumpPolicy.DISCARD_WM_QUIT;
+				}
+				if (m.id == BoundedPumpPolicy.WM_MOUSEMOVE) {
+					it.remove();
+					return BoundedPumpPolicy.DISCARD_REMOVED;
+				}
+			}
+			return BoundedPumpPolicy.DISCARD_NONE;
+		}
 	}
 
 	@Test
-	void drainsButtonsThenKeysThenHighRangeWhileSkippingMouseMove() {
+	void drainsButtonsThenKeysAndWmNullThenHighRangeWhileSkippingMouseMove() {
 		var policy = new BoundedPumpPolicy();
 		var ops = new FakeOps();
 		var metrics = new BoundedPumpPolicy.PollMetrics();
 
 		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
-		ops.post(0x0100); // WM_KEYDOWN
+		ops.post(BoundedPumpPolicy.WM_NULL);
+		ops.post(BoundedPumpPolicy.WM_KEYDOWN);
 		ops.post(0x0401); // WM_USER + 1
 		ops.post(0x0201); // WM_LBUTTONDOWN
 		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
@@ -91,16 +118,15 @@ final class BoundedPumpPolicyTest {
 		assertTrue(policy.poll(ops, metrics));
 		assertFalse(metrics.handoffVanilla);
 		assertFalse(metrics.budgetExhausted);
-		assertEquals(List.of(0x0201, 0x0100, 0x0401), ops.dispatched);
-		assertEquals(3, metrics.messagesDispatched);
-		// Button message triggers removal of at most ONE stale WM_MOUSEMOVE without dispatching it.
+		assertEquals(List.of(0x0201, BoundedPumpPolicy.WM_NULL, BoundedPumpPolicy.WM_KEYDOWN, 0x0401), ops.dispatched);
+		assertEquals(4, metrics.messagesDispatched);
 		assertEquals(1, metrics.staleMovesRemoved);
 		assertEquals(1, ops.queue.size(), "Only one stale WM_MOUSEMOVE should be removed per poll");
 		assertEquals(BoundedPumpPolicy.WM_MOUSEMOVE, ops.queue.peekFirst().id);
 	}
 
 	@Test
-	void repostsWmQuitAndHandsOffToVanilla() {
+	void repostsWmQuitInMainLoopAndDuringStaleMoveCleanup() {
 		var policy = new BoundedPumpPolicy();
 		var ops = new FakeOps();
 		var metrics = new BoundedPumpPolicy.PollMetrics();
@@ -111,6 +137,16 @@ final class BoundedPumpPolicyTest {
 		assertEquals(BoundedPumpPolicy.HANDOFF_WM_QUIT, metrics.handoffReason);
 		assertEquals(List.of(42L), ops.repostedQuits);
 		assertTrue(ops.dispatched.isEmpty());
+
+		// Inject WM_QUIT specifically when the final stale-move cleanup peek executes.
+		var cleanupPolicy = new BoundedPumpPolicy();
+		var cleanupOps = new FakeOps();
+		cleanupOps.onMoveDiscard = () -> cleanupOps.post(BoundedPumpPolicy.WM_QUIT, 99L, null);
+		assertFalse(cleanupPolicy.poll(cleanupOps, metrics));
+		assertTrue(metrics.handoffVanilla);
+		assertEquals(BoundedPumpPolicy.HANDOFF_WM_QUIT, metrics.handoffReason);
+		assertEquals(List.of(99L), cleanupOps.repostedQuits, "WM_QUIT during stale-move cleanup must be reposted");
+		assertEquals(0, metrics.staleMovesRemoved);
 	}
 
 	@Test
@@ -120,7 +156,7 @@ final class BoundedPumpPolicyTest {
 
 		var focusOps = new FakeOps();
 		focusOps.post(BoundedPumpPolicy.WM_KILLFOCUS);
-		focusOps.post(0x0100);
+		focusOps.post(BoundedPumpPolicy.WM_KEYDOWN);
 		assertFalse(policy.poll(focusOps, metrics));
 		assertEquals(BoundedPumpPolicy.HANDOFF_LIFECYCLE, metrics.handoffReason);
 		assertEquals(List.of(BoundedPumpPolicy.WM_KILLFOCUS), focusOps.dispatched);
@@ -145,20 +181,72 @@ final class BoundedPumpPolicyTest {
 		assertEquals(BoundedPumpPolicy.HANDOFF_STUCK_MODIFIER, metrics.handoffReason);
 		assertTrue(stuckOps.dispatched.isEmpty());
 
-		// Eligibility lost via synchronous sent message during an empty PeekMessage.
 		var sentOps = new FakeOps();
 		sentOps.onEmptyPeek = () -> sentOps.eligible = false;
 		assertFalse(policy.poll(sentOps, metrics));
 		assertEquals(BoundedPumpPolicy.HANDOFF_LOST_ELIGIBILITY, metrics.handoffReason);
 
-		// Eligibility lost via callback during dispatch (e.g. pressing Esc opens PauseScreen).
 		var escOps = new FakeOps();
-		escOps.post(0x0100, 0x1BL, () -> escOps.eligible = false);
-		escOps.post(0x0101);
+		escOps.post(BoundedPumpPolicy.WM_KEYDOWN, 0x1BL, () -> escOps.eligible = false);
+		escOps.post(BoundedPumpPolicy.WM_KEYUP);
 		assertFalse(policy.poll(escOps, metrics));
 		assertEquals(BoundedPumpPolicy.HANDOFF_LOST_ELIGIBILITY, metrics.handoffReason);
-		assertEquals(List.of(0x0100), escOps.dispatched);
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), escOps.dispatched);
 		assertEquals(1, escOps.queue.size());
+	}
+
+	@Test
+	void preventsKeyboardStarvationWhenFirstPeekExceedsBudgetRepeatedly() {
+		var policy = new BoundedPumpPolicy(300_000L, 64, 50_000_000L);
+		var ops = new FakeOps();
+		var metrics = new BoundedPumpPolicy.PollMetrics();
+
+		// Empty button peek consumes 350 us (> 300 us budget) while WM_KEYUP waits in Range 1.
+		ops.peekCostNs = 350_000L;
+		ops.post(BoundedPumpPolicy.WM_KEYUP);
+
+		// Poll 1: Range 0 empty peek exhausts budget -> rotates nextStartRange to Range 1.
+		assertTrue(policy.poll(ops, metrics));
+		assertTrue(metrics.budgetExhausted);
+		assertTrue(ops.dispatched.isEmpty());
+
+		// Poll 2: Starts directly on Range 1 and delivers WM_KEYUP immediately (never starved!).
+		// Because Range 1 peek also exceeds 300 us, the 2nd consecutive budget exit hands off to vanilla.
+		assertFalse(policy.poll(ops, metrics));
+		assertTrue(metrics.budgetExhausted);
+		assertEquals(BoundedPumpPolicy.HANDOFF_BUDGET_STARVATION, metrics.handoffReason);
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYUP), ops.dispatched,
+			"Pending WM_KEYUP must be delivered on the next poll instead of starving behind slow button peeks");
+	}
+
+	@Test
+	void clearsPendingMouseMovesBeforeDispatchingControlKeyForAltGrSafety() {
+		var policy = new BoundedPumpPolicy();
+		var ops = new FakeOps();
+		var metrics = new BoundedPumpPolicy.PollMetrics();
+
+		boolean[] queueHadMoveDuringCtrlDispatch = {true};
+		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
+		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
+		ops.post(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, () -> {
+			queueHadMoveDuringCtrlDispatch[0] = ops.queue.stream()
+				.anyMatch(m -> m.id == BoundedPumpPolicy.WM_MOUSEMOVE);
+		});
+
+		assertTrue(policy.poll(ops, metrics));
+		assertFalse(queueHadMoveDuringCtrlDispatch[0],
+			"Pending WM_MOUSEMOVE must be removed before dispatching VK_CONTROL so AltGr peek works");
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), ops.dispatched);
+		assertEquals(2, metrics.staleMovesRemoved);
+
+		// If WM_QUIT arrives during the VK_CONTROL move drain, VK_CONTROL is still dispatched and WM_QUIT is reposted.
+		var quitOps = new FakeOps();
+		quitOps.post(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, null);
+		quitOps.onMoveDiscard = () -> quitOps.post(BoundedPumpPolicy.WM_QUIT, 55L, null);
+		assertFalse(policy.poll(quitOps, metrics));
+		assertEquals(BoundedPumpPolicy.HANDOFF_WM_QUIT, metrics.handoffReason);
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), quitOps.dispatched);
+		assertEquals(List.of(55L), quitOps.repostedQuits);
 	}
 
 	@Test
@@ -166,25 +254,23 @@ final class BoundedPumpPolicyTest {
 		var policy = new BoundedPumpPolicy(100_000L, 4, 50_000_000L);
 		var metrics = new BoundedPumpPolicy.PollMetrics();
 
-		// Message cap
 		var capOps = new FakeOps();
-		for (int i = 0; i < 6; i++) capOps.post(0x0100);
+		for (int i = 0; i < 6; i++) capOps.post(BoundedPumpPolicy.WM_KEYDOWN);
 		assertTrue(policy.poll(capOps, metrics));
 		assertTrue(metrics.budgetExhausted);
 		assertEquals(4, metrics.messagesDispatched);
 		assertEquals(2, capOps.queue.size());
 
-		// Time cap
+		var timePolicy = new BoundedPumpPolicy(100_000L, 4, 50_000_000L);
 		var timeOps = new FakeOps();
 		timeOps.dispatchCostNs = 60_000L;
-		timeOps.post(0x0100);
-		timeOps.post(0x0100);
-		timeOps.post(0x0100);
-		assertTrue(policy.poll(timeOps, metrics));
+		timeOps.post(BoundedPumpPolicy.WM_KEYDOWN);
+		timeOps.post(BoundedPumpPolicy.WM_KEYDOWN);
+		timeOps.post(BoundedPumpPolicy.WM_KEYDOWN);
+		assertTrue(timePolicy.poll(timeOps, metrics));
 		assertTrue(metrics.budgetExhausted);
 		assertEquals(2, metrics.messagesDispatched);
 
-		// 50 ms stale-move cleanup interval
 		var movePolicy = new BoundedPumpPolicy(300_000L, 64, 50_000_000L);
 		var moveOps = new FakeOps();
 		moveOps.post(BoundedPumpPolicy.WM_MOUSEMOVE);
@@ -192,10 +278,10 @@ final class BoundedPumpPolicyTest {
 		moveOps.post(BoundedPumpPolicy.WM_MOUSEMOVE);
 		assertTrue(movePolicy.poll(moveOps, metrics));
 		assertEquals(1, metrics.staleMovesRemoved, "First poll cleans up one stale move");
-		moveOps.nowNs += 10_000_000L; // +10 ms (< 50 ms)
+		moveOps.nowNs += 10_000_000L;
 		assertTrue(movePolicy.poll(moveOps, metrics));
 		assertEquals(0, metrics.staleMovesRemoved, "Within 50 ms without clicks, skips WM_MOUSEMOVE peek");
-		moveOps.nowNs += 50_000_000L; // +50 ms
+		moveOps.nowNs += 50_000_000L;
 		assertTrue(movePolicy.poll(moveOps, metrics));
 		assertEquals(1, metrics.staleMovesRemoved, "After 50 ms, removes one stale move");
 	}

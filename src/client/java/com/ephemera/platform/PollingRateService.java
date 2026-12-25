@@ -2,17 +2,21 @@ package com.ephemera.platform;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.platform.PollingRateMonitor;
+import com.ephemera.ui.EphemeraSettingsScreen;
 import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.toasts.SystemToast;
+import net.minecraft.client.gui.screens.PauseScreen;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.options.OptionsSubScreen;
 import net.minecraft.network.chat.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Client-side owner of {@link PollingRateMonitor}: tracks mouse report frequency during active
- * gameplay, logs explicit input-mode transitions, and delivers a one-time non-intrusive
- * {@link SystemToast} once the player leaves active combat if sustained high polling rates
+ * Windows gameplay, logs explicit input-mode transitions, and delivers a one-time non-intrusive
+ * {@link SystemToast} only on non-combat menu screens if sustained high polling rates
  * (&ge; 2,500 Hz) repeatedly coincide with &ge; 3 ms input-poll stalls.
  */
 public final class PollingRateService {
@@ -26,29 +30,40 @@ public final class PollingRateService {
 
 	/** Worker-thread safe: increments lock-free packet counter from Win32BufferedRawMouse. */
 	public static void recordBufferedPackets(int packetCount) {
-		MONITOR.recordBufferedPackets(packetCount);
+		if (Win32DisplayRuntime.IS_WINDOWS) {
+			MONITOR.recordBufferedPackets(packetCount);
+		}
 	}
 
 	/** Render thread: counts an accepted nonzero vanilla raw mouse move during grabbed gameplay. */
 	public static void recordVanillaRawMove() {
-		MONITOR.recordVanillaRawMove(System.nanoTime());
+		if (Win32DisplayRuntime.IS_WINDOWS) {
+			MONITOR.recordVanillaRawMove(System.nanoTime());
+		}
 	}
 
 	/** Render thread: called on world join/unload, server transfer, or settings change. */
 	public static void onLifecycleTransition() {
-		MONITOR.onLifecycleTransition(System.nanoTime());
+		if (Win32DisplayRuntime.IS_WINDOWS) {
+			MONITOR.onLifecycleTransition(System.nanoTime());
+		}
 	}
 
 	/**
 	 * Render thread: updates active input context once per frame, logs gameplay input-mode
-	 * transitions cleanly, and delivers any pending warning toast only when safe (menu/ungrabbed).
+	 * transitions cleanly, and delivers any pending warning toast only on non-combat menu screens.
 	 */
 	public static void onFrameContext(Minecraft mc, boolean bufferedActive, boolean boundedPollActive, long nowNs) {
+		if (!Win32DisplayRuntime.IS_WINDOWS) {
+			return;
+		}
 		if (mc == null) {
 			MONITOR.onFrameContext(false, false, false, false, nowNs);
 			return;
 		}
-		boolean screenOpen = mc.gui != null && (mc.gui.screen() != null || mc.gui.overlay() != null);
+		Screen screen = mc.gui != null ? mc.gui.screen() : null;
+		boolean overlayOpen = mc.gui != null && mc.gui.overlay() != null;
+		boolean screenOpen = screen != null || overlayOpen;
 		boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
 		boolean foregroundGameplay = mc.level != null
 			&& mc.isWindowActive()
@@ -68,9 +83,15 @@ public final class PollingRateService {
 			}
 		}
 
-		// Deliver the one-time warning toast ONLY when the player is safely out of active combat
-		// (a menu/screen is open or the cursor is ungrabbed).
-		boolean safeToShowToast = screenOpen || !grabbed || mc.level == null;
+		// Deliver the one-time warning toast ONLY on non-combat menu screens (never mid-fight,
+		// and never on transient gameplay screens like inventory or chat).
+		boolean safeToShowToast = !overlayOpen && (
+			mc.level == null
+				|| mc.isPaused()
+				|| screen instanceof PauseScreen
+				|| screen instanceof EphemeraSettingsScreen
+				|| screen instanceof OptionsSubScreen
+		);
 		if (safeToShowToast && MONITOR.isWarningPending()) {
 			boolean enabled = EphemeraCommon.config().highPollingRateWarning;
 			int hz = MONITOR.consumePendingWarningIfSafe(true, enabled);
@@ -94,17 +115,19 @@ public final class PollingRateService {
 
 	/** Render thread: called immediately after an actual executed OS input poll. */
 	public static void onPollCompleted(long pollDurationNs, long nowNs) {
-		MONITOR.onPollCompleted(pollDurationNs, nowNs, EphemeraCommon.config().highPollingRateWarning);
+		if (Win32DisplayRuntime.IS_WINDOWS) {
+			MONITOR.onPollCompleted(pollDurationNs, nowNs, EphemeraCommon.config().highPollingRateWarning);
+		}
 	}
 
 	/** Rounded last trustworthy mouse report rate in Hz for Settings UI, or 0 if not measured yet. */
 	public static int displayedHz() {
-		return MONITOR.displayedHz();
+		return Win32DisplayRuntime.IS_WINDOWS ? MONITOR.displayedHz() : 0;
 	}
 
 	/** Unrounded observed mouse report rate in Hz for diagnostics. */
 	public static int rawObservedHz() {
-		return MONITOR.rawObservedHz();
+		return Win32DisplayRuntime.IS_WINDOWS ? MONITOR.rawObservedHz() : 0;
 	}
 
 	/** Human-readable current active input mode label for diagnostics. */

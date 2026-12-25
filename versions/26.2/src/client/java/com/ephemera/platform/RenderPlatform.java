@@ -385,8 +385,18 @@ public final class RenderPlatform {
 		return Win32BoundedPump.isEnabled();
 	}
 
+	/** Runs the bounded Win32 poll pump when supported on this version. */
+	public static boolean tryBoundedWin32Poll(com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics metrics) {
+		return Win32BoundedPump.tryPoll(metrics);
+	}
+
 	/** Forces the next OS event poll to run vanilla {@code glfwPollEvents()}. */
 	public static void forceVanillaNextPoll() {
 		Win32BoundedPump.forceVanillaNextPoll();
+	}
+
+	/** Clears the one-shot vanilla poll flag after vanilla {@code glfwPollEvents()} finishes. */
+	public static void clearForceVanillaNextPoll() {
+		Win32BoundedPump.clearForceVanillaNextPoll();
 	}
 }

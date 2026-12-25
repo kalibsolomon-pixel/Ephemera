@@ -2,7 +2,7 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.core.platform.BoundedPumpPolicy;
 import com.ephemera.platform.PollingRateService;
-import com.ephemera.platform.Win32BoundedPump;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -13,9 +13,9 @@ import org.spongepowered.asm.mixin.injection.At;
 
 /**
  * Gates redundant {@code GLFW.glfwPollEvents()} calls during active buffered-raw-mouse gameplay,
- * routes eligible foreground polls through {@link Win32BoundedPump} (skipping legacy
- * {@code WM_MOUSEMOVE} synthesis while prioritizing clicks/keys), and measures matched wall time
- * and render-thread CPU cycles for every executed poll.
+ * routes eligible foreground polls through {@link RenderPlatform#tryBoundedWin32Poll} (skipping
+ * legacy {@code WM_MOUSEMOVE} synthesis while prioritizing clicks/keys on supported versions), and
+ * measures matched wall time and render-thread CPU cycles for every executed poll.
  */
 @Mixin(RenderSystem.class)
 abstract class RenderSystemPollEventsMixin {
@@ -35,8 +35,10 @@ abstract class RenderSystemPollEventsMixin {
 		long startCycles = FrameStallDiagnostics.isEnabled() ? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
 		boolean ranBounded = false;
 		boolean ranVanilla = false;
+		POLL_METRICS.reset();
 		try {
-			ranBounded = Win32BoundedPump.tryPoll(POLL_METRICS);
+			ranBounded = RenderPlatform.isBoundedWin32PollActive()
+				&& RenderPlatform.tryBoundedWin32Poll(POLL_METRICS);
 			if (ranBounded) {
 				if (POLL_METRICS.budgetExhausted) {
 					Win32DisplayRuntime.forceNextPollEvents();
@@ -46,7 +48,7 @@ abstract class RenderSystemPollEventsMixin {
 				try {
 					original.call();
 				} finally {
-					Win32BoundedPump.clearForceVanillaNextPoll();
+					RenderPlatform.clearForceVanillaNextPoll();
 				}
 			}
 		} finally {

@@ -43,7 +43,7 @@ def shared = [
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]
 // 1.21.11 has neither the split light map nor the material record these helpers are for.
-def excluded = ['platform/VulkanFeatureDefs', 'platform/ModelSubmitUv'] +
+def excluded = ['platform/VulkanFeatureDefs', 'platform/ModelSubmitUv', 'platform/Win32BoundedPump'] +
 	(remapped ? ['engine/client/LightmapInputs', 'engine/client/ModelInterning'] : [])
 def expectedMixins = [main: [], client: []]
 // Where these two versions keep the screen, the overlay, the HUD text and the camera.

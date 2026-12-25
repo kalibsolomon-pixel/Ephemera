@@ -24,8 +24,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Dedicated high-priority Windows off-thread raw mouse input reader using
- * {@code GetRawInputBuffer} on a private {@code HWND_MESSAGE} window.
+ * Dedicated Windows off-thread raw mouse input reader using {@code GetRawInputBuffer} on a private
+ * {@code HWND_MESSAGE} window (normal priority on HighQoS P-cores by default so it never preempts
+ * the render thread).
  *
  * <p>Decouples high-polling-rate (1,000–8,000 Hz) raw mouse motion from the render thread's
  * {@code glfwPollEvents()} loop and GPU swap/present waits without subclassing GLFW's window
@@ -105,7 +106,7 @@ public final class Win32BufferedRawMouse {
 	private static long diagLastReportNs;
 	/** Coordinates bounded deactivate handoff so RIDEV_REMOVE finishes before GLFW re-configures cursor mode. */
 	private static final Object SYNC_LOCK = new Object();
-	/** Maximum time deactivate() waits for the MAX_PRIORITY input thread to finish RIDEV_REMOVE (~10-50 us typical). */
+	/** Maximum time deactivate() waits for the off-thread input worker to finish RIDEV_REMOVE (~10-50 us typical). */
 	private static final long DEACTIVATE_SYNC_TIMEOUT_NS = 5_000_000L;
 	/** Re-armed once per frame so GLFW cursor callbacks (up to the mouse polling rate) post at most one reassert. */
 	private static boolean reassertArmed = true;
@@ -347,7 +348,7 @@ public final class Win32BufferedRawMouse {
 	 * Deactivates capture asynchronously without blocking the render thread. Safe on GUI open
 	 * ({@code MouseHandler.releaseMouse}), where GLFW switches to normal cursor mode rather than
 	 * claiming {@code WM_INPUT}; {@code desiredRegistered = false} immediately stops delta consumption
-	 * and the high-priority input thread applies {@code RIDEV_REMOVE} in FIFO generation order.
+	 * and the off-thread input worker applies {@code RIDEV_REMOVE} in FIFO generation order.
 	 */
 	public static void deactivateAsync() {
 		stopTiming();
@@ -838,8 +839,9 @@ public final class Win32BufferedRawMouse {
 				}
 				deliverMotion(batch, active);
 			}
-			if (bytesRead > 0 && bytesRead < (RAW_BUFFER_BYTES >>> 1)) {
-				// Normal 1-2 packet wake: avoid a guaranteed-empty second GetRawInputBuffer syscall.
+			if (count < 64) {
+				// Normal wake (buffer holds ~170 x64 mouse records in 8192 bytes, and GetRawInputBuffer
+				// leaves *pcbSize unchanged on success): avoid a guaranteed-empty second syscall.
 				// The caller's PM_NOREMOVE peek loops immediately if another packet arrived.
 				break;
 			}

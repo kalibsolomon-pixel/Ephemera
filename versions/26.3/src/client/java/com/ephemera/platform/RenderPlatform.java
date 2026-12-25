@@ -387,5 +387,13 @@ public final class RenderPlatform {
 	}
 
 	/** No-op on SDL3 builds. */
+	public static boolean tryBoundedWin32Poll(com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics metrics) {
+		return false;
+	}
+
+	/** No-op on SDL3 builds. */
 	public static void forceVanillaNextPoll() {}
+
+	/** No-op on SDL3 builds. */
+	public static void clearForceVanillaNextPoll() {}
 }

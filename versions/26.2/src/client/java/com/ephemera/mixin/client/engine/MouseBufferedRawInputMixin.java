@@ -2,7 +2,7 @@ package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.platform.PollingRateService;
-import com.ephemera.platform.Win32BoundedPump;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
@@ -74,7 +74,7 @@ abstract class MouseBufferedRawInputMixin {
 				this.ignoreFirstMove = false;
 			}
 			Win32DisplayRuntime.forceNextPollEvents();
-			Win32BoundedPump.forceVanillaNextPoll();
+			RenderPlatform.forceVanillaNextPoll();
 			Win32BufferedRawMouse.reassertRegistrationAsync();
 			ci.cancel();
 		} else if (this.mouseGrabbed

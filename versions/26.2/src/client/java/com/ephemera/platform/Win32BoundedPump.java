@@ -1,7 +1,6 @@
 package com.ephemera.platform;
 
 import com.ephemera.core.platform.BoundedPumpPolicy;
-import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.glfw.GLFW;
@@ -20,8 +19,8 @@ import org.slf4j.LoggerFactory;
  * <p>Uses filtered {@code PeekMessageW} ranges that skip {@code WM_MOUSEMOVE} ({@code 0x0200}) so
  * 4–8 kHz legacy mouse-move synthesis cannot stall the render thread while Ephemera's off-thread
  * {@code GetRawInputBuffer} reader handles camera motion. Any lifecycle, focus, reclaim,
- * {@code WM_QUIT}, sticky-keys, stuck Shift/Win, or exception condition immediately hands off to
- * vanilla {@code GLFW.glfwPollEvents()}.
+ * {@code WM_QUIT}, sticky-keys, stuck Shift/Win, or sustained budget-starvation condition
+ * immediately hands off to vanilla {@code GLFW.glfwPollEvents()}.
  *
  * <p>Kill-switch: {@code -Dephemera.win32.boundedPoll=false}.
  */
@@ -47,6 +46,7 @@ public final class Win32BoundedPump {
 	private static long pGetKeyState;
 	private static long pPostQuitMessage;
 	private static MSG msg;
+	private static MSG moveMsg;
 	private static long cachedWindowHandle;
 
 	private static final BoundedPumpPolicy.Ops OPS = new BoundedPumpPolicy.Ops() {
@@ -92,6 +92,24 @@ public final class Win32BoundedPump {
 				JNI.invokeV((int) exitCode, pPostQuitMessage);
 			}
 		}
+
+		@Override
+		public int discardPendingMouseMove() {
+			if (!User32.PeekMessage(moveMsg, 0L, BoundedPumpPolicy.WM_MOUSEMOVE, BoundedPumpPolicy.WM_MOUSEMOVE, User32.PM_REMOVE)) {
+				return BoundedPumpPolicy.DISCARD_NONE;
+			}
+			int id = moveMsg.message();
+			if (id == BoundedPumpPolicy.WM_QUIT) {
+				repostQuit(moveMsg.wParam());
+				return BoundedPumpPolicy.DISCARD_WM_QUIT;
+			}
+			if (id == BoundedPumpPolicy.WM_MOUSEMOVE) {
+				return BoundedPumpPolicy.DISCARD_REMOVED;
+			}
+			User32.TranslateMessage(moveMsg);
+			User32.DispatchMessage(moveMsg);
+			return BoundedPumpPolicy.DISCARD_OTHER;
+		}
 	};
 
 	private Win32BoundedPump() {}
@@ -131,9 +149,15 @@ public final class Win32BoundedPump {
 		} catch (Throwable t) {
 			sessionDisabled = true;
 			metrics.reset();
-			LOGGER.warn("Win32 bounded message pump disabled for this session; falling back to vanilla GLFW: {}",
+			LOGGER.warn("Win32 bounded message pump disabled after exception; propagating to crash handler: {}",
 				t.toString());
-			return false;
+			if (t instanceof Error err) {
+				throw err;
+			}
+			if (t instanceof RuntimeException re) {
+				throw re;
+			}
+			throw new RuntimeException(t);
 		} finally {
 			inPoll = false;
 		}
@@ -141,7 +165,7 @@ public final class Win32BoundedPump {
 
 	private static boolean ensureInitialized() {
 		if (initialized) {
-			return !sessionDisabled && msg != null;
+			return !sessionDisabled && msg != null && moveMsg != null;
 		}
 		initialized = true;
 		try {
@@ -154,6 +178,7 @@ public final class Win32BoundedPump {
 				return false;
 			}
 			msg = MSG.calloc();
+			moveMsg = MSG.calloc();
 			LOGGER.info("Enabled bounded Win32 message pump for off-thread raw mouse gameplay");
 			return true;
 		} catch (Throwable t) {
@@ -179,8 +204,7 @@ public final class Win32BoundedPump {
 			|| mc.mouseHandler == null
 			|| !mc.mouseHandler.isMouseGrabbed()
 			|| mc.getWindow() == null
-			|| RenderPlatform.isWindowMinimized(mc)
-			|| CaptureOptimizationService.isCaptureActive()) {
+			|| RenderPlatform.isWindowMinimized(mc)) {
 			cachedWindowHandle = 0L;
 			return false;
 		}

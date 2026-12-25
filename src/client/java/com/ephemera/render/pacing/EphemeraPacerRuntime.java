@@ -468,7 +468,8 @@ public final class EphemeraPacerRuntime {
 				&& !overlayOpen
 				&& !mc.isPaused()
 				&& !RenderPlatform.isWindowMinimized(mc);
-			FrameStallDiagnostics.setFrameForegroundGameplay(activeGrabbedGameplay);
+			FrameStallDiagnostics.beginInputDiagFrame(
+				activeGrabbedGameplay, PollingRateService.activeModeLabel(), PollingRateService.rawObservedHz());
 			// Only throttle glfwPollEvents() while Ephemera's off-thread raw mouse worker actively
 			// owns WM_INPUT. When buffered raw mouse is OFF, vanilla GLFW must poll every frame so
 			// high-FPS aiming never drops frames between polls.

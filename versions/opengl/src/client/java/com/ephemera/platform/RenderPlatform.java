@@ -158,5 +158,13 @@ public final class RenderPlatform {
 	}
 
 	/** No-op until bounded pump is ported to legacy OpenGL builds. */
+	public static boolean tryBoundedWin32Poll(com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics metrics) {
+		return false;
+	}
+
+	/** No-op until bounded pump is ported to legacy OpenGL builds. */
 	public static void forceVanillaNextPoll() {}
+
+	/** No-op until bounded pump is ported to legacy OpenGL builds. */
+	public static void clearForceVanillaNextPoll() {}
 }

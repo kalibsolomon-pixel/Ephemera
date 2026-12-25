@@ -5,14 +5,27 @@ package com.ephemera.core.platform;
  * off-thread raw mouse input enabled.
  *
  * <p>Drains non-{@code WM_MOUSEMOVE} messages in priority order (mouse buttons/wheel first, then
- * keyboard/system/window messages, then high-range messages) up to a tight per-poll time and
- * message budget so 4–8 kHz legacy {@code WM_MOUSEMOVE} traffic cannot stall the render thread.
- * Re-checks eligibility after every peek and dispatch (Win32 {@code PeekMessage} synchronously
- * delivers sent messages that can invoke window callbacks), preserves {@code WM_QUIT} via
- * {@link Ops#repostQuit}, never drops removed messages, and immediately hands off to vanilla
- * {@code glfwPollEvents()} on any lifecycle, focus, reclaim, stuck-modifier, or eligibility change.
+ * keyboard/system/window messages including {@code WM_NULL}, then high-range messages up to
+ * {@code 0xFFFF}) up to a tight per-poll time and message budget so 4–8 kHz legacy
+ * {@code WM_MOUSEMOVE} traffic cannot stall the render thread.
+ *
+ * <p>Key safety invariants:
+ * <ul>
+ *   <li>Rotates the starting range after a budget exit and hands off to vanilla after two
+ *       consecutive budget exits so keyboard releases and lifecycle messages can never starve
+ *       behind slow button peeks.</li>
+ *   <li>Clears pending {@code WM_MOUSEMOVE} into a separate message buffer immediately before
+ *       dispatching {@code VK_CONTROL} key events so GLFW's AltGr detection peek does not see a
+ *       stale mouse move instead of the paired Right Alt message.</li>
+ *   <li>Checks for {@code WM_QUIT} on EVERY {@code PeekMessageW} call (including stale-move
+ *       cleanup, since Windows delivers {@code WM_QUIT} regardless of message filter), reposts it
+ *       via {@link Ops#repostQuit}, and hands off to vanilla immediately.</li>
+ *   <li>Re-checks eligibility after every peek and dispatch (catching synchronous sent messages)
+ *       and never drops a removed message.</li>
+ * </ul>
  */
 public final class BoundedPumpPolicy {
+	public static final int WM_NULL = 0x0000;
 	public static final int WM_DESTROY = 0x0002;
 	public static final int WM_MOVE = 0x0003;
 	public static final int WM_SIZE = 0x0005;
@@ -25,6 +38,10 @@ public final class BoundedPumpPolicy {
 	public static final int WM_DISPLAYCHANGE = 0x007E;
 	public static final int WM_INPUT_DEVICE_CHANGE = 0x00FE;
 	public static final int WM_INPUT = 0x00FF;
+	public static final int WM_KEYDOWN = 0x0100;
+	public static final int WM_KEYUP = 0x0101;
+	public static final int WM_SYSKEYDOWN = 0x0104;
+	public static final int WM_SYSKEYUP = 0x0105;
 	public static final int WM_SYSCOMMAND = 0x0112;
 	public static final int WM_MOUSEMOVE = 0x0200;
 	public static final int WM_BUTTON_MIN = 0x0201;
@@ -35,14 +52,23 @@ public final class BoundedPumpPolicy {
 	public static final int WM_EXITSIZEMOVE = 0x0232;
 	public static final int WM_DPICHANGED = 0x02E0;
 
-	public static final int RANGE_LOW_MIN = 0x0001;
+	public static final long VK_CONTROL = 0x11L;
+
+	public static final int RANGE_LOW_MIN = 0x0000;
 	public static final int RANGE_LOW_MAX = 0x01FF;
 	public static final int RANGE_HIGH_MIN = 0x020F;
-	public static final int RANGE_HIGH_MAX = 0xFFFFFFFF;
+	public static final int RANGE_HIGH_MAX = 0xFFFF;
 
 	public static final long DEFAULT_MAX_BUDGET_NS = 300_000L;
 	public static final int DEFAULT_MAX_MESSAGES = 64;
 	public static final long DEFAULT_STALE_MOVE_CLEANUP_NS = 50_000_000L;
+	public static final int MAX_CONSECUTIVE_BUDGET_EXITS = 2;
+	private static final int MAX_ALTGR_MOVE_DRAINS = 4;
+
+	public static final int DISCARD_NONE = 0;
+	public static final int DISCARD_REMOVED = 1;
+	public static final int DISCARD_WM_QUIT = 2;
+	public static final int DISCARD_OTHER = 3;
 
 	public static final int HANDOFF_NONE = 0;
 	public static final int HANDOFF_INELIGIBLE = 1;
@@ -51,6 +77,7 @@ public final class BoundedPumpPolicy {
 	public static final int HANDOFF_LIFECYCLE = 4;
 	public static final int HANDOFF_WM_INPUT = 5;
 	public static final int HANDOFF_LOST_ELIGIBILITY = 6;
+	public static final int HANDOFF_BUDGET_STARVATION = 7;
 
 	/** Win32 / GLFW operations injected by the platform adapter or unit tests. */
 	public interface Ops {
@@ -76,6 +103,16 @@ public final class BoundedPumpPolicy {
 
 		/** Re-posts {@code WM_QUIT} via {@code PostQuitMessage} so vanilla GLFW observes shutdown. */
 		void repostQuit(long exitCode);
+
+		/**
+		 * Removes at most one queued {@code WM_MOUSEMOVE} using a separate message buffer so the
+		 * primary {@code msg} slot is never clobbered. Because Windows delivers {@code WM_QUIT}
+		 * regardless of filter, implementations MUST inspect the removed message: repost and return
+		 * {@link #DISCARD_WM_QUIT} on {@code WM_QUIT}, return {@link #DISCARD_REMOVED} on
+		 * {@code WM_MOUSEMOVE}, dispatch and return {@link #DISCARD_OTHER} on any unexpected ID,
+		 * or return {@link #DISCARD_NONE} if no message was removed.
+		 */
+		int discardPendingMouseMove();
 	}
 
 	/** Zero-allocation reusable per-poll metrics container. */
@@ -108,6 +145,8 @@ public final class BoundedPumpPolicy {
 	private final int maxMessages;
 	private final long staleMoveCleanupIntervalNs;
 	private long lastStaleMoveCleanupNs;
+	private int nextStartRange;
+	private int consecutiveBudgetExits;
 
 	public BoundedPumpPolicy() {
 		this(DEFAULT_MAX_BUDGET_NS, DEFAULT_MAX_MESSAGES, DEFAULT_STALE_MOVE_CLEANUP_NS);
@@ -121,6 +160,8 @@ public final class BoundedPumpPolicy {
 
 	public void reset() {
 		lastStaleMoveCleanupNs = 0L;
+		nextStartRange = 0;
+		consecutiveBudgetExits = 0;
 	}
 
 	/**
@@ -133,10 +174,12 @@ public final class BoundedPumpPolicy {
 	public boolean poll(Ops ops, PollMetrics out) {
 		out.reset();
 		if (!ops.isEligible()) {
+			clearRotation();
 			out.handoff(HANDOFF_INELIGIBLE);
 			return false;
 		}
 		if (ops.hasStuckModifierKey()) {
+			clearRotation();
 			out.handoff(HANDOFF_STUCK_MODIFIER);
 			return false;
 		}
@@ -144,8 +187,10 @@ public final class BoundedPumpPolicy {
 		long startNs = ops.nanoTime();
 		long nowNs = startNs;
 		boolean sawButton = false;
+		int baseRange = nextStartRange;
 
-		for (int range = 0; range < 3; range++) {
+		for (int step = 0; step < 3; step++) {
+			int range = (baseRange + step) % 3;
 			int min;
 			int max;
 			if (range == 0) {
@@ -160,9 +205,18 @@ public final class BoundedPumpPolicy {
 			}
 
 			while (true) {
-				if ((range > 0 || out.messagesDispatched > 0)
+				if ((step > 0 || out.messagesDispatched > 0)
 					&& (out.messagesDispatched >= maxMessages || (nowNs - startNs) >= maxBudgetNs)) {
 					out.budgetExhausted = true;
+					consecutiveBudgetExits++;
+					if (consecutiveBudgetExits >= MAX_CONSECUTIVE_BUDGET_EXITS) {
+						clearRotation();
+						out.handoff(HANDOFF_BUDGET_STARVATION);
+						return false;
+					}
+					// Rotate to the unfinished range on the next poll so slow button peeks can
+					// never starve keyboard releases or window lifecycle messages.
+					nextStartRange = step == 0 ? (range + 1) % 3 : range;
 					return true;
 				}
 				long p0 = nowNs;
@@ -177,6 +231,7 @@ public final class BoundedPumpPolicy {
 					// PeekMessageW can synchronously deliver sent messages (e.g. WM_KILLFOCUS/WM_SIZE)
 					// even when returning false for posted messages.
 					if (!ops.isEligible()) {
+						clearRotation();
 						out.handoff(HANDOFF_LOST_ELIGIBILITY);
 						return false;
 					}
@@ -184,10 +239,37 @@ public final class BoundedPumpPolicy {
 				}
 
 				int msg = ops.lastMessage();
+				long wParam = ops.lastWParam();
 				if (msg == WM_QUIT) {
-					ops.repostQuit(ops.lastWParam());
+					ops.repostQuit(wParam);
+					clearRotation();
 					out.handoff(HANDOFF_WM_QUIT);
 					return false;
+				}
+
+				// GLFW detects AltGr by peeking the next unfiltered message inside its WM_KEYDOWN /
+				// WM_KEYUP handler for VK_CONTROL. Remove pending WM_MOUSEMOVE first (into a
+				// separate MSG buffer) so AltGr detection sees the paired Right Alt cleanly.
+				boolean quitDuringCtrlDiscard = false;
+				if (isControlKeyMessage(msg, wParam)) {
+					for (int d = 0; d < MAX_ALTGR_MOVE_DRAINS; d++) {
+						long m0 = nowNs;
+						int discarded = ops.discardPendingMouseMove();
+						nowNs = ops.nanoTime();
+						long mDur = nowNs - m0;
+						if (mDur > out.maxPeekNs) {
+							out.maxPeekNs = mDur;
+						}
+						if (discarded == DISCARD_WM_QUIT) {
+							quitDuringCtrlDiscard = true;
+							break;
+						}
+						if (discarded == DISCARD_REMOVED) {
+							out.staleMovesRemoved++;
+						} else {
+							break;
+						}
+					}
 				}
 
 				long d0 = nowNs;
@@ -199,23 +281,33 @@ public final class BoundedPumpPolicy {
 				}
 				out.messagesDispatched++;
 
+				if (quitDuringCtrlDiscard) {
+					clearRotation();
+					out.handoff(HANDOFF_WM_QUIT);
+					return false;
+				}
 				if (msg >= WM_BUTTON_MIN && msg <= WM_BUTTON_MAX) {
 					sawButton = true;
 				}
 				if (msg == WM_INPUT) {
+					clearRotation();
 					out.handoff(HANDOFF_WM_INPUT);
 					return false;
 				}
 				if (isLifecycleHandoffMessage(msg)) {
+					clearRotation();
 					out.handoff(HANDOFF_LIFECYCLE);
 					return false;
 				}
 				if (!ops.isEligible()) {
+					clearRotation();
 					out.handoff(HANDOFF_LOST_ELIGIBILITY);
 					return false;
 				}
 			}
 		}
+
+		clearRotation();
 
 		// Periodically remove at most ONE stale WM_MOUSEMOVE without dispatching it so move state
 		// does not linger between clicks while avoiding per-packet hit-testing/hook overhead.
@@ -223,13 +315,17 @@ public final class BoundedPumpPolicy {
 			&& (nowNs - startNs) < maxBudgetNs) {
 			lastStaleMoveCleanupNs = nowNs;
 			long p0 = nowNs;
-			boolean removedMove = ops.peekRemove(WM_MOUSEMOVE, WM_MOUSEMOVE);
+			int discarded = ops.discardPendingMouseMove();
 			nowNs = ops.nanoTime();
 			long pDur = nowNs - p0;
 			if (pDur > out.maxPeekNs) {
 				out.maxPeekNs = pDur;
 			}
-			if (removedMove) {
+			if (discarded == DISCARD_WM_QUIT) {
+				out.handoff(HANDOFF_WM_QUIT);
+				return false;
+			}
+			if (discarded == DISCARD_REMOVED) {
 				out.staleMovesRemoved++;
 			}
 			if (!ops.isEligible()) {
@@ -239,6 +335,16 @@ public final class BoundedPumpPolicy {
 		}
 
 		return true;
+	}
+
+	private void clearRotation() {
+		nextStartRange = 0;
+		consecutiveBudgetExits = 0;
+	}
+
+	public static boolean isControlKeyMessage(int msg, long wParam) {
+		return wParam == VK_CONTROL
+			&& (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP);
 	}
 
 	public static boolean isLifecycleHandoffMessage(int msg) {
@@ -272,6 +378,7 @@ public final class BoundedPumpPolicy {
 			case HANDOFF_LIFECYCLE -> "lifecycle";
 			case HANDOFF_WM_INPUT -> "wm_input";
 			case HANDOFF_LOST_ELIGIBILITY -> "lost_elig";
+			case HANDOFF_BUDGET_STARVATION -> "budget_starve";
 			default -> "other(" + reason + ")";
 		};
 	}

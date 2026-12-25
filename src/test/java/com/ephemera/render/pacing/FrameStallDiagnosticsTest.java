@@ -186,7 +186,7 @@ class FrameStallDiagnosticsTest {
 
 		long t0 = 1_000_000_000L;
 		FrameStallDiagnostics.beginFrame(t0);
-		FrameStallDiagnostics.setFrameForegroundGameplay(true);
+		FrameStallDiagnostics.beginInputDiagFrame(true, "buffered+bounded", 8000);
 		FrameStallDiagnostics.markBeforePollEvents(t0, 0L);
 		// Mixin records 4.0ms poll wall time + 2.0M cycles; outer gap of 9.0ms must NOT double-count.
 		FrameStallDiagnostics.recordExecutedPoll(4_000_000L, 2_000_000L, true, false, metrics);
@@ -198,18 +198,20 @@ class FrameStallDiagnosticsTest {
 		assertTrue(logged.get(0).contains("poll=4.00ms(2.0Mcyc)"), logged.get(0));
 
 		// Simulate a single zero-motion frame gap within 2 ms of continuous motion, plus skipped poll,
-		// then cross the 10 s window to verify InputDiag summary emission.
+		// then switch mode at frame head BEFORE the new mode's poll runs -> prior mode flushes cleanly
+		// without being contaminated by the new mode's vanilla poll!
 		FrameStallDiagnostics.recordSkippedPoll();
 		FrameStallDiagnostics.recordGameplayMouseSample(false, t0 + 10_000_000L);
 		FrameStallDiagnostics.recordGameplayMouseSample(true, t0 + 10_500_000L);
-		long tEnd = t0 + 10_100_000_000L;
-		FrameStallDiagnostics.beginFrame(tEnd);
-		FrameStallDiagnostics.recordGameplayFrameForInputDiag(tEnd + 500_000L, true, "buffered+bounded", 8000);
+		long tModeSwitch = t0 + 20_000_000L;
+		FrameStallDiagnostics.beginFrame(tModeSwitch);
+		FrameStallDiagnostics.beginInputDiagFrame(true, "unbuffered+vanilla(raw)", 8000);
+		FrameStallDiagnostics.recordExecutedPoll(100_000L, 50_000L, false, true, null);
 
 		assertEquals(2, logged.size());
 		String diag = logged.get(1);
 		assertTrue(diag.contains("InputDiag ["), diag);
-		assertTrue(diag.contains("mode=buffered+bounded hz=8000"), diag);
+		assertTrue(diag.contains("active mode=buffered+bounded hz=8000"), diag);
 		assertTrue(diag.contains("bounded=1 vanilla=0 skip=1"), diag);
 		assertTrue(diag.contains("msgs=3 movesRm=1"), diag);
 		assertTrue(diag.contains(">=3ms=1"), diag);

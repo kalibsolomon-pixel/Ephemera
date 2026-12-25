@@ -48,7 +48,7 @@ public final class FrameStallDiagnostics {
 	private static final long[] SNAPSHOT_BUF = new long[6];
 
 	private static boolean frameForegroundGameplay;
-	private static long inputWindowStartNs;
+	private static long inputActiveNs;
 	private static String inputWindowMode;
 	private static long inputFrames;
 	private static long inputFramesGt2ms;
@@ -114,6 +114,27 @@ public final class FrameStallDiagnostics {
 
 	public static void setFrameForegroundGameplay(boolean foregroundGameplay) {
 		frameForegroundGameplay = foregroundGameplay;
+	}
+
+	/**
+	 * Called at frame head BEFORE {@code RenderSystem.pollEvents()} so an input-mode transition
+	 * flushes the prior mode's summary before the new mode's polls accumulate into the counters.
+	 */
+	public static void beginInputDiagFrame(boolean foregroundGameplay, String mode, int rawHz) {
+		frameForegroundGameplay = foregroundGameplay;
+		if (!inputDiagEnabled || !foregroundGameplay) {
+			return;
+		}
+		if (inputWindowMode != null && !inputWindowMode.equals(mode)) {
+			if (inputFrames > 0L) {
+				flushInputDiag(rawHz);
+			} else {
+				inputWindowMode = mode;
+			}
+		}
+		if (inputWindowMode == null) {
+			inputWindowMode = mode;
+		}
 	}
 
 	public static void setBackendSnapshotter(BackendSnapshotter provider) {
@@ -263,7 +284,7 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
-	/** Updates rolling 10-second input/frame diagnostics when {@code -Dephemera.diag.input=true} is enabled. */
+	/** Updates rolling 10-second active-gameplay input/frame diagnostics when {@code -Dephemera.diag.input=true} is enabled. */
 	public static void recordGameplayFrameForInputDiag(long nowNs, boolean foregroundGameplay, String mode, int rawHz) {
 		if (!inputDiagEnabled) {
 			return;
@@ -274,32 +295,32 @@ public final class FrameStallDiagnostics {
 			inputLastMotionNs = 0L;
 			return;
 		}
-		if (inputWindowMode != null && !inputWindowMode.equals(mode) && inputFrames > 0L) {
-			flushInputDiag(nowNs, rawHz);
-		}
-		if (inputWindowStartNs == 0L) {
-			inputWindowStartNs = nowNs;
+		if (inputWindowMode == null) {
+			inputWindowMode = mode;
+		} else if (!inputWindowMode.equals(mode) && inputFrames > 0L) {
+			flushInputDiag(rawHz);
 			inputWindowMode = mode;
 		}
 		long dur = nowNs - start;
 		inputFrames++;
+		inputActiveNs += dur;
 		if (dur > inputMaxFrameNs) inputMaxFrameNs = dur;
 		if (dur >= 2_000_000L) inputFramesGt2ms++;
 		if (dur >= 4_170_000L) inputFramesGt4_17ms++;
 		if (dur >= 8_000_000L) inputFramesGt8ms++;
-		if ((nowNs - inputWindowStartNs) >= INPUT_DIAG_INTERVAL_NS) {
-			flushInputDiag(nowNs, rawHz);
+		if (inputActiveNs >= INPUT_DIAG_INTERVAL_NS) {
+			flushInputDiag(rawHz);
 		}
 	}
 
-	private static void flushInputDiag(long nowNs, int rawHz) {
-		double sec = Math.max(0.001, (nowNs - inputWindowStartNs) / 1e9);
+	private static void flushInputDiag(int rawHz) {
+		double sec = Math.max(0.001, inputActiveNs / 1e9);
 		String mode = inputWindowMode != null ? inputWindowMode : "unknown";
 		String handoffDetail = inputHandoffs > 0L
 			? inputHandoffs + "/" + BoundedPumpPolicy.handoffReasonName(inputLastHandoffReason)
 			: "0";
 		sink.log(String.format(Locale.ROOT,
-			"InputDiag [%.1fs mode=%s hz=%d]: frames=%d (>2ms=%d >4.17ms=%d >8ms=%d max=%.2fms) polls=%d (bounded=%d vanilla=%d skip=%d handoff=%s msgs=%d movesRm=%d budgetExits=%d maxPeek=%dus maxDisp=%dus maxPoll=%dus >=3ms=%d) motion=%d zeroGaps=%d",
+			"InputDiag [%.1fs active mode=%s hz=%d]: frames=%d (>2ms=%d >4.17ms=%d >8ms=%d max=%.2fms) polls=%d (bounded=%d vanilla=%d skip=%d handoff=%s msgs=%d movesRm=%d budgetExits=%d maxPeek=%dus maxDisp=%dus maxPoll=%dus >=3ms=%d) motion=%d zeroGaps=%d",
 			sec, mode, rawHz,
 			inputFrames, inputFramesGt2ms, inputFramesGt4_17ms, inputFramesGt8ms, inputMaxFrameNs / 1e6,
 			inputPolls, inputBoundedPolls, inputVanillaPolls, inputSkippedPolls, handoffDetail,
@@ -310,7 +331,7 @@ public final class FrameStallDiagnostics {
 	}
 
 	private static void resetInputDiagCounters() {
-		inputWindowStartNs = 0L;
+		inputActiveNs = 0L;
 		inputWindowMode = null;
 		inputFrames = 0L;
 		inputFramesGt2ms = 0L;
