@@ -126,8 +126,7 @@ abstract class VulkanGpuSurfaceMixin {
 	/** Which acquire semaphores are free; sized lazily to {@code acquireSemaphores}. */
 	@Unique private AcquireSemaphorePool ephemera$semaphores;
 	/** Acquired images no blit will consume: their semaphores are waited on at the next drain. */
-	@Unique private final int[] ephemera$drainSemaphores = new int[SwapchainAcquireQueue.CAPACITY * 2];
-	@Unique private int ephemera$drainCount;
+	@Unique private VulkanQueueWait.AcquireDrainBuffer ephemera$acquireDrain;
 	@Unique private final IntConsumer ephemera$drainSink = this::ephemera$queueDrain;
 	/** Encoder of the latest blit, for submit indices. */
 	@Unique private VulkanEncoderBridge ephemera$encoder;
@@ -218,10 +217,18 @@ abstract class VulkanGpuSurfaceMixin {
 	}
 
 	@Unique
-	private void ephemera$queueDrain(int semaphoreIndex) {
-		if (ephemera$drainCount < ephemera$drainSemaphores.length) {
-			ephemera$drainSemaphores[ephemera$drainCount++] = semaphoreIndex;
+	private VulkanQueueWait.AcquireDrainBuffer ephemera$acquireDrainBuffer() {
+		VulkanQueueWait.AcquireDrainBuffer buf = ephemera$acquireDrain;
+		if (buf == null) {
+			buf = new VulkanQueueWait.AcquireDrainBuffer();
+			ephemera$acquireDrain = buf;
 		}
+		return buf;
+	}
+
+	@Unique
+	private void ephemera$queueDrain(int semaphoreIndex) {
+		ephemera$acquireDrainBuffer().record(semaphoreIndex);
 	}
 
 	/** Pre-acquiring extra images needs matching spare images beyond the surface minimum. */
@@ -260,58 +267,27 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique
 	private int ephemera$drainAcquire(long timeoutNs) {
 		VulkanAsyncPresenter.setDeepPipeline(false);
-		VulkanQueueWait.reapPendingFences();
 		AcquireSemaphorePool pool = ephemera$semaphores();
+		VulkanQueueWait.AcquireDrainBuffer drainBuf = ephemera$acquireDrainBuffer();
 		VulkanAsyncPresenter.drainAcquires(ephemera$drainSink, sem -> pool.acquired(sem, false));
-		int count = ephemera$drainCount;
-		ephemera$drainCount = 0;
-		if (count > 0) {
-			// Waiting is the only way to unsignal a binary semaphore. Use a bounded fence wait
-			// instead of infinite vkQueueWaitIdle, and only call pool.idle() once completion of
-			// this drain and any previously timed-out acquire fences is proven.
-			if (VulkanAsyncPresenter.isWorkerTimedOut()) {
-				ephemera$deferredAcquire = false;
-				return -1;
-			}
-			try (MemoryStack stack = MemoryStack.stackPush()) {
-				VkSemaphoreSubmitInfo.Buffer wait = VkSemaphoreSubmitInfo.calloc(count, stack);
-				for (int i = 0; i < count; i++) {
-					wait.get(i).sType$Default().semaphore(acquireSemaphores[ephemera$drainSemaphores[i]])
-						.stageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
-				}
-				VkSubmitInfo2.Buffer submit = VkSubmitInfo2.calloc(1, stack)
-					.sType$Default().pWaitSemaphoreInfos(wait);
-				VulkanQueueWait.Result res = VulkanQueueWait.waitQueueBounded(
-					device.vkDevice(), device.graphicsQueue().vkQueue(), submit,
-					timeoutNs, "Vulkan acquire semaphore drain");
-				if (res != VulkanQueueWait.Result.OK) {
-					ephemera$deferredAcquire = false;
-					return -1;
-				}
-			}
-			if (!VulkanQueueWait.hasPendingFences()) {
-				pool.idle();
-			}
-		} else if (VulkanQueueWait.hasPendingFences()) {
-			if (!VulkanQueueWait.awaitPendingFences(timeoutNs)) {
-				ephemera$deferredAcquire = false;
-				return -1;
-			}
-			pool.idle();
+		int count = drainBuf.drain(device.vkDevice(), device.graphicsQueue().vkQueue(), acquireSemaphores, timeoutNs, pool);
+		if (count < 0) {
+			ephemera$deferredAcquire = false;
+			return -1;
 		}
 		int free = pool.nextFree(ephemera$completedSubmit(false));
 		if (free < 0) {
 			free = pool.nextFree(ephemera$completedSubmit(true));
 		}
 		if (free < 0) {
-			if (VulkanAsyncPresenter.isWorkerTimedOut()) {
+			if (VulkanAsyncPresenter.isWorkerTimedOut() || !drainBuf.canIdlePool()) {
 				ephemera$deferredAcquire = false;
 				return -1;
 			}
 			VulkanQueueWait.Result res = VulkanQueueWait.waitQueueBounded(
 				device.vkDevice(), device.graphicsQueue().vkQueue(), null,
 				timeoutNs, "Vulkan acquire semaphore pool idle");
-			if (res != VulkanQueueWait.Result.OK || VulkanQueueWait.hasPendingFences()) {
+			if (res != VulkanQueueWait.Result.OK || !drainBuf.canIdlePool()) {
 				ephemera$deferredAcquire = false;
 				return -1;
 			}
@@ -368,7 +344,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Inject(method = "destroySwapchain", at = @At("TAIL"))
 	private void ephemera$afterDestroySwapchain(CallbackInfo ci) {
 		VulkanQueueWait.reapPendingFences();
-		if (!VulkanQueueWait.hasPendingFences()) {
+		if (ephemera$acquireDrainBuffer().canIdlePool()) {
 			ephemera$semaphores().idle();
 		}
 	}

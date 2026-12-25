@@ -1,8 +1,10 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.core.render.AcquireSemaphorePool;
 import java.nio.LongBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRSynchronization2;
@@ -10,6 +12,7 @@ import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkFenceCreateInfo;
 import org.lwjgl.vulkan.VkQueue;
+import org.lwjgl.vulkan.VkSemaphoreSubmitInfo;
 import org.lwjgl.vulkan.VkSubmitInfo2;
 
 /**
@@ -27,8 +30,97 @@ public final class VulkanQueueWait {
 	public enum Result {
 		OK,
 		TIMEOUT,
+		FENCE_CREATE_FAILED,
 		SUBMIT_FAILED,
-		ERROR
+		ERROR;
+
+		/** True iff {@code vkQueueSubmit*} accepted the batch onto the GPU queue. */
+		public boolean wasSubmitted() {
+			return this == OK || this == TIMEOUT || this == ERROR;
+		}
+	}
+
+	/**
+	 * Per-surface retry buffer for signaled binary acquire semaphores that must be waited on before
+	 * {@link AcquireSemaphorePool#idle()} can mark them reusable. Preserves unsubmitted semaphore
+	 * indices across pre-submit failures ({@link Result#FENCE_CREATE_FAILED},
+	 * {@link Result#SUBMIT_FAILED}, or worker timeout) so subsequent swapchain recreation retries
+	 * the exact semaphore wait instead of prematurely idling still-signaled binary semaphores.
+	 */
+	public static final class AcquireDrainBuffer {
+		private int[] indices = new int[8];
+		private int count;
+
+		public void record(int semaphoreIndex) {
+			if (semaphoreIndex < 0) {
+				return;
+			}
+			for (int i = 0; i < count; i++) {
+				if (indices[i] == semaphoreIndex) {
+					return;
+				}
+			}
+			if (count == indices.length) {
+				indices = Arrays.copyOf(indices, indices.length * 2);
+			}
+			indices[count++] = semaphoreIndex;
+		}
+
+		public int pendingCount() {
+			return count;
+		}
+
+		public boolean canIdlePool() {
+			return count == 0 && !VulkanQueueWait.hasPendingFences();
+		}
+
+		/**
+		 * Attempts to unsignal every recorded binary acquire semaphore on {@code queue} within
+		 * {@code timeoutNs}. Clears recorded indices ONLY once the wait batch has actually been
+		 * accepted by the GPU queue, and calls {@code pool.idle()} ONLY once both this drain and
+		 * any previously timed-out fences have confirmed completion.
+		 *
+		 * @return number of semaphores drained ({@code >= 0}), or {@code -1} on failure/timeout
+		 */
+		public int drain(VkDevice dev, VkQueue queue, long[] acquireSemaphores, long timeoutNs, AcquireSemaphorePool pool) {
+			VulkanQueueWait.reapPendingFences();
+			int n = count;
+			if (n > 0) {
+				if (VulkanAsyncPresenter.isWorkerTimedOut()) {
+					return -1;
+				}
+				Result res;
+				try (MemoryStack stack = MemoryStack.stackPush()) {
+					VkSemaphoreSubmitInfo.Buffer wait = VkSemaphoreSubmitInfo.calloc(n, stack);
+					for (int i = 0; i < n; i++) {
+						wait.get(i).sType$Default().semaphore(acquireSemaphores[indices[i]])
+							.stageMask(KHRSynchronization2.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR);
+					}
+					VkSubmitInfo2.Buffer submit = VkSubmitInfo2.calloc(1, stack)
+						.sType$Default().pWaitSemaphoreInfos(wait);
+					res = VulkanQueueWait.waitQueueBounded(dev, queue, submit, timeoutNs, "Vulkan acquire semaphore drain");
+				}
+				if (res.wasSubmitted()) {
+					count = 0;
+				}
+				if (res != Result.OK) {
+					return -1;
+				}
+				if (canIdlePool()) {
+					pool.idle();
+				}
+				return n;
+			}
+			if (VulkanQueueWait.hasPendingFences()) {
+				if (!VulkanQueueWait.awaitPendingFences(timeoutNs)) {
+					return -1;
+				}
+				if (canIdlePool()) {
+					pool.idle();
+				}
+			}
+			return 0;
+		}
 	}
 
 	/** Default live-frame acquire-semaphore drain timeout (1.5 s). */
@@ -124,7 +216,7 @@ public final class VulkanQueueWait {
 		long fence = activeOps.createFence(effectiveDev);
 		if (fence == 0L) {
 			EphemeraCommon.LOGGER.warn("Failed to create fence for {}", label);
-			return Result.ERROR;
+			return Result.FENCE_CREATE_FAILED;
 		}
 		int subRes = activeOps.submit(queue, submitOrNull, fence);
 		if (subRes != VK10.VK_SUCCESS) {

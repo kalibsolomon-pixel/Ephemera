@@ -1068,8 +1068,8 @@ public final class VulkanDxgiAsyncPresenter {
 		VkDevice dev = vkDevice;
 		if (od != null && dev != null) {
 			boolean queueIdle = false;
-			// Vanilla VulkanQueue.waitIdle() discards VkResult; call vkQueueWaitIdle directly
-			// and never block indefinitely on it if an earlier timeline/worker/backpressure wait timed out.
+			// Use a bounded, result-checked fence wait on the graphics queue, and skip it whenever
+			// an earlier timeline/worker/backpressure drain already timed out.
 			if (asyncIdle && !effectiveSkipQueueWait) {
 				try {
 					VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(

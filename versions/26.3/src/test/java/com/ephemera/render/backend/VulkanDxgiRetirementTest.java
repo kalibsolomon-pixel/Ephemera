@@ -1,5 +1,6 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.platform.RenderPlatform;
 import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
 import java.lang.reflect.Field;
@@ -219,6 +220,77 @@ final class VulkanDxgiRetirementTest {
 		failWait.set(1);
 		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.setDualQueue(null));
 		assertFalse(VulkanAsyncPresenter.isDualQueueActive(), "dualQueue must be cleared even after failed teardown wait");
+	}
+
+	@Test
+	void failedLiveAcquireDrainPreservesSignaledSemaphoresUntilRetrySubmissionSucceeds() throws Exception {
+		VkDevice fakeDev = allocate(VkDevice.class);
+		VkQueue fakeQueue = allocate(VkQueue.class);
+		long[] rawSemaphores = {1001L, 1002L, 1003L, 1004L};
+		AcquireSemaphorePool pool = new AcquireSemaphorePool(rawSemaphores.length);
+		int semA = pool.reserve(0L);
+		int semB = pool.reserve(0L);
+		pool.acquired(semA, true);
+		pool.acquired(semB, true);
+		assertTrue(pool.busy(semA, 0L) && pool.busy(semB, 0L));
+
+		AtomicLong nextFence = new AtomicLong(500L);
+		AtomicInteger fenceCreateOk = new AtomicInteger(0);
+		AtomicInteger submitRes = new AtomicInteger(VK10.VK_ERROR_OUT_OF_DEVICE_MEMORY);
+		AtomicInteger waitRes = new AtomicInteger(VK10.VK_SUCCESS);
+		AtomicInteger submittedWaitCount = new AtomicInteger();
+		long[] submittedSems = new long[4];
+		AtomicLong clock = new AtomicLong(1_000_000L);
+
+		VulkanQueueWait.useTestOps(new VulkanQueueWait.Ops() {
+			@Override public long createFence(VkDevice dev) {
+				return fenceCreateOk.get() != 0 ? nextFence.incrementAndGet() : 0L;
+			}
+			@Override public int submit(VkQueue q, VkSubmitInfo2.Buffer s, long f) {
+				if (s != null && s.pWaitSemaphoreInfos() != null) {
+					var waits = s.pWaitSemaphoreInfos();
+					submittedWaitCount.set(waits.remaining());
+					for (int i = 0; i < waits.remaining(); i++) {
+						submittedSems[i] = waits.get(i).semaphore();
+					}
+				}
+				return submitRes.get();
+			}
+			@Override public int waitFence(VkDevice d, long f, long timeoutNs) {
+				clock.addAndGet(timeoutNs);
+				return waitRes.get();
+			}
+			@Override public int getFenceStatus(VkDevice d, long f) { return VK10.VK_SUCCESS; }
+			@Override public void destroyFence(VkDevice d, long f) {}
+			@Override public long nanoTime() { return clock.get(); }
+		});
+
+		VulkanQueueWait.AcquireDrainBuffer buf = new VulkanQueueWait.AcquireDrainBuffer();
+		buf.record(semA);
+		buf.record(semB);
+		buf.record(semA);
+
+		assertEquals(-1, buf.drain(fakeDev, fakeQueue, rawSemaphores, 100_000_000L, pool));
+		assertEquals(2, buf.pendingCount(), "fence-create failure must retain signaled semaphore indices");
+		assertFalse(buf.canIdlePool());
+		assertTrue(pool.busy(semA, 0L) && pool.busy(semB, 0L));
+
+		fenceCreateOk.set(1);
+		submitRes.set(VK10.VK_ERROR_OUT_OF_DEVICE_MEMORY);
+		assertEquals(-1, buf.drain(fakeDev, fakeQueue, rawSemaphores, 100_000_000L, pool));
+		assertEquals(2, buf.pendingCount(), "submit failure must retain signaled semaphore indices for recreation retry");
+		assertFalse(buf.canIdlePool());
+		assertTrue(pool.busy(semA, 0L) && pool.busy(semB, 0L));
+
+		submitRes.set(VK10.VK_SUCCESS);
+		assertEquals(2, buf.drain(fakeDev, fakeQueue, rawSemaphores, 100_000_000L, pool));
+		assertEquals(2, submittedWaitCount.get());
+		assertEquals(rawSemaphores[semA], submittedSems[0]);
+		assertEquals(rawSemaphores[semB], submittedSems[1]);
+		assertEquals(0, buf.pendingCount());
+		assertTrue(buf.canIdlePool());
+		assertFalse(pool.busy(semA, 0L));
+		assertFalse(pool.busy(semB, 0L));
 	}
 
 	@SuppressWarnings("unchecked")
