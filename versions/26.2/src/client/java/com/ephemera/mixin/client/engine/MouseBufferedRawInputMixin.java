@@ -1,7 +1,11 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.platform.PollingRateService;
+import com.ephemera.platform.Win32BoundedPump;
 import com.ephemera.platform.Win32BufferedRawMouse;
+import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
@@ -69,8 +73,18 @@ abstract class MouseBufferedRawInputMixin {
 			} else if (this.ignoreFirstMove) {
 				this.ignoreFirstMove = false;
 			}
+			Win32DisplayRuntime.forceNextPollEvents();
+			Win32BoundedPump.forceVanillaNextPoll();
 			Win32BufferedRawMouse.reassertRegistrationAsync();
 			ci.cancel();
+		} else if (this.mouseGrabbed
+			&& this.minecraft.isWindowActive()
+			&& this.minecraft.options.rawMouseInput().get()
+			&& !this.ignoreFirstMove
+			&& this.minecraft.getWindow() != null
+			&& window == this.minecraft.getWindow().handle()
+			&& (x != this.xpos || y != this.ypos)) {
+			PollingRateService.recordVanillaRawMove();
 		}
 	}
 
@@ -84,6 +98,7 @@ abstract class MouseBufferedRawInputMixin {
 					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
 				this.ignoreFirstMove = true;
 			}
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
 		boolean shouldBeActive = this.mouseGrabbed
@@ -98,15 +113,18 @@ abstract class MouseBufferedRawInputMixin {
 			this.ignoreFirstMove = true;
 			Win32BufferedRawMouse.deactivateAndRestoreGlfw(
 				this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive);
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		} else if (!shouldBeActive) {
 			if (Win32BufferedRawMouse.tryCompletePendingGlfwRestore(
 					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
 				this.ignoreFirstMove = true;
 			}
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
 		if (!Win32BufferedRawMouse.isActive()) {
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
 		var sampled = Win32BufferedRawMouse.sampleMotion(VisualsDiagnostics.inputProbe());
@@ -119,6 +137,24 @@ abstract class MouseBufferedRawInputMixin {
 			this.accumulatedDX += sampled.dx();
 			this.accumulatedDY += sampled.dy();
 			// Vanilla handleAccumulatedMovement immediately reports nonzero motion to the limiter.
+		}
+		ephemera$recordDiagMouseSample(windowActive);
+	}
+
+	private void ephemera$recordDiagMouseSample(boolean windowActive) {
+		if (!FrameStallDiagnostics.isInputDiagEnabled()) {
+			return;
+		}
+		boolean foregroundGameplay = this.mouseGrabbed
+			&& windowActive
+			&& this.minecraft.level != null
+			&& !this.minecraft.isPaused()
+			&& (this.minecraft.gui == null || (this.minecraft.gui.screen() == null && this.minecraft.gui.overlay() == null));
+		if (foregroundGameplay) {
+			FrameStallDiagnostics.recordGameplayMouseSample(
+				this.accumulatedDX != 0.0 || this.accumulatedDY != 0.0,
+				System.nanoTime()
+			);
 		}
 	}
 }

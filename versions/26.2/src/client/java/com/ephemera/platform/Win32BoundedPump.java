@@ -1,0 +1,222 @@
+package com.ephemera.platform;
+
+import com.ephemera.core.platform.BoundedPumpPolicy;
+import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.client.Minecraft;
+import org.lwjgl.glfw.GLFW;
+import org.lwjgl.system.JNI;
+import org.lwjgl.system.Pointer;
+import org.lwjgl.system.windows.MSG;
+import org.lwjgl.system.windows.User32;
+import org.lwjgl.system.windows.WindowsLibrary;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Windows GLFW bounded message pump for MC 26.2 during active grabbed gameplay with
+ * {@link Win32BufferedRawMouse} active.
+ *
+ * <p>Uses filtered {@code PeekMessageW} ranges that skip {@code WM_MOUSEMOVE} ({@code 0x0200}) so
+ * 4–8 kHz legacy mouse-move synthesis cannot stall the render thread while Ephemera's off-thread
+ * {@code GetRawInputBuffer} reader handles camera motion. Any lifecycle, focus, reclaim,
+ * {@code WM_QUIT}, sticky-keys, stuck Shift/Win, or exception condition immediately hands off to
+ * vanilla {@code GLFW.glfwPollEvents()}.
+ *
+ * <p>Kill-switch: {@code -Dephemera.win32.boundedPoll=false}.
+ */
+public final class Win32BoundedPump {
+	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/Win32Pump");
+	private static final boolean CONFIGURED_ENABLED =
+		!"false".equalsIgnoreCase(System.getProperty("ephemera.win32.boundedPoll", "true"));
+	private static final boolean SUPPORTED =
+		Win32DisplayRuntime.IS_WINDOWS && Pointer.POINTER_SIZE == 8 && CONFIGURED_ENABLED;
+
+	private static final int VK_LSHIFT = 0xA0;
+	private static final int VK_RSHIFT = 0xA1;
+	private static final int VK_LWIN = 0x5B;
+	private static final int VK_RWIN = 0x5C;
+
+	private static final BoundedPumpPolicy POLICY = new BoundedPumpPolicy();
+
+	private static volatile boolean sessionDisabled;
+	private static boolean initialized;
+	private static boolean forceVanillaNext;
+	private static boolean inPoll;
+	private static WindowsLibrary user32Lib;
+	private static long pGetKeyState;
+	private static long pPostQuitMessage;
+	private static MSG msg;
+	private static long cachedWindowHandle;
+
+	private static final BoundedPumpPolicy.Ops OPS = new BoundedPumpPolicy.Ops() {
+		@Override
+		public long nanoTime() {
+			return System.nanoTime();
+		}
+
+		@Override
+		public boolean isEligible() {
+			return checkEligible();
+		}
+
+		@Override
+		public boolean hasStuckModifierKey() {
+			return checkStuckModifierKey();
+		}
+
+		@Override
+		public boolean peekRemove(int filterMin, int filterMax) {
+			return User32.PeekMessage(msg, 0L, filterMin, filterMax, User32.PM_REMOVE);
+		}
+
+		@Override
+		public int lastMessage() {
+			return msg.message();
+		}
+
+		@Override
+		public long lastWParam() {
+			return msg.wParam();
+		}
+
+		@Override
+		public void dispatchLast() {
+			User32.TranslateMessage(msg);
+			User32.DispatchMessage(msg);
+		}
+
+		@Override
+		public void repostQuit(long exitCode) {
+			if (pPostQuitMessage != 0L) {
+				JNI.invokeV((int) exitCode, pPostQuitMessage);
+			}
+		}
+	};
+
+	private Win32BoundedPump() {}
+
+	public static boolean isEnabled() {
+		return SUPPORTED && !sessionDisabled;
+	}
+
+	/** Forces the next poll to run vanilla {@code glfwPollEvents()} (e.g. after WM_INPUT reclaim or transition). */
+	public static void forceVanillaNextPoll() {
+		forceVanillaNext = true;
+	}
+
+	/** Clears the one-shot vanilla handoff flag once vanilla {@code glfwPollEvents()} has completed. */
+	public static void clearForceVanillaNextPoll() {
+		forceVanillaNext = false;
+	}
+
+	/**
+	 * Runs the bounded Win32 message pump if eligible.
+	 *
+	 * @return {@code true} if the bounded pump handled this poll cleanly (skip vanilla
+	 *         {@code glfwPollEvents()}); {@code false} if caller must run vanilla
+	 *         {@code glfwPollEvents()} immediately in this same poll.
+	 */
+	public static boolean tryPoll(BoundedPumpPolicy.PollMetrics metrics) {
+		metrics.reset();
+		if (!SUPPORTED || sessionDisabled || inPoll || !RenderSystem.isOnRenderThread()) {
+			return false;
+		}
+		if (!ensureInitialized()) {
+			return false;
+		}
+		inPoll = true;
+		try {
+			return POLICY.poll(OPS, metrics);
+		} catch (Throwable t) {
+			sessionDisabled = true;
+			metrics.reset();
+			LOGGER.warn("Win32 bounded message pump disabled for this session; falling back to vanilla GLFW: {}",
+				t.toString());
+			return false;
+		} finally {
+			inPoll = false;
+		}
+	}
+
+	private static boolean ensureInitialized() {
+		if (initialized) {
+			return !sessionDisabled && msg != null;
+		}
+		initialized = true;
+		try {
+			user32Lib = new WindowsLibrary("user32");
+			pGetKeyState = user32Lib.getFunctionAddress("GetKeyState");
+			pPostQuitMessage = user32Lib.getFunctionAddress("PostQuitMessage");
+			if (pGetKeyState == 0L || pPostQuitMessage == 0L) {
+				sessionDisabled = true;
+				LOGGER.debug("Win32 bounded pump unavailable (missing user32 exports)");
+				return false;
+			}
+			msg = MSG.calloc();
+			LOGGER.info("Enabled bounded Win32 message pump for off-thread raw mouse gameplay");
+			return true;
+		} catch (Throwable t) {
+			sessionDisabled = true;
+			LOGGER.warn("Failed to initialize Win32 bounded message pump: {}", t.toString());
+			return false;
+		}
+	}
+
+	private static boolean checkEligible() {
+		if (!SUPPORTED || sessionDisabled || forceVanillaNext || !Win32BufferedRawMouse.isActive()) {
+			cachedWindowHandle = 0L;
+			return false;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null
+			|| mc.level == null
+			|| !mc.isWindowActive()
+			|| mc.isPaused()
+			|| mc.gui == null
+			|| mc.gui.screen() != null
+			|| mc.gui.overlay() != null
+			|| mc.mouseHandler == null
+			|| !mc.mouseHandler.isMouseGrabbed()
+			|| mc.getWindow() == null
+			|| RenderPlatform.isWindowMinimized(mc)
+			|| CaptureOptimizationService.isCaptureActive()) {
+			cachedWindowHandle = 0L;
+			return false;
+		}
+		long handle = mc.getWindow().handle();
+		if (handle == 0L) {
+			cachedWindowHandle = 0L;
+			return false;
+		}
+		if (GLFW.glfwGetInputMode(handle, GLFW.GLFW_CURSOR) != GLFW.GLFW_CURSOR_DISABLED
+			|| GLFW.glfwGetInputMode(handle, GLFW.GLFW_RAW_MOUSE_MOTION) != GLFW.GLFW_TRUE
+			|| GLFW.glfwGetInputMode(handle, GLFW.GLFW_STICKY_KEYS) != GLFW.GLFW_FALSE) {
+			cachedWindowHandle = 0L;
+			return false;
+		}
+		cachedWindowHandle = handle;
+		return true;
+	}
+
+	private static boolean checkStuckModifierKey() {
+		long handle = cachedWindowHandle;
+		if (handle == 0L || pGetKeyState == 0L) {
+			return false;
+		}
+		return isModifierStuck(handle, GLFW.GLFW_KEY_LEFT_SHIFT, VK_LSHIFT)
+			|| isModifierStuck(handle, GLFW.GLFW_KEY_RIGHT_SHIFT, VK_RSHIFT)
+			|| isModifierStuck(handle, GLFW.GLFW_KEY_LEFT_SUPER, VK_LWIN)
+			|| isModifierStuck(handle, GLFW.GLFW_KEY_RIGHT_SUPER, VK_RWIN);
+	}
+
+	private static boolean isModifierStuck(long windowHandle, int glfwKey, int vk) {
+		// Fast path: glfwGetKey reads GLFW's in-memory array without a syscall. Only query
+		// GetKeyState when GLFW currently believes Shift or Win is held down.
+		if (GLFW.glfwGetKey(windowHandle, glfwKey) != GLFW.GLFW_PRESS) {
+			return false;
+		}
+		// Win64 GetKeyState returns SHORT in AX; bit 15 (0x8000) indicates key currently down.
+		return (JNI.invokeI(vk, pGetKeyState) & 0x8000) == 0;
+	}
+}

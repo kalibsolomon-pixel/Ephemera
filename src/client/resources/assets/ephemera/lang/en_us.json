@@ -378,6 +378,13 @@
   "ephemera.option.windowsLowLatencyRuntime": "Windows Low-Latency Timer",
   "ephemera.option.windowsBufferedRawMouseInput": "Windows Off-Thread Raw Mouse",
   "ephemera.option.windowsMouseResampling": "Smooth Mouse Motion",
+  "ephemera.option.highPollingRateWarning": "High Polling Rate Warning",
+  "ephemera.stat.mousePollingRate": "Observed Mouse Rate",
+  "ephemera.stat.mousePollingRate.value": "~%s Hz",
+  "ephemera.stat.mousePollingRate.idle": "Not measured yet",
+  "ephemera.stat.mousePollingRate.hint": "Last mouse report rate observed during active gameplay. Ephemera only warns when sustained high polling rates (2,500 Hz or higher) coincide with repeated input stalls.",
+  "ephemera.toast.highPollingRate.title": "High mouse polling rate",
+  "ephemera.toast.highPollingRate.body": "Detected ~%s Hz mouse input during input stalls. If aiming feels jittery, try 1,000–2,000 Hz.",
   "ephemera.option.captureOptimizationMode": "Streaming or video recording",
   "ephemera.option.captureFpsCapMode": "Limit while capturing video",
   "ephemera.option.modStandDownEnabled": "Let other mods handle conflicts",
@@ -552,6 +559,7 @@
   "ephemera.mouse.counts": "%s counts",
   "ephemera.tooltip.windowsMouseResampling": "Evens out movement per frame during steady turns. Uses up to 1 ms of recent mouse input. Starts and reversals pass through immediately. Leave off for unfiltered aim.",
   "ephemera.tooltip.windowsBufferedRawMouseInput": "Reads raw mouse motion on a separate thread to keep aim responsive during rendering stalls. Requires Windows and a compatible input backend. Stands down for Ixeris or when Raw Input is off.",
+  "ephemera.tooltip.highPollingRateWarning": "Shows a one-time notice outside combat if a high mouse polling rate (2,500 Hz or higher) repeatedly coincides with input stalls. Never interrupts gameplay.",
   "ephemera.tooltip.captureOptimizationMode": "Reserves time for recording by limiting FPS and spreading out chunk uploads. Auto activates when capture software is open, even when idle.",
   "ephemera.tooltip.captureFpsCapMode": "Limits FPS while Streaming / Recording Mode is active to leave GPU time for the encoder. Requires Adaptive Frame Pacer. A lower game limit still applies.",
   "ephemera.tooltip.framePacerSpinTailMicros": "How long the CPU stays active just before the next frame. Higher values can improve timing but use more CPU and power.",
@@ -697,5 +705,6 @@
   "ephemera.search.modStandDownEnabled": "Stand Down for Other Mods",
   "ephemera.search.visualGradientDithering": "Gradient Dithering",
   "ephemera.search.visualDynamicLights": "Entity Dynamic Lights",
-  "ephemera.search.visualEnhancedAmbientOcclusion": "Enhanced Ambient Occlusion"
+  "ephemera.search.visualEnhancedAmbientOcclusion": "Enhanced Ambient Occlusion",
+  "ephemera.search.highPollingRateWarning": "8000 Hz 4000 Hz 8k 4k polling rate mouse stutter jitter"
 }

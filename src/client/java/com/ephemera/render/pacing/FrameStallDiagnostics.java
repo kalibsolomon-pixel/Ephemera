@@ -1,5 +1,6 @@
 package com.ephemera.render.pacing;
 
+import com.ephemera.core.platform.BoundedPumpPolicy;
 import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,6 +19,8 @@ public final class FrameStallDiagnostics {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/StallDiag");
 	private static final int DEFAULT_THRESHOLD_MS = Integer.getInteger("ephemera.diag.stallMs", 8);
 	private static final long DEFAULT_THRESHOLD_NS = DEFAULT_THRESHOLD_MS > 0 ? DEFAULT_THRESHOLD_MS * 1_000_000L : 0L;
+	private static final boolean DEFAULT_INPUT_DIAG = Boolean.getBoolean("ephemera.diag.input");
+	private static final long INPUT_DIAG_INTERVAL_NS = 10_000_000_000L;
 
 	/** Pre-input DXGI wait cause bitmask. */
 	public static final int PREIN_QUEUE_LIMIT = 1;
@@ -39,9 +42,36 @@ public final class FrameStallDiagnostics {
 	}
 
 	private static volatile long thresholdNs = DEFAULT_THRESHOLD_NS;
+	private static volatile boolean inputDiagEnabled = DEFAULT_INPUT_DIAG;
 	private static volatile Sink sink = LOGGER::info;
 	private static volatile BackendSnapshotter snapshotter;
 	private static final long[] SNAPSHOT_BUF = new long[6];
+
+	private static boolean frameForegroundGameplay;
+	private static long inputWindowStartNs;
+	private static String inputWindowMode;
+	private static long inputFrames;
+	private static long inputFramesGt2ms;
+	private static long inputFramesGt4_17ms;
+	private static long inputFramesGt8ms;
+	private static long inputMaxFrameNs;
+	private static long inputPolls;
+	private static long inputBoundedPolls;
+	private static long inputVanillaPolls;
+	private static long inputSkippedPolls;
+	private static long inputHandoffs;
+	private static int inputLastHandoffReason;
+	private static long inputMsgs;
+	private static long inputMovesRemoved;
+	private static long inputBudgetExits;
+	private static long inputMaxPeekNs;
+	private static long inputMaxDispatchNs;
+	private static long inputMaxPollNs;
+	private static long inputPollsGe3ms;
+	private static long inputMotionFrames;
+	private static long inputZeroMotionGaps;
+	private static long inputLastMotionNs;
+	private static int inputPendingZeroFrames;
 
 	private static long frameStartNs;
 	private static long afterPrePollNs;
@@ -75,7 +105,15 @@ public final class FrameStallDiagnostics {
 	private FrameStallDiagnostics() {}
 
 	public static boolean isEnabled() {
-		return thresholdNs > 0L;
+		return thresholdNs > 0L || inputDiagEnabled;
+	}
+
+	public static boolean isInputDiagEnabled() {
+		return inputDiagEnabled;
+	}
+
+	public static void setFrameForegroundGameplay(boolean foregroundGameplay) {
+		frameForegroundGameplay = foregroundGameplay;
 	}
 
 	public static void setBackendSnapshotter(BackendSnapshotter provider) {
@@ -84,7 +122,7 @@ public final class FrameStallDiagnostics {
 
 	/** Called at {@code Minecraft.run()} loop head immediately before pre-input waits and {@code pollEvents()}. */
 	public static void beginFrame(long nowNs) {
-		if (thresholdNs <= 0L) {
+		if (thresholdNs <= 0L && !inputDiagEnabled) {
 			frameStartNs = 0L;
 			return;
 		}
@@ -143,15 +181,159 @@ public final class FrameStallDiagnostics {
 	public static boolean markAfterPollEvents(long nowNs) {
 		long start = afterPrePollNs;
 		afterPrePollNs = 0L;
+		if (pollCyclesOwnedByMixin) {
+			// RenderSystemPollEventsMixin records exact matched poll wall time and CPU cycles directly.
+			pollStartCycles = 0L;
+			return false;
+		}
 		if (start != 0L && nowNs > start) {
 			long elapsed = nowNs - start;
 			pollNs += elapsed;
-			if (!pollCyclesOwnedByMixin && pollStartCycles != 0L && elapsed >= 500_000L) {
+			if (pollStartCycles != 0L && elapsed >= 500_000L) {
 				return true;
 			}
 		}
 		pollStartCycles = 0L;
 		return false;
+	}
+
+	/** Records a poll skipped by the pure user-mode 250 us gate during buffered-raw-mouse gameplay. */
+	public static void recordSkippedPoll() {
+		if (inputDiagEnabled && frameForegroundGameplay) {
+			inputSkippedPolls++;
+		}
+	}
+
+	/**
+	 * Records matched wall time, CPU cycles, and bounded-pump metrics for a single executed OS
+	 * input poll on the render thread.
+	 */
+	public static void recordExecutedPoll(
+		long wallNs,
+		long cycles,
+		boolean ranBounded,
+		boolean ranVanilla,
+		BoundedPumpPolicy.PollMetrics metrics
+	) {
+		if (frameStartNs != 0L) {
+			if (wallNs > 0L) {
+				pollNs += wallNs;
+			}
+			if (cycles > 0L) {
+				pollCycles += cycles;
+			}
+		}
+		if (!inputDiagEnabled || !frameForegroundGameplay) {
+			return;
+		}
+		inputPolls++;
+		if (ranBounded) inputBoundedPolls++;
+		if (ranVanilla) inputVanillaPolls++;
+		if (wallNs > inputMaxPollNs) inputMaxPollNs = wallNs;
+		if (wallNs >= 3_000_000L) inputPollsGe3ms++;
+		if (metrics != null) {
+			inputMsgs += metrics.messagesDispatched;
+			inputMovesRemoved += metrics.staleMovesRemoved;
+			if (metrics.budgetExhausted) inputBudgetExits++;
+			if (metrics.maxPeekNs > inputMaxPeekNs) inputMaxPeekNs = metrics.maxPeekNs;
+			if (metrics.maxDispatchNs > inputMaxDispatchNs) inputMaxDispatchNs = metrics.maxDispatchNs;
+			if (metrics.handoffVanilla && metrics.handoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE) {
+				inputHandoffs++;
+				inputLastHandoffReason = metrics.handoffReason;
+			}
+		}
+	}
+
+	/** Records per-frame mouse-motion presence during continuous foreground gameplay for {@code -Dephemera.diag.input=true}. */
+	public static void recordGameplayMouseSample(boolean hasMotion, long nowNs) {
+		if (!inputDiagEnabled) {
+			return;
+		}
+		if (hasMotion) {
+			inputMotionFrames++;
+			if (inputPendingZeroFrames > 0 && inputLastMotionNs != 0L && (nowNs - inputLastMotionNs) <= 2_000_000L) {
+				inputZeroMotionGaps += inputPendingZeroFrames;
+			}
+			inputPendingZeroFrames = 0;
+			inputLastMotionNs = nowNs;
+		} else if (inputLastMotionNs != 0L && (nowNs - inputLastMotionNs) <= 2_000_000L) {
+			inputPendingZeroFrames++;
+		} else {
+			inputPendingZeroFrames = 0;
+		}
+	}
+
+	/** Updates rolling 10-second input/frame diagnostics when {@code -Dephemera.diag.input=true} is enabled. */
+	public static void recordGameplayFrameForInputDiag(long nowNs, boolean foregroundGameplay, String mode, int rawHz) {
+		if (!inputDiagEnabled) {
+			return;
+		}
+		long start = frameStartNs;
+		if (!foregroundGameplay || start == 0L || nowNs <= start) {
+			inputPendingZeroFrames = 0;
+			inputLastMotionNs = 0L;
+			return;
+		}
+		if (inputWindowMode != null && !inputWindowMode.equals(mode) && inputFrames > 0L) {
+			flushInputDiag(nowNs, rawHz);
+		}
+		if (inputWindowStartNs == 0L) {
+			inputWindowStartNs = nowNs;
+			inputWindowMode = mode;
+		}
+		long dur = nowNs - start;
+		inputFrames++;
+		if (dur > inputMaxFrameNs) inputMaxFrameNs = dur;
+		if (dur >= 2_000_000L) inputFramesGt2ms++;
+		if (dur >= 4_170_000L) inputFramesGt4_17ms++;
+		if (dur >= 8_000_000L) inputFramesGt8ms++;
+		if ((nowNs - inputWindowStartNs) >= INPUT_DIAG_INTERVAL_NS) {
+			flushInputDiag(nowNs, rawHz);
+		}
+	}
+
+	private static void flushInputDiag(long nowNs, int rawHz) {
+		double sec = Math.max(0.001, (nowNs - inputWindowStartNs) / 1e9);
+		String mode = inputWindowMode != null ? inputWindowMode : "unknown";
+		String handoffDetail = inputHandoffs > 0L
+			? inputHandoffs + "/" + BoundedPumpPolicy.handoffReasonName(inputLastHandoffReason)
+			: "0";
+		sink.log(String.format(Locale.ROOT,
+			"InputDiag [%.1fs mode=%s hz=%d]: frames=%d (>2ms=%d >4.17ms=%d >8ms=%d max=%.2fms) polls=%d (bounded=%d vanilla=%d skip=%d handoff=%s msgs=%d movesRm=%d budgetExits=%d maxPeek=%dus maxDisp=%dus maxPoll=%dus >=3ms=%d) motion=%d zeroGaps=%d",
+			sec, mode, rawHz,
+			inputFrames, inputFramesGt2ms, inputFramesGt4_17ms, inputFramesGt8ms, inputMaxFrameNs / 1e6,
+			inputPolls, inputBoundedPolls, inputVanillaPolls, inputSkippedPolls, handoffDetail,
+			inputMsgs, inputMovesRemoved, inputBudgetExits,
+			inputMaxPeekNs / 1_000L, inputMaxDispatchNs / 1_000L, inputMaxPollNs / 1_000L, inputPollsGe3ms,
+			inputMotionFrames, inputZeroMotionGaps));
+		resetInputDiagCounters();
+	}
+
+	private static void resetInputDiagCounters() {
+		inputWindowStartNs = 0L;
+		inputWindowMode = null;
+		inputFrames = 0L;
+		inputFramesGt2ms = 0L;
+		inputFramesGt4_17ms = 0L;
+		inputFramesGt8ms = 0L;
+		inputMaxFrameNs = 0L;
+		inputPolls = 0L;
+		inputBoundedPolls = 0L;
+		inputVanillaPolls = 0L;
+		inputSkippedPolls = 0L;
+		inputHandoffs = 0L;
+		inputLastHandoffReason = BoundedPumpPolicy.HANDOFF_NONE;
+		inputMsgs = 0L;
+		inputMovesRemoved = 0L;
+		inputBudgetExits = 0L;
+		inputMaxPeekNs = 0L;
+		inputMaxDispatchNs = 0L;
+		inputMaxPollNs = 0L;
+		inputPollsGe3ms = 0L;
+		inputMotionFrames = 0L;
+		inputZeroMotionGaps = 0L;
+		inputLastMotionNs = 0L;
+		inputPendingZeroFrames = 0;
 	}
 
 	/** Completes outer poll-cycle sampling when {@link #markAfterPollEvents(long)} returned {@code true}. */
@@ -456,16 +638,29 @@ public final class FrameStallDiagnostics {
 	/** Package-private test seams. */
 	static void configureForTest(long testThresholdNs, Sink testSink) {
 		thresholdNs = testThresholdNs;
+		inputDiagEnabled = false;
 		sink = testSink != null ? testSink : LOGGER::info;
 		pollCyclesOwnedByMixin = false;
+		frameForegroundGameplay = false;
 		tokens = TOKEN_BURST;
 		lastRefillNs = 0L;
 		suppressedCount = 0;
 		suppressedMaxNs = 0L;
+		resetInputDiagCounters();
 		clearFrame();
+	}
+
+	static void configureInputDiagForTest(boolean enabled, Sink testSink) {
+		inputDiagEnabled = enabled;
+		if (testSink != null) {
+			sink = testSink;
+		}
+		frameForegroundGameplay = false;
+		resetInputDiagCounters();
 	}
 
 	static void restoreDefaultsForTest() {
 		configureForTest(DEFAULT_THRESHOLD_NS, LOGGER::info);
+		inputDiagEnabled = DEFAULT_INPUT_DIAG;
 	}
 }

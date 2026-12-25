@@ -160,6 +160,8 @@ public final class EphemeraConfig {
 	public boolean windowsBufferedRawMouseInput = true;
 	/** Opt-in fractional motion timing for Windows raw input and SDL. */
 	public boolean windowsMouseResampling = false;
+	/** Non-intrusive warning when sustained high mouse polling rates (>=2.5 kHz) correlate with input stalls. */
+	public boolean highPollingRateWarning = true;
 	public CaptureOptimizationMode captureOptimizationMode = CaptureOptimizationMode.AUTO;
 	public CaptureFpsCapMode captureFpsCapMode = CaptureFpsCapMode.OFF;
 

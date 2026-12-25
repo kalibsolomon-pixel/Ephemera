@@ -309,6 +309,14 @@ enum SettingsTab {
 		}
 		r.add(raw);
 		r.add(resample);
+		r.add(toggle(c, "highPollingRateWarning").enabledWhen(() -> Win32DisplayRuntime.IS_WINDOWS));
+		r.add(new SettingRow.Stat("ephemera.stat.mousePollingRate", () -> {
+			int hz = com.ephemera.platform.PollingRateService.displayedHz();
+			return hz > 0
+				? text("ephemera.stat.mousePollingRate.value", String.format(Locale.ROOT, "%,d", hz))
+				: text("ephemera.stat.mousePollingRate.idle");
+		}, () -> com.ephemera.platform.PollingRateService.displayedHz() > 0 ? colors.text : colors.secondary)
+			.hintWhen(() -> Component.translatable("ephemera.stat.mousePollingRate.hint")));
 	}
 
 	private static void gui(List<SettingRow> r, EphemeraConfig c, VanillaVideoOptions vanilla) {

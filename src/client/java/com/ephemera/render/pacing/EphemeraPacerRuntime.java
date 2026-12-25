@@ -15,6 +15,7 @@ import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.pacing.UncappedMotion;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
+import com.ephemera.platform.PollingRateService;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -441,29 +442,43 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
+		long beforeInputNow = System.nanoTime();
 		if (FrameStallDiagnostics.isEnabled()) {
-			FrameStallDiagnostics.beginFrame(System.nanoTime());
+			FrameStallDiagnostics.beginFrame(beforeInputNow);
 		}
 		nativeReflexPacedFrame = false;
 		preInputAcquireWaitNs = 0L;
 		boolean cappedOrVsync = isCappedOrVsyncFrame(mc);
+		boolean bufferedActive = Win32BufferedRawMouse.isActive();
+		PollingRateService.onFrameContext(mc, bufferedActive, RenderPlatform.isBoundedWin32PollActive(), beforeInputNow);
 		if (mc != null) {
 			Object screen = mc.gui != null ? mc.gui.screen() : null;
+			boolean overlayOpen = mc.gui != null && mc.gui.overlay() != null;
 			boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
 			if (screen != lastPollGateScreen || grabbed != lastPollGateGrabbed) {
 				lastPollGateScreen = screen;
 				lastPollGateGrabbed = grabbed;
 				Win32DisplayRuntime.forceNextPollEvents();
+				RenderPlatform.forceVanillaNextPoll();
 			}
-			boolean gatePoll = mc.level != null
+			boolean activeGrabbedGameplay = mc.level != null
 				&& mc.isWindowActive()
+				&& grabbed
+				&& screen == null
+				&& !overlayOpen
 				&& !mc.isPaused()
-				&& (mc.gui == null || mc.gui.overlay() == null)
-				&& !RenderPlatform.isWindowMinimized(mc)
+				&& !RenderPlatform.isWindowMinimized(mc);
+			FrameStallDiagnostics.setFrameForegroundGameplay(activeGrabbedGameplay);
+			// Only throttle glfwPollEvents() while Ephemera's off-thread raw mouse worker actively
+			// owns WM_INPUT. When buffered raw mouse is OFF, vanilla GLFW must poll every frame so
+			// high-FPS aiming never drops frames between polls.
+			boolean gatePoll = bufferedActive
+				&& activeGrabbedGameplay
 				&& !CaptureOptimizationService.isCaptureActive()
 				&& !cappedOrVsync;
 			Win32DisplayRuntime.setPollEventsGateArmed(gatePoll);
 		} else {
+			FrameStallDiagnostics.setFrameForegroundGameplay(false);
 			Win32DisplayRuntime.setPollEventsGateArmed(false);
 		}
 		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
@@ -1071,6 +1086,15 @@ public final class EphemeraPacerRuntime {
 	public static void onRenderFrameEnd() {
 		RenderPlatform.onRenderFrameEnd();
 		long now = System.nanoTime();
+		if (FrameStallDiagnostics.isInputDiagEnabled()) {
+			Minecraft mc = Minecraft.getInstance();
+			boolean grabbedGameplay = mc != null && mc.level != null && mc.isWindowActive()
+				&& !mc.isPaused()
+				&& (mc.gui == null || (mc.gui.screen() == null && mc.gui.overlay() == null))
+				&& mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+			FrameStallDiagnostics.recordGameplayFrameForInputDiag(
+				now, grabbedGameplay, PollingRateService.activeModeLabel(), PollingRateService.rawObservedHz());
+		}
 		if (FrameStallDiagnostics.isOutlierFrame(now)) {
 			Minecraft mc = Minecraft.getInstance();
 			boolean foregroundGameplay = mc != null && mc.level != null && mc.isWindowActive()

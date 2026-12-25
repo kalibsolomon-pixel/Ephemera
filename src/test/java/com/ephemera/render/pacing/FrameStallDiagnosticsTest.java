@@ -170,4 +170,49 @@ class FrameStallDiagnosticsTest {
 		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
 		assertFalse(FrameStallDiagnostics.wantsOuterPollCycles());
 	}
+
+	@Test
+	void mixinOwnedPollRecordingAvoidsOuterDoubleCountAndEmitsInputDiagSummary() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+		FrameStallDiagnostics.configureInputDiagForTest(true, logged::add);
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
+
+		var metrics = new com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics();
+		metrics.messagesDispatched = 3;
+		metrics.staleMovesRemoved = 1;
+		metrics.maxPeekNs = 25_000L;
+		metrics.maxDispatchNs = 18_000L;
+
+		long t0 = 1_000_000_000L;
+		FrameStallDiagnostics.beginFrame(t0);
+		FrameStallDiagnostics.setFrameForegroundGameplay(true);
+		FrameStallDiagnostics.markBeforePollEvents(t0, 0L);
+		// Mixin records 4.0ms poll wall time + 2.0M cycles; outer gap of 9.0ms must NOT double-count.
+		FrameStallDiagnostics.recordExecutedPoll(4_000_000L, 2_000_000L, true, false, metrics);
+		assertFalse(FrameStallDiagnostics.markAfterPollEvents(t0 + 9_000_000L));
+		FrameStallDiagnostics.recordGameplayMouseSample(true, t0 + 9_500_000L);
+		FrameStallDiagnostics.recordGameplayFrameForInputDiag(t0 + 10_000_000L, true, "buffered+bounded", 8000);
+		assertTrue(FrameStallDiagnostics.finishFrame(t0 + 10_000_000L, true, 0L, 400_000L));
+		assertEquals(1, logged.size());
+		assertTrue(logged.get(0).contains("poll=4.00ms(2.0Mcyc)"), logged.get(0));
+
+		// Simulate a single zero-motion frame gap within 2 ms of continuous motion, plus skipped poll,
+		// then cross the 10 s window to verify InputDiag summary emission.
+		FrameStallDiagnostics.recordSkippedPoll();
+		FrameStallDiagnostics.recordGameplayMouseSample(false, t0 + 10_000_000L);
+		FrameStallDiagnostics.recordGameplayMouseSample(true, t0 + 10_500_000L);
+		long tEnd = t0 + 10_100_000_000L;
+		FrameStallDiagnostics.beginFrame(tEnd);
+		FrameStallDiagnostics.recordGameplayFrameForInputDiag(tEnd + 500_000L, true, "buffered+bounded", 8000);
+
+		assertEquals(2, logged.size());
+		String diag = logged.get(1);
+		assertTrue(diag.contains("InputDiag ["), diag);
+		assertTrue(diag.contains("mode=buffered+bounded hz=8000"), diag);
+		assertTrue(diag.contains("bounded=1 vanilla=0 skip=1"), diag);
+		assertTrue(diag.contains("msgs=3 movesRm=1"), diag);
+		assertTrue(diag.contains(">=3ms=1"), diag);
+		assertTrue(diag.contains("motion=2 zeroGaps=1"), diag);
+	}
 }

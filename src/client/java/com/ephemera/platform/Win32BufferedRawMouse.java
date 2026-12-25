@@ -54,6 +54,9 @@ public final class Win32BufferedRawMouse {
 	private static final int WM_INPUT = 0x00FF;
 	private static final int WM_APP_SYNC = 0x8001;
 	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.rawMouse");
+	private static final boolean RAW_WORKER_HIGH_PRIO = Boolean.getBoolean("ephemera.win32.rawWorkerHighPrio");
+	private static final long RAW_DRAIN_COOLDOWN_NS =
+		Math.max(0L, Math.min(1000L, Long.getLong("ephemera.win32.rawDrainCooldownUs", 0L))) * 1_000L;
 
 	private static final short HID_USAGE_PAGE_GENERIC = 0x01;
 	private static final short HID_USAGE_GENERIC_MOUSE = 0x02;
@@ -390,10 +393,16 @@ public final class Win32BufferedRawMouse {
 		if (!SUPPORTED || mc == null || mc.mouseHandler == null || mc.getWindow() == null) {
 			return;
 		}
+		PollingRateService.onLifecycleTransition();
+		Win32DisplayRuntime.forceNextPollEvents();
+		RenderPlatform.forceVanillaNextPoll();
 		boolean rawOpt = RenderPlatform.isRawMouseInputEnabled(mc);
 		boolean grabbed = mc.mouseHandler.isMouseGrabbed();
 		boolean active = mc.isWindowActive();
-		if (EphemeraCommon.config().windowsBufferedRawMouseInput
+		boolean wantBuffered = EphemeraCommon.config().windowsBufferedRawMouseInput;
+		LOGGER.info("Applied Windows Off-Thread Raw Mouse setting live: enabled={} (rawInput={}, grabbed={}, active={})",
+			wantBuffered, rawOpt, grabbed, active);
+		if (wantBuffered
 			&& rawOpt
 			&& grabbed
 			&& active) {
@@ -428,7 +437,7 @@ public final class Win32BufferedRawMouse {
 		CountDownLatch ready = new CountDownLatch(1);
 		Thread thread = new Thread(() -> runLoop(ready), "Ephemera-RawMouseInput");
 		thread.setDaemon(true);
-		thread.setPriority(Thread.MAX_PRIORITY);
+		thread.setPriority(RAW_WORKER_HIGH_PRIO ? Thread.MAX_PRIORITY : Thread.NORM_PRIORITY);
 		thread.start();
 		try {
 			if (!ready.await(1500L, TimeUnit.MILLISECONDS) || msgHwnd == 0L) {
@@ -512,7 +521,11 @@ public final class Win32BufferedRawMouse {
 	}
 
 	private static void runLoop(CountDownLatch ready) {
-		Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		if (RAW_WORKER_HIGH_PRIO) {
+			Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		} else {
+			Win32DisplayRuntime.boostCurrentThreadNormalPrioHighQoS();
+		}
 		long hwnd = 0L;
 		ByteBuffer rawBuf = null;
 		IntBuffer cbSizeBuf = null;
@@ -624,6 +637,9 @@ public final class Win32BufferedRawMouse {
 					break;
 				}
 				if (registered) {
+					if (RAW_DRAIN_COOLDOWN_NS > 0L && reportsRead > 0) {
+						Win32DisplayRuntime.parkNanos(RAW_DRAIN_COOLDOWN_NS);
+					}
 					// GetRawInputBuffer drains raw-input payloads WITHOUT clearing the thread's
 					// QS_RAWINPUT wake flag, which caused WaitMessage() to spin at ~1M wakes/s and
 					// contend on win32k's global USER lock. A filtered PM_NOREMOVE peek clears
@@ -651,6 +667,9 @@ public final class Win32BufferedRawMouse {
 									if (batch.sawAbsolute) {
 										handleAbsolutePointer(hwnd, ridBuf, ridBufAddr);
 									} else if (registered && desiredRegistered && appliedGen >= activationGen) {
+										if (batch.mousePackets > 0) {
+											PollingRateService.recordBufferedPackets(batch.mousePackets);
+										}
 										deliverMotion(batch, active);
 									}
 								}
@@ -814,7 +833,15 @@ public final class Win32BufferedRawMouse {
 				return totalReports;
 			}
 			if (registered && desiredRegistered && appliedGen >= activationGen) {
+				if (batch.mousePackets > 0) {
+					PollingRateService.recordBufferedPackets(batch.mousePackets);
+				}
 				deliverMotion(batch, active);
+			}
+			if (bytesRead > 0 && bytesRead < (RAW_BUFFER_BYTES >>> 1)) {
+				// Normal 1-2 packet wake: avoid a guaranteed-empty second GetRawInputBuffer syscall.
+				// The caller's PM_NOREMOVE peek loops immediately if another packet arrived.
+				break;
 			}
 		}
 		return totalReports;

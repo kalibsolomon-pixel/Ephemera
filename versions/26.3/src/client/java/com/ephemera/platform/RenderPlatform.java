@@ -360,6 +360,7 @@ public final class RenderPlatform {
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		PollingRateService.onLifecycleTransition();
 		if (RenderSystem.isOnRenderThread()) {
 			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			FastQuadWriter.clearItemRunCache();
@@ -367,4 +368,24 @@ public final class RenderPlatform {
 		FastShadowCache.invalidate();
 		WorldPreparedTextCache.invalidate();
 	}
+
+	/** Displays a non-intrusive system toast notification on the client. */
+	public static void showSystemToast(
+		Minecraft mc,
+		net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId id,
+		net.minecraft.network.chat.Component title,
+		net.minecraft.network.chat.Component body
+	) {
+		if (mc != null && mc.gui != null && mc.gui.toastManager() != null) {
+			net.minecraft.client.gui.components.toasts.SystemToast.add(mc.gui.toastManager(), id, title, body);
+		}
+	}
+
+	/** SDL3 handles its own event pump on 26.3+. */
+	public static boolean isBoundedWin32PollActive() {
+		return false;
+	}
+
+	/** No-op on SDL3 builds. */
+	public static void forceVanillaNextPoll() {}
 }

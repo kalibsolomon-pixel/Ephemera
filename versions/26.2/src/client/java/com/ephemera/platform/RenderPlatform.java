@@ -78,6 +78,7 @@ public final class RenderPlatform {
 
 	/** Leaving a world: drop GPU-side caches tied to its render data. */
 	public static void onWorldUnload() {
+		PollingRateService.onLifecycleTransition();
 		TextureSetupCache.clear();
 		GlRenderPassPool.clearTextureCache();
 		if (RenderSystem.isOnRenderThread()) {
@@ -358,11 +359,34 @@ public final class RenderPlatform {
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		PollingRateService.onLifecycleTransition();
 		if (RenderSystem.isOnRenderThread()) {
 			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			FastQuadWriter.clearItemRunCache();
 		}
 		FastShadowCache.invalidate();
 		WorldPreparedTextCache.invalidate();
+	}
+
+	/** Displays a non-intrusive system toast notification on the client. */
+	public static void showSystemToast(
+		Minecraft mc,
+		net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId id,
+		net.minecraft.network.chat.Component title,
+		net.minecraft.network.chat.Component body
+	) {
+		if (mc != null && mc.gui != null && mc.gui.toastManager() != null) {
+			net.minecraft.client.gui.components.toasts.SystemToast.add(mc.gui.toastManager(), id, title, body);
+		}
+	}
+
+	/** True when the Windows GLFW bounded non-WM_MOUSEMOVE poll pump is enabled on this version. */
+	public static boolean isBoundedWin32PollActive() {
+		return Win32BoundedPump.isEnabled();
+	}
+
+	/** Forces the next OS event poll to run vanilla {@code glfwPollEvents()}. */
+	public static void forceVanillaNextPoll() {
+		Win32BoundedPump.forceVanillaNextPoll();
 	}
 }

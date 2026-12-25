@@ -139,4 +139,24 @@ public final class RenderPlatform {
 	public static void openFolder(java.nio.file.Path folder) {
 		net.minecraft.util.Util.getPlatform().openPath(folder);
 	}
+
+	/** Displays a non-intrusive system toast notification on the client. */
+	public static void showSystemToast(
+		Minecraft mc,
+		net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId id,
+		net.minecraft.network.chat.Component title,
+		net.minecraft.network.chat.Component body
+	) {
+		if (mc != null && mc.getToastManager() != null) {
+			net.minecraft.client.gui.components.toasts.SystemToast.add(mc.getToastManager(), id, title, body);
+		}
+	}
+
+	/** Bounded Win32 poll pump (staged on 26.2 first before porting to legacy OpenGL builds). */
+	public static boolean isBoundedWin32PollActive() {
+		return false;
+	}
+
+	/** No-op until bounded pump is ported to legacy OpenGL builds. */
+	public static void forceVanillaNextPoll() {}
 }
