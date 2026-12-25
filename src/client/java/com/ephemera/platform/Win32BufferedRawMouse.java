@@ -59,6 +59,7 @@ public final class Win32BufferedRawMouse {
 	private static final short HID_USAGE_GENERIC_MOUSE = 0x02;
 	private static final int RIDEV_REMOVE = 0x00000001;
 	private static final int RIDEV_INPUTSINK = 0x00000100;
+	private static final int RID_INPUT = 0x10000003;
 	private static final int RAWINPUTDEVICE_SIZE_X64 = 16;
 	private static final int RAW_BUFFER_BYTES = 8192;
 
@@ -109,6 +110,7 @@ public final class Win32BufferedRawMouse {
 	private static WindowsLibrary user32Lib;
 	private static long pRegisterRawInputDevices;
 	private static long pGetRawInputBuffer;
+	private static long pGetRawInputData;
 
 	private static volatile boolean unavailable;
 	private static volatile boolean sawAbsolutePointer;
@@ -412,6 +414,7 @@ public final class Win32BufferedRawMouse {
 			user32Lib = new WindowsLibrary("user32");
 			pRegisterRawInputDevices = user32Lib.getFunctionAddress("RegisterRawInputDevices");
 			pGetRawInputBuffer = user32Lib.getFunctionAddress("GetRawInputBuffer");
+			pGetRawInputData = user32Lib.getFunctionAddress("GetRawInputData");
 			if (pRegisterRawInputDevices == 0L || pGetRawInputBuffer == 0L) {
 				unavailable = true;
 				return false;
@@ -456,6 +459,10 @@ public final class Win32BufferedRawMouse {
 		long hwnd = msgHwnd;
 		long gen;
 		synchronized (SYNC_LOCK) {
+			if (enable && (unavailable || sawAbsolutePointer)) {
+				desiredRegistered = false;
+				return 0L;
+			}
 			gen = TARGET_GEN.incrementAndGet();
 			if (enable) {
 				// Gate isActive() on this activation generation before flipping desiredRegistered so
@@ -570,7 +577,7 @@ public final class Win32BufferedRawMouse {
 				if (sawQuit || shutdownRequested) {
 					break;
 				}
-				if (forceReassert || desiredRegistered != registered || appliedGen < TARGET_GEN.get()) {
+				if (forceReassert || hasPendingRegistrationChange() || appliedGen < TARGET_GEN.get()) {
 					long curTargetGen;
 					boolean want;
 					synchronized (SYNC_LOCK) {
@@ -630,23 +637,48 @@ public final class Win32BufferedRawMouse {
 						if (++emptyPeekStreak < 3) {
 							continue;
 						}
-						// Safety valve against any undrainable stale WM_INPUT message.
-						User32.PeekMessage(msg, 0L, WM_INPUT, WM_INPUT, User32.PM_REMOVE);
+						// Safety valve against any undrainable stale WM_INPUT message: remove and decode it via
+						// GetRawInputData before continuing so a real mouse packet is never silently dropped.
+						if (User32.PeekMessage(msg, 0L, WM_INPUT, WM_INPUT, User32.PM_REMOVE)) {
+							long lParam = msg.lParam();
+							if (pGetRawInputData != 0L && lParam != 0L) {
+								cbSizeBuf.put(0, RAW_BUFFER_BYTES);
+								int bytes = JNI.invokePPPI(lParam, RID_INPUT, rawBufAddr, cbSizeAddr,
+									Win32RawMouseParser.HEADER_SIZE_X64, pGetRawInputData);
+								if (bytes >= Win32RawMouseParser.MIN_MOUSE_RECORD_SIZE_X64 && bytes <= RAW_BUFFER_BYTES) {
+									RawMouseResampler active = resampler;
+									Win32RawMouseParser.parseBuffer(rawBuf, bytes, 1, batch, active != null);
+									if (batch.sawAbsolute) {
+										handleAbsolutePointer(hwnd, ridBuf, ridBufAddr);
+									} else if (registered && desiredRegistered && appliedGen >= activationGen) {
+										deliverMotion(batch, active);
+									}
+								}
+							}
+							if (msg.hwnd() != 0L) {
+								User32.DefWindowProc(msg.hwnd(), WM_INPUT, msg.wParam(), msg.lParam());
+							}
+						}
 						emptyPeekStreak = 0;
 						continue;
 					}
 					emptyPeekStreak = 0;
 				}
 				// Re-check control state AFTER the WM_INPUT peek so a concurrent PostMessage never sleeps.
-				if (CONTROL_MSG_PENDING.get() || desiredRegistered != registered || appliedGen < TARGET_GEN.get()) {
+				if (shouldSkipWaitMessage()) {
 					continue;
 				}
 				User32.WaitMessage(null);
 			}
 		} catch (Throwable t) {
 			LOGGER.warn("Win32 buffered raw mouse input thread stopped; falling back to vanilla GLFW: {}", t.toString());
-			unavailable = true;
-			needsGlfwRestore = true;
+			synchronized (SYNC_LOCK) {
+				unavailable = true;
+				desiredRegistered = false;
+				pendingRestoreGen = 0L;
+				needsGlfwRestore = true;
+				SYNC_LOCK.notifyAll();
+			}
 		} finally {
 			ready.countDown();
 			if (registered && ridBuf != null) {
@@ -673,10 +705,43 @@ public final class Win32BufferedRawMouse {
 		}
 	}
 
+	static boolean hasPendingRegistrationChange() {
+		boolean effectiveDesired = desiredRegistered && !unavailable && !sawAbsolutePointer;
+		return effectiveDesired != registered;
+	}
+
+	static boolean shouldSkipWaitMessage() {
+		return CONTROL_MSG_PENDING.get() || hasPendingRegistrationChange() || appliedGen < TARGET_GEN.get();
+	}
+
+	private static void handleAbsolutePointer(long hwnd, ByteBuffer ridBuf, long ridBufAddr) {
+		LOGGER.info("Detected absolute pointer input (tablet/remote desktop); reverting to vanilla mouse input");
+		sawAbsolutePointer = true;
+		desiredRegistered = false;
+		applyRegistration(hwnd, ridBuf, ridBufAddr, false, TARGET_GEN.get());
+		pendingRestoreGen = 0L;
+		needsGlfwRestore = true;
+		PENDING_XY.set(0L);
+	}
+
 	private static void applyRegistration(long hwnd, ByteBuffer ridBuf, long ridBufAddr, boolean enable, long seenGen) {
+		applyRegistrationAction(
+			enable,
+			seenGen,
+			() -> registerDevice(ridBuf, ridBufAddr, true, hwnd),
+			() -> registerDevice(ridBuf, ridBufAddr, false, 0L)
+		);
+	}
+
+	static void applyRegistrationAction(
+		boolean enable,
+		long seenGen,
+		java.util.function.BooleanSupplier registerEnableFn,
+		Runnable registerDisableFn
+	) {
 		boolean wasRegistered = registered;
 		if (enable && !sawAbsolutePointer && !unavailable) {
-			if (registerDevice(ridBuf, ridBufAddr, true, hwnd)) {
+			if (registerEnableFn.getAsBoolean()) {
 				if (!wasRegistered) {
 					PENDING_XY.set(0L);
 				}
@@ -686,14 +751,28 @@ public final class Win32BufferedRawMouse {
 					LOGGER.info("Enabled dedicated off-thread Win32 buffered raw mouse input (GetRawInputBuffer)");
 				}
 			} else {
-				registered = false;
-				unavailable = true;
-				needsGlfwRestore = true;
+				LOGGER.warn("Win32 RegisterRawInputDevices failed; falling back to vanilla GLFW raw input");
+				synchronized (SYNC_LOCK) {
+					registered = false;
+					unavailable = true;
+					desiredRegistered = false;
+					pendingRestoreGen = 0L;
+					needsGlfwRestore = true;
+					if (seenGen > appliedGen) {
+						appliedGen = seenGen;
+					}
+					SYNC_LOCK.notifyAll();
+				}
+				PENDING_XY.set(0L);
+				return;
 			}
 		} else {
 			if (registered) {
-				registerDevice(ridBuf, ridBufAddr, false, 0L);
+				registerDisableFn.run();
 				registered = false;
+			}
+			if (unavailable || sawAbsolutePointer) {
+				desiredRegistered = false;
 			}
 			PENDING_XY.set(0L);
 		}
@@ -731,13 +810,7 @@ public final class Win32BufferedRawMouse {
 			RawMouseResampler active = resampler;
 			Win32RawMouseParser.parseBuffer(rawBuf, limit, count, batch, active != null);
 			if (batch.sawAbsolute) {
-				LOGGER.info("Detected absolute pointer input (tablet/remote desktop); reverting to vanilla mouse input");
-				sawAbsolutePointer = true;
-				desiredRegistered = false;
-				applyRegistration(hwnd, ridBuf, ridBufAddr, false, TARGET_GEN.get());
-				pendingRestoreGen = 0L;
-				needsGlfwRestore = true;
-				PENDING_XY.set(0L);
+				handleAbsolutePointer(hwnd, ridBuf, ridBufAddr);
 				return totalReports;
 			}
 			if (registered && desiredRegistered && appliedGen >= activationGen) {
@@ -835,6 +908,10 @@ public final class Win32BufferedRawMouse {
 			pendingRestoreGen = gen;
 			needsGlfwRestore = true;
 		}
+	}
+
+	static long requestSyncForTest(boolean enable) {
+		return requestSync(enable);
 	}
 
 	static void markUnavailableForTest(boolean isSawAbsolute) {

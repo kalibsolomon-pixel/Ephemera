@@ -139,12 +139,35 @@ class FrameStallDiagnosticsTest {
 		assertTrue(line.contains("buf=2.00ms(1)"), line);
 		assertTrue(line.contains("other=1.00ms"), line);
 
-		// 2. Low-FPS uncapped rig (~60 FPS, 16.7ms EWMA): normal 17ms frame suppressed (threshold = 54ms), 60ms hitch logged
+		// 2. Mid-FPS uncapped rig (250 FPS, 4.0ms EWMA): threshold = 10.0ms so a 12ms PvP hitch is still logged.
 		long t1 = t0 + 50_000_000L;
 		FrameStallDiagnostics.beginFrame(t1);
-		assertFalse(FrameStallDiagnostics.finishFrame(t1 + 17_000_000L, true, 0L, 16_700_000L));
-		FrameStallDiagnostics.beginFrame(t1 + 25_000_000L);
-		assertTrue(FrameStallDiagnostics.finishFrame(t1 + 85_000_000L, true, 0L, 16_700_000L));
+		assertFalse(FrameStallDiagnostics.finishFrame(t1 + 9_000_000L, true, 0L, 4_000_000L));
+		FrameStallDiagnostics.beginFrame(t1 + 15_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t1 + 27_000_000L, true, 0L, 4_000_000L));
 		assertEquals(2, logged.size());
+
+		// 3. Low-FPS uncapped rig (~60 FPS, 16.7ms EWMA): normal 17ms frame suppressed (threshold = 35.4ms), 40ms hitch logged.
+		long t2 = t1 + 60_000_000L;
+		FrameStallDiagnostics.beginFrame(t2);
+		assertFalse(FrameStallDiagnostics.finishFrame(t2 + 17_000_000L, true, 0L, 16_700_000L));
+		FrameStallDiagnostics.beginFrame(t2 + 25_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t2 + 65_000_000L, true, 0L, 16_700_000L));
+		assertEquals(3, logged.size());
+
+		// 4. Outer poll-cycle sampling (SDL3 / no-mixin fallback) records poll cycles on polls >= 0.5ms.
+		long t3 = t2 + 100_000_000L;
+		assertTrue(FrameStallDiagnostics.wantsOuterPollCycles());
+		FrameStallDiagnostics.beginFrame(t3);
+		FrameStallDiagnostics.markBeforePollEvents(t3, 10_000_000L);
+		assertTrue(FrameStallDiagnostics.markAfterPollEvents(t3 + 9_500_000L));
+		FrameStallDiagnostics.finishOuterPollCycles(10_400_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(t3 + 10_000_000L, true, 0L, 400_000L));
+		assertEquals(4, logged.size());
+		assertTrue(logged.get(3).contains("poll=9.50ms(0.4Mcyc)"), logged.get(3));
+
+		// Once GLFW poll mixin claims ownership, outer poll-cycle sampling stands down.
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
+		assertFalse(FrameStallDiagnostics.wantsOuterPollCycles());
 	}
 }

@@ -20,16 +20,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class FluidStateFastMixin {
 	@Shadow public abstract Fluid getType();
 
-	@Unique private boolean ephemera$empty;
-	@Unique private boolean ephemera$emptyCached;
+	@Unique private byte ephemera$emptyState; // 0 = unknown, 1 = empty, -1 = non-empty
 	@Unique private byte ephemera$randomTickState; // 0 = unknown, 1 = true, -1 = false
 
 	@Inject(method = "<init>", at = @At("TAIL"))
 	private void ephemera$cacheEmpty(CallbackInfo ci) {
 		Fluid type = getType();
 		if (type instanceof FluidAccess access) {
-			this.ephemera$empty = access.ephemera$isEmpty();
-			this.ephemera$emptyCached = true;
+			this.ephemera$emptyState = (byte) (access.ephemera$isEmpty() ? 1 : -1);
 		}
 	}
 
@@ -38,12 +36,12 @@ abstract class FluidStateFastMixin {
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/material/Fluid;isEmpty()Z")
 	)
 	private boolean ephemera$fastIsEmpty(Fluid fluid, Operation<Boolean> original) {
-		if (this.ephemera$emptyCached) {
-			return this.ephemera$empty;
+		byte s = this.ephemera$emptyState;
+		if (s != 0) {
+			return s > 0;
 		}
 		boolean empty = original.call(fluid);
-		this.ephemera$empty = empty;
-		this.ephemera$emptyCached = true;
+		this.ephemera$emptyState = (byte) (empty ? 1 : -1);
 		return empty;
 	}
 

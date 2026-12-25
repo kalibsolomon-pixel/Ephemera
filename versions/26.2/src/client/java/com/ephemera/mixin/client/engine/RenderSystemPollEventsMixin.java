@@ -21,6 +21,7 @@ abstract class RenderSystemPollEventsMixin {
 		at = @At(value = "INVOKE", target = "Lorg/lwjgl/glfw/GLFW;glfwPollEvents()V")
 	)
 	private static void ephemera$gateAndMeasureWin32PollEvents(Operation<Void> original) {
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
 		if (!Win32DisplayRuntime.shouldRunGlfwPollEvents()) {
 			return;
 		}

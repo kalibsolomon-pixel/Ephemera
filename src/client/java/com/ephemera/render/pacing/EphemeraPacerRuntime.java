@@ -493,7 +493,9 @@ public final class EphemeraPacerRuntime {
 			}
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
 			if (FrameStallDiagnostics.isEnabled()) {
-				FrameStallDiagnostics.markBeforePollEvents(System.nanoTime());
+				long pollCyclesStart = FrameStallDiagnostics.wantsOuterPollCycles()
+					? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+				FrameStallDiagnostics.markBeforePollEvents(System.nanoTime(), pollCyclesStart);
 			}
 			return;
 		} else if (!cappedOrVsync) {
@@ -514,7 +516,9 @@ public final class EphemeraPacerRuntime {
 		}
 		long afterPrePoll = System.nanoTime();
 		runPollInputNs = afterPrePoll;
-		FrameStallDiagnostics.markBeforePollEvents(afterPrePoll);
+		long pollCyclesStart = FrameStallDiagnostics.wantsOuterPollCycles()
+			? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+		FrameStallDiagnostics.markBeforePollEvents(afterPrePoll, pollCyclesStart);
 	}
 
 	/** Only defer if the platform can collect movement across the surface wait. */
@@ -602,7 +606,9 @@ public final class EphemeraPacerRuntime {
 	 */
 	public static void onFrameHead(Minecraft mc) {
 		long headNow = System.nanoTime();
-		FrameStallDiagnostics.markAfterPollEvents(headNow);
+		if (FrameStallDiagnostics.markAfterPollEvents(headNow)) {
+			FrameStallDiagnostics.finishOuterPollCycles(Win32DisplayRuntime.renderThreadCyclesFast());
+		}
 		RenderPlatform.onFrameHead();
 		ReusableListIterators.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();

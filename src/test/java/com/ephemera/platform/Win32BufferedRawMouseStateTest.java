@@ -223,4 +223,34 @@ final class Win32BufferedRawMouseStateTest {
 		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
 		assertTrue(calls.isEmpty());
 	}
+
+	@Test
+	void registrationFailureClearsRequestAvoidsSpinAndRestoresGlfw() {
+		long gen = Win32BufferedRawMouse.beginSyncStateForTest(true, false, 1L);
+		assertTrue(Win32BufferedRawMouse.hasPendingRegistrationChange());
+		assertTrue(Win32BufferedRawMouse.shouldSkipWaitMessage());
+
+		// Exercise the exact production failure transition in applyRegistrationAction.
+		Win32BufferedRawMouse.applyRegistrationAction(true, gen, () -> false, () -> fail("unexpected disable"));
+
+		assertFalse(Win32BufferedRawMouse.isSupported(), "Permanent failure must mark backend unavailable");
+		assertFalse(Win32BufferedRawMouse.isRegistered());
+		assertFalse(Win32BufferedRawMouse.isRequested(), "Outstanding registration request must be cleared");
+		assertFalse(Win32BufferedRawMouse.hasPendingRegistrationChange(),
+			"Worker must not observe a pending registration change after permanent failure");
+		assertFalse(Win32BufferedRawMouse.shouldSkipWaitMessage(),
+			"Worker must reach WaitMessage instead of spinning after RegisterRawInputDevices failure");
+
+		// A subsequent racing activation request must not re-arm a spin or bump TARGET_GEN.
+		assertEquals(0L, Win32BufferedRawMouse.requestSyncForTest(true));
+		assertFalse(Win32BufferedRawMouse.shouldSkipWaitMessage());
+
+		// GLFW raw-input restoration must still run once on the next frame.
+		var calls = new java.util.ArrayList<Boolean>();
+		assertTrue(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertEquals(java.util.List.of(false, true), calls);
+		calls.clear();
+		assertFalse(Win32BufferedRawMouse.tryCompletePendingGlfwRestore(calls::add, true, true, true));
+		assertTrue(calls.isEmpty());
+	}
 }

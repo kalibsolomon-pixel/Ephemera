@@ -50,6 +50,8 @@ public final class FrameStallDiagnostics {
 	private static long reflexNs;
 	private static long pollNs;
 	private static long pollCycles;
+	private static long pollStartCycles;
+	private static boolean pollCyclesOwnedByMixin;
 	private static long pktNs;
 	private static long tickNs;
 	private static int tickDepth;
@@ -93,6 +95,7 @@ public final class FrameStallDiagnostics {
 		reflexNs = 0L;
 		pollNs = 0L;
 		pollCycles = 0L;
+		pollStartCycles = 0L;
 		pktNs = 0L;
 		tickNs = 0L;
 		tickDepth = 0;
@@ -109,20 +112,55 @@ public final class FrameStallDiagnostics {
 		commitNs = 0L;
 	}
 
+	/** Marks that {@code RenderSystemPollEventsMixin} measures poll CPU cycles directly around GLFW polls. */
+	public static void markPollCyclesOwnedByMixin() {
+		pollCyclesOwnedByMixin = true;
+	}
+
+	/** True on SDL3 (26.3+) or when the GLFW poll mixin is absent so outer poll cycles are sampled instead. */
+	public static boolean wantsOuterPollCycles() {
+		return thresholdNs > 0L && !pollCyclesOwnedByMixin;
+	}
+
 	/** Marks exit from {@code onBeforeInputPoll} immediately before {@code RenderSystem.pollEvents()}. */
 	public static void markBeforePollEvents(long nowNs) {
+		markBeforePollEvents(nowNs, 0L);
+	}
+
+	/** Variant recording render-thread CPU cycles before {@code pollEvents()} for SDL3 / fallback attribution. */
+	public static void markBeforePollEvents(long nowNs, long startThreadCycles) {
 		if (frameStartNs != 0L) {
 			afterPrePollNs = nowNs;
+			pollStartCycles = startThreadCycles;
 		}
 	}
 
-	/** Marks entry into {@code Minecraft.runTick} immediately after {@code RenderSystem.pollEvents()}. */
-	public static void markAfterPollEvents(long nowNs) {
+	/**
+	 * Marks entry into {@code Minecraft.runTick} immediately after {@code RenderSystem.pollEvents()}.
+	 * Returns {@code true} iff outer poll-cycle sampling is active and this poll exceeded 0.5 ms so
+	 * the caller should pass the post-poll cycle count to {@link #finishOuterPollCycles(long)}.
+	 */
+	public static boolean markAfterPollEvents(long nowNs) {
 		long start = afterPrePollNs;
-		if (start != 0L && nowNs > start) {
-			pollNs += nowNs - start;
-		}
 		afterPrePollNs = 0L;
+		if (start != 0L && nowNs > start) {
+			long elapsed = nowNs - start;
+			pollNs += elapsed;
+			if (!pollCyclesOwnedByMixin && pollStartCycles != 0L && elapsed >= 500_000L) {
+				return true;
+			}
+		}
+		pollStartCycles = 0L;
+		return false;
+	}
+
+	/** Completes outer poll-cycle sampling when {@link #markAfterPollEvents(long)} returned {@code true}. */
+	public static void finishOuterPollCycles(long endThreadCycles) {
+		long start = pollStartCycles;
+		pollStartCycles = 0L;
+		if (frameStartNs != 0L && start != 0L && endThreadCycles > start) {
+			pollCycles += endThreadCycles - start;
+		}
 	}
 
 	public static void recordPreInputWait(long ns, int reasonBits) {
@@ -239,6 +277,7 @@ public final class FrameStallDiagnostics {
 	public static void clearFrame() {
 		frameStartNs = 0L;
 		afterPrePollNs = 0L;
+		pollStartCycles = 0L;
 		tickDepth = 0;
 		tickNestedNs = 0L;
 	}
@@ -306,9 +345,10 @@ public final class FrameStallDiagnostics {
 			}
 		}
 		if (ewmaFrameNs > 0L) {
-			// On lower-FPS uncapped rigs (<125 FPS), scale threshold to 3x average frame time + 4 ms
-			// so only genuine multi-frame hitches are logged (at >250 FPS this stays below the 8 ms base).
-			long adaptiveFloor = ewmaFrameNs * 3L + 4_000_000L;
+			// On lower-FPS uncapped rigs (<333 FPS), scale threshold to 2x average frame time + 2 ms
+			// so genuine PvP hitches (e.g. 12 ms at 250 FPS) are still caught while normal 60 FPS
+			// frames (16.7 ms -> 35.3 ms threshold) never log false positives.
+			long adaptiveFloor = ewmaFrameNs * 2L + 2_000_000L;
 			if (adaptiveFloor > floor) {
 				floor = adaptiveFloor;
 			}
@@ -417,6 +457,7 @@ public final class FrameStallDiagnostics {
 	static void configureForTest(long testThresholdNs, Sink testSink) {
 		thresholdNs = testThresholdNs;
 		sink = testSink != null ? testSink : LOGGER::info;
+		pollCyclesOwnedByMixin = false;
 		tokens = TOKEN_BURST;
 		lastRefillNs = 0L;
 		suppressedCount = 0;
