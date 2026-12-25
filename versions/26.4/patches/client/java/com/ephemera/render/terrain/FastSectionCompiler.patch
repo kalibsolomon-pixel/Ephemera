@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/render/terrain/FastSectionCompiler.java
 +++ client/java/com/ephemera/render/terrain/FastSectionCompiler.java
-@@ -166,14 +166,14 @@
+@@ -177,14 +177,14 @@
  	}
  
  	static boolean isDefaultFluidHandler(Fluid type) {
