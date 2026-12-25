@@ -1,6 +1,7 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import java.nio.LongBuffer;
@@ -55,6 +56,8 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS && !"false".equalsIgnoreCase(PROP);
 	private static final boolean FORCE_ALL_VENDORS = "force".equalsIgnoreCase(PROP);
 	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 3);
+	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = 2_000_000L;
+	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
 	private static final long VK_DRAIN_DEADLINE_NS = 1_500_000_000L;
 	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
@@ -156,6 +159,37 @@ public final class VulkanDxgiAsyncPresenter {
 	public static boolean isLowFpsMode() {
 		Win32DxgiFlipCore c = core;
 		return c != null && c.isLowFpsMode();
+	}
+
+	/**
+	 * Render thread: non-fatal pre-input slot wait executed BEFORE {@code pollEvents()}, game-clock
+	 * advance, and mouse consumption so copy-queue backpressure never makes aim or animation
+	 * timestamps stale. Never mutates {@code lastPrepareNs} or disables DXGI on failure.
+	 */
+	public static long awaitNextSlotBeforeInput() {
+		if (!Win32DxgiFlipCore.preInputWaitEnabled()) {
+			return 0L;
+		}
+		Win32DxgiFlipCore c = core;
+		if (c == null || !owningCurrentFrame || permanentFallback || c.hasFailed()) {
+			return 0L;
+		}
+		long nextSeq = renderSeq + 1L;
+		int slot = (int) ((nextSeq - 1L) & c.ringMask());
+		long prevSeq = slotLastSeq[slot];
+		int maxQueued = Math.max(2, Math.min(c.ringSize() - 1, MAX_QUEUED_PROP));
+		// Zero-JNI fast exit on CPU-bound frames where the next slot is already free and retired.
+		if (c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued)) {
+			return 0L;
+		}
+		if (!pollReadyFramesInternal(c)) {
+			return 0L;
+		}
+		spinCore = c;
+		spinOk = true;
+		long waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
+		spinCore = null;
+		return waitedNs;
 	}
 
 	/** Marks the current frame as native WSI and disarms any pending DXGI child-window show. */
@@ -310,6 +344,16 @@ public final class VulkanDxgiAsyncPresenter {
 	 * command buffer that signals {@code timelineSem} to {@code timelineVal}.
 	 */
 	public static void commitFrame(int slot, long timelineSem, long timelineVal) {
+		commitFrame(slot, timelineSem, timelineVal, false);
+	}
+
+	/**
+	 * Render thread: enqueues the blitted shared Vulkan slot to {@code Ephemera-DxgiPresent}.
+	 * When {@code promptDisplay} is {@code true} (sticky DXGI during transient menu, loading,
+	 * disconnect, pause, or unfocused frames), performs a brief bounded non-fatal drain so the
+	 * rendered frame is promoted and presented immediately without waiting for another render tick.
+	 */
+	public static void commitFrame(int slot, long timelineSem, long timelineVal, boolean promptDisplay) {
 		Win32DxgiFlipCore c = core;
 		if (c == null || permanentFallback || c.hasFailed() || slot < 0 || slot >= c.ringSize()) {
 			owningCurrentFrame = false;
@@ -330,6 +374,9 @@ public final class VulkanDxgiAsyncPresenter {
 			LOGGER.warn("Vulkan timeline poll failed on commit; falling back to native WSI");
 			destroyInternal(true, true);
 			return;
+		}
+		if (promptDisplay) {
+			drainPromptDisplayBriefly(c, seq);
 		}
 		c.syncChildVisibility();
 
@@ -358,14 +405,48 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 	}
 
-	/** Drains queued Vulkan submits and DXGI presents, then hides the child HWND for native WSI. */
+	/**
+	 * Brief non-fatal drain for sticky DXGI transient frames: promotes the just-submitted Vulkan
+	 * frame and waits briefly for {@code Ephemera-DxgiPresent} to present it so disconnect/loading
+	 * screens never stall behind an unpolled timeline. Timeout is harmless.
+	 */
+	private static void drainPromptDisplayBriefly(Win32DxgiFlipCore c, long targetSeq) {
+		if (c == null || c.hasFailed() || targetSeq <= 0L) {
+			return;
+		}
+		long deadline = System.nanoTime() + PROMPT_DISPLAY_DRAIN_MAX_NS;
+		int spins = 0;
+		while (nextToDxgi <= targetSeq && System.nanoTime() < deadline) {
+			if (!pollReadyFramesInternal(c)) {
+				return;
+			}
+			if (nextToDxgi > targetSeq) {
+				break;
+			}
+			if ((++spins & 15) == 0) {
+				Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+				Win32DisplayRuntime.parkNanos(150_000L);
+			} else {
+				Thread.onSpinWait();
+			}
+		}
+		long rem = deadline - System.nanoTime();
+		if (nextToDxgi > targetSeq && rem > 0L) {
+			c.drainPresentedBriefly(targetSeq, rem);
+		}
+	}
+
+	/** Hides the DXGI child window immediately, then drains queued Vulkan submits and DXGI presents for native WSI. */
 	public static void hideAndDrain() {
 		owningCurrentFrame = false;
 		Win32DxgiFlipCore c = core;
 		if (c == null) {
 			return;
 		}
+		// Hide the child HWND FIRST on its owning render thread so DWM immediately releases
+		// Independent Flip ownership before any native WSI acquire/present or queue drain runs.
 		c.disarmDeferredShow();
+		c.showChildNow(false);
 		Throwable idleErr = null;
 		int vkDrain = DRAIN_FATAL;
 		boolean dxOk = false;
@@ -377,7 +458,7 @@ public final class VulkanDxgiAsyncPresenter {
 		} catch (Throwable t) {
 			idleErr = t;
 		} finally {
-			// Always hide the child window even if an async submit error or timeout occurred.
+			// Defensive re-hide in case an in-flight path tried to show during drain.
 			c.showChildNow(false);
 		}
 		if (idleErr != null) {
@@ -509,6 +590,7 @@ public final class VulkanDxgiAsyncPresenter {
 					if (r != VK10.VK_TIMEOUT) {
 						return DRAIN_FATAL;
 					}
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 				}
 			}
 			slotTimelineSems[ks] = 0L;
@@ -635,8 +717,10 @@ public final class VulkanDxgiAsyncPresenter {
 
 			importSharedTextures(newCore, dev, phys, width, height);
 
-			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, LUID=0x{})",
+			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, sigInt={}, sigBeforePres={}, gpuPrio={}, LUID=0x{})",
 				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
+				newCore.signalInterval(), newCore.signalBeforePresent(),
+				newCore.gpuPriorityVerified() ? newCore.appliedGpuPriority() : "default",
 				Long.toHexString(vkLuid));
 			return true;
 		} catch (Throwable t) {

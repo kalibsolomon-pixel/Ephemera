@@ -168,6 +168,32 @@ final class Wave9FeatureGroupListPoolTest {
 	}
 
 	@Test
+	void steadyNonEmptyPassAvoidsIteratorAllocation() throws Exception {
+		Object k1 = new Object();
+		Object k2 = new Object();
+		Map<Object, List<Object>> map = new IdentityHashMap<>();
+		map.put(k1, new ArrayList<>(List.of("a")));
+		map.put(k2, new ArrayList<>(List.of("b")));
+		var backing = map.values();
+		var noIter = new java.util.AbstractCollection<List<Object>>() {
+			@Override public java.util.Iterator<List<Object>> iterator() {
+				throw new AssertionError("steady all-non-empty pass must not allocate an iterator");
+			}
+			@Override public int size() { return backing.size(); }
+			@Override public void forEach(java.util.function.Consumer<? super List<Object>> action) {
+				backing.forEach(action);
+			}
+		};
+		Method m = PreparedFrameListRecycleMixin.class.getDeclaredMethod(
+			"ephemera$recycleDroppedGroupLists", java.util.Collection.class, Predicate.class);
+		m.setAccessible(true);
+		assertFalse((boolean) m.invoke(null, noIter, vanillaClearPredicate()));
+		assertTrue(map.get(k1).isEmpty());
+		assertTrue(map.get(k2).isEmpty());
+		assertEquals(2, map.size());
+	}
+
+	@Test
 	void closedGateRunsVanillaPaths() throws Exception {
 		Object key = new Object();
 		ArrayList<Object> parked = new ArrayList<>();

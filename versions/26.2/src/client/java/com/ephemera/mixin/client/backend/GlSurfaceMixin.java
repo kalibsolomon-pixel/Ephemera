@@ -51,15 +51,27 @@ abstract class GlSurfaceMixin {
 		if (!GlDxgiAsyncPresenter.isEnabled()) {
 			return;
 		}
-		boolean allow = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
+		boolean uncappedGameplay = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
+		boolean stickyTransient = !uncappedGameplay && this.ephemera$uncappedMode
+			&& GlDxgiAsyncPresenter.isActive()
+			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(Minecraft.getInstance());
+		boolean allow = uncappedGameplay || stickyTransient;
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
-			// Defer hiding child HWND until after WGL swap in present() TAIL so no stale WGL buffer flashes.
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			// Real handoff to native WGL: hide and drain DXGI BEFORE native blit/swap so WGL never presents under a visible child HWND.
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 			return;
 		}
 		boolean exclusiveFs = ephemera$isExclusiveFullscreen();
 		if (exclusiveFs) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 			return;
 		}
 		GlEncoderBridge glBridge = null;
@@ -81,7 +93,8 @@ abstract class GlSurfaceMixin {
 			this.swapchainHeight,
 			true,
 			false,
-			priorSubmitIdx
+			priorSubmitIdx,
+			stickyTransient
 		)) {
 			if (glBridge != null) {
 				glBridge.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());
@@ -89,7 +102,11 @@ abstract class GlSurfaceMixin {
 			this.ephemera$dxgiPresentedThisFrame = true;
 			ci.cancel();
 		} else {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 		}
 	}
 

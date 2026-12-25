@@ -95,6 +95,11 @@ public final class VulkanAsyncPresenter {
 	private static final long DEFAULT_WORKER_WAIT_TIMEOUT_NS = 15_000_000_000L;
 	/** Short timeout for subsequent teardown waits once a worker has already hit a hard timeout. */
 	private static final long DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS = 100_000_000L;
+	/** Bounded vkAcquireNextImageKHR timeout (default 1 s so stalled WSI recovers via swapchain recreate instead of freezing 5 s). */
+	private static final long ACQUIRE_TIMEOUT_NS = Math.max(250L, Math.min(10_000L,
+		Long.getLong("ephemera.vulkan.acquireTimeoutMs", 1_000L))) * 1_000_000L;
+	/** Threshold above which separate present/acquire native durations are logged for stall attribution. */
+	private static final long SLOW_WSI_CALL_NS = 50_000_000L;
 	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms (at most 2 per wait). */
 	private static final long SLEEP_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final long SLEEP_JUMP_CHARGE_NS = 100_000_000L;
@@ -256,7 +261,7 @@ public final class VulkanAsyncPresenter {
 		public long acquire(Jobs lane, VkDevice device, long swapchain, long semaphore) {
 			long pIndex = presentBlock(lane) + ACQUIRE_INDEX_OFFSET;
 			MemoryUtil.memPutInt(pIndex, -1);
-			int result = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, semaphore, 0L, pIndex);
+			int result = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, ACQUIRE_TIMEOUT_NS, semaphore, 0L, pIndex);
 			return pack(result, MemoryUtil.memGetInt(pIndex));
 		}
 
@@ -832,6 +837,9 @@ public final class VulkanAsyncPresenter {
 						LOGGER.error(msg);
 						throw new IllegalStateException(msg, asyncError);
 					}
+					if (accountedWaitNs >= 2_000_000L) {
+						Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
 					Thread.onSpinWait();
@@ -1163,20 +1171,29 @@ public final class VulkanAsyncPresenter {
 			}
 			outPresentNs = presNs;
 			recordPresentStatus(presRes);
+			int acqRes = 0;
 			if (acquireSem != 0L) {
 				if (usable(presRes)) {
 					long t1 = System.nanoTime();
 					long c1 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 					long packed = backend.acquire(jobs, device, jobs.swapchain[i], acquireSem);
 					acqNs = System.nanoTime() - t1;
+					acqRes = (int) (packed >> 32);
 					if (VulkanDiagTracker.ENABLED) {
 						acqCyc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c1);
 					}
-					ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+					ACQUIRES.publish(true, acqRes, (int) packed);
 				} else {
+					acqRes = presRes;
 					ACQUIRES.publish(false, presRes, -1);
 				}
 				outAcquireNs = acqNs;
+			}
+			if (presNs >= SLOW_WSI_CALL_NS || acqNs >= SLOW_WSI_CALL_NS) {
+				LOGGER.warn("Slow Vulkan WSI worker op: present={} ms (res={}), acquire={} ms (res={}, sem={}, dual={}, acqOut={})",
+					String.format(java.util.Locale.ROOT, "%.1f", presNs / 1e6), presRes,
+					String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes,
+					acquireSem != 0L, presentLane, ACQUIRES.outstanding());
 			}
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter", t);
@@ -1197,8 +1214,15 @@ public final class VulkanAsyncPresenter {
 		try {
 			int prevPres = latestPresentResult;
 			if (!submitFailed && asyncError == null && usable(prevPres)) {
+				long t0 = System.nanoTime();
 				long packed = backend.acquire(jobs, device, jobs.swapchain[i], jobs.acquireSem[i]);
-				ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+				long acqNs = System.nanoTime() - t0;
+				int acqRes = (int) (packed >> 32);
+				if (acqNs >= SLOW_WSI_CALL_NS) {
+					LOGGER.warn("Slow Vulkan WSI pre-acquire: acquire={} ms (res={}, acqOut={})",
+						String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes, ACQUIRES.outstanding());
+				}
+				ACQUIRES.publish(true, acqRes, (int) packed);
 			} else {
 				ACQUIRES.publish(false, (submitFailed || asyncError != null) ? VK12.VK_ERROR_DEVICE_LOST : prevPres, -1);
 			}

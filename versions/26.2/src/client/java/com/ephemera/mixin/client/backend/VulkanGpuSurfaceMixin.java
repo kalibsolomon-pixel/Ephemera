@@ -6,6 +6,7 @@ import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.core.render.SwapchainAcquireQueue;
 import com.ephemera.core.pacing.CapturePacingPolicy;
+import com.ephemera.core.pacing.DxgiOwnershipPolicy;
 import com.ephemera.core.pacing.LatestReadyOverlap;
 import com.ephemera.platform.BorderlessFlipWindow;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -253,7 +254,7 @@ abstract class VulkanGpuSurfaceMixin {
 	 * vanilla's acquire cursor at a semaphore nothing waits on.
 	 */
 	@Unique
-	private void ephemera$drainAcquire() {
+	private int ephemera$drainAcquire() {
 		VulkanAsyncPresenter.setDeepPipeline(false);
 		AcquireSemaphorePool pool = ephemera$semaphores();
 		VulkanAsyncPresenter.drainAcquires(ephemera$drainSink, sem -> pool.acquired(sem, false));
@@ -296,6 +297,7 @@ abstract class VulkanGpuSurfaceMixin {
 		}
 		currentAcquireSemaphore = pool.vanillaCursorFor(free);
 		ephemera$deferredAcquire = false;
+		return count;
 	}
 
 	@Inject(method = {"destroySwapchain", "close"}, at = @At("HEAD"))
@@ -565,7 +567,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private boolean ephemera$canUseDxgiPresent() {
-		if (ephemera$forceNativeAcquire
+		boolean nativeRequired = ephemera$forceNativeAcquire
 			|| !VulkanDxgiAsyncPresenter.isEnabled()
 			|| !ephemera$uncappedMode
 			|| ephemera$effectiveFifoLatestReady
@@ -577,10 +579,75 @@ abstract class VulkanGpuSurfaceMixin {
 			|| CaptureOptimizationService.isCaptureActive()
 			|| (VulkanNativeLowLatency.available()
 				&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.OFF)
-			|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) {
+			|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
+		if (nativeRequired) {
 			return false;
 		}
-		return EphemeraPacerRuntime.isUncappedThroughputFrame();
+		if (EphemeraPacerRuntime.isUncappedThroughputFrame()) {
+			return true;
+		}
+		return VulkanDxgiAsyncPresenter.isActive()
+			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(Minecraft.getInstance());
+	}
+
+	/**
+	 * Safely relinquishes DXGI window ownership BEFORE any native Vulkan WSI acquire or present:
+	 * hides the DXGI child HWND first, drains outstanding DXGI work, and drops any stale
+	 * pre-acquired WSI images while scheduling clean swapchain recreation so images are neither
+	 * reused stale nor stranded.
+	 */
+	@Unique
+	private void ephemera$handoffDxgiToNativeBeforeWsi(String reason) {
+		if (!VulkanDxgiAsyncPresenter.needsDrainForNative()) {
+			VulkanDxgiAsyncPresenter.noteNativeFrame();
+			return;
+		}
+		long t0 = System.nanoTime();
+		VulkanDxgiAsyncPresenter.hideAndDrain();
+		long drainNs = System.nanoTime() - t0;
+		int drainedStale = 0;
+		if (VulkanAsyncPresenter.hasPendingAcquire()
+			&& !VulkanAsyncPresenter.isWorkerTimedOut()
+			&& !VulkanAsyncPresenter.isGpuDrainTimedOut()) {
+			drainedStale = ephemera$drainAcquire();
+			if (drainedStale > 0) {
+				swapchainSuboptimal = true;
+				Minecraft mc = Minecraft.getInstance();
+				if (mc != null) {
+					mc.invalidateSurfaceConfiguration();
+				}
+				int spare = swapchainImages.size() - Math.max(1, ephemera$lastSurfaceMinImages);
+				if (drainedStale >= Math.max(1, spare)) {
+					swapchainOutOfDate = true;
+					VulkanAsyncPresenter.setSurfaceActive(false, false);
+					if (eatenException == null) {
+						eatenException = new SurfaceException("Vulkan swapchain invalidated after DXGI handoff");
+					}
+				}
+			}
+		}
+		if (drainNs >= 50_000_000L) {
+			VulkanModernCapabilities.LOGGER.warn("Slow Vulkan DXGI->WSI handoff ({}): drain={} ms, drainedStaleAcquires={}",
+				reason, String.format(java.util.Locale.ROOT, "%.1f", drainNs / 1e6), drainedStale);
+		} else if (VulkanDiagTracker.ENABLED) {
+			VulkanModernCapabilities.LOGGER.info("Vulkan DXGI->WSI handoff ({}): drain={} us, drainedStaleAcquires={}",
+				reason, drainNs / 1000L, drainedStale);
+		}
+	}
+
+	@Unique
+	private String ephemera$dxgiHandoffReason() {
+		if (ephemera$forceNativeAcquire) return "blitFallback";
+		if (!VulkanDxgiAsyncPresenter.isEnabled()) return "dxgiDisabled";
+		if (!ephemera$uncappedMode) return "vsync";
+		if (ephemera$effectiveFifoLatestReady) return "fifoLatestReady";
+		if (eatenException != null || swapchainOutOfDate || swapchainSuboptimal || swapchain == 0L) return "swapchainReconfig";
+		if (ephemera$isExclusiveFullscreen()) return "exclusiveFullscreen";
+		if (CaptureOptimizationService.isCaptureActive()) return "capture";
+		Minecraft mc = Minecraft.getInstance();
+		if (mc != null && com.ephemera.platform.RenderPlatform.isWindowMinimized(mc)) return "minimized";
+		if (EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) return "ultra";
+		return "userCap";
 	}
 
 	/**
@@ -842,14 +909,18 @@ abstract class VulkanGpuSurfaceMixin {
 				ephemera$dxgiSlot = slot;
 				ephemera$dxgiActiveThisFrame = true;
 				VulkanAsyncPresenter.setDeepPipeline(true);
+				long elapsed = System.nanoTime() - startNs;
+				if (elapsed >= EPHEMERA$ACQUIRE_BLOCK_THRESHOLD_NS) {
+					EphemeraPacerRuntime.recordSurfaceAcquireWait(elapsed);
+				}
 				if (VulkanDiagTracker.ENABLED) {
-					VulkanDiagTracker.recordAcquire(System.nanoTime() - ephemera$t0);
+					VulkanDiagTracker.recordAcquire(elapsed);
 				}
 				ci.cancel();
 				return;
 			}
 		}
-		VulkanDxgiAsyncPresenter.noteNativeFrame();
+		ephemera$handoffDxgiToNativeBeforeWsi(ephemera$dxgiHandoffReason());
 		if (eatenException == null && !swapchainOutOfDate && !swapchainSuboptimal
 			&& VulkanAsyncPresenter.hasPendingAcquire()) {
 			// Image is already pre-acquired (or being pre-acquired) off-thread;
@@ -955,7 +1026,7 @@ abstract class VulkanGpuSurfaceMixin {
 			ephemera$dxgiActiveThisFrame = false;
 			ephemera$dxgiBlitRecorded = false;
 			ephemera$dxgiSlot = -1;
-			VulkanDxgiAsyncPresenter.noteNativeFrame();
+			ephemera$handoffDxgiToNativeBeforeWsi("blitFallback");
 			// Acquire a native swapchain image so this frame renders and presents cleanly instead of dropping.
 			ephemera$forceNativeAcquire = true;
 			try {
@@ -1187,7 +1258,9 @@ abstract class VulkanGpuSurfaceMixin {
 			boolean recorded = ephemera$dxgiBlitRecorded;
 			ephemera$dxgiBlitRecorded = false;
 			if (recorded && slot >= 0 && ephemera$dxgiTimelineSem != 0L && ephemera$dxgiSubmitIndex > 0L) {
-				VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex);
+				boolean promptDisplay = DxgiOwnershipPolicy.needsPromptDisplayDrain(
+					EphemeraPacerRuntime.isUncappedThroughputFrame(), true);
+				VulkanDxgiAsyncPresenter.commitFrame(slot, ephemera$dxgiTimelineSem, ephemera$dxgiSubmitIndex, promptDisplay);
 				VulkanAsyncPresenter.setDeepPipeline(true);
 			} else {
 				VulkanDxgiAsyncPresenter.noteNativeFrame();
@@ -1248,10 +1321,6 @@ abstract class VulkanGpuSurfaceMixin {
 				outstanding++;
 			}
 			VulkanAsyncPresenter.setDeepPipeline(desired >= 2 && outstanding >= 2);
-			if (VulkanDxgiAsyncPresenter.needsDrainForNative()) {
-				VulkanAsyncPresenter.awaitPresentDone();
-				VulkanDxgiAsyncPresenter.hideAndDrain();
-			}
 			if (VulkanDiagTracker.ENABLED) VulkanDiagTracker.recordPresent(System.nanoTime() - ephemera$t0);
 			ci.cancel();
 			return;

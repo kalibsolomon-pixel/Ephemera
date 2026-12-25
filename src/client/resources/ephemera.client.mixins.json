@@ -233,6 +233,7 @@
     "ui.TitleJavaHintMixin",
     "ui.TooltipAccessor",
     "ui.VideoSettingsScreenMixin",
+    "visuals.AtmosphericFogEnvironmentFastMixin",
     "visuals.BlockEntityLightMixin",
     "visuals.BlockModelLighterAoMixin",
     "visuals.CameraSmoothEyeHeightMixin",

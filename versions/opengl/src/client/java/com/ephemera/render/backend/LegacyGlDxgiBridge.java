@@ -55,17 +55,21 @@ public final class LegacyGlDxgiBridge {
 		}
 		Minecraft mc = Minecraft.getInstance();
 		if (mc == null || mc.getWindow() == null || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			beforeNativeSwap();
 			return false;
 		}
 		boolean vsync = vsyncKnown ? vsyncEnabled : (mc.options != null && mc.options.enableVsync().get());
-		if (vsync || !EphemeraPacerRuntime.allowGlDeepQueue()) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+		boolean uncappedGameplay = !vsync && EphemeraPacerRuntime.allowGlDeepQueue();
+		boolean stickyTransient = !uncappedGameplay && !vsync
+			&& GlDxgiAsyncPresenter.isActive()
+			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc);
+		if (!uncappedGameplay && !stickyTransient) {
+			beforeNativeSwap();
 			return false;
 		}
 		Window win = mc.getWindow();
 		if (win.isMinimized() || isExclusiveFullscreen(win)) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			beforeNativeSwap();
 			return false;
 		}
 		int swapW = win.getWidth();
@@ -73,7 +77,7 @@ public final class LegacyGlDxgiBridge {
 		int texW = textureView.getWidth(0);
 		int texH = textureView.getHeight(0);
 		if (swapW <= 0 || swapH <= 0 || texW != swapW || texH != swapH) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			beforeNativeSwap();
 			return false;
 		}
 		if (!retireOldestFenceBeforeBlit()) {
@@ -90,7 +94,8 @@ public final class LegacyGlDxgiBridge {
 			swapH,
 			true,
 			false,
-			0L
+			0L,
+			stickyTransient
 		)) {
 			if (!recordCurrentFrameFence()) {
 				return false;
@@ -98,9 +103,18 @@ public final class LegacyGlDxgiBridge {
 			dxgiPresentedThisFrame = true;
 			return true;
 		}
-		deleteThrottleFences();
-		GlDxgiAsyncPresenter.noteNativeFrame();
+		beforeNativeSwap();
 		return false;
+	}
+
+	/** Hides and drains DXGI BEFORE a native WGL blit/swap so glfwSwapBuffers never runs under a visible child HWND. */
+	private static void beforeNativeSwap() {
+		deleteThrottleFences();
+		if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+			GlDxgiAsyncPresenter.hideAndDrain();
+		} else {
+			GlDxgiAsyncPresenter.noteNativeFrame();
+		}
 	}
 
 	/** Returns true once per DXGI-presented frame so the swap hook suppresses {@code glfwSwapBuffers}. */

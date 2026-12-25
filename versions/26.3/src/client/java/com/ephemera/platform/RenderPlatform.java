@@ -126,6 +126,18 @@ public final class RenderPlatform {
 		return VulkanAsyncPresenter.awaitAcquireReady();
 	}
 
+	/**
+	 * Pre-input non-fatal backpressure wait for Vulkan DXGI Flip-Model presentation.
+	 * OpenGL blits after {@code GameRenderer.render()} so waiting before input would serialize CPU
+	 * rendering against DXGI without reducing mouse-to-render staleness.
+	 */
+	public static long awaitDxgiSlotBeforeInput() {
+		if (VulkanDxgiAsyncPresenter.isActive()) {
+			return VulkanDxgiAsyncPresenter.awaitNextSlotBeforeInput();
+		}
+		return 0L;
+	}
+
 	public static boolean isVulkanAsyncPresentActive() {
 		return VulkanAsyncPresenter.isActive();
 	}

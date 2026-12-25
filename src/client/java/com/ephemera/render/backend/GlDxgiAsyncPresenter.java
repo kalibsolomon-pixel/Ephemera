@@ -2,7 +2,9 @@ package com.ephemera.render.backend;
 
 import com.ephemera.core.render.GlVendor;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import java.nio.ByteBuffer;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.opengl.EXTMemoryObject;
@@ -41,6 +43,8 @@ public final class GlDxgiAsyncPresenter {
 	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.gl.dxgiMaxQueued", 5);
 	private static final int BATCH_FLUSH_DEPTH = Math.max(1, Math.min(7, Integer.getInteger("ephemera.gl.dxgiBatchDepth", 1)));
 	private static final boolean DIAG = Boolean.getBoolean("ephemera.diag.gl");
+	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
+	private static final long ACQUIRE_WAIT_RECORD_THRESHOLD_NS = 150_000L;
 	private static final long GL_FENCE_DRAIN_DEADLINE_NS = 500_000_000L;
 	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
 	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
@@ -160,6 +164,19 @@ public final class GlDxgiAsyncPresenter {
 	public static boolean tryBlitAndQueue(long windowHandle, Object srcTexOwner, int glColorTexId,
 			int texW, int texH, int swapW, int swapH, boolean uncapped, boolean exclusiveFullscreen,
 			long priorSubmitIdx) {
+		return tryBlitAndQueue(windowHandle, srcTexOwner, glColorTexId, texW, texH, swapW, swapH,
+			uncapped, exclusiveFullscreen, priorSubmitIdx, false);
+	}
+
+	/**
+	 * Attempts to blit the completed OpenGL color texture into the next shared DXGI slot and
+	 * queue it 1:1 to {@code Ephemera-DxgiPresent}. When {@code promptDisplay} is {@code true}
+	 * (sticky DXGI during transient menu/loading/disconnect/pause/unfocused frames), flushes and
+	 * performs a brief bounded non-fatal drain so the frame appears on screen immediately.
+	 */
+	public static boolean tryBlitAndQueue(long windowHandle, Object srcTexOwner, int glColorTexId,
+			int texW, int texH, int swapW, int swapH, boolean uncapped, boolean exclusiveFullscreen,
+			long priorSubmitIdx, boolean promptDisplay) {
 		if (!ENABLED || permanentFallback) {
 			owningCurrentFrame = false;
 			return false;
@@ -217,6 +234,10 @@ public final class GlDxgiAsyncPresenter {
 			destroyInternal(true, true);
 			return false;
 		}
+		long slotWaitNs = c.lastWaitNs();
+		if (slotWaitNs >= ACQUIRE_WAIT_RECORD_THRESHOLD_NS) {
+			EphemeraPacerRuntime.recordSurfaceAcquireWait(slotWaitNs);
+		}
 		if (DIAG) {
 			diagGlWaitNs += System.nanoTime() - waitStart;
 		}
@@ -247,15 +268,18 @@ public final class GlDxgiAsyncPresenter {
 		owningCurrentFrame = true;
 		c.armShowAfter(seq);
 
-		// Always flush when no prior GL frame is still in flight or in low-FPS mode so the newest
-		// frame reaches the GPU immediately instead of waiting for a later frame's commands.
-		boolean flushNow = FLUSH_EVERY_FRAME || c.isLowFpsMode() || nextToDxgi == seq;
+		// Always flush when no prior GL frame is still in flight, in low-FPS mode, or on sticky
+		// prompt-display frames so the newest frame reaches the GPU immediately.
+		boolean flushNow = FLUSH_EVERY_FRAME || promptDisplay || c.isLowFpsMode() || nextToDxgi == seq;
 		if (flushNow) {
 			GL11.glFlush();
 		}
 		if (!pollReadyFramesInternal(c, !flushNow)) {
 			destroyInternal(true, true);
 			return false;
+		}
+		if (promptDisplay) {
+			drainPromptDisplayBriefly(c, seq);
 		}
 		c.syncChildVisibility();
 
@@ -290,14 +314,58 @@ public final class GlDxgiAsyncPresenter {
 		return true;
 	}
 
-	/** Drains queued frames and hides the child HWND so stock WGL {@code glfwSwapBuffers} is visible. */
+	/**
+	 * Brief non-fatal drain for sticky DXGI transient frames on OpenGL so menu/loading/disconnect
+	 * screens promote and present immediately without triggering fallback on timeout.
+	 */
+	private static void drainPromptDisplayBriefly(Win32DxgiFlipCore c, long targetSeq) {
+		if (c == null || c.hasFailed() || targetSeq <= 0L) {
+			return;
+		}
+		long deadline = System.nanoTime() + PROMPT_DISPLAY_DRAIN_MAX_NS;
+		int ringMask = c.ringMask();
+		while (nextToDxgi <= targetSeq && nextToDxgi <= renderSeq) {
+			long rem = deadline - System.nanoTime();
+			if (rem <= 0L) {
+				return;
+			}
+			int ks = (int) ((nextToDxgi - 1L) & ringMask);
+			long sync = slotGlSync[ks];
+			if (sync == 0L) {
+				return;
+			}
+			int res = GL32C.glClientWaitSync(sync, GL32C.GL_SYNC_FLUSH_COMMANDS_BIT, Math.min(rem, 1_500_000L));
+			if (res == GL32C.GL_ALREADY_SIGNALED || res == GL32C.GL_CONDITION_SATISFIED) {
+				GL32C.glDeleteSync(sync);
+				slotGlSync[ks] = 0L;
+				long prior = slotPriorSubmitIdx[ks];
+				if (prior > completedPriorSubmitIdx) {
+					completedPriorSubmitIdx = prior;
+				}
+				c.enqueue(ks, nextToDxgi, 0L);
+				nextToDxgi++;
+			} else if (res == GL32C.GL_TIMEOUT_EXPIRED) {
+				Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+			} else {
+				return;
+			}
+		}
+		long rem = deadline - System.nanoTime();
+		if (nextToDxgi > targetSeq && rem > 0L) {
+			c.drainPresentedBriefly(targetSeq, rem);
+		}
+	}
+
+	/** Hides the DXGI child window immediately, then drains queued frames so stock WGL/SDL swap runs uncovered. */
 	public static void hideAndDrain() {
 		owningCurrentFrame = false;
 		Win32DxgiFlipCore c = core;
 		if (c == null) {
 			return;
 		}
+		// Hide child HWND FIRST so DWM releases Independent Flip before WGL/SDL swaps on the parent.
 		c.disarmDeferredShow();
+		c.showChildNow(false);
 		invalidateSourceBinding();
 		boolean ok = false;
 		Throwable drainErr = null;
@@ -306,7 +374,7 @@ public final class GlDxgiAsyncPresenter {
 		} catch (Throwable t) {
 			drainErr = t;
 		} finally {
-			// Always hide the child window even if draining throws unexpectedly.
+			// Defensive re-hide even if draining throws unexpectedly.
 			c.showChildNow(false);
 		}
 		if (drainErr != null) {
@@ -330,24 +398,33 @@ public final class GlDxgiAsyncPresenter {
 	private static void onAwaitSlotSpin() {
 		Win32DxgiFlipCore c = spinCore;
 		if (c != null && nextToDxgi <= renderSeq) {
-			boolean flush = !spinFlushedOnce && !FLUSH_EVERY_FRAME;
+			boolean forceFlush = !spinFlushedOnce && !FLUSH_EVERY_FRAME;
 			spinFlushedOnce = true;
-			if (!pollReadyFramesInternal(c, flush)) {
+			if (!pollReadyFramesInternal(c, true, forceFlush)) {
 				spinOk = false;
 			}
 		}
 	}
 
 	private static boolean pollReadyFramesInternal(Win32DxgiFlipCore c, boolean batchFlush) {
+		return pollReadyFramesInternal(c, batchFlush, false);
+	}
+
+	private static boolean pollReadyFramesInternal(Win32DxgiFlipCore c, boolean batchFlush, boolean forceFlush) {
 		int ringMask = c.ringMask();
+		boolean flushed = false;
 		while (nextToDxgi <= renderSeq) {
 			int ks = (int) ((nextToDxgi - 1L) & ringMask);
 			long sync = slotGlSync[ks];
 			if (sync == 0L) {
 				return false;
 			}
-			int flags = (c.isLowFpsMode() || (batchFlush && (renderSeq - nextToDxgi >= BATCH_FLUSH_DEPTH)))
+			int flags = ((forceFlush && !flushed) || c.isLowFpsMode()
+					|| (batchFlush && (renderSeq - nextToDxgi >= BATCH_FLUSH_DEPTH)))
 				? GL32C.GL_SYNC_FLUSH_COMMANDS_BIT : 0;
+			if (flags != 0) {
+				flushed = true;
+			}
 			int res = GL32C.glClientWaitSync(sync, flags, 0L);
 			if (res == GL32C.GL_ALREADY_SIGNALED || res == GL32C.GL_CONDITION_SATISFIED) {
 				GL32C.glDeleteSync(sync);
@@ -484,8 +561,10 @@ public final class GlDxgiAsyncPresenter {
 			renderSeq = 0L;
 			nextToDxgi = 1L;
 
-			LOGGER.info("Enabled Windows async OpenGL->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, mode={}, LUID=0x{})",
+			LOGGER.info("Enabled Windows async OpenGL->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, sigInt={}, sigBeforePres={}, gpuPrio={}, mode={}, LUID=0x{})",
 				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
+				core.signalInterval(), core.signalBeforePresent(),
+				core.gpuPriorityVerified() ? core.appliedGpuPriority() : "default",
 				FLUSH_EVERY_FRAME ? "fence-flush" : "fence-batch", Long.toHexString(glLuid));
 			return true;
 		} catch (Throwable t) {

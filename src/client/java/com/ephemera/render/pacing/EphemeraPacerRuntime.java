@@ -5,6 +5,7 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.FrameRecorder;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.CapturePacingPolicy;
+import com.ephemera.core.pacing.DxgiOwnershipPolicy;
 import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
@@ -91,6 +92,8 @@ public final class EphemeraPacerRuntime {
 	private static boolean uncappedTickSampling;
 	/** This frame runs uncapped, without VSync or capture, in a visible window. */
 	private static boolean frameUncappedThroughput;
+	/** Latched during active in-level foreground frames so Aurora/external gameplay caps remain known on pause/menus. */
+	private static boolean lastGameplayUserCapActive;
 	private static final UncappedMotion UNCAPPED_MOTION = new UncappedMotion();
 	private static long preInputAcquireWaitNs;
 	private static SubMsDeltaTrackerBridge renderTimer;
@@ -240,6 +243,70 @@ public final class EphemeraPacerRuntime {
 		return RenderPlatform.isVulkanAsyncPresentActive();
 	}
 
+	/**
+	 * True when an already-active DXGI Flip-Model presenter may retain window ownership across a
+	 * transient capped/menu/loading/disconnect/pause/unfocused frame instead of handing the HWND
+	 * back to native WSI/WGL. Reads live {@code Minecraft} state so out-of-{@code runTick} renders
+	 * (such as {@code Minecraft.disconnect} and {@code clearClientLevel}) never observe stale flags.
+	 */
+	public static boolean canStayOnDxgiForTransientFrame(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		boolean managedAurora = ownsAuroraPacing();
+		boolean nativeRequired = usesVsync(mc, managedAurora)
+			|| RenderPlatform.isWindowMinimized(mc)
+			|| CaptureOptimizationService.isCaptureActive();
+		boolean userCap = hasUserGameplayFpsCap(mc, managedAurora);
+		boolean transientState = isTransientDxgiState(mc);
+		return DxgiOwnershipPolicy.shouldUseDxgi(true, nativeRequired, false, userCap, transientState);
+	}
+
+	/** True when the client is in a transient state (no level, loading/disconnect/pause screen, or unfocused). */
+	public static boolean isTransientDxgiState(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (mc.level == null || mc.isPaused() || !mc.isWindowActive()) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.overlay() != null) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.screen() != null) {
+			var screen = mc.gui.screen();
+			return screen instanceof net.minecraft.client.gui.screens.PauseScreen
+				|| screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen
+				|| screen instanceof net.minecraft.client.gui.screens.ProgressScreen
+				|| screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen
+				|| screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen
+				|| screen instanceof net.minecraft.client.gui.screens.ConnectScreen;
+		}
+		return false;
+	}
+
+	private static boolean hasUserGameplayFpsCap(Minecraft mc, boolean managedAurora) {
+		EphemeraConfig cfg = EphemeraCommon.config();
+		if (FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0) {
+			return true;
+		}
+		if (mc.options != null && mc.options.framerateLimit().get() < FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF) {
+			return true;
+		}
+		if (mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+			if (managedAurora && auroraLimits.cap().applyAsInt(unlimited) > 0) {
+				return true;
+			}
+			long now = System.nanoTime();
+			if (!managedAurora && BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0) {
+				return true;
+			}
+			return false;
+		}
+		return lastGameplayUserCapActive;
+	}
+
 	/** Submission latency is independent of mouse capture. Inventory screens can keep rendering. */
 	public static boolean allowGlDeepQueue() {
 		if (!frameUncappedThroughput) return false;
@@ -351,6 +418,9 @@ public final class EphemeraPacerRuntime {
 			long start = System.nanoTime();
 			if (RenderPlatform.awaitVulkanAcquireReady()) preInputAcquireWaitNs = System.nanoTime() - start;
 		}
+		if (!cappedOrVsync && mc != null && mc.isWindowActive() && !RenderPlatform.isWindowMinimized(mc)) {
+			RenderPlatform.awaitDxgiSlotBeforeInput();
+		}
 		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
 		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
@@ -427,6 +497,15 @@ public final class EphemeraPacerRuntime {
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
 		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
+		if (mc != null && mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+			boolean optCap = (mc.options != null && mc.options.framerateLimit().get() < unlimited)
+				|| FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0;
+			boolean extCap = managedAurora
+				? auroraLimits.cap().applyAsInt(unlimited) > 0
+				: (BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0);
+			lastGameplayUserCapActive = optCap || extCap;
+		}
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			return BUDGET.effectiveTargetFps(now, activeLimit) > 0;
 		}
@@ -477,6 +556,15 @@ public final class EphemeraPacerRuntime {
 		vsyncMouseClockReady = false;
 		diagnosticsSampledThisFrame = false;
 
+		if (mc != null && mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+			boolean optCap = (mc.options != null && mc.options.framerateLimit().get() < unlimited)
+				|| FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0;
+			boolean extCap = managedAurora
+				? auroraLimits.cap().applyAsInt(unlimited) > 0
+				: (BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0);
+			lastGameplayUserCapActive = optCap || extCap;
+		}
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			// Aurora owns the blocking wait; Ephemera only updates frame work & budget state.
 			VSYNC_MONITOR.reset();

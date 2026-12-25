@@ -160,6 +160,7 @@
     "ui.TooltipAccessor",
     "ui.WindowBorderlessMixin",
     "ui.WindowStartupModeMixin",
+    "visuals.AtmosphericFogEnvironmentFastMixin",
     "visuals.CameraSmoothEyeHeightMixin",
     "visuals.CameraSmoothFovMixin",
     "visuals.CameraSmoothZoomMixin"

@@ -53,13 +53,25 @@ abstract class GlSurfaceMixin {
 		if (!GlDxgiAsyncPresenter.isEnabled()) {
 			return;
 		}
-		boolean allow = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
+		boolean uncappedGameplay = this.ephemera$uncappedMode && EphemeraPacerRuntime.allowGlDeepQueue();
+		boolean stickyTransient = !uncappedGameplay && this.ephemera$uncappedMode
+			&& GlDxgiAsyncPresenter.isActive()
+			&& EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(Minecraft.getInstance());
+		boolean allow = uncappedGameplay || stickyTransient;
 		if (!allow || textureView == null || !(textureView.texture() instanceof GlTexture glTex)) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 			return;
 		}
 		if (ephemera$isExclusiveFullscreen()) {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 			return;
 		}
 		// RenderPearl's GlCommandEncoder.presentTexture calls device.makeCurrent(windowHandle);
@@ -86,7 +98,8 @@ abstract class GlSurfaceMixin {
 			this.swapchainHeight,
 			true,
 			false,
-			priorSubmitIdx
+			priorSubmitIdx,
+			stickyTransient
 		)) {
 			if (glBridge != null) {
 				glBridge.ephemera$markSubmitCompletedThrough(GlDxgiAsyncPresenter.completedPriorSubmitIndex());
@@ -94,7 +107,11 @@ abstract class GlSurfaceMixin {
 			this.ephemera$dxgiPresentedThisFrame = true;
 			ci.cancel();
 		} else {
-			GlDxgiAsyncPresenter.noteNativeFrame();
+			if (GlDxgiAsyncPresenter.needsDrainForNative()) {
+				GlDxgiAsyncPresenter.hideAndDrain();
+			} else {
+				GlDxgiAsyncPresenter.noteNativeFrame();
+			}
 		}
 	}
 

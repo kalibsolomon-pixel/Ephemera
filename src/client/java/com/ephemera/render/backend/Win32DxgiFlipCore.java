@@ -42,8 +42,12 @@ public final class Win32DxgiFlipCore {
 	private static final boolean WORKER_NORMAL_PRIO =
 		"normal".equalsIgnoreCase(System.getProperty("ephemera.dxgi.workerPriority"));
 	private static final boolean SIGNAL_BEFORE_PRESENT =
-		Boolean.getBoolean("ephemera.dxgi.signalBeforePresent");
+		"true".equalsIgnoreCase(System.getProperty("ephemera.dxgi.signalBeforePresent"));
 	private static final int SIGNAL_INTERVAL_PROP = Integer.getInteger("ephemera.dxgi.signalInterval", 0);
+	private static final int GPU_PRIORITY_PROP = Math.max(-7, Math.min(7,
+		Integer.getInteger("ephemera.dxgi.gpuPriority", 0)));
+	private static final boolean PRE_INPUT_WAIT =
+		!"false".equalsIgnoreCase(System.getProperty("ephemera.dxgi.preInputWait"));
 	private static final int RING_SIZE_PROP = Integer.getInteger("ephemera.dxgi.ringSize", 0);
 	private static final long BACKPRESSURE_DEADLINE_NS = 1_000_000_000L;
 	private static final long QUIESCE_DEADLINE_NS = 1_500_000_000L;
@@ -202,6 +206,8 @@ public final class Win32DxgiFlipCore {
 	private long pSetMaxFrameLatency;
 	private final AtomicInteger desiredMaxLatency = new AtomicInteger(0);
 	private int appliedMaxLatency;
+	private int appliedGpuPriority;
+	private boolean gpuPriorityVerified;
 
 	// SPSC ring & quiesce handshake between render thread and Ephemera-DxgiPresent
 	private int[] queueSlots;
@@ -217,6 +223,8 @@ public final class Win32DxgiFlipCore {
 	private volatile String failureReason;
 	private Thread workerThread;
 	private long lastPrepareNs;
+	private long cachedCompletedFence;
+	private long lastWaitNs;
 	private int lowFpsStreak;
 	private int highFpsStreak;
 	private boolean lowFpsMode;
@@ -248,7 +256,7 @@ public final class Win32DxgiFlipCore {
 		this.ringSize = chooseRingSize(w, h);
 		this.ringMask = ringSize - 1;
 		this.swapBufferCount = chooseSwapBuffers(w, h);
-		int defaultSigInt = ringSize >= 16 ? 8 : (ringSize >= 8 ? 4 : 2);
+		int defaultSigInt = ringSize >= 16 ? 4 : (ringSize >= 8 ? 2 : 1);
 		int sigInt = (SIGNAL_INTERVAL_PROP == 1 || SIGNAL_INTERVAL_PROP == 2
 				|| SIGNAL_INTERVAL_PROP == 4 || SIGNAL_INTERVAL_PROP == 8)
 			? Math.min(SIGNAL_INTERVAL_PROP, ringSize >> 1)
@@ -325,16 +333,36 @@ public final class Win32DxgiFlipCore {
 			if (hr < 0) throw new IllegalStateException("QI ID3D11DeviceContext4 hr=0x" + Integer.toHexString(hr));
 			d3dContext4 = pp.get(0);
 
-			if (MAX_FRAME_LATENCY > 0) {
-				long iidDxgiDev1 = makeGuid(stack, 0x77db970f, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c);
-				int lhr = JNI.callPPPI(d3dDevice, iidDxgiDev1, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
-				if (lhr >= 0 && pp.get(0) != 0L) {
-					dxgiDevice1 = pp.get(0);
+			long iidDxgiDev1 = makeGuid(stack, 0x77db970f, 0x6276, 0x48ba, 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c);
+			int lhr = JNI.callPPPI(d3dDevice, iidDxgiDev1, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
+			if (lhr >= 0 && pp.get(0) != 0L) {
+				dxgiDevice1 = pp.get(0);
+				if (MAX_FRAME_LATENCY > 0) {
 					// IDXGIDevice1::SetMaximumFrameLatency (vtable slot 12)
 					pSetMaxFrameLatency = vtbl(dxgiDevice1, 12);
-					JNI.callPI(dxgiDevice1, MAX_FRAME_LATENCY, pSetMaxFrameLatency);
-					appliedMaxLatency = MAX_FRAME_LATENCY;
-					desiredMaxLatency.set(MAX_FRAME_LATENCY);
+					int latHr = JNI.callPI(dxgiDevice1, MAX_FRAME_LATENCY, pSetMaxFrameLatency);
+					if (latHr >= 0) {
+						appliedMaxLatency = MAX_FRAME_LATENCY;
+						desiredMaxLatency.set(MAX_FRAME_LATENCY);
+					} else {
+						LOGGER.debug("IDXGIDevice1::SetMaximumFrameLatency({}) failed hr=0x{}",
+							MAX_FRAME_LATENCY, Integer.toHexString(latHr));
+					}
+				}
+				if (GPU_PRIORITY_PROP != 0) {
+					// IDXGIDevice::SetGPUThreadPriority (slot 10) / GetGPUThreadPriority (slot 11)
+					int setHr = JNI.callPI(dxgiDevice1, GPU_PRIORITY_PROP, vtbl(dxgiDevice1, 10));
+					if (setHr >= 0) {
+						IntBuffer pActual = stack.ints(0);
+						int getHr = JNI.callPPI(dxgiDevice1, MemoryUtil.memAddress(pActual), vtbl(dxgiDevice1, 11));
+						if (getHr >= 0) {
+							appliedGpuPriority = pActual.get(0);
+							gpuPriorityVerified = true;
+						}
+					} else {
+						LOGGER.debug("IDXGIDevice::SetGPUThreadPriority({}) unavailable hr=0x{}",
+							GPU_PRIORITY_PROP, Integer.toHexString(setHr));
+					}
 				}
 			}
 
@@ -446,9 +474,13 @@ public final class Win32DxgiFlipCore {
 
 	public int width() { return width; }
 	public int height() { return height; }
+	public static boolean preInputWaitEnabled() { return PRE_INPUT_WAIT; }
 	public int ringSize() { return ringSize; }
 	public int ringMask() { return ringMask; }
 	public int signalInterval() { return signalInterval; }
+	public boolean signalBeforePresent() { return SIGNAL_BEFORE_PRESENT; }
+	public int appliedGpuPriority() { return appliedGpuPriority; }
+	public boolean gpuPriorityVerified() { return gpuPriorityVerified; }
 	public long sharedHandle(int slot) { return d3dSharedHandles[slot]; }
 	public boolean hasFailed() { return workerFailed.get(); }
 	public String failureReason() { return failureReason; }
@@ -466,7 +498,33 @@ public final class Win32DxgiFlipCore {
 	/** Reads D3D11 fence completed value; returns -1L on device removal ({@code UINT64_MAX}). */
 	public long completedD3dFence() {
 		if (pFenceGetCompletedValue == 0L || d3dDxDoneFence == 0L) return 0L;
-		return JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
+		long done = JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
+		if (done > cachedCompletedFence) {
+			cachedCompletedFence = done;
+		}
+		return done;
+	}
+
+	/**
+	 * Render thread: zero-JNI fast check returning {@code true} when queue depth is within
+	 * {@code maxQueued} and {@code prevSeq}'s covering fence is already known complete.
+	 */
+	public boolean isSlotImmediatelyReady(long seq, long prevSeq, int maxQueued) {
+		if (workerFailed.get()) {
+			return true;
+		}
+		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
+		long pres = presentedSeq.get();
+		if ((seq - pres) > effMaxQ) {
+			return false;
+		}
+		long neededFence = coveringFenceFor(prevSeq);
+		return neededFence <= 0L || (pres >= neededFence && cachedCompletedFence >= neededFence);
+	}
+
+	/** Duration in nanoseconds of the most recent {@link #awaitSlotReady} spin/wait (0 on fast-path hit). */
+	public long lastWaitNs() {
+		return lastWaitNs;
 	}
 
 	/** Disarms any pending deferred child-window show (call whenever native presentation takes over). */
@@ -508,44 +566,179 @@ public final class Win32DxgiFlipCore {
 	 * {@code UINT64_MAX} (-1L) device removal immediately.
 	 */
 	public boolean awaitSlotReady(long seq, long prevSeq, int maxQueued, Runnable onSpin) {
-		long now = System.nanoTime();
-		if (lastPrepareNs != 0L) {
-			long delta = now - lastPrepareNs;
-			if (delta > 0L && delta <= MAX_PREPARE_SAMPLE_NS) {
-				if (!lowFpsMode) {
-					if (delta > LOW_FPS_ENTER_NS) {
-						if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
-							lowFpsMode = true;
-							highFpsStreak = 0;
-							if (MAX_FRAME_LATENCY > 0) {
-								desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
-							}
+		return awaitSlotReady(seq, prevSeq, maxQueued, onSpin, true);
+	}
+
+	/**
+	 * Render thread: non-fatal bounded pre-input backpressure wait run before {@code pollEvents()},
+	 * game-clock advance, and mouse movement so copy-queue stalls never make aim/animation timestamps
+	 * stale. Never mutates {@code lastPrepareNs}, {@code lowFpsMode}, or {@code workerFailed}.
+	 *
+	 * @return elapsed wait in nanoseconds ({@code 0L} when already ready)
+	 */
+	public long awaitSlotBeforeInput(long seq, long prevSeq, int maxQueued, Runnable onSpin, long maxWaitNs) {
+		if (workerFailed.get()) {
+			return 0L;
+		}
+		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
+		long neededFence = coveringFenceFor(prevSeq);
+		long pres = presentedSeq.get();
+		boolean queueOk = (seq - pres) <= effMaxQ;
+		boolean slotOk = neededFence <= 0L
+			|| (pres >= neededFence && (cachedCompletedFence >= neededFence || completedD3dFence() >= neededFence));
+		if (queueOk && slotOk) {
+			return 0L;
+		}
+		long startNs = System.nanoTime();
+		long lastCheckNs = startNs;
+		long accountedNs = 0L;
+		int spins = 0;
+		while (true) {
+			if (workerFailed.get()) {
+				return Math.max(0L, System.nanoTime() - startNs);
+			}
+			pres = presentedSeq.get();
+			queueOk = (seq - pres) <= effMaxQ;
+			slotOk = true;
+			if (neededFence > 0L) {
+				if (pres < neededFence) {
+					slotOk = false;
+				} else if (cachedCompletedFence < neededFence) {
+					if (queueOk || (spins & 3) == 0) {
+						long done = completedD3dFence();
+						if (done == -1L) {
+							// Leave authoritative device-removal failure reporting to prepareFrame/tryBlitAndQueue.
+							return Math.max(0L, System.nanoTime() - startNs);
+						}
+						if (done < neededFence) {
+							slotOk = false;
 						}
 					} else {
-						lowFpsStreak = 0;
-					}
-				} else {
-					if (delta < LOW_FPS_EXIT_NS) {
-						if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
-							lowFpsMode = false;
-							lowFpsStreak = 0;
-							if (MAX_FRAME_LATENCY > 0) {
-								desiredMaxLatency.set(MAX_FRAME_LATENCY);
-							}
-						}
-					} else {
-						highFpsStreak = 0;
+						slotOk = false;
 					}
 				}
 			}
+			if (queueOk && slotOk) {
+				return Math.max(0L, System.nanoTime() - startNs);
+			}
+			if (onSpin != null && (spins & 63) == 0) {
+				onSpin.run();
+			}
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			Thread.onSpinWait();
+			if ((++spins & 255) == 0) {
+				long nowCheck = System.nanoTime();
+				long step = Math.max(0L, nowCheck - lastCheckNs);
+				lastCheckNs = nowCheck;
+				accountedNs += Math.min(step, 5_000_000L);
+				if (accountedNs >= maxWaitNs) {
+					return Math.max(0L, nowCheck - startNs);
+				}
+				if (accountedNs > 2_000_000L) {
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+					Win32DisplayRuntime.parkNanos(250_000L);
+				}
+			}
 		}
-		lastPrepareNs = now;
+	}
+
+	/**
+	 * Render thread: brief non-fatal drain used on transient menu/loading/disconnect/unfocused frames
+	 * under sticky DXGI ownership so the just-rendered screen appears immediately without waiting
+	 * for another tick to poll completion. Timeout is harmless and never marks the worker failed.
+	 */
+	public boolean drainPresentedBriefly(long targetSeq, long maxWaitNs) {
+		if (workerFailed.get() || targetSeq <= 0L) {
+			return false;
+		}
+		if (presentedSeq.get() >= targetSeq) {
+			syncChildVisibility();
+			return true;
+		}
+		Thread t = workerThread;
+		if (t != null && workerParked.get()) {
+			LockSupport.unpark(t);
+		}
+		long deadline = System.nanoTime() + Math.max(0L, maxWaitNs);
+		int spins = 0;
+		while (presentedSeq.get() < targetSeq) {
+			if (workerFailed.get()) {
+				return false;
+			}
+			long now = System.nanoTime();
+			if (now >= deadline) {
+				syncChildVisibility();
+				return false;
+			}
+			if ((++spins & 63) == 0) {
+				if (workerParked.get() && t != null) {
+					LockSupport.unpark(t);
+				}
+				if (deadline - now > 1_000_000L) {
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+					Win32DisplayRuntime.parkNanos(250_000L);
+				}
+			} else {
+				Thread.onSpinWait();
+			}
+		}
+		syncChildVisibility();
+		return true;
+	}
+
+	/**
+	 * Render thread: waits with a bounded 1 s deadline until queue depth is within {@code maxQueued}
+	 * and D3D11 has retired the covering fence for {@code prevSeq}. Detects worker failure and
+	 * {@code UINT64_MAX} (-1L) device removal immediately.
+	 */
+	public boolean awaitSlotReady(long seq, long prevSeq, int maxQueued, Runnable onSpin, boolean updateCadence) {
+		long now = System.nanoTime();
+		if (updateCadence) {
+			if (lastPrepareNs != 0L) {
+				long delta = now - lastPrepareNs;
+				if (delta > 0L && delta <= MAX_PREPARE_SAMPLE_NS) {
+					if (!lowFpsMode) {
+						if (delta > LOW_FPS_ENTER_NS) {
+							if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+								lowFpsMode = true;
+								highFpsStreak = 0;
+								if (MAX_FRAME_LATENCY > 0) {
+									desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
+								}
+							}
+						} else {
+							lowFpsStreak = 0;
+						}
+					} else {
+						if (delta < LOW_FPS_EXIT_NS) {
+							if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
+								lowFpsMode = false;
+								lowFpsStreak = 0;
+								if (MAX_FRAME_LATENCY > 0) {
+									desiredMaxLatency.set(MAX_FRAME_LATENCY);
+								}
+							}
+						} else {
+							highFpsStreak = 0;
+						}
+					}
+				}
+			}
+			lastPrepareNs = now;
+		}
 		int effMaxQ = lowFpsMode ? Math.min(2, maxQueued) : maxQueued;
 		long neededFence = coveringFenceFor(prevSeq);
 		long lastCheckNs = now;
 		long accountedNs = 0L;
 		int clockJumps = 0;
 		int spins = 0;
+		lastWaitNs = 0L;
 		while (true) {
 			if (workerFailed.get()) {
 				return false;
@@ -556,20 +749,25 @@ public final class Win32DxgiFlipCore {
 			if (neededFence > 0L) {
 				if (pres < neededFence) {
 					slotOk = false;
-				} else if (queueOk || (spins & 3) == 0) {
-					long done = completedD3dFence();
-					if (done == -1L) {
-						markFailed("ID3D11Fence::GetCompletedValue returned UINT64_MAX (device removed)");
-						return false;
-					}
-					if (done < neededFence) {
+				} else if (cachedCompletedFence < neededFence) {
+					if (queueOk || (spins & 3) == 0) {
+						long done = completedD3dFence();
+						if (done == -1L) {
+							markFailed("ID3D11Fence::GetCompletedValue returned UINT64_MAX (device removed)");
+							return false;
+						}
+						if (done < neededFence) {
+							slotOk = false;
+						}
+					} else {
 						slotOk = false;
 					}
-				} else {
-					slotOk = false;
 				}
 			}
 			if (queueOk && slotOk) {
+				if (spins > 0) {
+					lastWaitNs = Math.max(0L, System.nanoTime() - now);
+				}
 				return true;
 			}
 			if (onSpin != null && (spins & 63) == 0) {
@@ -599,6 +797,7 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
@@ -671,6 +870,7 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
 					Win32DisplayRuntime.parkNanos(100_000L);
 				}
 			}
@@ -721,8 +921,12 @@ public final class Win32DxgiFlipCore {
 		if (t != null) {
 			workerStop.set(true);
 			LockSupport.unpark(t);
+			long joinDeadline = System.nanoTime() + 1_500_000_000L;
 			try {
-				t.join(1500L);
+				while (t.isAlive() && System.nanoTime() < joinDeadline) {
+					Win32DisplayRuntime.pumpSentMessagesIfRenderThread();
+					t.join(10L);
+				}
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 			}
@@ -864,8 +1068,12 @@ public final class Win32DxgiFlipCore {
 				}
 				int wantLatency = desiredMaxLatency.get();
 				if (wantLatency > 0 && wantLatency != appliedMaxLatency && dxgiDevice1 != 0L && pSetMaxFrameLatency != 0L) {
-					JNI.callPI(dxgiDevice1, wantLatency, pSetMaxFrameLatency);
-					appliedMaxLatency = wantLatency;
+					int latHr = JNI.callPI(dxgiDevice1, wantLatency, pSetMaxFrameLatency);
+					if (latHr >= 0) {
+						appliedMaxLatency = wantLatency;
+					} else {
+						desiredMaxLatency.set(appliedMaxLatency);
+					}
 				}
 				long tPres0 = diag ? System.nanoTime() : 0L;
 				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);

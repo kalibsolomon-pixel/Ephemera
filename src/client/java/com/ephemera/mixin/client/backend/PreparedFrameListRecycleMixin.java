@@ -7,8 +7,10 @@ import it.unimi.dsi.fastutil.objects.ObjectCollection;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
@@ -27,6 +29,14 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  */
 @Mixin(targets = "net.minecraft.client.renderer.feature.FeatureRenderDispatcher$PreparedFrame")
 abstract class PreparedFrameListRecycleMixin {
+	@Unique private static boolean ephemera$sawEmptyList;
+	@Unique private static final Consumer<List<?>> EPHEMERA$CHECK_EMPTY = list -> {
+		if (list.isEmpty()) {
+			ephemera$sawEmptyList = true;
+		}
+	};
+	@Unique private static final Consumer<List<?>> EPHEMERA$CLEAR_ALL = RenderThreadListPool::clearForReuse;
+
 	@Redirect(
 		method = {"executeOpaque", "executeTranslucent", "executeTranslucentAfterTerrain"},
 		at = @At(value = "INVOKE", target = "Lit/unimi/dsi/fastutil/ints/Int2ObjectAVLTreeMap;values()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"),
@@ -46,6 +56,17 @@ abstract class PreparedFrameListRecycleMixin {
 	private static boolean ephemera$recycleDroppedGroupLists(Collection lists, Predicate vanilla) {
 		if (!RenderThreadListPool.featureGroupPoolingAllowed()) {
 			return lists.removeIf(vanilla);
+		}
+		if (lists.isEmpty()) {
+			return false;
+		}
+		// IdentityHashMap$Values.forEach walks the backing array with zero ValueIterator allocation.
+		// On steady frames where no group list is empty, clear all lists without allocating an iterator.
+		ephemera$sawEmptyList = false;
+		lists.forEach(EPHEMERA$CHECK_EMPTY);
+		if (!ephemera$sawEmptyList) {
+			lists.forEach(EPHEMERA$CLEAR_ALL);
+			return false;
 		}
 		boolean removed = false;
 		for (Iterator<List<?>> it = lists.iterator(); it.hasNext();) {
