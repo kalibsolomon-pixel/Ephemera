@@ -1116,26 +1116,30 @@ public final class EphemeraPacerRuntime {
 			FrameStallDiagnostics.recordGameplayFrameForInputDiag(
 				now, grabbedGameplay, PollingRateService.activeModeLabel(), PollingRateService.rawObservedHz());
 		}
-		if (FrameStallDiagnostics.isOutlierFrame(now)) {
+		if (FrameStallDiagnostics.needsFrameCheck(now)) {
 			Minecraft mc = Minecraft.getInstance();
 			boolean foregroundGameplay = mc != null && mc.level != null && mc.isWindowActive()
 				&& !mc.isPaused() && (mc.gui == null || (mc.gui.screen() == null && mc.gui.overlay() == null));
-			long expectedPeriodNs = 0L;
-			if (foregroundGameplay) {
-				int targetFps = 0;
-				if (mc.options != null && mc.options.enableVsync().get()) {
-					targetFps = lastRefreshHz > 0 ? lastRefreshHz : 60;
+			if (FrameStallDiagnostics.isOutlierFrame(now)) {
+				long expectedPeriodNs = 0L;
+				if (foregroundGameplay) {
+					int targetFps = 0;
+					if (mc.options != null && mc.options.enableVsync().get()) {
+						targetFps = lastRefreshHz > 0 ? lastRefreshHz : 60;
+					}
+					int limit = resolveUserLimit(mc, mc.getFramerateLimitTracker().getFramerateLimit(), EphemeraCommon.config());
+					if (limit > 0 && (targetFps <= 0 || limit < targetFps)) {
+						targetFps = limit;
+					}
+					if (targetFps > 0) {
+						expectedPeriodNs = 1_000_000_000L / targetFps;
+					}
 				}
-				int limit = resolveUserLimit(mc, mc.getFramerateLimitTracker().getFramerateLimit(), EphemeraCommon.config());
-				if (limit > 0 && (targetFps <= 0 || limit < targetFps)) {
-					targetFps = limit;
-				}
-				if (targetFps > 0) {
-					expectedPeriodNs = 1_000_000_000L / targetFps;
-				}
+				long ewmaFrameNs = foregroundGameplay ? Math.round(BUDGET.meanFrameMs() * 1_000_000.0) : 0L;
+				FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs, ewmaFrameNs);
+			} else {
+				FrameStallDiagnostics.finishSubThresholdFrame(now, foregroundGameplay);
 			}
-			long ewmaFrameNs = foregroundGameplay ? Math.round(BUDGET.meanFrameMs() * 1_000_000.0) : 0L;
-			FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs, ewmaFrameNs);
 		} else {
 			FrameStallDiagnostics.clearFrame();
 		}

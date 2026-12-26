@@ -87,7 +87,10 @@ public final class FrameStallDiagnostics {
 	private static long pollCycles;
 	private static long pollStartCycles;
 	private static boolean pollCyclesOwnedByMixin;
+	private static int frameHandoffReason;
 	private static long pktNs;
+	private static long slowestPktNs;
+	private static String slowestPktName;
 	private static long taskNs;
 	private static long tickNs;
 	private static int tickDepth;
@@ -103,6 +106,8 @@ public final class FrameStallDiagnostics {
 	private static long workerStallSeq;
 	private static long pipeNs;
 	private static int pipeCount;
+	private static long slowestPipeNs;
+	private static String slowestPipeName;
 	private static long bufNs;
 	private static int bufCount;
 	private static long slowestBufNs;
@@ -117,6 +122,8 @@ public final class FrameStallDiagnostics {
 	private static long lastRefillNs;
 	private static int suppressedCount;
 	private static long suppressedMaxNs;
+	private static long sub2To4MsCount;
+	private static long sub4To8MsCount;
 
 	private FrameStallDiagnostics() {}
 
@@ -172,7 +179,10 @@ public final class FrameStallDiagnostics {
 		pollCount = 0;
 		pollCycles = 0L;
 		pollStartCycles = 0L;
+		frameHandoffReason = BoundedPumpPolicy.HANDOFF_NONE;
 		pktNs = 0L;
+		slowestPktNs = 0L;
+		slowestPktName = null;
 		taskNs = 0L;
 		tickNs = 0L;
 		tickDepth = 0;
@@ -188,6 +198,8 @@ public final class FrameStallDiagnostics {
 		workerStallSeq = 0L;
 		pipeNs = 0L;
 		pipeCount = 0;
+		slowestPipeNs = 0L;
+		slowestPipeName = null;
 		bufNs = 0L;
 		bufCount = 0;
 		slowestBufNs = 0L;
@@ -272,6 +284,9 @@ public final class FrameStallDiagnostics {
 			}
 			if (cycles > 0L) {
 				pollCycles += cycles;
+			}
+			if (metrics != null && metrics.handoffVanilla && metrics.handoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE) {
+				frameHandoffReason = metrics.handoffReason;
 			}
 		}
 		if (!inputDiagEnabled || !frameForegroundGameplay) {
@@ -436,6 +451,16 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
+	/** Records the slowest individual packet (&ge; 2 ms) handled during this frame for stall attribution. */
+	public static void recordSlowPacket(long elapsedNs, Object packet) {
+		if (frameStartNs != 0L && elapsedNs >= 2_000_000L && elapsedNs >= slowestPktNs && packet != null) {
+			slowestPktNs = elapsedNs;
+			String fullName = packet.getClass().getName();
+			int dot = fullName.lastIndexOf('.');
+			slowestPktName = dot >= 0 && dot + 1 < fullName.length() ? fullName.substring(dot + 1) : fullName;
+		}
+	}
+
 	public static void addTaskNs(long ns) {
 		if (frameStartNs != 0L && ns > 0L) {
 			taskNs += ns;
@@ -521,9 +546,17 @@ public final class FrameStallDiagnostics {
 	}
 
 	public static void addPipelineCompileNs(long ns) {
+		addPipelineCompileNs(ns, null);
+	}
+
+	public static void addPipelineCompileNs(long ns, String pipelineName) {
 		if (frameStartNs != 0L && ns > 0L) {
 			pipeNs += ns;
 			pipeCount++;
+			if (pipelineName != null && !pipelineName.isEmpty() && ns >= slowestPipeNs) {
+				slowestPipeNs = ns;
+				slowestPipeName = pipelineName;
+			}
 			if (tickDepth > 0) {
 				tickNestedNs += ns;
 			}
@@ -574,11 +607,42 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
+	/** Fast check at {@code renderFrame} end; skips Minecraft state lookups on normal {@code < 2 ms} frames. */
+	public static boolean needsFrameCheck(long nowNs) {
+		long thresh = thresholdNs;
+		long start = frameStartNs;
+		if (thresh <= 0L || start == 0L) {
+			return false;
+		}
+		long dur = nowNs - start;
+		return dur >= 2_000_000L || dur >= thresh;
+	}
+
 	/** Fast check at {@code renderFrame} end; avoids querying Vulkan/DXGI state on normal frames. */
 	public static boolean isOutlierFrame(long nowNs) {
 		long thresh = thresholdNs;
 		long start = frameStartNs;
 		return thresh > 0L && start != 0L && (nowNs - start) >= thresh;
+	}
+
+	/**
+	 * Records a foreground gameplay frame that ended below the base outlier threshold into bounded
+	 * {@code [2, 4) ms} / {@code [4, 8) ms} rolling counters and clears per-frame markers.
+	 */
+	public static void finishSubThresholdFrame(long nowNs, boolean foregroundGameplay) {
+		long start = frameStartNs;
+		if (foregroundGameplay && thresholdNs > 0L && start != 0L) {
+			recordSubThresholdBucket(nowNs - start);
+		}
+		clearFrame();
+	}
+
+	private static void recordSubThresholdBucket(long durNs) {
+		if (durNs >= 2_000_000L && durNs < 4_000_000L) {
+			sub2To4MsCount++;
+		} else if (durNs >= 4_000_000L && durNs < 8_000_000L) {
+			sub4To8MsCount++;
+		}
 	}
 
 	/** Clears the current frame marker when a frame ends below threshold or outside foreground gameplay. */
@@ -615,15 +679,14 @@ public final class FrameStallDiagnostics {
 		long thresh = effectiveThresholdNs(expectedFramePeriodNs, ewmaFrameNs);
 		long start = frameStartNs;
 		if (thresh <= 0L || start == 0L) {
-			frameStartNs = 0L;
-			afterPrePollNs = 0L;
-			tickDepth = 0;
+			clearFrame();
 			return false;
 		}
 		if (!foregroundGameplay || (nowNs - start) < thresh) {
-			frameStartNs = 0L;
-			afterPrePollNs = 0L;
-			tickDepth = 0;
+			if (foregroundGameplay) {
+				recordSubThresholdBucket(nowNs - start);
+			}
+			clearFrame();
 			return false;
 		}
 		long[] snap = SNAPSHOT_BUF;
@@ -734,21 +797,25 @@ public final class FrameStallDiagnostics {
 		} else {
 			pollSuffix = "";
 		}
+		String pktDetail = slowestPktName != null
+			? String.format(Locale.ROOT, "(%s:%.2fms)", slowestPktName, slowestPktNs / 1e6)
+			: "";
 		String taskSegment = taskNs > 0L ? String.format(Locale.ROOT, " task=%.2fms", taskNs / 1e6) : "";
 		String sndSegment = sndNs > 0L ? String.format(Locale.ROOT, " snd=%.2fms", sndNs / 1e6) : "";
+		String pipeDetail = slowestPipeName != null ? pipeCount + ":" + slowestPipeName : Integer.toString(pipeCount);
 		String bufDetail = slowestBufLabel != null ? bufCount + ":" + slowestBufLabel : Integer.toString(bufCount);
 		sb.append(String.format(Locale.ROOT,
-			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms%s tick=%.2fms%s acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%s) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
+			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms%s%s tick=%.2fms%s acq=%.2fms pipe=%.2fms(%s) buf=%.2fms(%s) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
 			totalNs / 1e6,
 			preInNs / 1e6, preInReason,
 			reflexNs / 1e6,
 			pollNs / 1e6, pollSuffix,
-			pktNs / 1e6,
+			pktNs / 1e6, pktDetail,
 			taskSegment,
 			tickNs / 1e6,
 			sndSegment,
 			acqNs / 1e6,
-			pipeNs / 1e6, pipeCount,
+			pipeNs / 1e6, pipeDetail,
 			bufNs / 1e6, bufDetail,
 			fenceNs / 1e6, fenceCount,
 			submitNs / 1e6, submitCount,
@@ -763,8 +830,16 @@ public final class FrameStallDiagnostics {
 			if (guiNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "gui=%.2fms", guiNs / 1e6)); }
 			sb.append(']');
 		}
+		if (frameHandoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE) {
+			sb.append(" handoff=").append(BoundedPumpPolicy.handoffReasonName(frameHandoffReason));
+		}
 		if (workerStallPhase != null) {
 			sb.append(String.format(Locale.ROOT, " wStall=%s(%.2fms,#%d)", workerStallPhase, workerStallNs / 1e6, workerStallSeq));
+		}
+		if (sub2To4MsCount > 0L || sub4To8MsCount > 0L) {
+			sb.append(" sub(2-4ms=").append(sub2To4MsCount).append(",4-8ms=").append(sub4To8MsCount).append(')');
+			sub2To4MsCount = 0L;
+			sub4To8MsCount = 0L;
 		}
 		if (vkSubmitted >= 0L) {
 			long behind = vkCompleted >= 0L ? Math.max(0L, vkSubmitted - vkCompleted) : -1L;
@@ -798,6 +873,8 @@ public final class FrameStallDiagnostics {
 		lastRefillNs = 0L;
 		suppressedCount = 0;
 		suppressedMaxNs = 0L;
+		sub2To4MsCount = 0L;
+		sub4To8MsCount = 0L;
 		resetInputDiagCounters();
 		clearFrame();
 	}

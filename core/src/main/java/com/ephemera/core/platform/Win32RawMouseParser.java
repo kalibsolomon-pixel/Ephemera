@@ -47,15 +47,77 @@ public final class Win32RawMouseParser {
 		private boolean changedDirection;
 
 		boolean continuesTurn(double lastX, double lastY, double refDirX, double refDirY) {
-			if (changedDirection || motions <= 0) {
+			if (motions <= 0) {
 				return false;
 			}
-			if (!RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, firstX, firstY)) {
+			double curLastX = lastX;
+			double curLastY = lastY;
+			double curDirX = refDirX;
+			double curDirY = refDirY;
+			if (motions <= TAIL_SIZE) {
+				// Exact per-report replay seeded with incoming direction matches receiving each
+				// report individually (split == batched). Parser-local changedDirection is computed
+				// without the incoming turn direction, so seeded replay is authoritative here.
+				for (int i = 0; i < motions; i++) {
+					int rx = xs[i];
+					int ry = ys[i];
+					if (!RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
+						return false;
+					}
+					curLastX = rx;
+					curLastY = ry;
+					curDirX = RawMouseResampler.decayAxis(curDirX, rx);
+					curDirY = RawMouseResampler.decayAxis(curDirY, ry);
+				}
+				return true;
+			}
+			if (changedDirection) {
 				return false;
 			}
-			// Guard against a reversal or large perpendicular flick hidden inside a multi-report
-			// batch after an orthogonal first report, e.g. prior (+1,0) -> [(0,+1), (-1,0)].
-			return RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, dx, dy);
+			// Rare >TAIL_SIZE burst: verify batch entry and aggregate against incoming direction,
+			// then replay the retained tail (internal prefix reversals already set changedDirection).
+			if (!RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, firstX, firstY)
+				|| !RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, dx, dy)) {
+				return false;
+			}
+			int start = motions - TAIL_SIZE;
+			curDirX = RawMouseResampler.decayAxis(curDirX, firstX);
+			curDirY = RawMouseResampler.decayAxis(curDirY, firstY);
+			curLastX = firstX;
+			curLastY = firstY;
+			for (int i = start; i < motions; i++) {
+				int slot = i & (TAIL_SIZE - 1);
+				int rx = xs[slot];
+				int ry = ys[slot];
+				if (!RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
+					return false;
+				}
+				curLastX = rx;
+				curLastY = ry;
+				curDirX = RawMouseResampler.decayAxis(curDirX, rx);
+				curDirY = RawMouseResampler.decayAxis(curDirY, ry);
+			}
+			return true;
+		}
+
+		double advanceDirX(double dirX) {
+			if (motions <= 0) return dirX;
+			if (motions <= TAIL_SIZE) {
+				double d = dirX;
+				for (int i = 0; i < motions; i++) d = RawMouseResampler.decayAxis(d, xs[i]);
+				return d;
+			}
+			return batchDirX;
+		}
+
+		double advanceDirY(double dirY) {
+			if (motions <= 0) return dirY;
+			if (motions <= TAIL_SIZE) {
+				double d = dirY;
+				for (int i = 0; i < motions; i++) d = RawMouseResampler.decayAxis(d, ys[i]);
+				return d;
+			}
+			return batchDirY;
 		}
 
 		double batchDirX() {
@@ -154,8 +216,8 @@ public final class Win32RawMouseParser {
 									out.batchDirX = lLastX;
 									out.batchDirY = lLastY;
 								} else {
-									out.batchDirX = out.batchDirX * 0.75 + lLastX;
-									out.batchDirY = out.batchDirY * 0.75 + lLastY;
+									out.batchDirX = RawMouseResampler.decayAxis(out.batchDirX, lLastX);
+									out.batchDirY = RawMouseResampler.decayAxis(out.batchDirY, lLastY);
 								}
 							}
 							int slot = out.motions & (BatchResult.TAIL_SIZE - 1);

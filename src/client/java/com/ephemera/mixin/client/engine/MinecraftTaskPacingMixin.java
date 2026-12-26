@@ -129,14 +129,18 @@ abstract class MinecraftTaskPacingMixin {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		boolean tick = this.ephemera$ticksDueThisFrame > 0;
-		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame, packetBudget.hasBacklog())) {
+		if (!(processor instanceof PacketProcessorBudgetAccess budgeted) || !ephemera$canBudgetClientQueue()) {
 			packetBudget.clearBacklog();
 			original.call(processor);
 			return;
 		}
-		if (!(processor instanceof PacketProcessorBudgetAccess budgeted) || !ephemera$canBudgetClientQueue()) {
+		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame, packetBudget.hasBacklog())) {
 			packetBudget.clearBacklog();
-			original.call(processor);
+			if (FrameStallDiagnostics.isEnabled()) {
+				budgeted.ephemera$processQueuedPacketsBudgeted(Long.MAX_VALUE, Long.MAX_VALUE, this.ephemera$keepBudgeting, true);
+			} else {
+				original.call(processor);
+			}
 			return;
 		}
 		if (!budgeted.ephemera$hasQueuedPackets()) {
@@ -150,7 +154,11 @@ abstract class MinecraftTaskPacingMixin {
 		if (budgetNs == Long.MAX_VALUE) {
 			this.ephemera$escalatedThisFrame = true;
 			packetBudget.recordEscalationDrain();
-			original.call(processor);
+			if (FrameStallDiagnostics.isEnabled()) {
+				budgeted.ephemera$processQueuedPacketsBudgeted(Long.MAX_VALUE, Long.MAX_VALUE, this.ephemera$keepBudgeting, tick);
+			} else {
+				original.call(processor);
+			}
 			packetBudget.observeDrainDuration(System.nanoTime() - nowNs);
 			return;
 		}

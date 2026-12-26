@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.core.pacing.FramePacketBudget;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.pacing.PacketBudgetClassifier;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import java.util.Queue;
@@ -43,10 +44,43 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 		return !this.closed && !this.packetsToBeHandled.isEmpty();
 	}
 
+	@Unique
+	private void ephemera$drainUnboundedTracked(boolean trackSlowPkt) {
+		if (!trackSlowPkt) {
+			this.processQueuedPackets();
+			return;
+		}
+		if (this.closed) {
+			return;
+		}
+		while (!this.packetsToBeHandled.isEmpty()) {
+			Object peeked = this.packetsToBeHandled.peek();
+			if (peeked == null) {
+				return;
+			}
+			if (!(peeked instanceof PacketProcessorEntryAccess)) {
+				this.processQueuedPackets();
+				return;
+			}
+			Object entry = this.packetsToBeHandled.poll();
+			if (entry == null) {
+				return;
+			}
+			PacketProcessorEntryAccess access = (PacketProcessorEntryAccess) entry;
+			long startNs = System.nanoTime();
+			access.ephemera$handle();
+			long elapsed = System.nanoTime() - startNs;
+			if (elapsed >= 2_000_000L) {
+				FrameStallDiagnostics.recordSlowPacket(elapsed, access.ephemera$packet());
+			}
+		}
+	}
+
 	@Override
 	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, long hardDeadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
+		boolean trackSlowPkt = FrameStallDiagnostics.isEnabled();
 		if (deadlineNs == Long.MAX_VALUE) {
-			this.processQueuedPackets();
+			this.ephemera$drainUnboundedTracked(trackSlowPkt);
 			return false;
 		}
 		if (this.closed || this.packetsToBeHandled.isEmpty()) {
@@ -68,18 +102,26 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 			if (entry == null) {
 				return false;
 			}
-			((PacketProcessorEntryAccess) entry).ephemera$handle();
+			PacketProcessorEntryAccess access = (PacketProcessorEntryAccess) entry;
+			long handleStartNs = trackSlowPkt ? System.nanoTime() : 0L;
+			access.ephemera$handle();
+			if (trackSlowPkt) {
+				long pktElapsed = System.nanoTime() - handleStartNs;
+				if (pktElapsed >= 2_000_000L) {
+					FrameStallDiagnostics.recordSlowPacket(pktElapsed, access.ephemera$packet());
+				}
+			}
 			if (this.closed || this.packetsToBeHandled.isEmpty()) {
 				return false;
 			}
 			// If a packet handler disconnected, opened a loading/pause screen, or started a reload,
-			// switch to vanilla unbounded drain immediately so teardown/loading never stalls.
+			// switch to unbounded drain immediately so teardown/loading never stalls.
 			if (!keepBudgeting.getAsBoolean()) {
-				this.processQueuedPackets();
+				this.ephemera$drainUnboundedTracked(trackSlowPkt);
 				return false;
 			}
-			// Enforce the shared deadline (which includes packet #1's cost) before polling packet #2;
-			// quiet frames with 0 or 1 packet never read System.nanoTime() here.
+			// Enforce the shared deadline using a fresh timestamp after packet handling and callback checks;
+			// quiet frames with 0 or 1 packet never reach this check.
 			long nowNs = System.nanoTime();
 			if (nowNs >= deadlineNs) {
 				Object next = this.packetsToBeHandled.peek();

@@ -68,14 +68,12 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final boolean DEFAULT_SIGNAL_BEFORE_PRESENT = true;
 	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = Math.max(2L, Math.min(250L,
 		Long.getLong("ephemera.vulkan.dxgiPreInputMaxMs", 25L))) * 1_000_000L;
-	// Opt-in Vulkan DXGI pacing experiment flags (strictly OFF by default; A/B gated on quiet-PC validation).
-	private static final int PACE_GPU_OFF = 0;
-	private static final int PACE_GPU_VK = 1;
-	private static final int PACE_GPU_D3D = 2;
-	private static final int PACE_GPU_MODE = parsePaceGpuMode(System.getProperty("ephemera.vulkan.dxgiPaceGpu"));
-	private static final long PACE_GPU_MAX_SPIN_NS = 2_000_000L;
-	private static final long CATCHUP_SMOOTH_NS = Math.max(0L, Math.min(500L,
+	// Opt-in Vulkan DXGI catch-up smoothing experiment (default OFF until free-spin gating is validated across 720p+1440p).
+	private static final long CATCHUP_SMOOTH_NS = Math.max(0L, Math.min(600L,
 		Long.getLong("ephemera.vulkan.dxgiCatchupSmoothUs", 0L))) * 1_000L;
+	private static final int CATCHUP_SMOOTH_RATIO_16 = Math.max(8, Math.min(15,
+		Integer.getInteger("ephemera.vulkan.dxgiCatchupRatio16", 15)));
+	private static final boolean B1_EXPERIMENT_ACTIVE = CATCHUP_SMOOTH_NS > 0L;
 	private static final long WORKER_VK_SPIN_NS = 150_000L;
 	private static final long WORKER_VK_WAIT_SLICE_NS = 5_000_000L;
 	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
@@ -141,9 +139,13 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final AtomicBoolean workerVkFatalError = new AtomicBoolean(false);
 	private static long renderSeq;
 	private static long nextToDxgi = 1L;
-	// Render-thread-only pacing experiment state (inactive when flags are default OFF).
+	// Render-thread-only catch-up smoothing state and wait counters (inactive when default OFF).
 	private static long lastPreInputExitNs;
 	private static long ewmaPreInputIntervalNs;
+	private static long b1DiagLastReportNs;
+	private static long b1DiagFrames;
+	private static long b1SmoothWaits;
+	private static long b1SmoothWaitNs;
 	// Render-thread-only zero-allocation spin hook for awaitSlotReady.
 	private static Win32DxgiFlipCore spinCore;
 	private static boolean spinOk;
@@ -163,27 +165,6 @@ public final class VulkanDxgiAsyncPresenter {
 	private static long diagVkWaitNs;
 
 	private VulkanDxgiAsyncPresenter() {}
-
-	private static int parsePaceGpuMode(String value) {
-		if (value == null || value.isEmpty() || "false".equalsIgnoreCase(value) || "off".equalsIgnoreCase(value)) {
-			return PACE_GPU_OFF;
-		}
-		if ("d3d".equalsIgnoreCase(value)) {
-			return PACE_GPU_D3D;
-		}
-		if ("vk".equalsIgnoreCase(value) || "true".equalsIgnoreCase(value)) {
-			return PACE_GPU_VK;
-		}
-		return PACE_GPU_OFF;
-	}
-
-	private static String paceGpuModeName() {
-		return switch (PACE_GPU_MODE) {
-			case PACE_GPU_VK -> "vk";
-			case PACE_GPU_D3D -> "d3d";
-			default -> "off";
-		};
-	}
 
 	public static boolean isEnabled() {
 		return ENABLED && !permanentFallback
@@ -242,141 +223,77 @@ public final class VulkanDxgiAsyncPresenter {
 		int slot = (int) ((nextSeq - 1L) & c.ringMask());
 		long prevSeq = slotLastSeq[slot];
 		int maxQueued = Math.max(2, Math.min(c.ringSize() - 1, MAX_QUEUED_PROP));
+		boolean slotReady = c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued);
 		// Zero-JNI fast exit on CPU-bound frames where the next slot is already free and retired.
-		if (PACE_GPU_MODE == PACE_GPU_OFF && CATCHUP_SMOOTH_NS == 0L
-			&& c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued)) {
+		if (slotReady && !B1_EXPERIMENT_ACTIVE) {
 			return 0L;
 		}
-		if (!WORKER_TIMELINE && !pollReadyFramesInternal(c)) {
+		if (!WORKER_TIMELINE && !slotReady && !pollReadyFramesInternal(c)) {
 			return 0L;
 		}
+		long queueWaitedNs = 0L;
 		int reason = 0;
-		if (FrameStallDiagnostics.isEnabled()) {
-			long pres = c.presentedSeq();
-			int effMaxQ = c.isLowFpsMode() ? Math.min(2, maxQueued) : maxQueued;
-			if ((nextSeq - pres) > effMaxQ) {
-				reason |= FrameStallDiagnostics.PREIN_QUEUE_LIMIT;
+		if (!slotReady && !c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued)) {
+			if (FrameStallDiagnostics.isEnabled()) {
+				long pres = c.presentedSeq();
+				int effMaxQ = c.isLowFpsMode() ? Math.min(2, maxQueued) : maxQueued;
+				if ((nextSeq - pres) > effMaxQ) {
+					reason |= FrameStallDiagnostics.PREIN_QUEUE_LIMIT;
+				}
+				long neededFence = c.coveringFenceFor(prevSeq);
+				long vkDone = WORKER_TIMELINE ? workerVkCompletedSeq.get() : (nextToDxgi - 1L);
+				if (neededFence > 0L && vkDone < neededFence) {
+					reason |= FrameStallDiagnostics.PREIN_VK_TIMELINE;
+				}
+				if (neededFence > 0L && (pres < neededFence || c.cachedCompletedFence() < neededFence)) {
+					reason |= FrameStallDiagnostics.PREIN_D3D_FENCE;
+				}
 			}
-			long neededFence = c.coveringFenceFor(prevSeq);
-			long vkDone = WORKER_TIMELINE ? workerVkCompletedSeq.get() : (nextToDxgi - 1L);
-			if (neededFence > 0L && vkDone < neededFence) {
-				reason |= FrameStallDiagnostics.PREIN_VK_TIMELINE;
-			}
-			if (neededFence > 0L && (pres < neededFence || c.cachedCompletedFence() < neededFence)) {
-				reason |= FrameStallDiagnostics.PREIN_D3D_FENCE;
-			}
-		}
-		long waitedNs = 0L;
-		if (!c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued)) {
 			if (WORKER_TIMELINE) {
-				waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, null, PRE_INPUT_SLOT_WAIT_MAX_NS);
+				queueWaitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, null, PRE_INPUT_SLOT_WAIT_MAX_NS);
 			} else {
 				spinCore = c;
 				spinOk = true;
-				waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
+				queueWaitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
 				spinCore = null;
 			}
-		}
-		if (PACE_GPU_MODE != PACE_GPU_OFF && !c.hasFailed()) {
-			waitedNs += paceGpuBeforeInput(c);
-		}
-		if (CATCHUP_SMOOTH_NS > 0L && !c.hasFailed()) {
-			waitedNs += smoothCatchupBeforeInput();
-		}
-		if (waitedNs > 0L && FrameStallDiagnostics.isEnabled()) {
-			FrameStallDiagnostics.recordPreInputWait(waitedNs, reason);
-			int stallPhase = c.lastWaitStallPhase();
-			if (stallPhase >= 0) {
-				FrameStallDiagnostics.recordDxgiWorkerStall(
-					Win32DxgiFlipCore.workerPhaseName(stallPhase), c.lastWaitStallNs(), c.lastWaitStallSeq());
-			}
-		}
-		return waitedNs;
-	}
-
-	/** Opt-in B1 experiment: pace pre-input start against GPU completion of frame N-1 instead of Present() bursts. */
-	private static long paceGpuBeforeInput(Win32DxgiFlipCore c) {
-		long targetSeq = renderSeq - 1L;
-		if (targetSeq <= 0L) {
-			return 0L;
-		}
-		if (PACE_GPU_MODE == PACE_GPU_VK) {
-			if (WORKER_TIMELINE && workerVkCompletedSeq.get() >= targetSeq) {
-				return 0L;
-			}
-			VkDevice dev = vkDevice;
-			if (dev == null || renderScratchAddr == 0L || slotLastSeq == null || slotTimelineSems == null || slotTimelineVals == null) {
-				return 0L;
-			}
-			int prevSlot = (int) ((targetSeq - 1L) & c.ringMask());
-			if (slotLastSeq[prevSlot] != targetSeq) {
-				return 0L;
-			}
-			long sem = slotTimelineSems[prevSlot];
-			long val = slotTimelineVals[prevSlot];
-			if (sem == 0L || val <= 0L) {
-				return 0L;
-			}
-			if (VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr) != VK10.VK_SUCCESS
-				|| MemoryUtil.memGetLong(renderCounterAddr) >= val) {
-				return 0L;
-			}
-			long startNs = System.nanoTime();
-			long deadline = startNs + PACE_GPU_MAX_SPIN_NS;
-			int spins = 0;
-			while (true) {
-				if (c.hasFailed() || (VulkanAsyncPresenter.isSubmitFailed() && VulkanAsyncPresenter.lastSubmittedIndex() < val)) {
-					break;
-				}
-				if (WORKER_TIMELINE && workerVkCompletedSeq.get() >= targetSeq) {
-					break;
-				}
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				if ((++spins & 7) == 0) {
-					if (VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr) != VK10.VK_SUCCESS
-						|| MemoryUtil.memGetLong(renderCounterAddr) >= val) {
-						break;
-					}
-					if (System.nanoTime() >= deadline) {
-						break;
-					}
+			if (queueWaitedNs > 0L && FrameStallDiagnostics.isEnabled()) {
+				FrameStallDiagnostics.recordPreInputWait(queueWaitedNs, reason);
+				int stallPhase = c.lastWaitStallPhase();
+				if (stallPhase >= 0) {
+					FrameStallDiagnostics.recordDxgiWorkerStall(
+						Win32DxgiFlipCore.workerPhaseName(stallPhase), c.lastWaitStallNs(), c.lastWaitStallSeq());
 				}
 			}
-			return Math.max(0L, System.nanoTime() - startNs);
 		}
-		if (PACE_GPU_MODE == PACE_GPU_D3D) {
-			long targetFence = c.coveringFenceFor(targetSeq);
-			if (targetFence <= 0L || c.cachedCompletedFence() >= targetFence) {
-				return 0L;
-			}
-			long done0 = c.completedD3dFence();
-			if (done0 == -1L || done0 >= targetFence) {
-				return 0L;
-			}
-			long startNs = System.nanoTime();
-			long deadline = startNs + PACE_GPU_MAX_SPIN_NS;
-			int spins = 0;
-			while (true) {
-				if (c.hasFailed()) {
-					break;
-				}
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				Thread.onSpinWait();
-				if ((++spins & 7) == 0) {
-					long done = c.completedD3dFence();
-					if (done == -1L || done >= targetFence || System.nanoTime() >= deadline) {
-						break;
-					}
+		long b1WaitedNs = 0L;
+		if (B1_EXPERIMENT_ACTIVE && !c.hasFailed()) {
+			b1DiagFrames++;
+			long sw = smoothCatchupBeforeInput();
+			if (sw > 0L) {
+				b1SmoothWaits++;
+				b1SmoothWaitNs += sw;
+				b1WaitedNs = sw;
+				if (FrameStallDiagnostics.isEnabled()) {
+					FrameStallDiagnostics.recordPreInputWait(sw, 0);
 				}
 			}
-			return Math.max(0L, System.nanoTime() - startNs);
+			if (DIAG) {
+				long now = System.nanoTime();
+				if (b1DiagLastReportNs == 0L) {
+					b1DiagLastReportNs = now;
+				} else if (now - b1DiagLastReportNs >= 2_000_000_000L) {
+					LOGGER.info("VkDxgiB1 [catchupUs={}, ratio={}/16]: frames={} smoothWaits={}(avg={}us)",
+						CATCHUP_SMOOTH_NS / 1_000L, CATCHUP_SMOOTH_RATIO_16, b1DiagFrames,
+						b1SmoothWaits, b1SmoothWaits > 0L ? (b1SmoothWaitNs / b1SmoothWaits / 1_000L) : 0L);
+					b1DiagLastReportNs = now;
+					b1DiagFrames = 0L;
+					b1SmoothWaits = 0L;
+					b1SmoothWaitNs = 0L;
+				}
+			}
 		}
-		return 0L;
+		return queueWaitedNs + b1WaitedNs;
 	}
 
 	/** Opt-in B1 experiment: damp short catch-up frames before pollEvents() to break 0.70ms/0.14ms alternation. */
@@ -394,15 +311,9 @@ public final class VulkanDxgiAsyncPresenter {
 			return 0L;
 		}
 		long ewma = ewmaPreInputIntervalNs;
-		if (ewma == 0L) {
-			ewma = interval;
-		} else {
-			ewma += (interval - ewma) >> 4;
-		}
-		ewmaPreInputIntervalNs = ewma;
-		long targetSpacing = Math.min(CATCHUP_SMOOTH_NS, (ewma * 7L) >>> 3);
+		long targetSpacing = ewma == 0L ? 0L : Math.min(CATCHUP_SMOOTH_NS, (ewma * CATCHUP_SMOOTH_RATIO_16) >>> 4);
 		long waitedNs = 0L;
-		if (interval < targetSpacing) {
+		if (targetSpacing > 0L && interval < targetSpacing) {
 			long targetTime = prev + targetSpacing;
 			long startWait = now;
 			while ((now = System.nanoTime()) < targetTime) {
@@ -410,6 +321,13 @@ public final class VulkanDxgiAsyncPresenter {
 			}
 			waitedNs = Math.max(0L, now - startWait);
 		}
+		long pacedInterval = now - prev;
+		if (ewma == 0L) {
+			ewma = pacedInterval;
+		} else {
+			ewma += (pacedInterval - ewma) >> 4;
+		}
+		ewmaPreInputIntervalNs = ewma;
 		lastPreInputExitNs = now;
 		return waitedNs;
 	}
@@ -1050,10 +968,10 @@ public final class VulkanDxgiAsyncPresenter {
 
 			importSharedTextures(newCore, dev, phys, width, height);
 
-			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, paceGpu={}, catchupUs={}, gpuPrio={}, LUID=0x{})",
+			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, catchupUs={}, catchupRatio={}/16, gpuPrio={}, LUID=0x{})",
 				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
 				newCore.configuredMaxFrameLatency(), newCore.signalInterval(), newCore.signalBeforePresent(),
-				WORKER_TIMELINE, paceGpuModeName(), CATCHUP_SMOOTH_NS / 1_000L,
+				WORKER_TIMELINE, CATCHUP_SMOOTH_NS / 1_000L, CATCHUP_SMOOTH_RATIO_16,
 				newCore.gpuPriorityVerified() ? newCore.appliedGpuPriority() : "default",
 				Long.toHexString(vkLuid));
 			return true;
@@ -1479,6 +1397,10 @@ public final class VulkanDxgiAsyncPresenter {
 		nextToDxgi = 1L;
 		lastPreInputExitNs = 0L;
 		ewmaPreInputIntervalNs = 0L;
+		b1DiagLastReportNs = 0L;
+		b1DiagFrames = 0L;
+		b1SmoothWaits = 0L;
+		b1SmoothWaitNs = 0L;
 		maxImportWidth = 0;
 		maxImportHeight = 0;
 		ownerDevice = null;

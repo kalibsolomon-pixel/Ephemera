@@ -289,6 +289,7 @@ class FrameStallDiagnosticsTest {
 		// Add a fast non-tick frame, then flush InputDiag via mode switch.
 		long t1 = t0 + 10_000_000L;
 		FrameStallDiagnostics.beginFrame(t1);
+		FrameStallDiagnostics.recordSlowPacket(1_500_000L, "IgnoredSub2ms");
 		FrameStallDiagnostics.recordGameplayFrameForInputDiag(t1 + 400_000L, true, "buffered+bounded", 2000);
 		assertFalse(FrameStallDiagnostics.finishFrame(t1 + 400_000L, true));
 		FrameStallDiagnostics.beginFrame(t1 + 1_000_000L);
@@ -297,5 +298,56 @@ class FrameStallDiagnosticsTest {
 		String diag = logged.get(1);
 		assertTrue(diag.contains("frames=2 (>2ms=1 >4.17ms=1 >8ms=0 max=6.00ms)"), diag);
 		assertTrue(diag.contains("tickFrames=1(>2ms=1 >4.17ms=1 >8ms=0)"), diag);
+
+		// Slowest packet >= 2ms, nested packet class naming, pipeline name, bounded-pump handoff,
+		// production needsFrameCheck/finishSubThresholdFrame routing, and adaptive threshold bounds.
+		long t2 = t1 + 5_000_000L;
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
+		// Fast < 2ms frame: needsFrameCheck returns false so production fast-exits without checking Minecraft state.
+		FrameStallDiagnostics.beginFrame(t2);
+		assertFalse(FrameStallDiagnostics.needsFrameCheck(t2 + 1_500_000L));
+		FrameStallDiagnostics.clearFrame();
+		// 3.0ms foreground frame via production sub-threshold route -> sub 2-4ms.
+		FrameStallDiagnostics.beginFrame(t2 + 2_000_000L);
+		assertTrue(FrameStallDiagnostics.needsFrameCheck(t2 + 5_000_000L));
+		assertFalse(FrameStallDiagnostics.isOutlierFrame(t2 + 5_000_000L));
+		FrameStallDiagnostics.finishSubThresholdFrame(t2 + 5_000_000L, true);
+		// 5.5ms foreground frame via production sub-threshold route -> sub 4-8ms.
+		FrameStallDiagnostics.beginFrame(t2 + 6_000_000L);
+		assertTrue(FrameStallDiagnostics.needsFrameCheck(t2 + 11_500_000L));
+		assertFalse(FrameStallDiagnostics.isOutlierFrame(t2 + 11_500_000L));
+		FrameStallDiagnostics.finishSubThresholdFrame(t2 + 11_500_000L, true);
+		// 5.5ms non-foreground (menu/loading) frame must NOT be counted.
+		FrameStallDiagnostics.beginFrame(t2 + 12_000_000L);
+		FrameStallDiagnostics.finishSubThresholdFrame(t2 + 17_500_000L, false);
+		// Ordinary 16.7ms 60 FPS capped frame (below 27ms cap floor) and 10ms frame under 20ms adaptive
+		// floor must NOT be misclassified into the 4-8ms bucket.
+		FrameStallDiagnostics.beginFrame(t2 + 20_000_000L);
+		assertFalse(FrameStallDiagnostics.finishFrame(t2 + 36_700_000L, true, 16_666_667L, 0L));
+		FrameStallDiagnostics.beginFrame(t2 + 40_000_000L);
+		assertFalse(FrameStallDiagnostics.finishFrame(t2 + 50_000_000L, true, 0L, 9_000_000L));
+		long t3 = t2 + 60_000_000L;
+		FrameStallDiagnostics.beginFrame(t3);
+		FrameStallDiagnostics.addPacketNs(7_500_000L);
+		FrameStallDiagnostics.recordSlowPacket(6_200_000L, new NestedPacketStub.Pos());
+		FrameStallDiagnostics.recordSlowPacket(2_100_000L, "ShorterIgnored");
+		FrameStallDiagnostics.addPipelineCompileNs(4_000_000L, "minecraft:pipeline/gui_textured");
+		FrameStallDiagnostics.addPipelineCompileNs(1_000_000L, "minecraft:pipeline/shorter");
+		var hm = new com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics();
+		hm.handoffVanilla = true;
+		hm.handoffReason = com.ephemera.core.platform.BoundedPumpPolicy.HANDOFF_LOST_ELIGIBILITY;
+		FrameStallDiagnostics.recordExecutedPoll(1_500_000L, 500_000L, false, true, hm);
+		assertTrue(FrameStallDiagnostics.finishFrame(t3 + 14_000_000L, true));
+		assertEquals(3, logged.size());
+		String line3 = logged.get(2);
+		assertTrue(line3.contains("pkt=7.50ms(FrameStallDiagnosticsTest$NestedPacketStub$Pos:6.20ms)"), line3);
+		assertTrue(line3.contains("pipe=5.00ms(2:minecraft:pipeline/gui_textured)"), line3);
+		assertTrue(line3.contains("handoff=lost_elig"), line3);
+		assertTrue(line3.contains("sub(2-4ms=1,4-8ms=1)"), line3);
+	}
+
+	private static final class NestedPacketStub {
+		private static final class Pos {}
 	}
 }

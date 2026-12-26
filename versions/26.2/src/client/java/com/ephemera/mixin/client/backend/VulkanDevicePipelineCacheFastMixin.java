@@ -88,7 +88,12 @@ abstract class VulkanDevicePipelineCacheFastMixin {
 			compiled = this.compilePipeline(pipeline, this.defaultShaderSource);
 		} finally {
 			if (timePipe) {
-				FrameStallDiagnostics.addPipelineCompileNs(System.nanoTime() - t0);
+				long elapsed = System.nanoTime() - t0;
+				String pipeName = null;
+				if (elapsed >= 500_000L && pipeline != null && pipeline.getLocation() != null) {
+					pipeName = pipeline.getLocation().toString();
+				}
+				FrameStallDiagnostics.addPipelineCompileNs(elapsed, pipeName);
 			}
 		}
 		if (compiled != null) {

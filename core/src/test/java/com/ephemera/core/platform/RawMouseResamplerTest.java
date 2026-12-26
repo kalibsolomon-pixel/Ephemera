@@ -584,4 +584,219 @@ class RawMouseResamplerTest {
 		}
 		return buf;
 	}
+
+	@Test
+	void expiredSidewaysWobbleDoesNotFlushWhileImmediateOppositeWobbleStillFlushes() {
+		long p = 125_000L; // 8 kHz
+		// 1. Steady +X sweep with alternating +-1 Y wobble every 8 reports: minor Y direction
+		// decays below deadband between wobbles, so neither +1 nor -1 sideways wobble flushes.
+		var wobble = new RawMouseResampler();
+		long t = 0L;
+		double totalX = 0.0, totalY = 0.0;
+		int sentX = 0, sentY = 0;
+		int wobbleSign = 1;
+		for (int i = 1; i <= 120; i++) {
+			t += p;
+			int rx = 1;
+			int ry = 0;
+			if (i > 12 && i % 8 == 0) {
+				rx = 0;
+				ry = wobbleSign;
+				wobbleSign = -wobbleSign;
+			}
+			wobble.add(rx, ry, 1, t);
+			sentX += rx;
+			sentY += ry;
+			wobble.sample(t);
+			totalX += wobble.dx();
+			totalY += wobble.dy();
+			if (i > 12 && i % 8 == 0) {
+				assertTrue(Math.abs(wobble.dy()) < 0.75, "expired sideways wobble must stay interpolated at report " + i + ": dy=" + wobble.dy());
+			}
+		}
+		wobble.sample(t + 2_000_000L);
+		assertEquals(sentX, totalX + wobble.dx(), 1e-8);
+		assertEquals(sentY, totalY + wobble.dy(), 1e-8);
+
+		// 2. Immediate opposite Y reversal (0,+1) -> (0,-1) still flushes immediately.
+		var imm = new RawMouseResampler();
+		long it = 0L;
+		double ix = 0.0, iy = 0.0;
+		for (int i = 0; i < 8; i++) {
+			it += p;
+			imm.add(1, 0, 1, it);
+			imm.sample(it);
+			ix += imm.dx();
+			iy += imm.dy();
+		}
+		it += p; imm.add(0, 1, 1, it); imm.sample(it); ix += imm.dx(); iy += imm.dy();
+		it += p; imm.add(0, -1, 1, it); imm.sample(it); ix += imm.dx(); iy += imm.dy();
+		assertEquals(8.0, ix, 1e-8, "immediate Y reversal must flush held X");
+		assertEquals(0.0, iy, 1e-8, "immediate Y reversal must flush held Y");
+	}
+
+	@Test
+	void batchedWin32ReportsMatchSplitReportsForReversalsAndOrthogonalRuns() {
+		long p = 250_000L; // 4 kHz
+		// Case 1 (Astra P2): After steady +X, [(1,1), (-1,1)] must flush identically whether split or batched.
+		var split1 = new RawMouseResampler();
+		var batch1 = new RawMouseResampler();
+		long t = 0L;
+		double sx = 0.0, sy = 0.0, bx = 0.0, by = 0.0;
+		for (int i = 0; i < 8; i++) {
+			t += p;
+			split1.add(1, 0, 1, t); split1.sample(t); sx += split1.dx(); sy += split1.dy();
+			batch1.add(1, 0, 1, t); batch1.sample(t); bx += batch1.dx(); by += batch1.dy();
+		}
+		split1.add(1, 1, 1, t + p);
+		split1.add(-1, 1, 1, t + 2 * p);
+		split1.sample(t + 2 * p);
+		sx += split1.dx(); sy += split1.dy();
+
+		var br = new Win32RawMouseParser.BatchResult();
+		java.nio.ByteBuffer raw1 = packRawMouseBatch(new int[][]{{1, 1}, {-1, 1}});
+		Win32RawMouseParser.parseBuffer(raw1, raw1.capacity(), 2, br, true);
+		batch1.add(br, t + 2 * p);
+		batch1.sample(t + 2 * p);
+		bx += batch1.dx(); by += batch1.dy();
+		assertEquals(8.0, sx, 1e-8, "split [(1,1),(-1,1)] must flush X");
+		assertEquals(8.0, bx, 1e-8, "batched [(1,1),(-1,1)] must flush X identically to split");
+		assertEquals(2.0, sy, 1e-8);
+		assertEquals(2.0, by, 1e-8);
+
+		// Case 2 (Astra P2): After steady +X, [(0,1),(0,1),(0,1)] must continue identically whether split or batched.
+		var split2 = new RawMouseResampler();
+		var batch2 = new RawMouseResampler();
+		t = 0L;
+		sx = sy = bx = by = 0.0;
+		for (int i = 0; i < 8; i++) {
+			t += p;
+			split2.add(1, 0, 1, t); split2.sample(t); sx += split2.dx(); sy += split2.dy();
+			batch2.add(1, 0, 1, t); batch2.sample(t); bx += batch2.dx(); by += batch2.dy();
+		}
+		for (int i = 1; i <= 3; i++) {
+			split2.add(0, 1, 1, t + i * p);
+		}
+		split2.sample(t + 3 * p);
+		sx += split2.dx(); sy += split2.dy();
+
+		java.nio.ByteBuffer raw2 = packRawMouseBatch(new int[][]{{0, 1}, {0, 1}, {0, 1}});
+		Win32RawMouseParser.parseBuffer(raw2, raw2.capacity(), 3, br, true);
+		batch2.add(br, t + 3 * p);
+		batch2.sample(t + 3 * p);
+		bx += batch2.dx(); by += batch2.dy();
+		assertEquals(sx, bx, 1e-8, "batched [(0,1)x3] X must match split");
+		assertEquals(sy, by, 1e-8, "batched [(0,1)x3] Y must match split");
+		assertTrue(by < 3.0 - 1e-6, "[(0,1)x3] should remain smoothly interpolated instead of flushing: by=" + by);
+
+		// Case 3 (Astra P2 + Opus P3): After steady +X, [(0,1), (3,0)] has parser-local changedDirection=true
+		// (since parser lacks incoming +X), yet seeded replay must continue identically to split reports.
+		var split3 = new RawMouseResampler();
+		var batch3 = new RawMouseResampler();
+		t = 0L;
+		sx = sy = bx = by = 0.0;
+		for (int i = 0; i < 8; i++) {
+			t += p;
+			split3.add(1, 0, 1, t); split3.sample(t); sx += split3.dx(); sy += split3.dy();
+			batch3.add(1, 0, 1, t); batch3.sample(t); bx += batch3.dx(); by += batch3.dy();
+		}
+		split3.add(0, 1, 1, t + p);
+		split3.add(3, 0, 1, t + 2 * p);
+		split3.sample(t + 2 * p);
+		sx += split3.dx(); sy += split3.dy();
+
+		java.nio.ByteBuffer raw3 = packRawMouseBatch(new int[][]{{0, 1}, {3, 0}});
+		Win32RawMouseParser.parseBuffer(raw3, raw3.capacity(), 2, br, true);
+		batch3.add(br, t + 2 * p);
+		batch3.sample(t + 2 * p);
+		bx += batch3.dx(); by += batch3.dy();
+		assertEquals(sx, bx, 1e-8, "batched [(0,1),(3,0)] X must match split");
+		assertEquals(sy, by, 1e-8, "batched [(0,1),(3,0)] Y must match split");
+		assertTrue(bx < 11.0 - 1e-6, "[(0,1),(3,0)] after steady +X must stay interpolated, not flush: bx=" + bx);
+
+		// Case 4 (Astra P2): Reversal followed by continued motion within one batch [(2,0), (-2,0), (-2,0)]
+		// flushes held motion and seeds post-batch -X direction so subsequent -X motion continues smoothly.
+		var batch4 = new RawMouseResampler();
+		t = 0L;
+		bx = 0.0;
+		for (int i = 0; i < 8; i++) {
+			t += p;
+			batch4.add(2, 0, 1, t); batch4.sample(t); bx += batch4.dx();
+		}
+		java.nio.ByteBuffer raw4 = packRawMouseBatch(new int[][]{{2, 0}, {-2, 0}, {-2, 0}});
+		Win32RawMouseParser.parseBuffer(raw4, raw4.capacity(), 3, br, true);
+		t += 3 * p;
+		batch4.add(br, t);
+		batch4.sample(t);
+		bx += batch4.dx();
+		assertEquals(14.0, bx, 1e-8, "reversal inside batch must flush held +X and net delta immediately");
+		// Following -X reports immediately ramp smoothly instead of reversing against stale +X.
+		t += p; batch4.add(-2, 0, 1, t); batch4.sample(t); bx += batch4.dx();
+		t += p; batch4.add(-2, 0, 1, t); batch4.sample(t); bx += batch4.dx();
+		assertTrue(bx > 10.0 + 1e-6 && bx < 14.0, "post-reversal -X motion should interpolate smoothly: bx=" + bx);
+
+		// Case 5 (Opus P3): Batch arriving after an incoming minor Y axis expired below deadband
+		// matches split reports identically (does not false-flush on opposite +-1 wobble).
+		var split5 = new RawMouseResampler();
+		var batch5 = new RawMouseResampler();
+		t = 0L;
+		sx = sy = bx = by = 0.0;
+		for (int i = 0; i < 4; i++) {
+			t += p;
+			split5.add(1, 0, 1, t); split5.sample(t); sx += split5.dx(); sy += split5.dy();
+			batch5.add(1, 0, 1, t); batch5.sample(t); bx += batch5.dx(); by += batch5.dy();
+		}
+		t += p;
+		split5.add(0, 1, 1, t); split5.sample(t); sx += split5.dx(); sy += split5.dy();
+		batch5.add(0, 1, 1, t); batch5.sample(t); bx += batch5.dx(); by += batch5.dy();
+		for (int i = 0; i < 10; i++) {
+			t += p;
+			split5.add(1, 0, 1, t); split5.sample(t); sx += split5.dx(); sy += split5.dy();
+			batch5.add(1, 0, 1, t); batch5.sample(t); bx += batch5.dx(); by += batch5.dy();
+		}
+		split5.add(0, -1, 1, t + p);
+		split5.add(1, 0, 1, t + 2 * p);
+		split5.sample(t + 2 * p);
+		sx += split5.dx(); sy += split5.dy();
+
+		java.nio.ByteBuffer raw5 = packRawMouseBatch(new int[][]{{0, -1}, {1, 0}});
+		Win32RawMouseParser.parseBuffer(raw5, raw5.capacity(), 2, br, true);
+		batch5.add(br, t + 2 * p);
+		batch5.sample(t + 2 * p);
+		bx += batch5.dx(); by += batch5.dy();
+		assertEquals(sx, bx, 1e-8, "expired incoming Y batch X must match split");
+		assertEquals(sy, by, 1e-8, "expired incoming Y batch Y must match split");
+
+		// Case 6 (Astra P2 + Opus P3): 16-report (TAIL_SIZE) vs 17-report (overflow) boundaries.
+		for (int count : new int[]{16, 17}) {
+			int[][] steadyDeltas = new int[count][2];
+			int[][] reversedDeltas = new int[count][2];
+			for (int i = 0; i < count; i++) {
+				steadyDeltas[i][0] = 1;
+				reversedDeltas[i][0] = (i == 0) ? -1 : 1;
+			}
+			var rSteady = new RawMouseResampler();
+			var rRev = new RawMouseResampler();
+			t = 0L;
+			double tx = 0.0, rx = 0.0;
+			for (int i = 0; i < 8; i++) {
+				t += p;
+				rSteady.add(1, 0, 1, t); rSteady.sample(t); tx += rSteady.dx();
+				rRev.add(1, 0, 1, t); rRev.sample(t); rx += rRev.dx();
+			}
+			java.nio.ByteBuffer rawSteady = packRawMouseBatch(steadyDeltas);
+			Win32RawMouseParser.parseBuffer(rawSteady, rawSteady.capacity(), count, br, true);
+			rSteady.add(br, t + count * p);
+			rSteady.sample(t + count * p);
+			tx += rSteady.dx();
+			assertTrue(tx < 8.0 + count - 1e-6, "steady " + count + "-report burst should continue smoothly: tx=" + tx);
+
+			java.nio.ByteBuffer rawRev = packRawMouseBatch(reversedDeltas);
+			Win32RawMouseParser.parseBuffer(rawRev, rawRev.capacity(), count, br, true);
+			rRev.add(br, t + count * p);
+			rRev.sample(t + count * p);
+			rx += rRev.dx();
+			assertEquals(8.0 + (count - 2), rx, 1e-8, "leading reversal in " + count + "-report burst must flush immediately");
+		}
+	}
 }

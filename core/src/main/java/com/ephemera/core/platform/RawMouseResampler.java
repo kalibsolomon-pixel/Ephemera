@@ -11,6 +11,11 @@ public final class RawMouseResampler {
 	// Small orthogonal 1-2 count steps during shallow diagonal tracking keep the turn continuous,
 	// while deliberate large 90-degree flicks still flush immediately.
 	private static final double MAX_ORTHOGONAL_QUANT_STEP = 2.0;
+	// Decay deadband for recent turn direction: once a minor axis decays below 12.5% of the
+	// dominant axis (or 0.05 counts), it expires so tiny +-1 sideways wobble no longer triggers
+	// false reversals dozens of reports later.
+	private static final double DIR_EXPIRE_ABS = 0.05;
+	private static final double DIR_EXPIRE_RATIO = 0.125;
 	// Gradually establish the interpolation hold after a turn starts or reverses so report 2 never
 	// stalls to zero and short flicks do not retain a full period of opposite-direction carry.
 	private static final int RAMP_REPORTS = 3;
@@ -34,15 +39,19 @@ public final class RawMouseResampler {
 
 	/**
 	 * Shared directional-continuity predicate for individual reports, batch internals, and batch
-	 * boundaries. Rejects any genuine reversal against either the previous report or recent turn
-	 * direction, preserves positive alignment, and permits small axis-quantization steps (1-2 counts)
-	 * orthogonal to an axis-aligned sweep without smoothing large deliberate 90-degree flicks or
-	 * reversals routed through a perpendicular report such as {@code (+1,0) -> (0,+1) -> (-1,0)}.
+	 * boundaries. Rejects any genuine reversal against either the previous report or non-expired
+	 * recent turn direction, preserves positive alignment, and permits small axis-quantization
+	 * steps (1-2 counts) orthogonal to an axis-aligned sweep without smoothing large deliberate
+	 * 90-degree flicks or reversals routed through a perpendicular report such as
+	 * {@code (+1,0) -> (0,+1) -> (-1,0)}.
 	 */
 	static boolean continuesDirection(double prevX, double prevY, double refDirX, double refDirY,
 									  double nextX, double nextY) {
+		double eps = Math.max(DIR_EXPIRE_ABS, Math.max(Math.abs(refDirX), Math.abs(refDirY)) * DIR_EXPIRE_RATIO);
+		double effDirX = Math.abs(refDirX) < eps ? 0.0 : refDirX;
+		double effDirY = Math.abs(refDirY) < eps ? 0.0 : refDirY;
 		double dotLast = nextX * prevX + nextY * prevY;
-		double dotDir = nextX * refDirX + nextY * refDirY;
+		double dotDir = nextX * effDirX + nextY * effDirY;
 		if (dotLast < 0.0 || dotDir < 0.0) {
 			return false;
 		}
@@ -50,6 +59,11 @@ public final class RawMouseResampler {
 			return true;
 		}
 		return Math.abs(nextX) + Math.abs(nextY) <= MAX_ORTHOGONAL_QUANT_STEP;
+	}
+
+	static double decayAxis(double prev, double sample) {
+		double next = prev * 0.75 + sample;
+		return Math.abs(next) < DIR_EXPIRE_ABS ? 0.0 : next;
 	}
 
 	/** GetRawInputBuffer can deliver several reports at once with one arrival timestamp. */
@@ -148,13 +162,22 @@ public final class RawMouseResampler {
 			reportNs = nowNs;
 			return;
 		}
-		if (batch == null && reports == 1) {
-			dirX = dirX * 0.75 + x;
-			dirY = dirY * 0.75 + y;
+		if (batch == null) {
+			if (reports == 1) {
+				dirX = decayAxis(dirX, x);
+				dirY = decayAxis(dirY, y);
+			} else {
+				double stepX = x / reports;
+				double stepY = y / reports;
+				int steps = Math.min(reports, SLOTS);
+				for (int i = 0; i < steps; i++) {
+					dirX = decayAxis(dirX, stepX);
+					dirY = decayAxis(dirY, stepY);
+				}
+			}
 		} else {
-			double keep = reports == 1 ? 0.75 : 0.5;
-			dirX = dirX * keep + x;
-			dirY = dirY * keep + y;
+			dirX = batch.advanceDirX(dirX);
+			dirY = batch.advanceDirY(dirY);
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
 		// separately from arrival jitter and only backdate motion that has already arrived.
