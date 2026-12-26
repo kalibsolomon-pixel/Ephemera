@@ -90,6 +90,25 @@ public final class Win32DxgiFlipCore {
 	private static final int D3D11_RESOURCE_MISC_SHARED_NTHANDLE = 0x800;
 	private static final int DXGI_SHARED_RESOURCE_RW = 0x80000001;
 
+	public static final int PHASE_IDLE = 0;
+	public static final int PHASE_VK_WAIT = 1;
+	public static final int PHASE_COPY = 2;
+	public static final int PHASE_SIGNAL = 3;
+	public static final int PHASE_LATENCY = 4;
+	public static final int PHASE_PRESENT = 5;
+
+	public static String workerPhaseName(int phase) {
+		return switch (phase) {
+			case PHASE_IDLE -> "IDLE";
+			case PHASE_VK_WAIT -> "VK_WAIT";
+			case PHASE_COPY -> "COPY";
+			case PHASE_SIGNAL -> "SIGNAL";
+			case PHASE_LATENCY -> "LATENCY";
+			case PHASE_PRESENT -> "PRESENT";
+			default -> "UNKNOWN";
+		};
+	}
+
 	/** Optional hook run on {@code Ephemera-DxgiPresent} before {@code CopyResource} (e.g., Vulkan timeline wait). */
 	@FunctionalInterface
 	public interface BeforeCopyHook {
@@ -237,6 +256,15 @@ public final class Win32DxgiFlipCore {
 	private int highFpsStreak;
 	private boolean lowFpsMode;
 	private boolean bmpDumped;
+
+	// Worker live-phase telemetry (written only by Ephemera-DxgiPresent; sampled by render thread ONLY during >= 2 ms waits)
+	private volatile int workerPhase = PHASE_IDLE;
+	private volatile long workerPhaseStartNs;
+	private volatile long workerActiveSeq;
+	// Render-thread-only peak worker phase observed during the latest wait (>= 2 ms)
+	private int lastWaitStallPhase = -1;
+	private long lastWaitStallNs;
+	private long lastWaitStallSeq;
 
 	// Diagnostics
 	private final AtomicLong diagDxTotNs = new AtomicLong(0L);
@@ -513,6 +541,9 @@ public final class Win32DxgiFlipCore {
 	public long presentedSeq() { return presentedSeq.get(); }
 	public long enqueuedSeq() { return enqueuedSeq.get(); }
 	public long cachedCompletedFence() { return cachedCompletedFence; }
+	public int lastWaitStallPhase() { return lastWaitStallPhase; }
+	public long lastWaitStallNs() { return lastWaitStallNs; }
+	public long lastWaitStallSeq() { return lastWaitStallSeq; }
 	public boolean isChildVisible() { return childVisible; }
 	public boolean isLowFpsMode() { return lowFpsMode; }
 
@@ -591,6 +622,30 @@ public final class Win32DxgiFlipCore {
 		return awaitSlotReady(seq, prevSeq, maxQueued, onSpin, true);
 	}
 
+	private void setWorkerPhase(int phase, long seq) {
+		workerPhaseStartNs = System.nanoTime();
+		workerActiveSeq = seq;
+		workerPhase = phase;
+	}
+
+	private void resetWaitStallSnapshot() {
+		lastWaitStallPhase = -1;
+		lastWaitStallNs = 0L;
+		lastWaitStallSeq = 0L;
+	}
+
+	private void sampleWorkerPhaseDuringStall(long nowNs) {
+		int phase = workerPhase;
+		long pSeq = workerActiveSeq;
+		long pStart = workerPhaseStartNs;
+		long elapsed = (pStart != 0L && nowNs >= pStart) ? (nowNs - pStart) : 0L;
+		if (lastWaitStallPhase < 0 || elapsed >= lastWaitStallNs) {
+			lastWaitStallPhase = phase;
+			lastWaitStallNs = elapsed;
+			lastWaitStallSeq = pSeq;
+		}
+	}
+
 	/**
 	 * Render thread: non-fatal bounded pre-input backpressure wait run before {@code pollEvents()},
 	 * game-clock advance, and mouse movement so copy-queue stalls never make aim/animation timestamps
@@ -599,6 +654,7 @@ public final class Win32DxgiFlipCore {
 	 * @return elapsed wait in nanoseconds ({@code 0L} when already ready)
 	 */
 	public long awaitSlotBeforeInput(long seq, long prevSeq, int maxQueued, Runnable onSpin, long maxWaitNs) {
+		resetWaitStallSnapshot();
 		if (workerFailed.get()) {
 			return 0L;
 		}
@@ -658,7 +714,10 @@ public final class Win32DxgiFlipCore {
 				long nowCheck = System.nanoTime();
 				long step = Math.max(0L, nowCheck - lastCheckNs);
 				lastCheckNs = nowCheck;
-				accountedNs += Math.min(step, 5_000_000L);
+				accountedNs += Math.min(step, 10_000_000L);
+				if (accountedNs >= PRE_INPUT_SPIN_NS) {
+					sampleWorkerPhaseDuringStall(nowCheck);
+				}
 				if (accountedNs >= maxWaitNs) {
 					return Math.max(0L, nowCheck - startNs);
 				}
@@ -719,6 +778,7 @@ public final class Win32DxgiFlipCore {
 	 * {@code UINT64_MAX} (-1L) device removal immediately.
 	 */
 	public boolean awaitSlotReady(long seq, long prevSeq, int maxQueued, Runnable onSpin, boolean updateCadence) {
+		resetWaitStallSnapshot();
 		long now = System.nanoTime();
 		if (updateCadence) {
 			if (lastPrepareNs != 0L) {
@@ -814,6 +874,7 @@ public final class Win32DxgiFlipCore {
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
+					sampleWorkerPhaseDuringStall(nowCheck);
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
 			}
@@ -1001,6 +1062,7 @@ public final class Win32DxgiFlipCore {
 			} else {
 				Win32DisplayRuntime.boostPresentLaneHighQoS();
 			}
+			setWorkerPhase(PHASE_IDLE, 0L);
 			long cur = 0L;
 			long lastSignaled = 0L;
 			boolean signalNeedsFlush = false;
@@ -1010,6 +1072,9 @@ public final class Win32DxgiFlipCore {
 				}
 				long avail = enqueuedSeq.get();
 				if (cur >= avail) {
+					if (workerPhase != PHASE_IDLE) {
+						setWorkerPhase(PHASE_IDLE, cur);
+					}
 					long qTarget = quiesceTarget.get();
 					if (qTarget > quiesceAck.get() && cur >= qTarget) {
 						if (lastSignaled < cur) {
@@ -1068,6 +1133,7 @@ public final class Win32DxgiFlipCore {
 				}
 				long t0 = diag ? System.nanoTime() : 0L;
 				if (beforeCopyHook != null) {
+					setWorkerPhase(PHASE_VK_WAIT, seq);
 					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop)) {
 						if (!workerStop.get()) {
 							markFailed(FAIL_BEFORE_COPY, "beforeCopyHook failed on seq=" + seq);
@@ -1079,9 +1145,11 @@ public final class Win32DxgiFlipCore {
 					break;
 				}
 				long tCopy0 = diag ? System.nanoTime() : 0L;
+				setWorkerPhase(PHASE_COPY, seq);
 				JNI.callPPPV(d3dContext4, back, tex, pCtxCopyRes);
 				boolean shouldSignal = (seq & signalMask) == 0L;
 				if (signalBeforePresent && shouldSignal) {
+					setWorkerPhase(PHASE_SIGNAL, seq);
 					int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
 					if (hr < 0) {
 						markFailed("Signal(before) hr=0x" + Integer.toHexString(hr));
@@ -1095,6 +1163,7 @@ public final class Win32DxgiFlipCore {
 				}
 				int wantLatency = desiredMaxLatency.get();
 				if (wantLatency > 0 && wantLatency != appliedMaxLatency && dxgiDevice1 != 0L && pSetMaxFrameLatency != 0L) {
+					setWorkerPhase(PHASE_LATENCY, seq);
 					int latHr = JNI.callPI(dxgiDevice1, wantLatency, pSetMaxFrameLatency);
 					if (latHr >= 0) {
 						appliedMaxLatency = wantLatency;
@@ -1103,6 +1172,7 @@ public final class Win32DxgiFlipCore {
 					}
 				}
 				long tPres0 = diag ? System.nanoTime() : 0L;
+				setWorkerPhase(PHASE_PRESENT, seq);
 				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);
 				signalNeedsFlush = false;
 				if (hr < 0) {
@@ -1110,6 +1180,7 @@ public final class Win32DxgiFlipCore {
 					break;
 				}
 				if (!signalBeforePresent && shouldSignal) {
+					setWorkerPhase(PHASE_SIGNAL, seq);
 					hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
 					if (hr < 0) {
 						markFailed("Signal(after) hr=0x" + Integer.toHexString(hr));
@@ -1120,6 +1191,7 @@ public final class Win32DxgiFlipCore {
 				}
 				long tEnd = diag ? System.nanoTime() : 0L;
 				presentedSeq.set(seq);
+				setWorkerPhase(PHASE_IDLE, seq);
 				if (diag) {
 					diagDxTotNs.addAndGet(tEnd - t0);
 					diagDxWaitNs.addAndGet(tCopy0 - t0);
@@ -1131,6 +1203,8 @@ public final class Win32DxgiFlipCore {
 		} catch (Throwable t) {
 			markFailed("Uncaught exception in Ephemera-DxgiPresent: " + t);
 			LOGGER.warn("Ephemera-DxgiPresent ({}) crashed: {}", backendTag, t.toString());
+		} finally {
+			setWorkerPhase(PHASE_IDLE, presentedSeq.get());
 		}
 	}
 

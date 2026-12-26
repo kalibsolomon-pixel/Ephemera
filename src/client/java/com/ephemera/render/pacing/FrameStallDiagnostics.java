@@ -79,14 +79,19 @@ public final class FrameStallDiagnostics {
 	private static int preInReason;
 	private static long reflexNs;
 	private static long pollNs;
+	private static int pollCount;
 	private static long pollCycles;
 	private static long pollStartCycles;
 	private static boolean pollCyclesOwnedByMixin;
 	private static long pktNs;
+	private static long taskNs;
 	private static long tickNs;
 	private static int tickDepth;
 	private static long tickNestedNs;
 	private static long acqNs;
+	private static String workerStallPhase;
+	private static long workerStallNs;
+	private static long workerStallSeq;
 	private static long pipeNs;
 	private static int pipeCount;
 	private static long bufNs;
@@ -153,13 +158,18 @@ public final class FrameStallDiagnostics {
 		preInReason = 0;
 		reflexNs = 0L;
 		pollNs = 0L;
+		pollCount = 0;
 		pollCycles = 0L;
 		pollStartCycles = 0L;
 		pktNs = 0L;
+		taskNs = 0L;
 		tickNs = 0L;
 		tickDepth = 0;
 		tickNestedNs = 0L;
 		acqNs = 0L;
+		workerStallPhase = null;
+		workerStallNs = 0L;
+		workerStallSeq = 0L;
 		pipeNs = 0L;
 		pipeCount = 0;
 		bufNs = 0L;
@@ -210,6 +220,7 @@ public final class FrameStallDiagnostics {
 		if (start != 0L && nowNs > start) {
 			long elapsed = nowNs - start;
 			pollNs += elapsed;
+			pollCount++;
 			if (pollStartCycles != 0L && elapsed >= 500_000L) {
 				return true;
 			}
@@ -237,6 +248,7 @@ public final class FrameStallDiagnostics {
 		BoundedPumpPolicy.PollMetrics metrics
 	) {
 		if (frameStartNs != 0L) {
+			pollCount++;
 			if (wallNs > 0L) {
 				pollNs += wallNs;
 			}
@@ -388,6 +400,21 @@ public final class FrameStallDiagnostics {
 	public static void addPacketNs(long ns) {
 		if (frameStartNs != 0L && ns > 0L) {
 			pktNs += ns;
+		}
+	}
+
+	public static void addTaskNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			taskNs += ns;
+		}
+	}
+
+	/** Records the longest DXGI worker phase observed during a >= 2 ms pre-input or acquire wait in this frame. */
+	public static void recordDxgiWorkerStall(String phase, long elapsedNs, long seq) {
+		if (frameStartNs != 0L && phase != null && (workerStallPhase == null || elapsedNs >= workerStallNs)) {
+			workerStallPhase = phase;
+			workerStallNs = Math.max(0L, elapsedNs);
+			workerStallSeq = seq;
 		}
 	}
 
@@ -616,17 +643,28 @@ public final class FrameStallDiagnostics {
 			return false;
 		}
 		tokens--;
-		long measured = preInNs + reflexNs + pollNs + pktNs + tickNs + acqNs + pipeNs + bufNs + fenceNs + submitNs + commitNs;
+		long measured = preInNs + reflexNs + pollNs + pktNs + taskNs + tickNs + acqNs + pipeNs + bufNs + fenceNs + submitNs + commitNs;
 		long otherNs = Math.max(0L, totalNs - measured);
-		StringBuilder sb = new StringBuilder(240);
-		String pollSuffix = pollCycles > 0L ? String.format(Locale.ROOT, "(%.1fMcyc)", pollCycles / 1e6) : "";
+		StringBuilder sb = new StringBuilder(280);
+		String pollSuffix;
+		if (pollCycles > 0L && pollCount > 1) {
+			pollSuffix = String.format(Locale.ROOT, "(%.1fMcyc,%dx)", pollCycles / 1e6, pollCount);
+		} else if (pollCycles > 0L) {
+			pollSuffix = String.format(Locale.ROOT, "(%.1fMcyc)", pollCycles / 1e6);
+		} else if (pollCount > 1) {
+			pollSuffix = "(" + pollCount + "x)";
+		} else {
+			pollSuffix = "";
+		}
+		String taskSegment = taskNs > 0L ? String.format(Locale.ROOT, " task=%.2fms", taskNs / 1e6) : "";
 		sb.append(String.format(Locale.ROOT,
-			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms tick=%.2fms acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%d) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
+			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms%s tick=%.2fms acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%d) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
 			totalNs / 1e6,
 			preInNs / 1e6, preInReason,
 			reflexNs / 1e6,
 			pollNs / 1e6, pollSuffix,
 			pktNs / 1e6,
+			taskSegment,
 			tickNs / 1e6,
 			acqNs / 1e6,
 			pipeNs / 1e6, pipeCount,
@@ -635,6 +673,9 @@ public final class FrameStallDiagnostics {
 			submitNs / 1e6, submitCount,
 			commitNs / 1e6,
 			otherNs / 1e6));
+		if (workerStallPhase != null) {
+			sb.append(String.format(Locale.ROOT, " wStall=%s(%.2fms,#%d)", workerStallPhase, workerStallNs / 1e6, workerStallSeq));
+		}
 		if (vkSubmitted >= 0L) {
 			long behind = vkCompleted >= 0L ? Math.max(0L, vkSubmitted - vkCompleted) : -1L;
 			sb.append(" | vkSub=").append(vkSubmitted)

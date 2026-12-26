@@ -184,25 +184,34 @@ abstract class MinecraftTaskPacingMixin {
 		if (this.ephemera$packetsDeferredThisFrame) {
 			return;
 		}
+		boolean stallDiag = FrameStallDiagnostics.isEnabled();
 		if (ticksDue > 1 || (ticksDue == 1 && !frameBudget.sharingOptionalWork()) || !ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
 			packetBudget.clearBacklog();
+			long diagStart = stallDiag ? System.nanoTime() : 0L;
 			original.call(instance);
+			if (diagStart != 0L) FrameStallDiagnostics.addTaskNs(System.nanoTime() - diagStart);
 			return;
 		}
 		if (!((Object) instance instanceof BlockableEventLoopInvoker loop)) {
 			packetBudget.clearBacklog();
+			long diagStart = stallDiag ? System.nanoTime() : 0L;
 			original.call(instance);
+			if (diagStart != 0L) FrameStallDiagnostics.addTaskNs(System.nanoTime() - diagStart);
 			return;
 		}
 		boolean measure = frameBudget.sharingOptionalWork() && !loop.ephemera$pendingRunnables().isEmpty();
-		long start = measure ? System.nanoTime() : 0;
+		long start = (measure || stallDiag) ? System.nanoTime() : 0L;
 		try {
 			if (packetBudget.drainTasks(frameBudget, this.ephemera$taskDeadlineNs,
 					loop.ephemera$pendingRunnables(), this.ephemera$pollNextTask, this.ephemera$keepBudgeting)) {
 				original.call(instance);
 			}
 		} finally {
-			if (measure) frameBudget.chargeOptional(System.nanoTime() - start);
+			if (start != 0L) {
+				long elapsed = System.nanoTime() - start;
+				if (measure) frameBudget.chargeOptional(elapsed);
+				if (stallDiag) FrameStallDiagnostics.addTaskNs(elapsed);
+			}
 		}
 	}
 }

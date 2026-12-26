@@ -989,9 +989,25 @@ public final class Win32DisplayRuntime {
 		return JNI.invokePPI(hThread, THREAD_POWER_THROTTLING, addr, 12, pSetThreadInformation) != 0;
 	}
 
+	public static boolean shouldRaiseThreadPriority(int currentPriority, int minPriority) {
+		return currentPriority != THREAD_PRIORITY_ERROR_RETURN && currentPriority < minPriority;
+	}
+
+	private static boolean raiseThreadPriorityAtLeast(long hThread, int minPriority) {
+		if (pSetThreadPriority == 0L) {
+			return false;
+		}
+		int curPrio = pGetThreadPriority != 0L ? JNI.invokePI(hThread, pGetThreadPriority) : THREAD_PRIORITY_NORMAL;
+		if (!shouldRaiseThreadPriority(curPrio, minPriority)) {
+			return false;
+		}
+		return JNI.invokePI(hThread, minPriority, pSetThreadPriority) != 0;
+	}
+
 	/**
 	 * Marks a latency-critical worker thread (such as {@code Ephemera-VkPresent}) as HighQoS so
-	 * Windows 11 hybrid schedulers never demote present/submit calls onto an E-core. Fails soft.
+	 * Windows 11 hybrid schedulers never demote present/submit calls onto an E-core. Never
+	 * downgrades a thread already running at a higher native priority (e.g. {@code HIGHEST}).
 	 */
 	public static void boostCurrentThreadHighQoS() {
 		if (!IS_WINDOWS || !EphemeraCommon.config().windowsLowLatencyRuntime) {
@@ -1006,9 +1022,7 @@ public final class Win32DisplayRuntime {
 			if (pSetThreadInformation != 0L) {
 				setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
 			}
-			if (pSetThreadPriority != 0L) {
-				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
-			}
+			raiseThreadPriorityAtLeast(hThread, THREAD_PRIORITY_ABOVE_NORMAL);
 			if (!cpuTopologyProbed) {
 				initHybridCpuSets();
 			}
@@ -1063,9 +1077,8 @@ public final class Win32DisplayRuntime {
 			if (pSetThreadInformation != 0L) {
 				setThreadPowerThrottling(stack, hThread, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
 			}
-			if (pSetThreadPriority != 0L) {
-				JNI.invokePI(hThread, THREAD_PRIORITY_ABOVE_NORMAL, pSetThreadPriority);
-			}
+			// Never downgrade Ephemera-DxgiPresent from Thread.MAX_PRIORITY (HIGHEST / base 10) to ABOVE_NORMAL (base 9).
+			raiseThreadPriorityAtLeast(hThread, THREAD_PRIORITY_ABOVE_NORMAL);
 			if (!cpuTopologyProbed) {
 				initHybridCpuSets();
 			}

@@ -3,6 +3,7 @@ package com.ephemera.render.backend;
 import com.ephemera.core.render.GlVendor;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.pacing.CaptureOptimizationService;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import java.nio.ByteBuffer;
 import org.lwjgl.opengl.ARBDirectStateAccess;
 import org.lwjgl.opengl.EXTMemoryObject;
@@ -230,6 +231,10 @@ public final class GlDxgiAsyncPresenter {
 		spinCalls = 0;
 		boolean ready = c.awaitSlotReady(seq, prevSeq, maxQueued, SPIN_POLL_HOOK);
 		spinCore = null;
+		if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
+			FrameStallDiagnostics.recordDxgiWorkerStall(
+				Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+		}
 		if (!ready || !spinOk) {
 			LOGGER.warn("OpenGL->DXGI backpressure failed ({}); falling back to stock WGL", c.failureReason());
 			destroyInternal(true, true);

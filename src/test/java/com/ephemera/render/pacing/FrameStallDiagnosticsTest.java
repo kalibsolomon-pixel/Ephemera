@@ -217,4 +217,40 @@ class FrameStallDiagnosticsTest {
 		assertTrue(diag.contains(">=3ms=1"), diag);
 		assertTrue(diag.contains("motion=2 zeroGaps=1"), diag);
 	}
+
+	@Test
+	void attributesTasksMultiPollsAndPeakDxgiWorkerStallPhase() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000L, logged::add);
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
+
+		long t0 = 5_000_000_000L;
+		FrameStallDiagnostics.beginFrame(t0);
+		FrameStallDiagnostics.recordExecutedPoll(2_000_000L, 1_000_000L, false, true, null);
+		FrameStallDiagnostics.recordExecutedPoll(1_500_000L, 500_000L, false, true, null);
+		FrameStallDiagnostics.addPacketNs(500_000L);
+		FrameStallDiagnostics.addTaskNs(4_000_000L);
+		// Longer worker phase must overwrite shorter earlier sample.
+		FrameStallDiagnostics.recordDxgiWorkerStall("VK_WAIT", 3_000_000L, 100L);
+		FrameStallDiagnostics.recordDxgiWorkerStall("PRESENT", 11_500_000L, 101L);
+		FrameStallDiagnostics.recordDxgiWorkerStall("COPY", 2_000_000L, 102L);
+		FrameStallDiagnostics.recordPreInputWait(12_000_000L, FrameStallDiagnostics.PREIN_QUEUE_LIMIT);
+
+		assertTrue(FrameStallDiagnostics.finishFrame(t0 + 21_000_000L, true));
+		assertEquals(1, logged.size());
+		String line = logged.get(0);
+		assertTrue(line.contains("poll=3.50ms(1.5Mcyc,2x)"), line);
+		assertTrue(line.contains("task=4.00ms"), line);
+		assertTrue(line.contains("other=1.00ms"), line);
+		assertTrue(line.contains("wStall=PRESENT(11.50ms,#101)"), line);
+	}
+
+	@Test
+	void win32ThreadPriorityBoostNeverDowngradesHigherPriorityThreads() {
+		assertTrue(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(-1, 1));
+		assertTrue(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(0, 1));
+		assertFalse(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(1, 1));
+		assertFalse(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(2, 1));
+		assertFalse(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(0x7FFFFFFF, 1));
+	}
 }

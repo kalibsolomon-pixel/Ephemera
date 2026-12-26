@@ -39,6 +39,10 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 - **Guardrail (Legacy OpenGL):** Maintain an explicit bounded GL sync fence ring (`LegacyGlDxgiBridge.retireOldestFenceBeforeBlit()`) and drain/delete fences before falling back to native swaps or closing the window.
 - **Guardrail (Both):** Always hide the DXGI child HWND on the render thread and disarm deferred show *before* draining or performing any native WSI/WGL swap so the child window never covers native output.
 
+### 2.6 Don't split DXGI backpressure across a short pre-input wait ceiling
+- **Pitfall:** Setting `PRE_INPUT_SLOT_WAIT_MAX_NS` too short (e.g. `6 ms`) causes `awaitSlotBeforeInput` to give up mid-stall; Minecraft then polls input, advances `DeltaTracker`, and renders the frame before hitting the remaining `5–35 ms` stall inside `prepareFrame()` (`acq`). That does *not* shorten the freeze and makes the presented frame's aim/animation `10–40 ms` stale.
+- **Guardrail:** Keep the pre-input wait ceiling long enough to absorb typical backpressure stalls (`25 ms` default, configurable via `-Dephemera.vulkan.dxgiPreInputMaxMs`) while staying bounded well below DWM message-pump deadlock windows, and sample the live DXGI worker phase (`IDLE/VK_WAIT/COPY/SIGNAL/PRESENT`) *during* the wait rather than after recovery.
+
 ---
 
 ## 3. Vulkan Synchronization, Failure Recovery, & Shutdown Lifetimes
@@ -93,6 +97,8 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
   - **Preserve AltGr `GetMessageTime()`:** GLFW detects AltGr on international keyboard layouts by comparing `VK_CONTROL`'s message timestamp (`GetMessageTime()`) against the paired `VK_MENU` (Right Alt). Removing a stale `WM_MOUSEMOVE` *after* removing `VK_CONTROL` overwrites `GetMessageTime()` and leaves Left Ctrl stuck. Peek `RANGE_LOW` with `PM_NOREMOVE` and drain stale `WM_MOUSEMOVE`s *before* removing `VK_CONTROL`.
   - **Never gate `glfwPollEvents()` when buffered raw mouse is OFF:** Leaving a 250 µs poll gate armed when GLFW owns mouse motion starves camera aim across frames.
   - **Never invoke `MouseHandler.handleAccumulatedMovement()` twice in one frame:** It breaks 1:1 turn pairing and conflicts with mods hooking mouse movement.
+  - **Never double-poll on tick frames from a stale frame-head clock:** If `beforeSingleTick` already refreshed OS events after a slow packet drain, advance `lastInputPollNs` so `beforeMouseMovement` does not immediately trigger a second redundant `glfwPollEvents()` after a sub-500 µs tick.
+  - **Never reuse a button-before-`WM_INPUT` bounded pump in unbuffered GLFW raw mode:** When `windowsBufferedRawMouseInput` is `false`, GLFW receives camera motion from `WM_INPUT`; prioritizing `WM_LBUTTONDOWN` ahead of `WM_INPUT` reorders clicks ahead of aim. Remember also that disabling `windowsBufferedRawMouseInput` disables *both* `Win32BoundedPump` and `RawMouseResampler` on GLFW builds—log the effective resampling state explicitly.
   - **Stall-verified polling-rate warnings only:** Only warn players to lower polling rate after repeated `>= 3 ms` poll stalls coincide with confirmed `>= 2,500 Hz` polling, and display the toast only on safe menu screens—never mid-fight.
 
 ---
@@ -107,7 +113,15 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 - **Pitfall:** Reserving CPU cores away from `Worker-Main` or lowering background worker scheduling too aggressively raises benchmark FPS by silently dropping loaded chunks (`loadedChunksEnd` down 15–25% in `chunk_flight_load` / `worldgen_frontier`).
 - **Guardrail:** Do not reserve CPU cores away from Minecraft's worker pools. Check chunk-count equivalence (`<= 5%` delta) in flight and worldgen workloads whenever changing thread scheduling or packet budgets.
 
-### 5.3 Verify micro-optimizations empirically
+### 5.3 Never downgrade present-worker priority below the render thread
+- **Pitfall:** Creating `Ephemera-DxgiPresent` at `Thread.MAX_PRIORITY` (Windows base 10 / `THREAD_PRIORITY_HIGHEST`) and then calling `SetThreadPriority(hThread, THREAD_PRIORITY_ABOVE_NORMAL)` (base 9) without checking the current priority *demotes* the present worker below the render thread, ZGC, JIT, and sound threads—causing severe priority-inversion stalls (`10–19 ms`) whenever background CPU work competes for cores.
+- **Guardrail:** Always read `GetThreadPriority` first (`raiseThreadPriorityAtLeast`) and never downgrade a thread already running at a higher native priority.
+
+### 5.4 Throttle high-FPS OpenAL sound-listener updates
+- **Pitfall:** Checking only bit-exact equality in `SoundListenerMixin` still dispatches a `SoundEngine` OpenAL listener update on every frame while turning the camera—waking the sound thread and locking OpenAL `2,500–4,000 times/second`.
+- **Guardrail:** Rate-limit small continuous orientation/position updates to ~250 Hz (`4 ms`), while bypassing the throttle immediately on teleports (`>= 1` block), snap turns (`> ~32°`), or `loadLibrary`/`stopAll`/`destroy`.
+
+### 5.5 Verify micro-optimizations empirically
 - **Pitfall 1:** User-mode spinning (`600 µs`) on Vulkan timeline counters before `vkWaitSemaphores` hurt 1% lows in both `camera_pan` and `combat`.
 - **Pitfall 2:** Profiler stacks showing 4–6% in a `@WrapMethod` bridge frame are *inclusive* of the wrapped method; check self time before rewriting clean hooks.
 
@@ -148,9 +162,12 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 
 ## 8. Benchmarking, Forensics, & External Confounders
 
-### 8.1 Check companion mods and overlays first during live jitter forensics
-- **Pitfall:** External client visual effects can mimic engine/presentation stutter. For example, Aurora Client's directional motion blur (`motionBlurDirectional=true`) divides single-frame yaw delta by `60 * dt`; at 3,000–4,000 FPS with 1,000–2,000 Hz mice, alternating zero-delta and full-delta frames create continuous camera blur flicker even with clean frame pacing.
-- **Guardrail:** Always inspect active companion mod configs (e.g., `aurora.json`), disable extra HUD/visual overlays during controlled benchmarks, and A/B suspect external settings before rewriting presentation pipelines.
+### 8.1 Check companion mods, overlays, and Windows background services first during live jitter forensics
+- **Pitfall:** External client visual effects and Windows background services frequently mimic engine/presentation stutter:
+  - **Aurora directional motion blur (`motionBlurDirectional=true`):** Divides single-frame yaw delta by `60 * dt`; at 3,000–4,000 FPS with 1,000–2,000 Hz mice, alternating zero-delta and full-delta frames create continuous camera blur flicker even with flat frame pacing.
+  - **Background CPU loads (Gradle builds, compilers, agents, high-priority RGB daemons like SignalRGB):** Compete with the AMD/NVIDIA user-mode D3D11/Vulkan driver threads (which run at normal priority 8), triggering 10–19 ms presentation stalls.
+  - **Radeon Software Performance Overlay / PresentMon capture & Windows Game DVR (`BcastDVRUserService` timeouts):** Can trigger 8–12 ms periodic `glfwPollEvents()` / `submit` / DWM stalls even on an otherwise quiet system.
+- **Guardrail:** Always inspect active companion mod configs (e.g., `aurora.json`, `ephemera.json`) and background system activity, disable extra HUD/visual overlays during controlled benchmarks, and A/B suspect external settings before rewriting presentation pipelines.
 
 ### 8.2 PresentMon capture pitfalls at 3,000–6,000 FPS
 - **Pitfall:** At multi-thousand FPS, PresentMon's ETW buffer drops ~70% of frames in periodic ~750 ms blind gaps, writing bogus `700+ ms` `FrameTime` rows immediately after each gap. CSV timestamps can also have timezone offsets that produce `captureStatus: no-overlap` in automated summaries.

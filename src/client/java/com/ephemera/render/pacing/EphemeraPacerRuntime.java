@@ -398,6 +398,7 @@ public final class EphemeraPacerRuntime {
 
 	private static boolean lastPollGateGrabbed;
 	private static Object lastPollGateScreen;
+	private static long lastInputPollNs;
 
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
@@ -436,8 +437,11 @@ public final class EphemeraPacerRuntime {
 		try {
 			RenderPlatform.pollInputEvents(mc);
 		} finally {
-			// Leave the post-wait work clock untouched for the regular post-tick mouse check.
-			if (probe != null) probe.endPoll(System.nanoTime() - now);
+			long afterPoll = System.nanoTime();
+			lastInputPollNs = afterPoll;
+			// Leave frameWorkStartNs untouched for frame-work budgeting while advancing lastInputPollNs
+			// so a fast tick right after a pre-tick refresh does not trigger a redundant second poll.
+			if (probe != null) probe.endPoll(afterPoll - now);
 		}
 	}
 
@@ -585,9 +589,11 @@ public final class EphemeraPacerRuntime {
 			return;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
+		long sincePollStart = lastInputPollNs != 0L ? lastInputPollNs : frameWorkStartNs;
 		if (cfg.framePacerEnabled && cfg.framePacerLowLatency
-			&& PACER.shouldRefreshMouseInput(frameHadGameTick, frameWorkStartNs)) {
+			&& PACER.shouldRefreshMouseInput(frameHadGameTick, sincePollStart)) {
 			RenderPlatform.pollInputEvents(mc);
+			lastInputPollNs = System.nanoTime();
 		}
 	}
 
@@ -868,6 +874,7 @@ public final class EphemeraPacerRuntime {
 
 	private static void beginCpuWorkAfterLowLatencySync(long currentNow) {
 		frameWorkStartNs = currentNow;
+		lastInputPollNs = currentNow;
 		BUDGET.beginFrameWork(currentNow);
 	}
 

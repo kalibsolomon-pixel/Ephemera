@@ -66,7 +66,8 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final int DEFAULT_MAX_FRAME_LATENCY = 2;
 	private static final int DEFAULT_SIGNAL_INTERVAL = 1;
 	private static final boolean DEFAULT_SIGNAL_BEFORE_PRESENT = true;
-	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = 6_000_000L;
+	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = Math.max(2L, Math.min(250L,
+		Long.getLong("ephemera.vulkan.dxgiPreInputMaxMs", 25L))) * 1_000_000L;
 	private static final long WORKER_VK_SPIN_NS = 150_000L;
 	private static final long WORKER_VK_WAIT_SLICE_NS = 5_000_000L;
 	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
@@ -243,6 +244,11 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 		if (waitedNs > 0L && FrameStallDiagnostics.isEnabled()) {
 			FrameStallDiagnostics.recordPreInputWait(waitedNs, reason);
+			int stallPhase = c.lastWaitStallPhase();
+			if (stallPhase >= 0) {
+				FrameStallDiagnostics.recordDxgiWorkerStall(
+					Win32DxgiFlipCore.workerPhaseName(stallPhase), c.lastWaitStallNs(), c.lastWaitStallSeq());
+			}
 		}
 		return waitedNs;
 	}
@@ -362,6 +368,10 @@ public final class VulkanDxgiAsyncPresenter {
 		boolean ready;
 		if (WORKER_TIMELINE) {
 			ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, null);
+			if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
+				FrameStallDiagnostics.recordDxgiWorkerStall(
+					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+			}
 			if (!ready) {
 				if (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq) {
 					VulkanAsyncPresenter.markGpuDrainTimedOut();
@@ -393,6 +403,10 @@ public final class VulkanDxgiAsyncPresenter {
 			spinOk = true;
 			ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK);
 			spinCore = null;
+			if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
+				FrameStallDiagnostics.recordDxgiWorkerStall(
+					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+			}
 			if (!ready || !spinOk) {
 				if (nextToDxgi <= renderSeq) {
 					VulkanAsyncPresenter.markGpuDrainTimedOut();
