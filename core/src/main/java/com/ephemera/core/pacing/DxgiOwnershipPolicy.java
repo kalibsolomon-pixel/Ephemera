@@ -24,7 +24,9 @@ public final class DxgiOwnershipPolicy {
 	 * @param userGameplayCapActive    true when the user configured a gameplay FPS cap (ignoring
 	 *                                 vanilla's 60 FPS out-of-level cap and unfocused limiter)
 	 * @param transientMenuOrUnfocused true for transient states where staying on DXGI avoids
-	 *                                 handoff stalls (no level / loading / disconnect / pause / unfocused)
+	 *                                 handoff stalls (no level / loading / disconnect / pause / unfocused,
+	 *                                 including frames that began transient before a mid-frame focus return
+	 *                                 or unpause while {@code uncappedThroughputFrame} is still {@code false})
 	 */
 	public static boolean shouldUseDxgi(
 		boolean dxgiAlreadyActive,

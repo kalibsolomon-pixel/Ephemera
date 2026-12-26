@@ -1,18 +1,11 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.core.pacing.FramePacketBudget;
+import com.ephemera.render.pacing.PacketBudgetClassifier;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import java.util.Queue;
 import java.util.function.BooleanSupplier;
 import net.minecraft.network.PacketProcessor;
-import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
-import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
-import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
-import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
-import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
-import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
-import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -37,30 +30,12 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	@Shadow private boolean closed;
 	@Shadow public abstract void processQueuedPackets();
 
-	@Unique private static final int EPHEMERA$PKT_LIGHT = 0;
-	@Unique private static final int EPHEMERA$PKT_HEAVY = 1;
-	@Unique private static final int EPHEMERA$PKT_EXEMPT = 2;
-
 	@Unique
 	private static int ephemera$classifyPacket(Object entry, boolean tick) {
 		if (!(entry instanceof PacketProcessorEntryAccess access)) {
-			return EPHEMERA$PKT_HEAVY;
+			return PacketBudgetClassifier.PKT_HEAVY;
 		}
-		Packet<?> packet = access.ephemera$packet();
-		// Never defer an immediately-ready chunk batch terminator past the frame boundary:
-		// acknowledging it promptly prevents artificial inflation of server chunk-batch timing
-		// while preserving strict FIFO ordering.
-		if (packet instanceof ClientboundChunkBatchFinishedPacket) {
-			return EPHEMERA$PKT_EXEMPT;
-		}
-		// Spawn waves are expensive, but retain vanilla entity ordering on simulation ticks.
-		boolean heavy = (!tick && packet instanceof ClientboundAddEntityPacket)
-			|| packet instanceof ClientboundLevelChunkWithLightPacket
-			|| packet instanceof ClientboundLightUpdatePacket
-			|| packet instanceof ClientboundForgetLevelChunkPacket
-			|| packet instanceof ClientboundChunksBiomesPacket
-			|| packet instanceof ClientboundSectionBlocksUpdatePacket;
-		return heavy ? EPHEMERA$PKT_HEAVY : EPHEMERA$PKT_LIGHT;
+		return PacketBudgetClassifier.classify(access.ephemera$packet(), tick);
 	}
 
 	@Override
@@ -112,8 +87,8 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 					return false;
 				}
 				int kind = ephemera$classifyPacket(next, tick);
-				if (kind != EPHEMERA$PKT_EXEMPT
-					&& FramePacketBudget.shouldYieldAtDeadline(kind == EPHEMERA$PKT_HEAVY, gameplayTailPackets, nowNs, deadlineNs, tick)) {
+				if (kind != PacketBudgetClassifier.PKT_EXEMPT
+					&& FramePacketBudget.shouldYieldAtDeadline(kind == PacketBudgetClassifier.PKT_HEAVY, gameplayTailPackets, nowNs, deadlineNs, tick)) {
 					return !this.closed && !this.packetsToBeHandled.isEmpty();
 				}
 				gameplayTailPackets++;

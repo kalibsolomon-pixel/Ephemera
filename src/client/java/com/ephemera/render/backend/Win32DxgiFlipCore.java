@@ -41,8 +41,7 @@ public final class Win32DxgiFlipCore {
 		Integer.getInteger("ephemera.dxgi.workerSpinUs", 100) * 1_000L);
 	private static final boolean WORKER_NORMAL_PRIO =
 		"normal".equalsIgnoreCase(System.getProperty("ephemera.dxgi.workerPriority"));
-	private static final boolean SIGNAL_BEFORE_PRESENT =
-		"true".equalsIgnoreCase(System.getProperty("ephemera.dxgi.signalBeforePresent"));
+	private static final String SIGNAL_BEFORE_PRESENT_PROP = System.getProperty("ephemera.dxgi.signalBeforePresent");
 	private static final int SIGNAL_INTERVAL_PROP = Integer.getInteger("ephemera.dxgi.signalInterval", 0);
 	private static final int GPU_PRIORITY_PROP = Math.max(-7, Math.min(7,
 		Integer.getInteger("ephemera.dxgi.gpuPriority", 0)));
@@ -55,11 +54,13 @@ public final class Win32DxgiFlipCore {
 	private static final int MAX_CLOCK_JUMP_FORGIVENESS = 2;
 	private static final long MAX_PREPARE_SAMPLE_NS = 250_000_000L;
 	private static final long WORKER_MAX_PARK_NS = 5_000_000L;
+	private static final long PRE_INPUT_SPIN_NS = 2_000_000L;
+	private static final long PRE_INPUT_PARK_SLICE_NS = 250_000L;
 	private static final long LOW_FPS_ENTER_NS = 2_000_000L; // > 2.0 ms (< 500 FPS) sustained enters low-latency mode
 	private static final long LOW_FPS_EXIT_NS = 1_500_000L; // < 1.5 ms (> 666 FPS) sustained exits low-latency mode
 	private static final int LOW_FPS_STREAK_THRESHOLD = 8;
 	private static final int SWAPCHAIN_BUFFERS_PROP = Integer.getInteger("ephemera.dxgi.swapBuffers", 0);
-	private static final int MAX_FRAME_LATENCY = Math.max(0, Math.min(16, Integer.getInteger("ephemera.dxgi.maxFrameLatency", 6)));
+	private static final Integer MAX_FRAME_LATENCY_PROP = Integer.getInteger("ephemera.dxgi.maxFrameLatency");
 
 	private static final String DUMP_BMP_PATH = System.getProperty(
 		"ephemera.dxgi.dumpBmp",
@@ -181,6 +182,9 @@ public final class Win32DxgiFlipCore {
 	private int swapBufferCount;
 	private int signalInterval;
 	private int signalMask;
+	private final int configuredMaxFrameLatency;
+	private final int configuredSignalInterval;
+	private final boolean signalBeforePresent;
 
 	private long childHwnd;
 	private boolean childVisible;
@@ -238,11 +242,23 @@ public final class Win32DxgiFlipCore {
 
 	public Win32DxgiFlipCore(String backendTag, long parentHwnd, long expectedLuid,
 			int width, int height, boolean diag, BeforeCopyHook beforeCopyHook) {
+		this(backendTag, parentHwnd, expectedLuid, width, height, diag, beforeCopyHook, 6, 0, false);
+	}
+
+	public Win32DxgiFlipCore(String backendTag, long parentHwnd, long expectedLuid,
+			int width, int height, boolean diag, BeforeCopyHook beforeCopyHook,
+			int defaultMaxFrameLatency, int defaultSignalInterval, boolean defaultSignalBeforePresent) {
 		this.backendTag = backendTag;
 		this.parentHwnd = parentHwnd;
 		this.expectedLuid = expectedLuid;
 		this.diag = diag;
 		this.beforeCopyHook = beforeCopyHook;
+		int lat = MAX_FRAME_LATENCY_PROP != null ? MAX_FRAME_LATENCY_PROP : defaultMaxFrameLatency;
+		this.configuredMaxFrameLatency = Math.max(0, Math.min(16, lat));
+		this.configuredSignalInterval = SIGNAL_INTERVAL_PROP > 0 ? SIGNAL_INTERVAL_PROP : defaultSignalInterval;
+		this.signalBeforePresent = SIGNAL_BEFORE_PRESENT_PROP != null
+			? "true".equalsIgnoreCase(SIGNAL_BEFORE_PRESENT_PROP)
+			: defaultSignalBeforePresent;
 		init(width, height);
 	}
 
@@ -256,9 +272,9 @@ public final class Win32DxgiFlipCore {
 		this.ringMask = ringSize - 1;
 		this.swapBufferCount = chooseSwapBuffers(w, h);
 		int defaultSigInt = ringSize >= 16 ? 4 : (ringSize >= 8 ? 2 : 1);
-		int sigInt = (SIGNAL_INTERVAL_PROP == 1 || SIGNAL_INTERVAL_PROP == 2
-				|| SIGNAL_INTERVAL_PROP == 4 || SIGNAL_INTERVAL_PROP == 8)
-			? Math.min(SIGNAL_INTERVAL_PROP, ringSize >> 1)
+		int sigInt = (configuredSignalInterval == 1 || configuredSignalInterval == 2
+				|| configuredSignalInterval == 4 || configuredSignalInterval == 8)
+			? Math.min(configuredSignalInterval, ringSize >> 1)
 			: defaultSigInt;
 		this.signalInterval = Math.max(1, sigInt);
 		this.signalMask = this.signalInterval - 1;
@@ -336,16 +352,16 @@ public final class Win32DxgiFlipCore {
 			int lhr = JNI.callPPPI(d3dDevice, iidDxgiDev1, MemoryUtil.memAddress(pp), vtbl(d3dDevice, 0));
 			if (lhr >= 0 && pp.get(0) != 0L) {
 				dxgiDevice1 = pp.get(0);
-				if (MAX_FRAME_LATENCY > 0) {
+				if (configuredMaxFrameLatency > 0) {
 					// IDXGIDevice1::SetMaximumFrameLatency (vtable slot 12)
 					pSetMaxFrameLatency = vtbl(dxgiDevice1, 12);
-					int latHr = JNI.callPI(dxgiDevice1, MAX_FRAME_LATENCY, pSetMaxFrameLatency);
+					int latHr = JNI.callPI(dxgiDevice1, configuredMaxFrameLatency, pSetMaxFrameLatency);
 					if (latHr >= 0) {
-						appliedMaxLatency = MAX_FRAME_LATENCY;
-						desiredMaxLatency.set(MAX_FRAME_LATENCY);
+						appliedMaxLatency = configuredMaxFrameLatency;
+						desiredMaxLatency.set(configuredMaxFrameLatency);
 					} else {
 						LOGGER.debug("IDXGIDevice1::SetMaximumFrameLatency({}) failed hr=0x{}",
-							MAX_FRAME_LATENCY, Integer.toHexString(latHr));
+							configuredMaxFrameLatency, Integer.toHexString(latHr));
 					}
 				}
 				if (GPU_PRIORITY_PROP != 0) {
@@ -477,7 +493,8 @@ public final class Win32DxgiFlipCore {
 	public int ringSize() { return ringSize; }
 	public int ringMask() { return ringMask; }
 	public int signalInterval() { return signalInterval; }
-	public boolean signalBeforePresent() { return SIGNAL_BEFORE_PRESENT; }
+	public int configuredMaxFrameLatency() { return configuredMaxFrameLatency; }
+	public boolean signalBeforePresent() { return signalBeforePresent; }
 	public int appliedGpuPriority() { return appliedGpuPriority; }
 	public boolean gpuPriorityVerified() { return gpuPriorityVerified; }
 	public long sharedHandle(int slot) { return d3dSharedHandles[slot]; }
@@ -627,7 +644,7 @@ public final class Win32DxgiFlipCore {
 			Thread.onSpinWait();
 			Thread.onSpinWait();
 			Thread.onSpinWait();
-			if ((++spins & 255) == 0) {
+			if ((++spins & 63) == 0) {
 				long nowCheck = System.nanoTime();
 				long step = Math.max(0L, nowCheck - lastCheckNs);
 				lastCheckNs = nowCheck;
@@ -635,8 +652,9 @@ public final class Win32DxgiFlipCore {
 				if (accountedNs >= maxWaitNs) {
 					return Math.max(0L, nowCheck - startNs);
 				}
-				if (accountedNs > 2_000_000L) {
-					Win32DisplayRuntime.parkNanos(250_000L);
+				if (accountedNs >= PRE_INPUT_SPIN_NS) {
+					long remaining = maxWaitNs - accountedNs;
+					Win32DisplayRuntime.parkNanos(Math.min(PRE_INPUT_PARK_SLICE_NS, remaining));
 				}
 			}
 		}
@@ -701,8 +719,8 @@ public final class Win32DxgiFlipCore {
 							if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 								lowFpsMode = true;
 								highFpsStreak = 0;
-								if (MAX_FRAME_LATENCY > 0) {
-									desiredMaxLatency.set(Math.min(2, MAX_FRAME_LATENCY));
+								if (configuredMaxFrameLatency > 0) {
+									desiredMaxLatency.set(Math.min(2, configuredMaxFrameLatency));
 								}
 							}
 						} else {
@@ -713,8 +731,8 @@ public final class Win32DxgiFlipCore {
 							if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 								lowFpsMode = false;
 								lowFpsStreak = 0;
-								if (MAX_FRAME_LATENCY > 0) {
-									desiredMaxLatency.set(MAX_FRAME_LATENCY);
+								if (configuredMaxFrameLatency > 0) {
+									desiredMaxLatency.set(configuredMaxFrameLatency);
 								}
 							}
 						} else {
@@ -1037,7 +1055,7 @@ public final class Win32DxgiFlipCore {
 				long tCopy0 = diag ? System.nanoTime() : 0L;
 				JNI.callPPPV(d3dContext4, back, tex, pCtxCopyRes);
 				boolean shouldSignal = (seq & signalMask) == 0L;
-				if (SIGNAL_BEFORE_PRESENT && shouldSignal) {
+				if (signalBeforePresent && shouldSignal) {
 					int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
 					if (hr < 0) {
 						markFailed("Signal(before) hr=0x" + Integer.toHexString(hr));
@@ -1065,7 +1083,7 @@ public final class Win32DxgiFlipCore {
 					markFailed("Present hr=0x" + Integer.toHexString(hr));
 					break;
 				}
-				if (!SIGNAL_BEFORE_PRESENT && shouldSignal) {
+				if (!signalBeforePresent && shouldSignal) {
 					hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
 					if (hr < 0) {
 						markFailed("Signal(after) hr=0x" + Integer.toHexString(hr));

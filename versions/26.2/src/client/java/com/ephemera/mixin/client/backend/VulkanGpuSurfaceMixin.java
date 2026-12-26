@@ -689,8 +689,12 @@ abstract class VulkanGpuSurfaceMixin {
 		if (CaptureOptimizationService.isCaptureActive()) return "capture";
 		Minecraft mc = Minecraft.getInstance();
 		if (mc != null && com.ephemera.platform.RenderPlatform.isWindowMinimized(mc)) return "minimized";
+		if (VulkanNativeLowLatency.available()
+			&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.OFF) return "nvReflex";
 		if (EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) return "ultra";
-		return "userCap";
+		if (EphemeraPacerRuntime.isUserGameplayFpsCapActive(mc)) return "userCap";
+		if (!VulkanDxgiAsyncPresenter.ownsCurrentFrame()) return "notEnteredFresh";
+		return "nonTransientCapped";
 	}
 
 	/**

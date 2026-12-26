@@ -112,6 +112,48 @@ final class VulkanDxgiRetirementTest {
 	}
 
 	@Test
+	void workerTimelinePendingFramesCaptureRetiredImportsAndReapOnRecovery() throws Exception {
+		AtomicLong counter = new AtomicLong(7L);
+		AtomicInteger destroyed = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.RetiredOps ops = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override
+			public int getCounter(VkDevice dev, long sem, long[] outVal) {
+				outVal[0] = counter.get();
+				return VK10.VK_SUCCESS;
+			}
+
+			@Override
+			public void destroyImports(VkDevice dev, long[] imgs, long[] mems) {
+				destroyed.incrementAndGet();
+			}
+		};
+
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] imgs = {1L, 2L, 3L, 4L};
+		long[] mems = {11L, 12L, 13L, 14L};
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L}; // seq 5 -> slot 0 (val 9), seq 6 -> slot 1 (val 10)
+		VulkanAsyncPresenter.markGpuDrainTimedOut();
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelinePendingCaptureForTest(
+			fakeDev, imgs, mems, slotSems, slotVals, 6L, 4L, ops));
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+
+		// Still behind max pending timeline value (10) -> must keep imports alive.
+		counter.set(9L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(0, destroyed.get());
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		assertTrue(VulkanAsyncPresenter.isGpuDrainTimedOut());
+
+		// Once GPU reaches 10 -> reaps imports and clears gpuDrainTimedOut.
+		counter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(1, destroyed.get());
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		assertFalse(VulkanAsyncPresenter.isGpuDrainTimedOut());
+	}
+
+	@Test
 	void syncAcquireTimeoutMapsToRecoverableOutOfDateAndDefaultsToOneSecond() {
 		assertEquals(1_000_000_000L, VulkanAsyncPresenter.acquireTimeoutNs());
 		assertEquals(KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR, VulkanAsyncPresenter.mapSyncAcquireResult(VK12.VK_TIMEOUT));

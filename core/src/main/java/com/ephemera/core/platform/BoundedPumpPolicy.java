@@ -14,9 +14,10 @@ package com.ephemera.core.platform;
  *   <li>Rotates the starting range after a budget exit and hands off to vanilla after two
  *       consecutive budget exits so keyboard releases and lifecycle messages can never starve
  *       behind slow button peeks.</li>
- *   <li>Clears pending {@code WM_MOUSEMOVE} into a separate message buffer immediately before
- *       dispatching {@code VK_CONTROL} key events so GLFW's AltGr detection peek does not see a
- *       stale mouse move instead of the paired Right Alt message.</li>
+ *   <li>Peeks {@code RANGE_LOW} with {@code PM_NOREMOVE} first so pending {@code WM_MOUSEMOVE}
+ *       messages are cleared BEFORE removing {@code VK_CONTROL}; {@code PeekMessageW(PM_REMOVE)}
+ *       on {@code VK_CONTROL} is therefore the final retrieval before {@code DispatchMessageW},
+ *       preserving Win32's thread-local {@code GetMessageTime()} for GLFW's AltGr detection.</li>
  *   <li>Checks for {@code WM_QUIT} on EVERY {@code PeekMessageW} call (including stale-move
  *       cleanup, since Windows delivers {@code WM_QUIT} regardless of message filter), reposts it
  *       via {@link Ops#repostQuit}, and hands off to vanilla immediately.</li>
@@ -86,6 +87,13 @@ public final class BoundedPumpPolicy {
 		boolean isEligible();
 
 		boolean hasStuckModifierKey();
+
+		/**
+		 * Calls {@code PeekMessageW(msg, 0, filterMin, filterMax, PM_NOREMOVE)} without removing
+		 * the message or updating Win32's {@code GetMessageTime()}. When returning {@code true},
+		 * {@link #lastMessage()} and {@link #lastWParam()} reflect the peeked message.
+		 */
+		boolean peekNoRemove(int filterMin, int filterMax);
 
 		/**
 		 * Calls {@code PeekMessageW(msg, 0, filterMin, filterMax, PM_REMOVE)}.
@@ -219,8 +227,64 @@ public final class BoundedPumpPolicy {
 					nextStartRange = step == 0 ? (range + 1) % 3 : range;
 					return true;
 				}
+				boolean got;
+				if (range == 1) {
+					// Peek RANGE_LOW without removing first so pending WM_MOUSEMOVE messages can be
+					// drained BEFORE PeekMessageW(PM_REMOVE) retrieves VK_CONTROL. That guarantees
+					// VK_CONTROL is the final PM_REMOVE before DispatchMessageW, preserving Win32's
+					// thread-local GetMessageTime() for GLFW's AltGr detection (next.time == GetMessageTime()).
+					long pn0 = nowNs;
+					boolean hasLow = ops.peekNoRemove(min, max);
+					nowNs = ops.nanoTime();
+					long pnDur = nowNs - pn0;
+					if (pnDur > out.maxPeekNs) {
+						out.maxPeekNs = pnDur;
+					}
+					if (!hasLow) {
+						if (!ops.isEligible()) {
+							clearRotation();
+							out.handoff(HANDOFF_LOST_ELIGIBILITY);
+							return false;
+						}
+						break;
+					}
+					int peekedMsg = ops.lastMessage();
+					long peekedWParam = ops.lastWParam();
+					if (peekedMsg == WM_QUIT) {
+						// Leave WM_QUIT untouched in the queue for vanilla glfwPollEvents().
+						clearRotation();
+						out.handoff(HANDOFF_WM_QUIT);
+						return false;
+					}
+					if (isControlKeyMessage(peekedMsg, peekedWParam)) {
+						for (int d = 0; d < MAX_ALTGR_MOVE_DRAINS; d++) {
+							long m0 = nowNs;
+							int discarded = ops.discardPendingMouseMove();
+							nowNs = ops.nanoTime();
+							long mDur = nowNs - m0;
+							if (mDur > out.maxPeekNs) {
+								out.maxPeekNs = mDur;
+							}
+							if (discarded == DISCARD_WM_QUIT) {
+								clearRotation();
+								out.handoff(HANDOFF_WM_QUIT);
+								return false;
+							}
+							if (discarded == DISCARD_REMOVED) {
+								out.staleMovesRemoved++;
+							} else {
+								break;
+							}
+						}
+						if (!ops.isEligible()) {
+							clearRotation();
+							out.handoff(HANDOFF_LOST_ELIGIBILITY);
+							return false;
+						}
+					}
+				}
 				long p0 = nowNs;
-				boolean got = ops.peekRemove(min, max);
+				got = ops.peekRemove(min, max);
 				nowNs = ops.nanoTime();
 				long pDur = nowNs - p0;
 				if (pDur > out.maxPeekNs) {
@@ -247,31 +311,6 @@ public final class BoundedPumpPolicy {
 					return false;
 				}
 
-				// GLFW detects AltGr by peeking the next unfiltered message inside its WM_KEYDOWN /
-				// WM_KEYUP handler for VK_CONTROL. Remove pending WM_MOUSEMOVE first (into a
-				// separate MSG buffer) so AltGr detection sees the paired Right Alt cleanly.
-				boolean quitDuringCtrlDiscard = false;
-				if (isControlKeyMessage(msg, wParam)) {
-					for (int d = 0; d < MAX_ALTGR_MOVE_DRAINS; d++) {
-						long m0 = nowNs;
-						int discarded = ops.discardPendingMouseMove();
-						nowNs = ops.nanoTime();
-						long mDur = nowNs - m0;
-						if (mDur > out.maxPeekNs) {
-							out.maxPeekNs = mDur;
-						}
-						if (discarded == DISCARD_WM_QUIT) {
-							quitDuringCtrlDiscard = true;
-							break;
-						}
-						if (discarded == DISCARD_REMOVED) {
-							out.staleMovesRemoved++;
-						} else {
-							break;
-						}
-					}
-				}
-
 				long d0 = nowNs;
 				ops.dispatchLast();
 				nowNs = ops.nanoTime();
@@ -281,11 +320,6 @@ public final class BoundedPumpPolicy {
 				}
 				out.messagesDispatched++;
 
-				if (quitDuringCtrlDiscard) {
-					clearRotation();
-					out.handoff(HANDOFF_WM_QUIT);
-					return false;
-				}
 				if (msg >= WM_BUTTON_MIN && msg <= WM_BUTTON_MAX) {
 					sawButton = true;
 				}

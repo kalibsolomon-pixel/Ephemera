@@ -66,6 +66,11 @@ public final class Win32BoundedPump {
 		}
 
 		@Override
+		public boolean peekNoRemove(int filterMin, int filterMax) {
+			return User32.PeekMessage(msg, 0L, filterMin, filterMax, User32.PM_NOREMOVE);
+		}
+
+		@Override
 		public boolean peekRemove(int filterMin, int filterMax) {
 			return User32.PeekMessage(msg, 0L, filterMin, filterMax, User32.PM_REMOVE);
 		}

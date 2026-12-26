@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class BoundedPumpPolicyTest {
-	private record Msg(int id, long wParam, Runnable onDispatch) {}
+	private record Msg(int id, long wParam, int timeMs, Runnable onDispatch) {}
 
 	private static final class FakeOps implements BoundedPumpPolicy.Ops {
 		final ArrayDeque<Msg> queue = new ArrayDeque<>();
@@ -19,21 +19,49 @@ final class BoundedPumpPolicyTest {
 		long nowNs = 1_000_000L;
 		long peekCostNs = 1_000L;
 		long dispatchCostNs = 1_000L;
+		int nextTimeMs = 100;
+		/** Models Win32 thread-local GetMessageTime(), updated ONLY on PM_REMOVE retrievals. */
+		int threadMessageTimeMs = -1;
 		Runnable onEmptyPeek;
 		Runnable onMoveDiscard;
 		Msg last;
 
 		void post(int id) {
-			queue.addLast(new Msg(id, 0L, null));
+			queue.addLast(new Msg(id, 0L, nextTimeMs++, null));
 		}
 
 		void post(int id, long wParam, Runnable onDispatch) {
-			queue.addLast(new Msg(id, wParam, onDispatch));
+			queue.addLast(new Msg(id, wParam, nextTimeMs++, onDispatch));
+		}
+
+		void postAtTime(int id, long wParam, int timeMs, Runnable onDispatch) {
+			queue.addLast(new Msg(id, wParam, timeMs, onDispatch));
 		}
 
 		@Override public long nanoTime() { return nowNs; }
 		@Override public boolean isEligible() { return eligible; }
 		@Override public boolean hasStuckModifierKey() { return stuckModifier; }
+
+		@Override
+		public boolean peekNoRemove(int filterMin, int filterMax) {
+			nowNs += peekCostNs;
+			long uMin = Integer.toUnsignedLong(filterMin);
+			long uMax = Integer.toUnsignedLong(filterMax);
+			for (Msg m : queue) {
+				long uId = Integer.toUnsignedLong(m.id);
+				if (m.id == BoundedPumpPolicy.WM_QUIT || (uId >= uMin && uId <= uMax)) {
+					last = m;
+					return true;
+				}
+			}
+			if (onEmptyPeek != null) {
+				Runnable hook = onEmptyPeek;
+				onEmptyPeek = null;
+				hook.run();
+			}
+			last = null;
+			return false;
+		}
 
 		@Override
 		public boolean peekRemove(int filterMin, int filterMax) {
@@ -48,6 +76,7 @@ final class BoundedPumpPolicyTest {
 				if (m.id == BoundedPumpPolicy.WM_QUIT || (uId >= uMin && uId <= uMax)) {
 					it.remove();
 					last = m;
+					threadMessageTimeMs = m.timeMs;
 					return true;
 				}
 			}
@@ -90,11 +119,13 @@ final class BoundedPumpPolicyTest {
 				Msg m = it.next();
 				if (m.id == BoundedPumpPolicy.WM_QUIT) {
 					it.remove();
+					threadMessageTimeMs = m.timeMs;
 					repostQuit(m.wParam);
 					return BoundedPumpPolicy.DISCARD_WM_QUIT;
 				}
 				if (m.id == BoundedPumpPolicy.WM_MOUSEMOVE) {
 					it.remove();
+					threadMessageTimeMs = m.timeMs;
 					return BoundedPumpPolicy.DISCARD_REMOVED;
 				}
 			}
@@ -220,33 +251,78 @@ final class BoundedPumpPolicyTest {
 	}
 
 	@Test
-	void clearsPendingMouseMovesBeforeDispatchingControlKeyForAltGrSafety() {
+	void clearsPendingMouseMovesBeforeRemovingControlKeySoGetMessageTimeMatchesAltGr() {
 		var policy = new BoundedPumpPolicy();
 		var ops = new FakeOps();
 		var metrics = new BoundedPumpPolicy.PollMetrics();
 
-		boolean[] queueHadMoveDuringCtrlDispatch = {true};
-		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
-		ops.post(BoundedPumpPolicy.WM_MOUSEMOVE);
-		ops.post(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, () -> {
-			queueHadMoveDuringCtrlDispatch[0] = ops.queue.stream()
-				.anyMatch(m -> m.id == BoundedPumpPolicy.WM_MOUSEMOVE);
+		final long VK_MENU = 0x12L;
+		boolean[] altGrMatchedOnPress = {false};
+		boolean[] altGrMatchedOnRelease = {false};
+
+		// AltGr press preceded by earlier WM_MOUSEMOVE with a different timestamp (t=100 vs t=200):
+		// GLFW checks PeekMessageW(PM_NOREMOVE).message == WM_KEYDOWN && wParam == VK_MENU && next.time == GetMessageTime().
+		ops.postAtTime(BoundedPumpPolicy.WM_MOUSEMOVE, 0L, 100, null);
+		ops.postAtTime(BoundedPumpPolicy.WM_MOUSEMOVE, 0L, 105, null);
+		ops.postAtTime(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, 200, () -> {
+			Msg next = ops.queue.peekFirst();
+			altGrMatchedOnPress[0] = next != null
+				&& next.id == BoundedPumpPolicy.WM_KEYDOWN
+				&& next.wParam == VK_MENU
+				&& next.timeMs == ops.threadMessageTimeMs;
 		});
+		ops.postAtTime(BoundedPumpPolicy.WM_KEYDOWN, VK_MENU, 200, null);
+
+		// AltGr release preceded by another WM_MOUSEMOVE (t=250 vs t=300):
+		ops.postAtTime(BoundedPumpPolicy.WM_MOUSEMOVE, 0L, 250, null);
+		ops.postAtTime(BoundedPumpPolicy.WM_KEYUP, BoundedPumpPolicy.VK_CONTROL, 300, () -> {
+			Msg next = ops.queue.peekFirst();
+			altGrMatchedOnRelease[0] = next != null
+				&& next.id == BoundedPumpPolicy.WM_KEYUP
+				&& next.wParam == VK_MENU
+				&& next.timeMs == ops.threadMessageTimeMs;
+		});
+		ops.postAtTime(BoundedPumpPolicy.WM_KEYUP, VK_MENU, 300, null);
 
 		assertTrue(policy.poll(ops, metrics));
-		assertFalse(queueHadMoveDuringCtrlDispatch[0],
-			"Pending WM_MOUSEMOVE must be removed before dispatching VK_CONTROL so AltGr peek works");
-		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), ops.dispatched);
-		assertEquals(2, metrics.staleMovesRemoved);
+		assertTrue(altGrMatchedOnPress[0],
+			"GetMessageTime() during VK_CONTROL press must match paired Right Alt timestamp (not discarded WM_MOUSEMOVE)");
+		assertTrue(altGrMatchedOnRelease[0],
+			"GetMessageTime() during VK_CONTROL release must match paired Right Alt timestamp");
+		assertEquals(List.of(
+			BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.WM_KEYDOWN,
+			BoundedPumpPolicy.WM_KEYUP, BoundedPumpPolicy.WM_KEYUP), ops.dispatched);
+		assertEquals(3, metrics.staleMovesRemoved);
 
-		// If WM_QUIT arrives during the VK_CONTROL move drain, VK_CONTROL is still dispatched and WM_QUIT is reposted.
+		// Real Left Ctrl (not paired with Right Alt) still drains moves before removal and preserves its timestamp.
+		var realCtrlOps = new FakeOps();
+		int[] realCtrlObservedTime = {-1};
+		realCtrlOps.postAtTime(BoundedPumpPolicy.WM_MOUSEMOVE, 0L, 400, null);
+		realCtrlOps.postAtTime(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, 500, () -> {
+			realCtrlObservedTime[0] = realCtrlOps.threadMessageTimeMs;
+		});
+		assertTrue(policy.poll(realCtrlOps, metrics));
+		assertEquals(500, realCtrlObservedTime[0], "Real VK_CONTROL dispatch must observe its own GetMessageTime()");
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), realCtrlOps.dispatched);
+
+		// If WM_QUIT arrives during the pre-remove move drain, VK_CONTROL stays queued for vanilla and WM_QUIT is reposted.
 		var quitOps = new FakeOps();
-		quitOps.post(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, null);
-		quitOps.onMoveDiscard = () -> quitOps.post(BoundedPumpPolicy.WM_QUIT, 55L, null);
+		quitOps.postAtTime(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, 600, null);
+		quitOps.onMoveDiscard = () -> quitOps.postAtTime(BoundedPumpPolicy.WM_QUIT, 55L, 601, null);
 		assertFalse(policy.poll(quitOps, metrics));
 		assertEquals(BoundedPumpPolicy.HANDOFF_WM_QUIT, metrics.handoffReason);
-		assertEquals(List.of(BoundedPumpPolicy.WM_KEYDOWN), quitOps.dispatched);
+		assertTrue(quitOps.dispatched.isEmpty(), "VK_CONTROL stays queued when WM_QUIT triggers handoff before removal");
+		assertEquals(1, quitOps.queue.size());
 		assertEquals(List.of(55L), quitOps.repostedQuits);
+
+		// If eligibility drops during pre-remove move drain, VK_CONTROL stays queued for vanilla handoff.
+		var focusLossOps = new FakeOps();
+		focusLossOps.postAtTime(BoundedPumpPolicy.WM_KEYDOWN, BoundedPumpPolicy.VK_CONTROL, 700, null);
+		focusLossOps.onMoveDiscard = () -> focusLossOps.eligible = false;
+		assertFalse(policy.poll(focusLossOps, metrics));
+		assertEquals(BoundedPumpPolicy.HANDOFF_LOST_ELIGIBILITY, metrics.handoffReason);
+		assertTrue(focusLossOps.dispatched.isEmpty());
+		assertEquals(1, focusLossOps.queue.size());
 	}
 
 	@Test

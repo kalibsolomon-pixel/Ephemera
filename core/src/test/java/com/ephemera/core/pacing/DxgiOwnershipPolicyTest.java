@@ -46,4 +46,21 @@ final class DxgiOwnershipPolicyTest {
 		// Step 5: user closes PauseScreen -> uncapped gameplay resumes -> re-enters DXGI cleanly
 		assertTrue(DxgiOwnershipPolicy.shouldUseDxgi(false, false, true, false, false));
 	}
+
+	@Test
+	void focusReturnOrUnpauseMidFrameRetainsStickyDxgiWhenFrameStartedTransient() {
+		// Frame began unfocused (Stage 1 set uncappedThroughput=false, latched frameStartedTransient=true),
+		// then Stage 1 poll delivered WM_SETFOCUS so live isTransient became false before acquireNextTexture.
+		boolean liveTransient = false;
+		boolean frameStartedTransient = true;
+		assertTrue(DxgiOwnershipPolicy.shouldUseDxgi(true, false, false, false, liveTransient || frameStartedTransient),
+			"Sticky DXGI must survive a mid-frame focus return or unpause without a 1-frame WSI handoff");
+
+		// Even when a frame started transient, an explicit user FPS cap or native blocker still releases immediately.
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(true, false, false, true, liveTransient || frameStartedTransient));
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(true, true, false, false, liveTransient || frameStartedTransient));
+
+		// Fresh entry (dxgiAlreadyActive == false) never uses frameStartedTransient to enter DXGI.
+		assertFalse(DxgiOwnershipPolicy.shouldUseDxgi(false, false, false, false, liveTransient || frameStartedTransient));
+	}
 }

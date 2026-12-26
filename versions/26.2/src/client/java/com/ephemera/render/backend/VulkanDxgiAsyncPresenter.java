@@ -6,6 +6,8 @@ import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import java.nio.LongBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.system.Platform;
@@ -56,8 +58,15 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final String PROP = System.getProperty("ephemera.vulkan.dxgiPresent");
 	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS && !"false".equalsIgnoreCase(PROP);
 	private static final boolean FORCE_ALL_VENDORS = "force".equalsIgnoreCase(PROP);
-	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 3);
-	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = 2_000_000L;
+	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 2);
+	private static final boolean WORKER_TIMELINE =
+		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiWorkerTimeline", "true"));
+	private static final int DEFAULT_MAX_FRAME_LATENCY = 2;
+	private static final int DEFAULT_SIGNAL_INTERVAL = 1;
+	private static final boolean DEFAULT_SIGNAL_BEFORE_PRESENT = true;
+	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = 6_000_000L;
+	private static final long WORKER_VK_SPIN_NS = 150_000L;
+	private static final long WORKER_VK_WAIT_SLICE_NS = 5_000_000L;
 	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
 	private static final long VK_DRAIN_DEADLINE_NS = 1_500_000_000L;
 	private static final long CLOCK_JUMP_THRESHOLD_NS = 1_000_000_000L;
@@ -113,6 +122,10 @@ public final class VulkanDxgiAsyncPresenter {
 	private static long[] slotLastSeq;
 	private static long[] slotTimelineSems;
 	private static long[] slotTimelineVals;
+	private static long[] queueTimelineSems;
+	private static WorkerTimelineHook workerHook;
+	private static final AtomicLong workerVkCompletedSeq = new AtomicLong(0L);
+	private static final AtomicBoolean workerVkTimedOut = new AtomicBoolean(false);
 	private static long renderSeq;
 	private static long nextToDxgi = 1L;
 	// Render-thread-only zero-allocation spin hook for awaitSlotReady.
@@ -196,7 +209,7 @@ public final class VulkanDxgiAsyncPresenter {
 		if (c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued)) {
 			return 0L;
 		}
-		if (!pollReadyFramesInternal(c)) {
+		if (!WORKER_TIMELINE && !pollReadyFramesInternal(c)) {
 			return 0L;
 		}
 		int reason = 0;
@@ -207,17 +220,23 @@ public final class VulkanDxgiAsyncPresenter {
 				reason |= FrameStallDiagnostics.PREIN_QUEUE_LIMIT;
 			}
 			long neededFence = c.coveringFenceFor(prevSeq);
-			if (neededFence > 0L && nextToDxgi <= neededFence) {
+			long vkDone = WORKER_TIMELINE ? workerVkCompletedSeq.get() : (nextToDxgi - 1L);
+			if (neededFence > 0L && vkDone < neededFence) {
 				reason |= FrameStallDiagnostics.PREIN_VK_TIMELINE;
 			}
 			if (neededFence > 0L && (pres < neededFence || c.cachedCompletedFence() < neededFence)) {
 				reason |= FrameStallDiagnostics.PREIN_D3D_FENCE;
 			}
 		}
-		spinCore = c;
-		spinOk = true;
-		long waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
-		spinCore = null;
+		long waitedNs;
+		if (WORKER_TIMELINE) {
+			waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, null, PRE_INPUT_SLOT_WAIT_MAX_NS);
+		} else {
+			spinCore = c;
+			spinOk = true;
+			waitedNs = c.awaitSlotBeforeInput(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK, PRE_INPUT_SLOT_WAIT_MAX_NS);
+			spinCore = null;
+		}
 		if (waitedNs > 0L && FrameStallDiagnostics.isEnabled()) {
 			FrameStallDiagnostics.recordPreInputWait(waitedNs, reason);
 		}
@@ -236,7 +255,7 @@ public final class VulkanDxgiAsyncPresenter {
 	/** True when the child HWND is visible or queued DXGI frames still need draining before WSI owns the window. */
 	public static boolean needsDrainForNative() {
 		Win32DxgiFlipCore c = core;
-		return c != null && (c.isChildVisible() || nextToDxgi <= renderSeq || c.presentedSeq() < renderSeq);
+		return c != null && (c.isChildVisible() || (!WORKER_TIMELINE && nextToDxgi <= renderSeq) || c.presentedSeq() < renderSeq);
 	}
 
 	/** Permanently disables DXGI presentation for this session after an unrecoverable invariant failure. */
@@ -275,7 +294,7 @@ public final class VulkanDxgiAsyncPresenter {
 		if (c == null || permanentFallback || c.hasFailed()) {
 			return;
 		}
-		if (!pollReadyFramesInternal(c)) {
+		if (!WORKER_TIMELINE && !pollReadyFramesInternal(c)) {
 			LOGGER.warn("Vulkan timeline poll failed; falling back to native WSI");
 			destroyInternal(true, true);
 			return;
@@ -309,6 +328,9 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 		Win32DxgiFlipCore c = core;
 		if (c != null && c.hasFailed()) {
+			if (WORKER_TIMELINE && (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq)) {
+				VulkanAsyncPresenter.markGpuDrainTimedOut();
+			}
 			LOGGER.warn("Ephemera-DxgiPresent (Vulkan) failed ({}); falling back to native WSI", c.failureReason());
 			destroyInternal(true, true);
 			return -1;
@@ -333,35 +355,48 @@ public final class VulkanDxgiAsyncPresenter {
 		int maxQueued = Math.max(2, Math.min(c.ringSize() - 1, MAX_QUEUED_PROP));
 
 		long t0 = DIAG ? System.nanoTime() : 0L;
-		if (!pollReadyFramesInternal(c)) {
-			LOGGER.warn("Vulkan timeline poll failed; falling back to native WSI");
-			destroyInternal(true, true);
-			return -1;
-		}
-		long neededFence = c.coveringFenceFor(prevSeq);
-		if (neededFence > 0L && nextToDxgi <= neededFence) {
-			VulkanAsyncPresenter.awaitIdle();
-			int drainStatus = drainVulkanThrough(c, neededFence);
-			if (drainStatus != DRAIN_OK) {
-				if (drainStatus == DRAIN_TIMEOUT) {
+		boolean ready;
+		if (WORKER_TIMELINE) {
+			ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, null);
+			if (!ready) {
+				if (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq) {
 					VulkanAsyncPresenter.markGpuDrainTimedOut();
 				}
-				LOGGER.warn("Vulkan timeline drain failed (status={}); falling back to native WSI", drainStatus);
+				LOGGER.warn("Vulkan->DXGI backpressure failed ({}); falling back to native WSI", c.failureReason());
 				destroyInternal(true, true);
 				return -1;
 			}
-		}
-		spinCore = c;
-		spinOk = true;
-		boolean ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK);
-		spinCore = null;
-		if (!ready || !spinOk) {
-			if (nextToDxgi <= renderSeq) {
-				VulkanAsyncPresenter.markGpuDrainTimedOut();
+		} else {
+			if (!pollReadyFramesInternal(c)) {
+				LOGGER.warn("Vulkan timeline poll failed; falling back to native WSI");
+				destroyInternal(true, true);
+				return -1;
 			}
-			LOGGER.warn("Vulkan->DXGI backpressure failed ({}); falling back to native WSI", c.failureReason());
-			destroyInternal(true, true);
-			return -1;
+			long neededFence = c.coveringFenceFor(prevSeq);
+			if (neededFence > 0L && nextToDxgi <= neededFence) {
+				VulkanAsyncPresenter.awaitIdle();
+				int drainStatus = drainVulkanThrough(c, neededFence);
+				if (drainStatus != DRAIN_OK) {
+					if (drainStatus == DRAIN_TIMEOUT) {
+						VulkanAsyncPresenter.markGpuDrainTimedOut();
+					}
+					LOGGER.warn("Vulkan timeline drain failed (status={}); falling back to native WSI", drainStatus);
+					destroyInternal(true, true);
+					return -1;
+				}
+			}
+			spinCore = c;
+			spinOk = true;
+			ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, SPIN_POLL_HOOK);
+			spinCore = null;
+			if (!ready || !spinOk) {
+				if (nextToDxgi <= renderSeq) {
+					VulkanAsyncPresenter.markGpuDrainTimedOut();
+				}
+				LOGGER.warn("Vulkan->DXGI backpressure failed ({}); falling back to native WSI", c.failureReason());
+				destroyInternal(true, true);
+				return -1;
+			}
 		}
 		if (DIAG) {
 			diagVkWaitNs += System.nanoTime() - t0;
@@ -387,7 +422,7 @@ public final class VulkanDxgiAsyncPresenter {
 	 */
 	public static void commitFrame(int slot, long timelineSem, long timelineVal, boolean promptDisplay) {
 		Win32DxgiFlipCore c = core;
-		if (c == null || permanentFallback || c.hasFailed() || slot < 0 || slot >= c.ringSize()) {
+		if (c == null || permanentFallback || slot < 0 || slot >= c.ringSize()) {
 			setOwningCurrentFrame(false);
 			return;
 		}
@@ -401,14 +436,35 @@ public final class VulkanDxgiAsyncPresenter {
 		slotLastSeq[slot] = seq;
 		slotTimelineSems[slot] = timelineSem;
 		slotTimelineVals[slot] = timelineVal;
-		c.armShowAfter(seq);
-		if (!pollReadyFramesInternal(c)) {
-			LOGGER.warn("Vulkan timeline poll failed on commit; falling back to native WSI");
+		if (c.hasFailed()) {
+			// Record this just-submitted blit's timeline sync BEFORE tearing down so
+			// captureRetiredImports never frees vkImages[slot] while the GPU blit is still in flight.
+			if (WORKER_TIMELINE && (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq)) {
+				VulkanAsyncPresenter.markGpuDrainTimedOut();
+			}
+			LOGGER.warn("Ephemera-DxgiPresent (Vulkan) failed before commit ({}); deferring import retirement and falling back to native WSI",
+				c.failureReason());
 			destroyInternal(true, true);
 			return;
 		}
-		if (promptDisplay) {
-			drainPromptDisplayBriefly(c, seq);
+		c.armShowAfter(seq);
+		if (WORKER_TIMELINE) {
+			// Publish immediately to Ephemera-DxgiPresent: worker waits on the Vulkan timeline
+			// semaphore directly so D3D11 CopyResource+Present overlaps frame N+1 CPU work.
+			queueTimelineSems[(int) ((seq - 1L) & c.ringMask())] = timelineSem;
+			c.enqueue(slot, seq, timelineVal);
+			if (promptDisplay) {
+				c.drainPresentedBriefly(seq, PROMPT_DISPLAY_DRAIN_MAX_NS);
+			}
+		} else {
+			if (!pollReadyFramesInternal(c)) {
+				LOGGER.warn("Vulkan timeline poll failed on commit; falling back to native WSI");
+				destroyInternal(true, true);
+				return;
+			}
+			if (promptDisplay) {
+				drainPromptDisplayBriefly(c, seq);
+			}
 		}
 		c.syncChildVisibility();
 
@@ -484,8 +540,14 @@ public final class VulkanDxgiAsyncPresenter {
 		try {
 			// Ensure Lane 0 has issued every queued vkQueueSubmit2KHR before waiting on timeline values.
 			VulkanAsyncPresenter.awaitIdle();
-			vkDrain = drainVulkanThrough(c, renderSeq);
-			dxOk = vkDrain == DRAIN_OK && c.quiesceAndDrain(renderSeq);
+			if (WORKER_TIMELINE) {
+				dxOk = c.quiesceAndDrain(renderSeq);
+				vkDrain = (dxOk || (!workerVkTimedOut.get() && workerVkCompletedSeq.get() >= renderSeq))
+					? DRAIN_OK : DRAIN_TIMEOUT;
+			} else {
+				vkDrain = drainVulkanThrough(c, renderSeq);
+				dxOk = vkDrain == DRAIN_OK && c.quiesceAndDrain(renderSeq);
+			}
 		} catch (Throwable t) {
 			idleErr = t;
 		} finally {
@@ -733,10 +795,17 @@ public final class VulkanDxgiAsyncPresenter {
 			ownerDevice = device;
 			ownerWindow = windowHandle;
 
+			int ring = Win32DxgiFlipCore.chooseRingSize(width, height);
+			queueTimelineSems = new long[ring];
+			workerVkCompletedSeq.set(0L);
+			workerVkTimedOut.set(false);
+			WorkerTimelineHook hook = WORKER_TIMELINE ? new WorkerTimelineHook(dev, ring - 1, queueTimelineSems) : null;
+			workerHook = hook;
+
 			Win32DxgiFlipCore newCore = new Win32DxgiFlipCore(
-				"Vulkan", hwnd, vkLuid, width, height, DIAG, null);
+				"Vulkan", hwnd, vkLuid, width, height, DIAG, hook,
+				DEFAULT_MAX_FRAME_LATENCY, DEFAULT_SIGNAL_INTERVAL, DEFAULT_SIGNAL_BEFORE_PRESENT);
 			core = newCore;
-			int ring = newCore.ringSize();
 			vkImages = new long[ring];
 			vkMemories = new long[ring];
 			slotLastSeq = new long[ring];
@@ -747,9 +816,10 @@ public final class VulkanDxgiAsyncPresenter {
 
 			importSharedTextures(newCore, dev, phys, width, height);
 
-			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, sigInt={}, sigBeforePres={}, gpuPrio={}, LUID=0x{})",
+			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, gpuPrio={}, LUID=0x{})",
 				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
-				newCore.signalInterval(), newCore.signalBeforePresent(),
+				newCore.configuredMaxFrameLatency(), newCore.signalInterval(), newCore.signalBeforePresent(),
+				WORKER_TIMELINE,
 				newCore.gpuPriorityVerified() ? newCore.appliedGpuPriority() : "default",
 				Long.toHexString(vkLuid));
 			return true;
@@ -892,14 +962,19 @@ public final class VulkanDxgiAsyncPresenter {
 		boolean queueIdleConfirmed = false;
 		try {
 			VulkanAsyncPresenter.awaitIdle();
-			int drainStatus = drainVulkanThrough(c, renderSeq);
-			if (drainStatus != DRAIN_OK) {
-				if (drainStatus == DRAIN_TIMEOUT) {
-					VulkanAsyncPresenter.markGpuDrainTimedOut();
+			if (!WORKER_TIMELINE) {
+				int drainStatus = drainVulkanThrough(c, renderSeq);
+				if (drainStatus != DRAIN_OK) {
+					if (drainStatus == DRAIN_TIMEOUT) {
+						VulkanAsyncPresenter.markGpuDrainTimedOut();
+					}
+					throw new IllegalStateException("Timeline drain before resize failed (status=" + drainStatus + ")");
 				}
-				throw new IllegalStateException("Timeline drain before resize failed (status=" + drainStatus + ")");
 			}
 			if (!c.quiesceAndDrain(renderSeq)) {
+				if (WORKER_TIMELINE && (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq)) {
+					VulkanAsyncPresenter.markGpuDrainTimedOut();
+				}
 				throw new IllegalStateException("Quiesce before resize failed: " + c.failureReason());
 			}
 			VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(
@@ -1033,7 +1108,8 @@ public final class VulkanDxgiAsyncPresenter {
 		if (dev == null || vkImages == null || vkMemories == null) {
 			return null;
 		}
-		long pendingCount = renderSeq - nextToDxgi + 1L;
+		long firstPending = WORKER_TIMELINE ? (workerVkCompletedSeq.get() + 1L) : nextToDxgi;
+		long pendingCount = renderSeq - firstPending + 1L;
 		if (pendingCount <= 0L) {
 			return new RetiredImports(dev, vkImages, vkMemories, new long[0], new long[0], 0);
 		}
@@ -1043,7 +1119,7 @@ public final class VulkanDxgiAsyncPresenter {
 		long[] sems = new long[(int) pendingCount];
 		long[] vals = new long[(int) pendingCount];
 		int count = 0;
-		for (long s = nextToDxgi; s <= renderSeq; s++) {
+		for (long s = firstPending; s <= renderSeq; s++) {
 			int ks = (int) ((s - 1L) & ringMask);
 			long sem = slotTimelineSems[ks];
 			long val = slotTimelineVals[ks];
@@ -1089,12 +1165,17 @@ public final class VulkanDxgiAsyncPresenter {
 		Win32DxgiFlipCore c = core;
 		int ringMask = c != null ? c.ringMask() : 0;
 		core = null;
+		WorkerTimelineHook hook = workerHook;
+		workerHook = null;
 		boolean workerExited = true;
 		if (c != null) {
 			workerExited = c.destroy();
 			if (!workerExited) {
 				permanentFallback = true;
 			}
+		}
+		if (workerExited && hook != null) {
+			hook.freeScratch();
 		}
 		VulkanDevice od = ownerDevice;
 		VkDevice dev = vkDevice;
@@ -1141,6 +1222,9 @@ public final class VulkanDxgiAsyncPresenter {
 		slotLastSeq = null;
 		slotTimelineSems = null;
 		slotTimelineVals = null;
+		queueTimelineSems = null;
+		workerVkCompletedSeq.set(0L);
+		workerVkTimedOut.set(false);
 		renderSeq = 0L;
 		nextToDxgi = 1L;
 		maxImportWidth = 0;
@@ -1184,6 +1268,131 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 	}
 
+	/**
+	 * Dedicated worker-thread Vulkan timeline waiter: runs on {@code Ephemera-DxgiPresent} before
+	 * {@code CopyResource} so completed Vulkan frames start copying and presenting immediately
+	 * without waiting for the render thread to finish the next frame and poll.
+	 */
+	private static final class WorkerTimelineHook implements Win32DxgiFlipCore.BeforeCopyHook {
+		private final VkDevice dev;
+		private final int ringMask;
+		private final long[] sems;
+		private long scratchAddr;
+		private final long counterAddr;
+		private final long semAddr;
+		private final long valAddr;
+		private final long waitInfoAddr;
+
+		WorkerTimelineHook(VkDevice dev, int ringMask, long[] sems) {
+			this.dev = dev;
+			this.ringMask = ringMask;
+			this.sems = sems;
+			int total = 24 + VkSemaphoreWaitInfo.SIZEOF;
+			long base = MemoryUtil.nmemCalloc(1L, total);
+			if (base == 0L) {
+				throw new OutOfMemoryError("Failed to allocate Vulkan DXGI worker scratch");
+			}
+			this.scratchAddr = base;
+			this.counterAddr = base;
+			this.semAddr = base + 8L;
+			this.valAddr = base + 16L;
+			this.waitInfoAddr = base + 24L;
+			VkSemaphoreWaitInfo.create(waitInfoAddr)
+				.sType$Default()
+				.pNext(0L)
+				.flags(0)
+				.semaphoreCount(1);
+			MemoryUtil.memPutAddress(waitInfoAddr + VkSemaphoreWaitInfo.PSEMAPHORES, semAddr);
+			MemoryUtil.memPutAddress(waitInfoAddr + VkSemaphoreWaitInfo.PVALUES, valAddr);
+		}
+
+		void freeScratch() {
+			long addr = scratchAddr;
+			if (addr != 0L) {
+				scratchAddr = 0L;
+				MemoryUtil.nmemFree(addr);
+			}
+		}
+
+		@Override
+		public boolean awaitReady(int slot, long seq, long targetVal, AtomicBoolean stopFlag) {
+			if (dev == null || scratchAddr == 0L || targetVal <= 0L) {
+				return false;
+			}
+			long sem = sems[(int) ((seq - 1L) & ringMask)];
+			if (sem == 0L) {
+				return false;
+			}
+			int r0 = VK12.nvkGetSemaphoreCounterValue(dev, sem, counterAddr);
+			if (r0 != VK10.VK_SUCCESS) {
+				return false;
+			}
+			if (MemoryUtil.memGetLong(counterAddr) >= targetVal) {
+				workerVkCompletedSeq.set(seq);
+				return true;
+			}
+			long spinStart = System.nanoTime();
+			int spins = 0;
+			while (true) {
+				if (stopFlag.get() || isSubmitFailedFor(targetVal)) {
+					return false;
+				}
+				Thread.onSpinWait();
+				Thread.onSpinWait();
+				Thread.onSpinWait();
+				Thread.onSpinWait();
+				if ((++spins & 7) == 0) {
+					int r = VK12.nvkGetSemaphoreCounterValue(dev, sem, counterAddr);
+					if (r != VK10.VK_SUCCESS) {
+						return false;
+					}
+					if (MemoryUtil.memGetLong(counterAddr) >= targetVal) {
+						workerVkCompletedSeq.set(seq);
+						return true;
+					}
+					if (System.nanoTime() - spinStart >= WORKER_VK_SPIN_NS) {
+						break;
+					}
+				}
+			}
+			MemoryUtil.memPutLong(semAddr, sem);
+			MemoryUtil.memPutLong(valAddr, targetVal);
+			long accountedNs = 0L;
+			int clockJumps = 0;
+			while (true) {
+				if (stopFlag.get() || isSubmitFailedFor(targetVal)) {
+					return false;
+				}
+				long remaining = VK_DRAIN_DEADLINE_NS - accountedNs;
+				if (remaining <= 0L) {
+					workerVkTimedOut.set(true);
+					return false;
+				}
+				long slice = Math.min(remaining, WORKER_VK_WAIT_SLICE_NS);
+				long t0 = System.nanoTime();
+				int r = VK12.nvkWaitSemaphores(dev, waitInfoAddr, slice);
+				long step = Math.max(0L, System.nanoTime() - t0);
+				if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
+					clockJumps++;
+					accountedNs += slice;
+				} else {
+					accountedNs += r == VK10.VK_TIMEOUT ? Math.max(slice, step) : step;
+				}
+				if (r == VK10.VK_SUCCESS) {
+					workerVkCompletedSeq.set(seq);
+					return true;
+				}
+				if (r != VK10.VK_TIMEOUT) {
+					return false;
+				}
+			}
+		}
+
+		private static boolean isSubmitFailedFor(long targetVal) {
+			return VulkanAsyncPresenter.isSubmitFailed() && VulkanAsyncPresenter.lastSubmittedIndex() < targetVal;
+		}
+	}
+
 	/** Tests only: installs synthetic retired imports + fallback state to verify reaping without a GPU. */
 	static void seedRetiredForTest(VkDevice dev, long[] imgs, long[] mems, long[] sems, long[] vals,
 			boolean permanent, RetiredOps ops) {
@@ -1199,6 +1408,7 @@ public final class VulkanDxgiAsyncPresenter {
 		vkMemories = mems;
 		renderSeq = 5L;
 		nextToDxgi = 6L;
+		workerVkCompletedSeq.set(5L);
 		RetiredImports pending = captureRetiredImports(dev, 7);
 		permanentFallback = true;
 		if (pending != null && pending.syncCount == 0) {
@@ -1211,6 +1421,33 @@ public final class VulkanDxgiAsyncPresenter {
 		vkMemories = null;
 		renderSeq = 0L;
 		nextToDxgi = 1L;
+		workerVkCompletedSeq.set(0L);
+	}
+
+	/** Tests only: exercises deferred retirement capture when worker timeline completion lags renderSeq. */
+	static boolean simulateWorkerTimelinePendingCaptureForTest(VkDevice dev, long[] imgs, long[] mems,
+			long[] slotSems, long[] slotVals, long seqRendered, long seqVkCompleted, RetiredOps ops) {
+		retiredOps = ops != null ? ops : NATIVE_RETIRED_OPS;
+		vkImages = imgs;
+		vkMemories = mems;
+		slotTimelineSems = slotSems;
+		slotTimelineVals = slotVals;
+		renderSeq = seqRendered;
+		nextToDxgi = seqVkCompleted + 1L;
+		workerVkCompletedSeq.set(seqVkCompleted);
+		RetiredImports pending = captureRetiredImports(dev, imgs.length - 1);
+		permanentFallback = true;
+		if (pending != null && pending.syncCount > 0) {
+			retiredImports = pending;
+		}
+		vkImages = null;
+		vkMemories = null;
+		slotTimelineSems = null;
+		slotTimelineVals = null;
+		renderSeq = 0L;
+		nextToDxgi = 1L;
+		workerVkCompletedSeq.set(0L);
+		return retiredImports != null;
 	}
 
 	/** Tests only: restores static presenter state between test cases. */
@@ -1223,6 +1460,11 @@ public final class VulkanDxgiAsyncPresenter {
 		owningCurrentFrame = false;
 		vkImages = null;
 		vkMemories = null;
+		slotTimelineSems = null;
+		slotTimelineVals = null;
+		queueTimelineSems = null;
+		workerVkCompletedSeq.set(0L);
+		workerVkTimedOut.set(false);
 		renderSeq = 0L;
 		nextToDxgi = 1L;
 	}

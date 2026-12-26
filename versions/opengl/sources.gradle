@@ -19,7 +19,7 @@ def shared = [
 		'engine/network/VarIntFastWriter',
 		'engine/worldgen/DensityScratchStack'],
 	client: ['mixin/*', 'startup/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
-		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/FrameStallDiagnostics', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess',
+		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/FrameStallDiagnostics', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess', 'render/pacing/PacketBudgetClassifier',
 		'render/pacing/SubMsDeltaTrackerBridge', 'render/gui/GuiFeatures', 'render/gui/UnfocusedFpsController', 'render/gui/GuiRetainedFrameInvalidator',
 		'engine/client/TickSpreader', 'engine/client/ReleasableSprite', 'engine/client/ModelInterning', 'engine/client/LightmapInputs',
 		'engine/client/DebugEntryText', 'render/model/SinglePartModel', 'render/backend/FrameGraphPool',

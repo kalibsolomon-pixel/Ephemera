@@ -93,6 +93,13 @@ public final class EphemeraPacerRuntime {
 	private static boolean uncappedTickSampling;
 	/** This frame runs uncapped, without VSync or capture, in a visible window. */
 	private static boolean frameUncappedThroughput;
+	/**
+	 * Latched at {@code runTick} HEAD before Stage 1 sleep/poll so a mid-frame focus return or
+	 * unpause (which flips live {@code isTransientDxgiState} to {@code false} while
+	 * {@code frameUncappedThroughput} is still {@code false}) retains sticky DXGI ownership
+	 * instead of causing a single-frame DXGI->WSI->DXGI stall.
+	 */
+	private static boolean frameStartedTransient;
 	/** Latched during active in-level foreground frames so Aurora/external gameplay caps remain known on pause/menus. */
 	private static boolean lastGameplayUserCapActive;
 	private static final UncappedMotion UNCAPPED_MOTION = new UncappedMotion();
@@ -259,8 +266,13 @@ public final class EphemeraPacerRuntime {
 			|| RenderPlatform.isWindowMinimized(mc)
 			|| CaptureOptimizationService.isCaptureActive();
 		boolean userCap = hasUserGameplayFpsCap(mc, managedAurora);
-		boolean transientState = isTransientDxgiState(mc);
+		boolean transientState = isTransientDxgiState(mc) || frameStartedTransient;
 		return DxgiOwnershipPolicy.shouldUseDxgi(true, nativeRequired, false, userCap, transientState);
+	}
+
+	/** Read-only check for whether an explicit user/Aurora gameplay FPS cap is currently active. */
+	public static boolean isUserGameplayFpsCapActive(Minecraft mc) {
+		return mc != null && hasUserGameplayFpsCap(mc, ownsAuroraPacing());
 	}
 
 	/** True when the client is in a transient state (no level, loading/disconnect/pause screen, or unfocused). */
@@ -644,6 +656,7 @@ public final class EphemeraPacerRuntime {
 		frameHadGameTick = false;
 		uncappedTickSampling = false;
 		frameUncappedThroughput = false;
+		frameStartedTransient = isTransientDxgiState(mc);
 		clearTickSample();
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;

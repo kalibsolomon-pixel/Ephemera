@@ -594,6 +594,16 @@ public final class VulkanAsyncPresenter {
 		return lastSubmittedIndex >= submitIndex || (head == tail && !submitFailed);
 	}
 
+	/** True after a render-queue submit failure poisoned subsequent submissions on this encoder. */
+	public static boolean isSubmitFailed() {
+		return submitFailed;
+	}
+
+	/** Highest submit index successfully handed to {@code vkQueueSubmit2KHR} on Lane 0. */
+	public static long lastSubmittedIndex() {
+		return lastSubmittedIndex;
+	}
+
 	/** True when both async lanes have drained all queued work. */
 	public static boolean isIdle() {
 		return idle();
