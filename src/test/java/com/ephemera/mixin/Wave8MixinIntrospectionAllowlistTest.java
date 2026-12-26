@@ -156,6 +156,7 @@ final class Wave8MixinIntrospectionAllowlistTest {
 			"com.aurora.client.mixin.LivingEntityRendererExtractMixin", "handler$zbd000$aurora$captureHealth",
 			"com.aurora.client.mixin.LivingEntityRendererNameTagMixin", "redirect$zbe000$aurora$allowSelfNameTagInThirdPerson",
 			"com.aurora.client.mixin.PlayerHealthLabelMixin", "handler$zbf000$aurora$drawHealth",
+			"com.aurora.client.mixin.PlayerHealthLabelMixin", "aurora$hpLabel",
 			"com.aurora.client.mixin.PlayerHealthLabelMixin", "healthColor",
 			"com.aurora.client.mixin.PlayerHealthLabelMixin", "formatHp",
 			"com.aurora.client.mixin.memory.MemoryNametagMixin", "handler$zbg000$aurora$memory$nametag")));
@@ -164,6 +165,82 @@ final class Wave8MixinIntrospectionAllowlistTest {
 		// Wrong target class must still fail closed.
 		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(textureManager,
 			"com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin", "handler$zba000$aurora$memory$hidden")));
+
+		// Pass P3a Aurora compatibility allowlist: item instancing, GUI atlas skip, rain-fog skip,
+		// equipment texture key cache, and 26.4 menu mouse scaling.
+		String itemRenderer = "net.minecraft.client.renderer.feature.ItemFeatureRenderer";
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(itemRenderer,
+			"com.aurora.client.mixin.ItemFeatureRendererFlatFacesMixin", "wrapOperation$zbh000$aurora$skipEdgeOn",
+			"com.aurora.client.mixin.ItemFeatureRendererFlatFacesMixin", "wrapOperation$zbh000$aurora$skipEdgeOn$mixinextras$bridge$1")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(itemRenderer,
+			"com.aurora.client.mixin.ItemFeatureRendererFlatFacesMixin", "handler$zbh000$aurora$otherHook")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(textureManager,
+			"com.aurora.client.mixin.ItemFeatureRendererFlatFacesMixin", "wrapOperation$zbh000$aurora$skipEdgeOn")));
+
+		String guiAtlas = "net.minecraft.client.gui.render.GuiItemAtlas";
+		assertFalse(ClientMixinIntrospection.hasForeignMixins(mergedClass(guiAtlas,
+			"com.aurora.client.mixin.GuiItemAtlasFlatFacesMixin", "wrapMethod$zbi000$aurora$scopeFlatFaces",
+			"com.aurora.client.mixin.GuiItemAtlasFlatFacesMixin", "wrapMethod$zbi000$aurora$scopeFlatFaces$mixinextras$bridge$2")));
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(mergedClass(guiAtlas,
+			"com.aurora.client.mixin.GuiItemAtlasFlatFacesMixin", "handler$zbi000$aurora$mutateAtlas")));
+
+		String atmoFog = "net.minecraft.client.renderer.fog.environment.AtmosphericFogEnvironment";
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(atmoFog,
+			"com.aurora.client.mixin.NoFogMixin", "handler$zbj000$aurora$multiplyFog",
+			"com.aurora.client.mixin.memory.MemoryFogMixin", "handler$zbk000$aurora$memory$fog")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(atmoFog,
+			"com.aurora.client.mixin.NoFogMixin", "handler$zbj000$aurora$updateRainFogState")));
+
+		String equipRenderer = "net.minecraft.client.renderer.entity.layers.EquipmentLayerRenderer";
+		assertFalse(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(equipRenderer,
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "wrapOperation$zbl000$aurora$swapArmorRenderType",
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "wrapOperation$zbl000$aurora$swapArmorRenderType$mixinextras$bridge$3",
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "modifyArg$zbl000$aurora$applyHurtOverlay",
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "wrapOperation$zbl000$aurora$swapTrimRenderType",
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "modifyArg$zbl000$aurora$applyTrimHurtOverlay")));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(mergedClass(equipRenderer,
+			"com.aurora.client.mixin.EquipmentLayerRendererMixin", "handler$zbl000$aurora$otherHook")));
+
+		assertFalse(ClientMixinIntrospection.hasForeignMixins(mergedClass(GUI_TARGET,
+			"com.aurora.client.mixin.MenuMouseMixin", "modifyReturnValue$zbm000$aurora$menuCoordinate",
+			"com.aurora.client.mixin.MenuMouseMixin", "modifyReturnValue$zbm000$aurora$menuCoordinate$mixinextras$bridge$4")));
+		assertTrue(ClientMixinIntrospection.hasForeignMixins(mergedClass(GUI_TARGET,
+			"com.aurora.client.mixin.MenuMouseMixin", "handler$zbm000$aurora$mutatePose")));
+
+		// NameTagDisplayCache entity-hierarchy guard: allow verified orthogonal Aurora entity hooks
+		// without relaxing hasForeignMethodHooks on those entity classes.
+		String entityCls = "net.minecraft.world.entity.Entity";
+		Class<?> auroraEntity = mergedClass(entityCls,
+			"com.aurora.client.mixin.EntityMixin", "handler$zbn000$aurora$divertMouseToFreeLook");
+		assertFalse(ClientMixinIntrospection.hasNonNameTagEntityHooks(auroraEntity));
+		assertTrue(ClientMixinIntrospection.hasForeignMethodHooks(auroraEntity));
+		assertTrue(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(entityCls,
+			"com.aurora.client.mixin.EntityMixin", "handler$zbn000$aurora$overrideDisplayName")));
+
+		String livingCls = "net.minecraft.world.entity.LivingEntity";
+		assertFalse(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(livingCls,
+			"com.aurora.client.mixin.RetroBodyTurnMixin", "modifyArg$zbo000$aurora$retroBodyTarget",
+			"com.aurora.client.mixin.RetroBodyTurnMixin", "handler$zbo000$aurora$retroHeadLimit",
+			"com.aurora.client.mixin.RetroBodyTurnMixin", "aurora$retro",
+			"com.aurora.client.mixin.hitreg.DamageMixin", "handler$zbp000$handleDamageEvent",
+			"com.aurora.client.mixin.pulsar.LivingEntityMixin", "handler$zbq000$aurora$pulsar$jump")));
+		assertTrue(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(livingCls,
+			"com.aurora.client.mixin.RetroBodyTurnMixin", "handler$zbo000$aurora$getDisplayName")));
+
+		assertFalse(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(
+			"net.minecraft.client.player.AbstractClientPlayer",
+			"com.aurora.client.mixin.StreamerSkinMixin", "handler$zbr000$aurora$hideOwnSkin")));
+		assertFalse(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(
+			"net.minecraft.client.player.RemotePlayer",
+			"com.aurora.client.mixin.RemoteItemUseMixin", "handler$zbs000$aurora$countUse",
+			"com.aurora.client.mixin.RemoteItemUseMixin", "getTicksUsingItem")));
+		assertFalse(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(
+			"net.minecraft.client.player.LocalPlayer",
+			"com.aurora.client.mixin.hitreg.PlayerMixin", "handler$zbt000$crit",
+			"com.aurora.client.mixin.hitreg.PlayerMixin", "handler$zbt000$magicCrit")));
+		assertTrue(ClientMixinIntrospection.hasNonNameTagEntityHooks(mergedClass(
+			"net.minecraft.world.entity.player.Player",
+			"com.aurora.client.mixin.EntityMixin", "handler$zbn000$aurora$divertMouseToFreeLook")));
 	}
 
 	@Test

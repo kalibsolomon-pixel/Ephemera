@@ -786,4 +786,20 @@ public final class InstancedGpu {
 		ParticleGpuFrame.gpu = null;
 		ParticleGpuFrame.uploaded = false;
 	}
+
+	static boolean supportsItemInstancing() {
+		return false;
+	}
+
+	static boolean isMainTarget(RenderType renderType) {
+		return false;
+	}
+
+	static boolean isItemRenderType(RenderType renderType) {
+		return false;
+	}
+
+	static @Nullable RenderType standardItemGlintType() {
+		return null;
+	}
 }

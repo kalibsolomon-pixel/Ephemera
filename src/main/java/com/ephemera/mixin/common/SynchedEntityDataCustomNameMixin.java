@@ -2,6 +2,7 @@ package com.ephemera.mixin.common;
 
 import com.ephemera.engine.common.EntityCustomNameCacheAccess;
 import java.util.Optional;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SyncedDataHolder;
 import net.minecraft.network.syncher.SynchedEntityData;
@@ -49,7 +50,9 @@ abstract class SynchedEntityDataCustomNameMixin {
 			if (id >= 0 && id < items.length) {
 				SynchedEntityData.DataItem<?> item = items[id];
 				if (item != null && item.getAccessor() != null && item.getAccessor().id() == id && item.getValue() instanceof Optional<?> opt) {
+					Component name = opt.isPresent() && opt.get() instanceof Component comp ? comp : null;
 					cache.ephemera$setHasCustomName(opt.isPresent());
+					cache.ephemera$setCustomName(name);
 				}
 			}
 		}
@@ -85,7 +88,10 @@ abstract class SynchedEntityDataCustomNameMixin {
 		}
 		EntityDataAccessor<?> nameAcc = EntityCustomNameCacheAccess.Accessors.customName;
 		if (nameAcc != null && id == nameAcc.id()) {
-			cache.ephemera$setHasCustomName(value instanceof Optional<?> opt && opt.isPresent());
+			boolean present = value instanceof Optional<?> opt && opt.isPresent();
+			Component name = present && ((Optional<?>) value).get() instanceof Component comp ? comp : null;
+			cache.ephemera$setHasCustomName(present);
+			cache.ephemera$setCustomName(name);
 		}
 	}
 }

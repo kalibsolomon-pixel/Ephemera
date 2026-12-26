@@ -139,6 +139,8 @@
     "gui.CreativeTabCapacityMixin",
     "gui.DebugEntryFpsMixin",
     "gui.DynamicAtlasAllocatorMixin",
+    "gui.EntityNameTagCacheMixin",
+    "gui.EntityRendererNameTagCacheMixin",
     "gui.FontPreparedTextBuilderMixin",
     "gui.FontSetReloadInvalidationMixin",
     "gui.FontTextureMixin",

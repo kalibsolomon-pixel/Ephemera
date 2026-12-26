@@ -31,6 +31,7 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 
 	@Unique private static volatile boolean ephemera$updaterConfirmed;
 	@Unique private boolean ephemera$hasCustomName;
+	@Unique private Component ephemera$customName;
 	@Unique private boolean ephemera$customNameVisible;
 
 	@Unique
@@ -54,6 +55,21 @@ abstract class EntityCustomNameCacheMixin implements EntityCustomNameCacheAccess
 	@Override
 	public void ephemera$setHasCustomName(boolean present) {
 		this.ephemera$hasCustomName = present;
+	}
+
+	@Override
+	public void ephemera$setCustomName(Component name) {
+		this.ephemera$customName = name;
+	}
+
+	@Override
+	public Component ephemera$cachedCustomName() {
+		return this.ephemera$customName;
+	}
+
+	@Override
+	public boolean ephemera$isCustomNameCacheActive() {
+		return ephemera$canUseCache();
 	}
 
 	@Override

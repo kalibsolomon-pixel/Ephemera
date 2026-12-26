@@ -26,6 +26,8 @@ public final class InstancingPolicy {
 		"shaders/core/entity.vsh", "shaders/core/entity.fsh", "shaders/include/light.glsl", "shaders/include/fog.glsl",
 		"shaders/include/dynamictransforms.glsl", "shaders/include/projection.glsl",
 		"shaders/include/sample_lightmap.glsl", "shaders/include/globals.glsl");
+	private static final List<String> ITEM_SHADERS = List.of(
+		"shaders/core/item.vsh", "shaders/core/item.fsh");
 	private static final List<String> GLINT_SHADERS = List.of("shaders/core/glint.vsh");
 	private static final List<String> PARTICLE_SHADERS = List.of(
 		"shaders/core/particle.vsh", "shaders/core/particle.fsh", "shaders/include/fog.glsl",
@@ -37,6 +39,7 @@ public final class InstancingPolicy {
 	private static volatile boolean particlesFailed;
 	private static boolean overridesChecked;
 	private static boolean entityShadersOverridden;
+	private static boolean itemShadersOverridden;
 	private static boolean particleShadersOverridden;
 	private static boolean glintShadersOverridden;
 	private static final Set<String> LOGGED_MODELS = new HashSet<>();
@@ -59,6 +62,17 @@ public final class InstancingPolicy {
 			return false;
 		}
 		return true;
+	}
+
+	/** True when uniform held items may use the GPU-instanced path (stands down if item shaders are overridden). */
+	public static boolean itemsEnabled() {
+		return modelsEnabled() && !itemShadersOverridden;
+	}
+
+	/** A pack that replaces core/item shaders keeps item pipelines on the CPU path at classification time. */
+	static boolean itemShadersVanilla() {
+		checkOverrides();
+		return overridesChecked && !itemShadersOverridden;
 	}
 
 	/** A pack that moves the glint's vertices keeps it, and the armor under it, on the CPU path. */
@@ -175,6 +189,7 @@ public final class InstancingPolicy {
 		}
 		overridesChecked = true;
 		entityShadersOverridden = anyOverridden(resources, ENTITY_SHADERS);
+		itemShadersOverridden = anyOverridden(resources, ITEM_SHADERS);
 		particleShadersOverridden = anyOverridden(resources, PARTICLE_SHADERS);
 		glintShadersOverridden = anyOverridden(resources, GLINT_SHADERS);
 		if (entityShadersOverridden || particleShadersOverridden) {

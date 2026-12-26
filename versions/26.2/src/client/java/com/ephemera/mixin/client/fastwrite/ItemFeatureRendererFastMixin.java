@@ -1,7 +1,10 @@
 package com.ephemera.mixin.client.fastwrite;
 
+import com.ephemera.mixin.client.engine.RenderTypeFeatureRendererAccess;
 import com.ephemera.render.fastwrite.FastQuadWriter;
 import com.ephemera.render.fastwrite.CachedItemQuadList;
+import com.ephemera.render.instancing.ItemInstancing;
+import com.ephemera.render.instancing.ModelInstancing;
 import com.ephemera.render.terrain.VisibleSpriteTracker;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -18,6 +21,7 @@ import net.minecraft.world.item.ItemDisplayContext;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
@@ -33,19 +37,48 @@ import java.util.List;
  * {@code TerrainItemFeatureSpriteUseMixin}.
  */
 @Mixin(ItemFeatureRenderer.class)
-public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRenderer<ItemFeatureRenderer.Submit> {
+public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRenderer<ItemFeatureRenderer.Submit>
+		implements ModelInstancing.CycleHolder {
 	@Shadow @Final private QuadInstance quadInstance;
 	@Shadow private static int getLayerColorSafe(int[] tintLayers, BakedQuad.MaterialInfo info) { throw new AssertionError(); }
 	@Shadow private static PoseStack.Pose computeFoilDecalPose(ItemDisplayContext context, PoseStack.Pose pose) { throw new AssertionError(); }
 	@Shadow private VertexConsumer getFoilBuffer(RenderType itemRenderType, PoseStack.Pose foilPose) { throw new AssertionError(); }
 
+	@Unique private ModelInstancing.Cycle ephemera$instancingCycle;
+
+	@Override
+	public ModelInstancing.Cycle ephemera$instancingCycle() {
+		ModelInstancing.Cycle cycle = this.ephemera$instancingCycle;
+		if (cycle == null) {
+			cycle = new ModelInstancing.Cycle();
+			this.ephemera$instancingCycle = cycle;
+		}
+		return cycle;
+	}
+
 	@WrapMethod(method = "buildGroup")
 	private void ephemera$wrapItemGroup(FeatureFrameContext context, List<ItemFeatureRenderer.Submit> submits,
 			Operation<Void> original) {
+		int size = submits.size();
+		if (size < 2) {
+			Object group = ((RenderTypeFeatureRendererAccess) this).ephemera$currentGroup();
+			if (group instanceof ModelInstancing.PlanHolder holder) {
+				ItemInstancing.clearPlanIfNeeded(holder.ephemera$instancingPlan());
+			}
+			original.call(context, submits);
+			return;
+		}
+		Object group = ((RenderTypeFeatureRendererAccess) this).ephemera$currentGroup();
+		if (group instanceof ModelInstancing.PlanHolder holder) {
+			ItemInstancing.beginGroup(this.ephemera$instancingCycle(), holder.ephemera$instancingPlan(), holder.ephemera$canReorder(), submits);
+		} else {
+			ItemInstancing.endGroup();
+		}
 		FastQuadWriter.beginItemGroup();
 		try {
 			original.call(context, submits);
 		} finally {
+			ItemInstancing.endGroup();
 			FastQuadWriter.endItemGroup();
 		}
 	}
@@ -60,13 +93,16 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		if (size == 0) {
 			return;
 		}
+		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
+		if (ItemInstancing.tryCaptureMain(submit, trackSprites)) {
+			return;
+		}
 		int lightCoords = submit.lightCoords();
 		int overlayCoords = submit.overlayCoords();
 		this.quadInstance.setLightCoords(lightCoords);
 		this.quadInstance.setOverlayCoords(overlayCoords);
 		PoseStack.Pose pose = submit.pose();
 		int[] tintLayers = submit.tintLayers();
-		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
 		boolean recordForFoil = submit.foilType() == ItemStackRenderState.FoilType.STANDARD;
 		if (quads instanceof CachedItemQuadList cached) {
 			if (trackSprites) {
@@ -120,6 +156,9 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer;prepareFoilSubmit(Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer$Submit;)V")
 	)
 	private void ephemera$batchFoilSubmit(ItemFeatureRenderer self, ItemFeatureRenderer.Submit submit) {
+		if (ItemInstancing.wasCapturedForFoil(submit)) {
+			return;
+		}
 		ItemStackRenderState.FoilType foilType = submit.foilType();
 		if (foilType == ItemStackRenderState.FoilType.NONE) {
 			return;

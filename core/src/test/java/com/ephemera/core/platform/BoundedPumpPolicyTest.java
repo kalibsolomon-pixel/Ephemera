@@ -227,27 +227,85 @@ final class BoundedPumpPolicyTest {
 	}
 
 	@Test
-	void preventsKeyboardStarvationWhenFirstPeekExceedsBudgetRepeatedly() {
-		var policy = new BoundedPumpPolicy(300_000L, 64, 50_000_000L);
+	void preventsKeyboardStarvationWithoutHandingOffBurstToVanilla() {
+		var policy = new BoundedPumpPolicy(300_000L, 64, 50_000_000L, 250_000_000L);
 		var ops = new FakeOps();
 		var metrics = new BoundedPumpPolicy.PollMetrics();
 
-		// Empty button peek consumes 350 us (> 300 us budget) while WM_KEYUP waits in Range 1.
+		// Empty button peek consumes 350 us (> 300 us budget) while WM_KEYUP waits in Range 1
+		// and a high-range message waits in Range 2.
 		ops.peekCostNs = 350_000L;
 		ops.post(BoundedPumpPolicy.WM_KEYUP);
+		ops.post(0x0401);
 
-		// Poll 1: Range 0 empty peek exhausts budget -> rotates nextStartRange to Range 1.
+		// Poll 1: Range 0 empty peek exhausts budget -> rotates nextStartRange to Range 1 (NO vanilla handoff).
 		assertTrue(policy.poll(ops, metrics));
 		assertTrue(metrics.budgetExhausted);
+		assertFalse(metrics.handoffVanilla);
 		assertTrue(ops.dispatched.isEmpty());
 
-		// Poll 2: Starts directly on Range 1 and delivers WM_KEYUP immediately (never starved!).
-		// Because Range 1 peek also exceeds 300 us, the 2nd consecutive budget exit hands off to vanilla.
-		assertFalse(policy.poll(ops, metrics));
+		// Poll 2: Starts directly on Range 1 and delivers WM_KEYUP, still staying bounded (no 2-exit cascade!).
+		assertTrue(policy.poll(ops, metrics));
 		assertTrue(metrics.budgetExhausted);
-		assertEquals(BoundedPumpPolicy.HANDOFF_BUDGET_STARVATION, metrics.handoffReason);
+		assertFalse(metrics.handoffVanilla);
 		assertEquals(List.of(BoundedPumpPolicy.WM_KEYUP), ops.dispatched,
 			"Pending WM_KEYUP must be delivered on the next poll instead of starving behind slow button peeks");
+
+		// Poll 3: Rotates to Range 2 and delivers high-range message while still staying bounded.
+		assertTrue(policy.poll(ops, metrics));
+		assertTrue(metrics.budgetExhausted);
+		assertFalse(metrics.handoffVanilla);
+		assertEquals(List.of(BoundedPumpPolicy.WM_KEYUP, 0x0401), ops.dispatched,
+			"High-range messages must receive a first peek within three polls");
+	}
+
+	@Test
+	void rotatesAllThreeRangesUnderContinuousFloodAndEscapesOnlyAfterSustainedWallClockStarvation() {
+		// 5 ms starvation escape window for deterministic test speed.
+		var policy = new BoundedPumpPolicy(300_000L, 64, 50_000_000L, 5_000_000L);
+		var ops = new FakeOps();
+		var metrics = new BoundedPumpPolicy.PollMetrics();
+		ops.peekCostNs = 350_000L;
+
+		// Continuous button flood with interleaved key-up and high-range messages: stays bounded across
+		// many consecutive slow polls while delivering all three ranges fairly until 5 ms unbroken starvation.
+		for (int i = 0; i < 6; i++) {
+			ops.post(0x0201); // WM_LBUTTONDOWN
+		}
+		ops.post(BoundedPumpPolicy.WM_KEYUP);
+		ops.post(0x0402);
+
+		boolean sawKeyUp = false;
+		boolean sawHigh = false;
+		boolean handedOff = false;
+		int polls = 0;
+		for (; polls < 30; polls++) {
+			boolean stayedBounded = policy.poll(ops, metrics);
+			if (ops.dispatched.contains(BoundedPumpPolicy.WM_KEYUP)) sawKeyUp = true;
+			if (ops.dispatched.contains(0x0402)) sawHigh = true;
+			if (!stayedBounded) {
+				handedOff = true;
+				assertEquals(BoundedPumpPolicy.HANDOFF_BUDGET_STARVATION, metrics.handoffReason);
+				break;
+			}
+			assertTrue(metrics.budgetExhausted);
+			assertFalse(metrics.handoffVanilla);
+			ops.post(0x0201); // keep button range flooded
+		}
+		assertTrue(sawKeyUp, "WM_KEYUP must be delivered within three polls even under continuous button flood");
+		assertTrue(sawHigh, "High-range message must be delivered within three polls even under continuous button flood");
+		assertTrue(polls >= 10, "Brief burst (< 5 ms) must stay bounded instead of cascading after 2 exits");
+		assertTrue(handedOff, "Unbroken budget exhaustion past maxStarvationNs must eventually hand off");
+
+		// Clean sweep resets starvation window so a later brief burst stays bounded again.
+		ops.queue.clear();
+		ops.peekCostNs = 1_000L;
+		assertTrue(policy.poll(ops, metrics));
+		assertFalse(metrics.budgetExhausted);
+		ops.peekCostNs = 350_000L;
+		assertTrue(policy.poll(ops, metrics));
+		assertTrue(policy.poll(ops, metrics));
+		assertTrue(policy.poll(ops, metrics));
 	}
 
 	@Test

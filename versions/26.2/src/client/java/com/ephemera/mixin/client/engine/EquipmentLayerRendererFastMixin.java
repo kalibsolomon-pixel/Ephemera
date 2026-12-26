@@ -33,15 +33,26 @@ abstract class EquipmentLayerRendererFastMixin {
 			+ "Lnet/minecraft/world/item/ItemStack;Lcom/mojang/blaze3d/vertex/PoseStack;"
 			+ "Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/resources/Identifier;II)V";
 
+	@Unique private static volatile int ephemera$vanillaClean = -1;
+
 	@Shadow @Final private Function<EquipmentLayerRenderer.LayerTextureKey, Identifier> layerTextureLookup;
 
-	@Unique private final EquipmentClientInfo.LayerType[] ephemera$keyTypes = new EquipmentClientInfo.LayerType[EPHEMERA$CACHE_CAP];
-	@Unique private final EquipmentClientInfo.Layer[] ephemera$keyLayers = new EquipmentClientInfo.Layer[EPHEMERA$CACHE_CAP];
-	@Unique private final EquipmentLayerRenderer.LayerTextureKey[] ephemera$keys = new EquipmentLayerRenderer.LayerTextureKey[EPHEMERA$CACHE_CAP];
-	@Unique private final Identifier[] ephemera$textures = new Identifier[EPHEMERA$CACHE_CAP];
+	@Unique private EquipmentClientInfo.LayerType[] ephemera$keyTypes;
+	@Unique private EquipmentClientInfo.Layer[] ephemera$keyLayers;
+	@Unique private EquipmentLayerRenderer.LayerTextureKey[] ephemera$keys;
+	@Unique private Identifier[] ephemera$textures;
 	@Unique private int ephemera$cachedCount;
-	@Unique private int ephemera$lastHitSlot = -1;
-	@Unique private static volatile int ephemera$vanillaClean = -1;
+	@Unique private int ephemera$lastHitSlotPlusOne;
+
+	@Unique
+	private void ephemera$ensureCache() {
+		if (this.ephemera$keys == null) {
+			this.ephemera$keyTypes = new EquipmentClientInfo.LayerType[EPHEMERA$CACHE_CAP];
+			this.ephemera$keyLayers = new EquipmentClientInfo.Layer[EPHEMERA$CACHE_CAP];
+			this.ephemera$keys = new EquipmentLayerRenderer.LayerTextureKey[EPHEMERA$CACHE_CAP];
+			this.ephemera$textures = new Identifier[EPHEMERA$CACHE_CAP];
+		}
+	}
 
 	@Unique
 	private boolean ephemera$canUseFastCache() {
@@ -67,9 +78,10 @@ abstract class EquipmentLayerRendererFastMixin {
 			EquipmentClientInfo.LayerType layerType, EquipmentClientInfo.Layer layer,
 			Operation<EquipmentLayerRenderer.LayerTextureKey> original) {
 		if (layerType == null || layer == null || !ephemera$canUseFastCache()) {
-			ephemera$lastHitSlot = -1;
+			ephemera$lastHitSlotPlusOne = 0;
 			return original.call(layerType, layer);
 		}
+		ephemera$ensureCache();
 		int slot = ephemera$slot(layerType, layer);
 		for (int p = 0; p < 8; p++) {
 			int idx = (slot + p) & EPHEMERA$CACHE_MASK;
@@ -85,15 +97,15 @@ abstract class EquipmentLayerRendererFastMixin {
 				ephemera$keys[idx] = created;
 				ephemera$textures[idx] = null;
 				ephemera$cachedCount++;
-				ephemera$lastHitSlot = idx;
+				ephemera$lastHitSlotPlusOne = idx + 1;
 				return created;
 			}
 			if (ephemera$keyTypes[idx] == layerType && ephemera$keyLayers[idx] == layer) {
-				ephemera$lastHitSlot = idx;
+				ephemera$lastHitSlotPlusOne = idx + 1;
 				return existing;
 			}
 		}
-		ephemera$lastHitSlot = -1;
+		ephemera$lastHitSlotPlusOne = 0;
 		return original.call(layerType, layer);
 	}
 
@@ -106,9 +118,9 @@ abstract class EquipmentLayerRendererFastMixin {
 		)
 	)
 	private Object ephemera$lookupLayerTextureFast(Function<?, ?> fn, Object key, Operation<Object> original) {
-		int idx = ephemera$lastHitSlot;
-		ephemera$lastHitSlot = -1;
-		if (fn == this.layerTextureLookup && idx >= 0 && ephemera$keys[idx] == key) {
+		int idx = ephemera$lastHitSlotPlusOne - 1;
+		ephemera$lastHitSlotPlusOne = 0;
+		if (fn == this.layerTextureLookup && idx >= 0 && ephemera$keys != null && ephemera$keys[idx] == key) {
 			Identifier cached = ephemera$textures[idx];
 			if (cached != null) {
 				return cached;

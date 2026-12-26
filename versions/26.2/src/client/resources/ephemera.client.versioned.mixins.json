@@ -116,6 +116,7 @@
     "gui.GuiRendererRetainedFrameMixin",
     "gui.GuiRendererTextBatchMixin",
     "gui.NameTagFeatureRendererCacheMixin",
+    "gui.SubmitNodeCollectionNameTagWidthMixin",
     "gui.StagedVertexBufferPoolEndFrameMixin",
     "gui.StagedVertexBufferRetainMixin",
     "gui.TextFeatureRendererCacheMixin",

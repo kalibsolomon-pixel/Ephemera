@@ -1,5 +1,7 @@
 package com.ephemera.render.instancing;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import net.minecraft.client.model.geom.ModelPart;
 import org.jspecify.annotations.Nullable;
@@ -20,6 +22,7 @@ public final class ModelGeometryCache {
 
 	private static final Object UNBAKEABLE = new Object();
 	private static final IdentityHashMap<ModelPart, Object> GEOMETRY = new IdentityHashMap<>();
+	private static final ArrayList<Runnable> CLEAR_HOOKS = new ArrayList<>(2);
 	private static long arena;
 	private static int arenaCapacity;
 	private static int arenaVertices;
@@ -47,6 +50,39 @@ public final class ModelGeometryCache {
 		append(geometry);
 		GEOMETRY.put(root, geometry);
 		return geometry;
+	}
+
+	/** Registers a callback invoked during {@link #applyPendingClear()} (e.g. item geometry cache). */
+	public static void registerClearHook(Runnable hook) {
+		if (hook != null && !CLEAR_HOOKS.contains(hook)) {
+			CLEAR_HOOKS.add(hook);
+		}
+	}
+
+	/**
+	 * Appends pre-baked little-endian {@link ModelGeometry#VERTEX_BYTES}-stride vertices into the
+	 * shared arena, returning the assigned {@code baseVertex}, or {@code -1} if arena capacity is full.
+	 */
+	public static int appendExternal(ByteBuffer vertices, int vertexCount) {
+		if (vertexCount <= 0 || arenaVertices + vertexCount > MAX_ARENA_VERTICES) {
+			return -1;
+		}
+		int bytes = vertexCount * ModelGeometry.VERTEX_BYTES;
+		int used = arenaVertices * ModelGeometry.VERTEX_BYTES;
+		if (used + bytes > arenaCapacity) {
+			int capacity = Math.max(64 * 1024, Integer.highestOneBit(used + bytes - 1) << 1);
+			long next = arena == 0L ? MemoryUtil.nmemAlloc(capacity) : MemoryUtil.nmemRealloc(arena, capacity);
+			if (next == 0L) {
+				throw new OutOfMemoryError("Ephemera instanced model arena");
+			}
+			arena = next;
+			arenaCapacity = capacity;
+		}
+		MemoryUtil.memByteBuffer(arena + used, bytes).put(vertices.duplicate());
+		int baseVertex = arenaVertices;
+		arenaVertices += vertexCount;
+		contentVersion++;
+		return baseVertex;
 	}
 
 	private static void append(ModelGeometry geometry) {
@@ -96,6 +132,9 @@ public final class ModelGeometryCache {
 		}
 		clearPending = false;
 		GEOMETRY.clear();
+		for (int i = 0; i < CLEAR_HOOKS.size(); i++) {
+			CLEAR_HOOKS.get(i).run();
+		}
 		arenaVertices = 0;
 		if (arena != 0L) {
 			MemoryUtil.nmemFree(arena);

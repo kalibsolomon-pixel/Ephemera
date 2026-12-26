@@ -85,23 +85,23 @@ final class ModelPoseCaptureEquivalenceTest {
 				int poseMode = iter % 5;
 				if (poseMode == 0) {
 					// Unit-scale pure rigid rotation (sameNormal == true).
-					stack.mulPose(new org.joml.Quaternionf().rotationXYZ(
+					stack.mulPose(new org.joml.Matrix4f().rotationXYZ(
 						(rng.nextFloat() - 0.5f) * 6.28f, (rng.nextFloat() - 0.5f) * 6.28f, (rng.nextFloat() - 0.5f) * 6.28f));
 				} else if (poseMode == 1) {
 					// Player-style scale(-1, -1, 1) + scale(0.9375).
 					stack.scale(-1.0f, -1.0f, 1.0f);
 					stack.scale(0.9375f, 0.9375f, 0.9375f);
-					stack.mulPose(new org.joml.Quaternionf().rotationY((rng.nextFloat() - 0.5f) * 6.28f));
+					stack.mulPose(new org.joml.Matrix4f().rotationY((rng.nextFloat() - 0.5f) * 6.28f));
 				} else if (poseMode == 2) {
 					// Anisotropic scale (untrustedNormals).
 					stack.scale(0.8f + rng.nextFloat() * 0.5f, 0.7f + rng.nextFloat() * 0.6f, 0.9f + rng.nextFloat() * 0.4f);
-					stack.mulPose(new org.joml.Quaternionf().rotationXYZ(rng.nextFloat(), rng.nextFloat(), rng.nextFloat()));
+					stack.mulPose(new org.joml.Matrix4f().rotationXYZ(rng.nextFloat(), rng.nextFloat(), rng.nextFloat()));
 				} else if (poseMode == 3) {
 					// Identity pose (sameNormal == true).
 				} else {
 					// Negative uniform scale (trustedNormals, flipped normal).
 					stack.scale(-1.0f, -1.0f, -1.0f);
-					stack.mulPose(new org.joml.Quaternionf().rotationX(rng.nextFloat() * 3.14f));
+					stack.mulPose(new org.joml.Matrix4f().rotationX(rng.nextFloat() * 3.14f));
 				}
 
 				for (ModelPart p : geom.parts) {

@@ -71,6 +71,113 @@ public final class FastCubeCollision {
 		}
 	};
 
+	private static final int CELL_EMPTY = 0;
+	private static final int CELL_FULL = 1;
+	private static final int CELL_FALLBACK = 2;
+
+	private static boolean intersectsUnitCube(
+		double minX, double maxX, double minY, double maxY, double minZ, double maxZ,
+		int wx, int wy, int wz
+	) {
+		return (maxX > wx) & (minX < wx + 1) & (maxY > wy) & (minY < wy + 1) & (maxZ > wz) & (minZ < wz + 1);
+	}
+
+	private static int classifyNonHintedCell(
+		Level level,
+		LevelChunkSection sec,
+		int lx, int ly, int lz,
+		int wx, int wy, int wz,
+		int edgeCount,
+		boolean lavaIsEmpty,
+		@Nullable LivingEntity fluidStander,
+		BlockPos.MutableBlockPos mpos
+	) {
+		BlockState state = sec.getBlockState(lx, ly, lz);
+		if (state.isAir()) {
+			return CELL_EMPTY;
+		}
+		if (edgeCount != 0) {
+			// Neighboring fences/walls/moving pistons/oversized blocks can protrude into the swept box.
+			return state.hasLargeCollisionShape() ? CELL_FALLBACK : CELL_EMPTY;
+		}
+		Block block = state.getBlock();
+		if (lavaIsEmpty && (block == Blocks.WATER || block == Blocks.LAVA)) {
+			return CELL_EMPTY;
+		}
+		if (fluidStander != null && block instanceof LiquidBlock) {
+			// Vanilla LiquidBlock#getCollisionShape under CollisionContext.of(entity):
+			// standable source fluids are full solids (e.g. Strider on lava), all
+			// other fluid cells stay empty. The empty-context 2-arg query below can
+			// never produce the standable shape, so let vanilla resolve it.
+			return fluidStander.canStandOnFluid(state.getFluidState()) ? CELL_FALLBACK : CELL_EMPTY;
+		}
+		if (block == Blocks.WATER || block == Blocks.LAVA) {
+			// Entity whose context yields an empty shape for vanilla fluids
+			// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
+			return CELL_EMPTY;
+		}
+		if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW
+			|| block == Blocks.MOVING_PISTON || state.hasLargeCollisionShape()
+			|| MODDED_CUSTOM_COLLISION.get(block.getClass())) {
+			return CELL_FALLBACK;
+		}
+		mpos.set(wx, wy, wz);
+		if (state.isCollisionShapeFullBlock(level, mpos)) {
+			return CELL_FULL;
+		}
+		return state.getCollisionShape(level, mpos).isEmpty() ? CELL_EMPTY : CELL_FALLBACK;
+	}
+
+	private static void resolveSolidAxes(
+		long solidMask,
+		int x0, int y0, int z0, int nx, int nz,
+		double boxMinX, double boxMinY, double boxMinZ,
+		double boxMaxX, double boxMaxY, double boxMaxZ,
+		double dx, double dy, double dz,
+		double[] out
+	) {
+		double curMinX = boxMinX;
+		double curMaxX = boxMaxX;
+		double curMinY = boxMinY;
+		double curMaxY = boxMaxY;
+		double curMinZ = boxMinZ;
+		double curMaxZ = boxMaxZ;
+
+		// Vanilla Direction.axisStepOrder(Vec3): Y first, then Z before X iff |dx| < |dz|.
+		double resY = dy;
+		if (resY != 0.0) {
+			resY = collideAxisY(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resY);
+			curMinY += resY;
+			curMaxY += resY;
+		}
+
+		double resX = dx;
+		double resZ = dz;
+		if (Math.abs(dx) < Math.abs(dz)) {
+			if (resZ != 0.0) {
+				resZ = collideAxisZ(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resZ);
+				curMinZ += resZ;
+				curMaxZ += resZ;
+			}
+			if (resX != 0.0) {
+				resX = collideAxisX(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resX);
+			}
+		} else {
+			if (resX != 0.0) {
+				resX = collideAxisX(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resX);
+				curMinX += resX;
+				curMaxX += resX;
+			}
+			if (resZ != 0.0) {
+				resZ = collideAxisZ(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resZ);
+			}
+		}
+
+		out[0] = resX;
+		out[1] = resY;
+		out[2] = resZ;
+	}
+
 	private FastCubeCollision() {}
 
 	/**
@@ -458,61 +565,25 @@ public final class FastCubeCollision {
 									int kind = hints.collision(lx, ly, lz);
 									if (kind == SectionHints.EMPTY) continue;
 									if (kind == SectionHints.FULL) {
-										if (edgeCount != 0) continue;
-										if (maxX > wx && minX < wx + 1 && maxY > wy && minY < wy + 1
-										&& maxZ > wz && minZ < wz + 1) solidMask |= 1L << (zOff + (wx - x0));
+										if (edgeCount == 0 && intersectsUnitCube(minX, maxX, minY, maxY, minZ, maxZ, wx, wy, wz)) {
+											solidMask |= 1L << (zOff + (wx - x0));
+										}
 										continue;
 									}
 								}
-								BlockState state = sec.getBlockState(lx, ly, lz);
-								if (state.isAir()) {
+								int cell = classifyNonHintedCell(
+									level, sec, lx, ly, lz, wx, wy, wz, edgeCount, lavaIsEmpty, fluidStander, mpos);
+								if (cell == CELL_EMPTY) {
 									continue;
 								}
-								if (edgeCount != 0) {
-									// Neighboring fences/walls/moving pistons/oversized blocks can protrude into the swept box.
-									if (state.hasLargeCollisionShape()) {
-										return false;
-									}
-									continue;
-								}
-								Block block = state.getBlock();
-								if (lavaIsEmpty && (block == Blocks.WATER || block == Blocks.LAVA)) {
-									continue;
-								}
-								if (fluidStander != null && block instanceof LiquidBlock) {
-									// Vanilla LiquidBlock#getCollisionShape under CollisionContext.of(entity):
-									// standable source fluids are full solids (e.g. Strider on lava), all
-									// other fluid cells stay empty. The empty-context 2-arg query below can
-									// never produce the standable shape, so let vanilla resolve it.
-									if (!fluidStander.canStandOnFluid(state.getFluidState())) {
-										continue;
-									}
+								if (cell == CELL_FALLBACK) {
 									return false;
 								}
-								if (block == Blocks.WATER || block == Blocks.LAVA) {
-									// Entity whose context yields an empty shape for vanilla fluids
-									// (non-LivingEntity, or LivingEntity keeping the base canStandOnFluid).
-									continue;
-								}
-								if (block == Blocks.SCAFFOLDING || block == Blocks.POWDER_SNOW
-									|| block == Blocks.MOVING_PISTON || state.hasLargeCollisionShape()
-									|| MODDED_CUSTOM_COLLISION.get(block.getClass())) {
-									return false;
-								}
-								mpos.set(wx, wy, wz);
-								if (state.isCollisionShapeFullBlock(level, mpos)) {
-									// Match vanilla BlockCollisions: only include full cubes whose interior
-									// actually intersects the swept box so touching boundary cubes don't
-									// falsely zero sub-EPS movement.
-									if (maxX > wx && minX < wx + 1
-										&& maxY > wy && minY < wy + 1
-										&& maxZ > wz && minZ < wz + 1) {
-										solidMask |= 1L << (zOff + (wx - x0));
-									}
-								} else if (state.getCollisionShape(level, mpos).isEmpty()) {
-									continue;
-								} else {
-									return false;
+								// Match vanilla BlockCollisions: only include full cubes whose interior
+								// actually intersects the swept box so touching boundary cubes don't
+								// falsely zero sub-EPS movement.
+								if (intersectsUnitCube(minX, maxX, minY, maxY, minZ, maxZ, wx, wy, wz)) {
+									solidMask |= 1L << (zOff + (wx - x0));
 								}
 							}
 						}
@@ -528,46 +599,10 @@ public final class FastCubeCollision {
 			return true;
 		}
 
-		double curMinX = boxMinX;
-		double curMaxX = boxMaxX;
-		double curMinY = boxMinY;
-		double curMaxY = boxMaxY;
-		double curMinZ = boxMinZ;
-		double curMaxZ = boxMaxZ;
-
-		// Vanilla Direction.axisStepOrder(Vec3): Y first, then Z before X iff |dx| < |dz|.
-		double resY = dy;
-		if (resY != 0.0) {
-			resY = collideAxisY(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resY);
-			curMinY += resY;
-			curMaxY += resY;
-		}
-
-		double resX = dx;
-		double resZ = dz;
-		if (Math.abs(dx) < Math.abs(dz)) {
-			if (resZ != 0.0) {
-				resZ = collideAxisZ(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resZ);
-				curMinZ += resZ;
-				curMaxZ += resZ;
-			}
-			if (resX != 0.0) {
-				resX = collideAxisX(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resX);
-			}
-		} else {
-			if (resX != 0.0) {
-				resX = collideAxisX(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resX);
-				curMinX += resX;
-				curMaxX += resX;
-			}
-			if (resZ != 0.0) {
-				resZ = collideAxisZ(solidMask, x0, y0, z0, nx, nz, curMinX, curMaxX, curMinY, curMaxY, curMinZ, curMaxZ, resZ);
-			}
-		}
-
-		out[0] = resX;
-		out[1] = resY;
-		out[2] = resZ;
+		resolveSolidAxes(
+			solidMask, x0, y0, z0, nx, nz,
+			boxMinX, boxMinY, boxMinZ, boxMaxX, boxMaxY, boxMaxZ,
+			dx, dy, dz, out);
 		return true;
 	}
 

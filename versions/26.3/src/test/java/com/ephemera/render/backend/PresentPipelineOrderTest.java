@@ -319,8 +319,11 @@ final class PresentPipelineOrderTest {
 		}
 		assertTrue(consumed, "render thread did not observe submit failure");
 
+		Throwable originalFailure = submitFailure;
 		submitFailure = null;
-		VulkanAsyncPresenter.enqueueSubmit(null, 13L);
+		IllegalStateException rejected = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.enqueueSubmit(null, 13L));
+		assertEquals(originalFailure, rejected.getCause());
 		presentGate.countDown();
 
 		long idleStart = System.nanoTime();

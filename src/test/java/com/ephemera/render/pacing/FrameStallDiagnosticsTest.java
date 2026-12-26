@@ -337,14 +337,42 @@ class FrameStallDiagnosticsTest {
 		var hm = new com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics();
 		hm.handoffVanilla = true;
 		hm.handoffReason = com.ephemera.core.platform.BoundedPumpPolicy.HANDOFF_LOST_ELIGIBILITY;
-		FrameStallDiagnostics.recordExecutedPoll(1_500_000L, 500_000L, false, true, hm);
+		hm.maxPeekNs = 420_000L;
+		hm.maxDispatchNs = 180_000L;
+		hm.budgetExhausted = true;
+		FrameStallDiagnostics.recordExecutedPoll(1_500_000L, 500_000L, false, true, 300_000L, 1_200_000L, hm);
+		// A subsequent ineligible poll in the same frame must not overwrite the more specific handoff reason.
+		var inel = new com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics();
+		inel.handoffVanilla = true;
+		inel.handoffReason = com.ephemera.core.platform.BoundedPumpPolicy.HANDOFF_INELIGIBLE;
+		FrameStallDiagnostics.recordExecutedPoll(100_000L, 20_000L, false, true, 10_000L, 90_000L, inel);
 		assertTrue(FrameStallDiagnostics.finishFrame(t3 + 14_000_000L, true));
 		assertEquals(3, logged.size());
 		String line3 = logged.get(2);
 		assertTrue(line3.contains("pkt=7.50ms(FrameStallDiagnosticsTest$NestedPacketStub$Pos:6.20ms)"), line3);
 		assertTrue(line3.contains("pipe=5.00ms(2:minecraft:pipeline/gui_textured)"), line3);
+		assertTrue(line3.contains("pollDet(b=0(2att)/0.31ms v=2/1.29ms pk=0.42ms dp=0.18ms ex=1)"), line3);
 		assertTrue(line3.contains("handoff=lost_elig"), line3);
 		assertTrue(line3.contains("sub(2-4ms=1,4-8ms=1)"), line3);
+
+		// Pure HANDOFF_INELIGIBLE frame still emits handoff=ineligible and attributes the bounded attempt.
+		long t4 = t3 + 30_000_000L;
+		FrameStallDiagnostics.beginFrame(t4);
+		FrameStallDiagnostics.recordExecutedPoll(12_000_000L, 2_000_000L, true, false, true, 20_000L, 11_980_000L, inel);
+		assertTrue(FrameStallDiagnostics.finishFrame(t4 + 13_000_000L, true));
+		assertEquals(4, logged.size());
+		String line4 = logged.get(3);
+		assertTrue(line4.contains("pollDet(b=0(1att)/0.02ms v=1/11.98ms pk=0.00ms dp=0.00ms ex=0)"), line4);
+		assertTrue(line4.contains("handoff=ineligible"), line4);
+
+		// When bounded poll was NOT attempted (e.g. disabled), bounded count and bounded time must both stay zero.
+		long t5 = t4 + 30_000_000L;
+		FrameStallDiagnostics.beginFrame(t5);
+		FrameStallDiagnostics.recordExecutedPoll(10_000_000L, 1_000_000L, false, false, true, 50_000L, 10_000_000L, null);
+		assertTrue(FrameStallDiagnostics.finishFrame(t5 + 11_000_000L, true));
+		assertEquals(5, logged.size());
+		String line5 = logged.get(4);
+		assertTrue(line5.contains("pollDet(b=0/0.00ms v=1/10.00ms pk=0.00ms dp=0.00ms ex=0)"), line5);
 	}
 
 	private static final class NestedPacketStub {

@@ -192,6 +192,16 @@ public final class CachedItemQuadList extends AbstractList<BakedQuad> implements
 		return fastMeta().positions;
 	}
 
+	/** True when any quad in this immutable list specifies non-zero light emission. */
+	public boolean hasEmissions() {
+		return fastMeta().emissions != null;
+	}
+
+	/** Per-quad tint index array (entries {@code < 0} are untinted), or {@code null} when untinted. */
+	public int @Nullable [] tintIndices() {
+		return fastMeta().tintIndices;
+	}
+
 	public void stampAllSprites() {
 		long tick = VisibleSpriteTracker.atlasTick();
 		if (stampedTick == tick) return;

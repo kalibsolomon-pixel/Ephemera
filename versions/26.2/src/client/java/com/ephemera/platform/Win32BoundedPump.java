@@ -271,17 +271,22 @@ public final class Win32BoundedPump {
 		}
 		long startNs = System.nanoTime();
 		long startCycles = FrameStallDiagnostics.isEnabled() ? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+		boolean attemptedBounded = false;
 		boolean ranBounded = false;
 		boolean ranVanilla = false;
+		long boundedEndNs = 0L;
 		INSTRUMENTED_METRICS.reset();
 		try {
-			ranBounded = RenderPlatform.isBoundedWin32PollActive()
-				&& RenderPlatform.tryBoundedWin32Poll(INSTRUMENTED_METRICS);
+			if (RenderPlatform.isBoundedWin32PollActive()) {
+				attemptedBounded = true;
+				ranBounded = RenderPlatform.tryBoundedWin32Poll(INSTRUMENTED_METRICS);
+			}
 			if (ranBounded) {
 				if (INSTRUMENTED_METRICS.budgetExhausted) {
 					Win32DisplayRuntime.forceNextPollEvents();
 				}
 			} else {
+				boundedEndNs = System.nanoTime();
 				ranVanilla = true;
 				try {
 					vanillaPoll.accept(arg);
@@ -292,6 +297,8 @@ public final class Win32BoundedPump {
 		} finally {
 			long endNs = System.nanoTime();
 			long wallNs = Math.max(0L, endNs - startNs);
+			long boundedNs = ranBounded ? wallNs : (attemptedBounded && boundedEndNs > startNs ? boundedEndNs - startNs : 0L);
+			long vanillaNs = ranVanilla && boundedEndNs > 0L ? Math.max(0L, endNs - boundedEndNs) : 0L;
 			long cycles = 0L;
 			if (startCycles != 0L) {
 				long endCycles = Win32DisplayRuntime.renderThreadCyclesFast();
@@ -299,7 +306,8 @@ public final class Win32BoundedPump {
 					cycles = endCycles - startCycles;
 				}
 			}
-			FrameStallDiagnostics.recordExecutedPoll(wallNs, cycles, ranBounded, ranVanilla, INSTRUMENTED_METRICS);
+			FrameStallDiagnostics.recordExecutedPoll(
+				wallNs, cycles, attemptedBounded, ranBounded, ranVanilla, boundedNs, vanillaNs, INSTRUMENTED_METRICS);
 			PollingRateService.onPollCompleted(wallNs, endNs);
 		}
 	}

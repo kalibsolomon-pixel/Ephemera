@@ -11,9 +11,11 @@ package com.ephemera.core.platform;
  *
  * <p>Key safety invariants:
  * <ul>
- *   <li>Rotates the starting range after a budget exit and hands off to vanilla after two
- *       consecutive budget exits so keyboard releases and lifecycle messages can never starve
- *       behind slow button peeks.</li>
+ *   <li>Rotates the starting range cyclically across buttons, low, and high ranges after any
+ *       budget exit so keyboard releases and lifecycle messages can never starve behind slow
+ *       button peeks, and only falls back to vanilla after sustained unbroken budget exits exceed
+ *       {@link #DEFAULT_MAX_STARVATION_NS} (250 ms) so brief high-Hz bursts never cascade into an
+ *       unbounded {@code glfwPollEvents()} stall.</li>
  *   <li>Peeks {@code RANGE_LOW} with {@code PM_NOREMOVE} first so pending {@code WM_MOUSEMOVE}
  *       messages are cleared BEFORE removing {@code VK_CONTROL}; {@code PeekMessageW(PM_REMOVE)}
  *       on {@code VK_CONTROL} is therefore the final retrieval before {@code DispatchMessageW},
@@ -63,7 +65,7 @@ public final class BoundedPumpPolicy {
 	public static final long DEFAULT_MAX_BUDGET_NS = 300_000L;
 	public static final int DEFAULT_MAX_MESSAGES = 64;
 	public static final long DEFAULT_STALE_MOVE_CLEANUP_NS = 50_000_000L;
-	public static final int MAX_CONSECUTIVE_BUDGET_EXITS = 2;
+	public static final long DEFAULT_MAX_STARVATION_NS = 250_000_000L;
 	private static final int MAX_ALTGR_MOVE_DRAINS = 4;
 
 	public static final int DISCARD_NONE = 0;
@@ -152,24 +154,30 @@ public final class BoundedPumpPolicy {
 	private final long maxBudgetNs;
 	private final int maxMessages;
 	private final long staleMoveCleanupIntervalNs;
+	private final long maxStarvationNs;
 	private long lastStaleMoveCleanupNs;
 	private int nextStartRange;
-	private int consecutiveBudgetExits;
+	private long starvationStartNs;
 
 	public BoundedPumpPolicy() {
-		this(DEFAULT_MAX_BUDGET_NS, DEFAULT_MAX_MESSAGES, DEFAULT_STALE_MOVE_CLEANUP_NS);
+		this(DEFAULT_MAX_BUDGET_NS, DEFAULT_MAX_MESSAGES, DEFAULT_STALE_MOVE_CLEANUP_NS, DEFAULT_MAX_STARVATION_NS);
 	}
 
 	public BoundedPumpPolicy(long maxBudgetNs, int maxMessages, long staleMoveCleanupIntervalNs) {
+		this(maxBudgetNs, maxMessages, staleMoveCleanupIntervalNs, DEFAULT_MAX_STARVATION_NS);
+	}
+
+	public BoundedPumpPolicy(long maxBudgetNs, int maxMessages, long staleMoveCleanupIntervalNs, long maxStarvationNs) {
 		this.maxBudgetNs = Math.max(1L, maxBudgetNs);
 		this.maxMessages = Math.max(1, maxMessages);
 		this.staleMoveCleanupIntervalNs = Math.max(1L, staleMoveCleanupIntervalNs);
+		this.maxStarvationNs = Math.max(1L, maxStarvationNs);
 	}
 
 	public void reset() {
 		lastStaleMoveCleanupNs = 0L;
 		nextStartRange = 0;
-		consecutiveBudgetExits = 0;
+		starvationStartNs = 0L;
 	}
 
 	/**
@@ -216,15 +224,17 @@ public final class BoundedPumpPolicy {
 				if ((step > 0 || out.messagesDispatched > 0)
 					&& (out.messagesDispatched >= maxMessages || (nowNs - startNs) >= maxBudgetNs)) {
 					out.budgetExhausted = true;
-					consecutiveBudgetExits++;
-					if (consecutiveBudgetExits >= MAX_CONSECUTIVE_BUDGET_EXITS) {
+					if (starvationStartNs == 0L) {
+						starvationStartNs = startNs;
+					} else if ((nowNs - starvationStartNs) >= maxStarvationNs) {
 						clearRotation();
 						out.handoff(HANDOFF_BUDGET_STARVATION);
 						return false;
 					}
-					// Rotate to the unfinished range on the next poll so slow button peeks can
-					// never starve keyboard releases or window lifecycle messages.
-					nextStartRange = step == 0 ? (range + 1) % 3 : range;
+					// Advance starting priority cyclically across buttons, low, and high ranges so
+					// every range receives a first peek within three polls even under continuous
+					// flood, without handing high-Hz bursts off to unbounded vanilla glfwPollEvents().
+					nextStartRange = (baseRange + 1) % 3;
 					return true;
 				}
 				boolean got;
@@ -373,7 +383,7 @@ public final class BoundedPumpPolicy {
 
 	private void clearRotation() {
 		nextStartRange = 0;
-		consecutiveBudgetExits = 0;
+		starvationStartNs = 0L;
 	}
 
 	public static boolean isControlKeyMessage(int msg, long wParam) {

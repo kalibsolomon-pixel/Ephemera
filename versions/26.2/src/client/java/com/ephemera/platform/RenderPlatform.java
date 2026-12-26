@@ -407,4 +407,18 @@ public final class RenderPlatform {
 		}
 		return bufferedActive ? "active" : "inactive(buffered=false)";
 	}
+
+	/** True when Ephemera's Win32 off-thread raw mouse worker currently owns mouse input delivery. */
+	public static boolean ownsBufferedRawMouse(Minecraft mc, EphemeraConfig cfg) {
+		return cfg != null
+			&& cfg.windowsBufferedRawMouseInput
+			&& Win32BufferedRawMouse.isSupported()
+			&& isRawMouseInputEnabled(mc)
+			&& (Win32BufferedRawMouse.isActive() || Win32BufferedRawMouse.isRequested());
+	}
+
+	/** SDL3 resampling does not apply to GLFW-based 26.2 builds. */
+	public static boolean ownsSdlMouseResampling(EphemeraConfig cfg) {
+		return false;
+	}
 }

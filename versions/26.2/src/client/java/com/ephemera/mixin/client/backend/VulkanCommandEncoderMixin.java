@@ -152,6 +152,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	@Shadow private VulkanRenderPass currentRenderPass;
 	@Shadow private VulkanQueue.Submission submissionBuilder;
 	@Shadow protected abstract VkCommandBuffer commandBuffer();
+	@Shadow private void endCommandBuffer() { throw new AssertionError(); }
 	@Shadow protected abstract void memoryBarrier(MemoryStack stack);
 	@Shadow public abstract void waitSemaphore(long semaphore, long value, long stageMask);
 	@Shadow public abstract void clearColorTextureUnsynced(MemoryStack stack, GpuTexture texture, org.joml.Vector4fc color);
@@ -1300,6 +1301,12 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 				throw new IllegalStateException("Vulkan async presenter did not go idle before encoder destroy", drainErr);
 			}
 			EphemeraCommon.LOGGER.warn("Vulkan encoder destroy observed prior async failure after lanes idled: {}", drainErr.toString());
+		}
+		// Vanilla destroy() immediately calls submissionBuilder.close() without ending any open
+		// command buffer (e.g. a timestamp or upload recorded before Minecraft.close()), which
+		// causes vkQueueSubmit2KHR to fail with VK_ERROR_UNKNOWN on recording-state command buffers.
+		if (currentCommandBuffer != null && currentRenderPass == null) {
+			endCommandBuffer();
 		}
 	}
 

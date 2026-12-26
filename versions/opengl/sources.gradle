@@ -28,6 +28,7 @@ def shared = [
 		'render/culling/VisibilityBounds', 'render/culling/DormantBlockEntityFilter', 'render/culling/DisplayTextBounds',
 		'render/culling/SectionBlockCache', 'render/culling/ParticleOcclusionCacheAccess', 'render/culling/EntitySweepMemo', 'render/culling/EntityVisibilityCache',
 		'render/culling/EntityOcclusionClassFlags', 'render/culling/EphemeraVisibilityService', 'render/culling/FastShadowCache',
+		'render/culling/ShadowPieceList',
 		'ui/SettingsTab', 'ui/FullscreenModeBinding', 'ui/DiagnosticsHud', 'ui/Binding', 'ui/EphemeraSettingsScreen',
 		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint', 'ui/SetupTool',
 		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph', 'render/terrain/VertexStream',
@@ -37,8 +38,8 @@ def shared = [
 		'render/terrain/AnimatedSpriteHandle', 'render/terrain/AnimationStateHandle', 'render/terrain/BlockTintCachePrefixHook', 'render/terrain/FastVertexSorting',
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
-		'render/instancing/InstanceStaging'],
-	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'render/pacing/FrameStallDiagnosticsTest', 'render/pacing/PacketBudgetClassifierTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
+		'render/instancing/HumanoidPoseShare', 'render/instancing/InstanceStaging'],
+	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'render/pacing/FrameStallDiagnosticsTest', 'render/pacing/InputSamplingOwnershipTest', 'render/pacing/PacketBudgetClassifierTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
 		'mixin/client/engine/TransferReadOnlyTest', 'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]

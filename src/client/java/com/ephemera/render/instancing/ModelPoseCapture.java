@@ -42,13 +42,77 @@ public final class ModelPoseCapture {
 		}
 	}
 
+	private static final float[] IDENTITY_UV = {0.0f, 1.0f, 0.0f, 1.0f};
+
 	private ModelPoseCapture() {}
+
+	/** Returns vanilla {@code PoseStack.Pose#trustedNormals}. */
+	public static boolean isPoseTrusted(PoseStack.Pose submitPose) {
+		return (boolean) TRUSTED.get(submitPose);
+	}
+
+	/**
+	 * Direct 96-byte (6-texel) writer for single-part instanced items (no {@code ModelPart} tree).
+	 * Produces identical affine row-major 3x4 and packed normal 3x3 layout as part 0 of {@link #write}.
+	 */
+	public static void writeSinglePose(PoseStack.Pose submitPose, long address, int color, int light, int overlay) {
+		writeHeader(address, color, light, overlay, IDENTITY_UV);
+		Matrix4f p = submitPose.pose();
+		long a = address + (long) InstanceRecordLayout.partTexel(0) * InstanceRecordLayout.TEXEL_BYTES;
+		MemoryUtil.memPutFloat(a, p.m00());
+		MemoryUtil.memPutFloat(a + 4, p.m10());
+		MemoryUtil.memPutFloat(a + 8, p.m20());
+		MemoryUtil.memPutFloat(a + 12, p.m30());
+		MemoryUtil.memPutFloat(a + 16, p.m01());
+		MemoryUtil.memPutFloat(a + 20, p.m11());
+		MemoryUtil.memPutFloat(a + 24, p.m21());
+		MemoryUtil.memPutFloat(a + 28, p.m31());
+		MemoryUtil.memPutFloat(a + 32, p.m02());
+		MemoryUtil.memPutFloat(a + 36, p.m12());
+		MemoryUtil.memPutFloat(a + 40, p.m22());
+		MemoryUtil.memPutFloat(a + 44, p.m32());
+		Matrix3f n = submitPose.normal();
+		boolean untrusted = !(boolean) TRUSTED.get(submitPose);
+		float n0x = n.m00(), n0y = n.m01(), n0z = n.m02();
+		float n1x = n.m10(), n1y = n.m11(), n1z = n.m12();
+		float n2x = n.m20(), n2y = n.m21(), n2z = n.m22();
+		if (untrusted) {
+			float inv0 = invsqrt(fma(n0x, n0x, fma(n0y, n0y, n0z * n0z)));
+			n0x *= inv0; n0y *= inv0; n0z *= inv0;
+			float inv1 = invsqrt(fma(n1x, n1x, fma(n1y, n1y, n1z * n1z)));
+			n1x *= inv1; n1y *= inv1; n1z *= inv1;
+			float inv2 = invsqrt(fma(n2x, n2x, fma(n2y, n2y, n2z * n2z)));
+			n2x *= inv2; n2y *= inv2; n2z *= inv2;
+		}
+		MemoryUtil.memPutInt(a + 48, InstanceRecordLayout.packNormal(n0x, n0y, n0z));
+		MemoryUtil.memPutInt(a + 52, InstanceRecordLayout.packNormal(n1x, n1y, n1z));
+		MemoryUtil.memPutInt(a + 56, InstanceRecordLayout.packNormal(n2x, n2y, n2z));
+		MemoryUtil.memPutInt(a + 60, 1);
+	}
 
 	/**
 	 * @param uv {@code (u0, u1 - u0, v0, v1 - v0)}; identity is {@code (0, 1, 0, 1)}
 	 */
 	public static void write(ModelGeometry geometry, PoseStack.Pose submitPose, long address,
 			int color, int light, int overlay, float[] uv) {
+		writeInternal(geometry, submitPose, address, color, light, overlay, uv, null, 0L, null);
+	}
+
+	/**
+	 * Exact-value humanoid pose-sharing variant of {@link #write}: copies already-computed 64-byte
+	 * limb records from {@code share} whenever submit pose, {@code root} transform, and limb
+	 * transform bits all match bit-for-bit, and records newly computed visible limbs for subsequent
+	 * armor layers of the same entity.
+	 */
+	static void writeWithShare(ModelGeometry geometry, PoseStack.Pose submitPose, long address,
+			int color, int light, int overlay, float[] uv, InstanceStaging dstData, long dstRecordOffset,
+			HumanoidPoseShare.Entry share) {
+		writeInternal(geometry, submitPose, address, color, light, overlay, uv, dstData, dstRecordOffset, share);
+	}
+
+	private static void writeInternal(ModelGeometry geometry, PoseStack.Pose submitPose, long address,
+			int color, int light, int overlay, float[] uv, InstanceStaging dstData, long dstRecordOffset,
+			HumanoidPoseShare.Entry share) {
 		writeHeader(address, color, light, overlay, uv);
 		float[] m = stack;
 		boolean[] sn = sameNormal;
@@ -59,7 +123,26 @@ public final class ModelPoseCapture {
 		int[] drawable = geometry.drawable;
 		int[] subtreeEnd = geometry.subtreeEnd;
 		int[] depths = geometry.depth;
+		byte[] semantic = share != null && geometry.hasSemanticLimbs ? geometry.semanticPart : null;
+		boolean shareRootMatched = false;
+		boolean recordDonor = false;
+		if (semantic != null && parts.length > 0 && parts[0].visible) {
+			if (share.presentMask == 0) {
+				share.captureRoot(parts[0]);
+				shareRootMatched = true;
+				recordDonor = true;
+			} else {
+				shareRootMatched = share.matchesRoot(parts[0]);
+				recordDonor = shareRootMatched;
+			}
+		}
+		boolean headMatchesDonor = false;
+		int headSubtreeEnd = -1;
 		for (int i = 0, len = parts.length; i < len; i++) {
+			if (headSubtreeEnd >= 0 && i >= headSubtreeEnd) {
+				headMatchesDonor = false;
+				headSubtreeEnd = -1;
+			}
 			int slot = drawable[i];
 			ModelPart part = parts[i];
 			if (!part.visible) {
@@ -74,6 +157,44 @@ public final class ModelPoseCapture {
 			}
 			boolean isLeaf = subtreeEnd[i] == i + 1;
 			if (slot < 0 && isLeaf) continue;
+			int sem = semantic != null ? semantic[i] : -1;
+			if (shareRootMatched && sem == 1 && !isLeaf && share.matchesPart(1, part)) {
+				int end = subtreeEnd[i];
+				if (canCopyHeadSubtree(parts, drawable, subtreeEnd, semantic, i, end, share)) {
+					if (slot >= 0) {
+						if (part.skipDraw) {
+							writeHidden(address, slot);
+						} else {
+							MemoryUtil.memCopy(share.donorAddress(1),
+								address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES, 64L);
+						}
+					}
+					for (int j = i + 1; j < end; j++) {
+						ModelPart child = parts[j];
+						int cSlot = drawable[j];
+						if (!child.visible) {
+							int cEnd = subtreeEnd[j];
+							if (cSlot >= 0) writeHidden(address, cSlot);
+							for (int k = j + 1; k < cEnd; k++) {
+								int s = drawable[k];
+								if (s >= 0) writeHidden(address, s);
+							}
+							j = cEnd - 1;
+							continue;
+						}
+						if (cSlot >= 0) {
+							if (child.skipDraw) {
+								writeHidden(address, cSlot);
+							} else {
+								MemoryUtil.memCopy(share.donorAddress(2),
+									address + (long) InstanceRecordLayout.partTexel(cSlot) * InstanceRecordLayout.TEXEL_BYTES, 64L);
+							}
+						}
+					}
+					i = end - 1;
+					continue;
+				}
+			}
 			int parentDepth = depths[i];
 			int p = parentDepth * STRIDE;
 			boolean parentSame = sn[parentDepth];
@@ -82,22 +203,42 @@ public final class ModelPoseCapture {
 					writeHidden(address, slot);
 					continue;
 				}
+				if (shareRootMatched && sem >= 1 && sem != 2 && share.matchesPart(sem, part)) {
+					MemoryUtil.memCopy(share.donorAddress(sem),
+						address + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES, 64L);
+					continue;
+				}
 				float sx = part.xScale, sy = part.yScale, sz = part.zScale;
 				if (sx == 1.0f && sy == 1.0f && sz == 1.0f) {
 					float rx = part.xRot, ry = part.yRot, rz = part.zRot;
 					if (rx == 0.0f && ry == 0.0f && rz == 0.0f) {
 						writeLeafIdentity(address, slot, m, p, pn, parentDepth << 2,
 							part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f));
+						if (recordDonor && sem >= 1 && (share.presentMask & (1 << sem)) == 0
+								&& (sem != 2 || headMatchesDonor)) {
+							share.recordPart(sem, part, dstData,
+								dstRecordOffset + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES);
+						}
 						continue;
 					}
 					if (ry == 0.0f && rz == 0.0f) {
 						writeLeafRotX(address, slot, m, p, parentSame,
 							part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f), rx);
+						if (recordDonor && sem >= 1 && (share.presentMask & (1 << sem)) == 0
+								&& (sem != 2 || headMatchesDonor)) {
+							share.recordPart(sem, part, dstData,
+								dstRecordOffset + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES);
+						}
 						continue;
 					}
 					if (ry == 0.0f && rx != 0.0f) {
 						writeLeafRotXZ(address, slot, m, p, parentSame,
 							part.x * (1.0f / 16.0f), part.y * (1.0f / 16.0f), part.z * (1.0f / 16.0f), rx, rz);
+						if (recordDonor && sem >= 1 && (share.presentMask & (1 << sem)) == 0
+								&& (sem != 2 || headMatchesDonor)) {
+							share.recordPart(sem, part, dstData,
+								dstRecordOffset + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES);
+						}
 						continue;
 					}
 				}
@@ -135,11 +276,53 @@ public final class ModelPoseCapture {
 				sn[childDepth] = transform(m, d, part, parentSame);
 				pn[cpn + 3] = 0;
 			}
+			if (sem == 1 && !isLeaf && shareRootMatched) {
+				// Track whether this head subtree matches (or becomes) the donor head so a child
+				// hat under a mismatched head can never publish a donor for the original head.
+				if (slot >= 0 && !part.skipDraw && recordDonor && (share.presentMask & (1 << 1)) == 0) {
+					headMatchesDonor = true;
+					headSubtreeEnd = subtreeEnd[i];
+				} else if (share.matchesPart(1, part)) {
+					headMatchesDonor = true;
+					headSubtreeEnd = subtreeEnd[i];
+				} else {
+					headMatchesDonor = false;
+					headSubtreeEnd = -1;
+				}
+			}
 			if (slot >= 0) {
-				if (part.skipDraw) writeHidden(address, slot);
-				else writePartCached(address, slot, m, d, pn, cpn);
+				if (part.skipDraw) {
+					writeHidden(address, slot);
+				} else {
+					writePartCached(address, slot, m, d, pn, cpn);
+					if (recordDonor && sem >= 1 && (share.presentMask & (1 << sem)) == 0
+							&& (sem != 2 || headMatchesDonor)) {
+						share.recordPart(sem, part, dstData,
+							dstRecordOffset + (long) InstanceRecordLayout.partTexel(slot) * InstanceRecordLayout.TEXEL_BYTES);
+					}
+				}
 			}
 		}
+	}
+
+	private static boolean canCopyHeadSubtree(ModelPart[] parts, int[] drawable, int[] subtreeEnd, byte[] semantic,
+			int headIdx, int end, HumanoidPoseShare.Entry share) {
+		for (int j = headIdx + 1; j < end; j++) {
+			ModelPart child = parts[j];
+			if (!child.visible) {
+				j = subtreeEnd[j] - 1;
+				continue;
+			}
+			boolean cLeaf = subtreeEnd[j] == j + 1;
+			int cSlot = drawable[j];
+			if (cLeaf && (cSlot < 0 || child.skipDraw)) {
+				continue;
+			}
+			if (!cLeaf || semantic[j] != 2 || !share.matchesPart(2, child)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private static void transformTranslateOnly(float[] m, int p, int d, float x, float y, float z) {

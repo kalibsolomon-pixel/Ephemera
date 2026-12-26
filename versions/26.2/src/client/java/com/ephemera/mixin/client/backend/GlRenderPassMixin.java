@@ -72,6 +72,7 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 	@Unique private static final GpuBufferSlice[] EPHEMERA_DETACHED_VERTEX_BUFFERS = new GpuBufferSlice[16];
 	// Only closed passes can reach it, so stray post-close scissor writes never touch a live pass.
 	@Unique private static final ScissorState EPHEMERA_DETACHED_SCISSOR = new ScissorState();
+	@Unique private static final HashSet<String> EPHEMERA_SENTINEL_HASH_SET = new HashSet<>(0);
 
 	@Unique private SmallNameSet ephemera$dirtyDynamicUniforms;
 	@Unique private long ephemera$registeredMask;
@@ -121,8 +122,6 @@ abstract class GlRenderPassMixin implements DispatchSettings.GlUniformState, GlS
 		}
 		return new ScissorState();
 	}
-
-	@Unique private static final HashSet<String> EPHEMERA_SENTINEL_HASH_SET = new HashSet<>(0);
 
 	@Redirect(method = "<init>", at = @At(value = "NEW", target = "()Ljava/util/HashSet;"))
 	private HashSet<String> ephemera$placeholderDirtySet() {

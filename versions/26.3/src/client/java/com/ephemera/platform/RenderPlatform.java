@@ -401,4 +401,17 @@ public final class RenderPlatform {
 	public static String mouseResamplingState(boolean bufferedActive) {
 		return SdlMouseInput.resamplingStateLabel();
 	}
+
+	/** Win32 off-thread GLFW raw mouse input does not apply to SDL3 builds. */
+	public static boolean ownsBufferedRawMouse(Minecraft mc, EphemeraConfig cfg) {
+		return false;
+	}
+
+	/** True when Ephemera's SDL3 mouse resampling hook is actively applied and enabled on this platform. */
+	public static boolean ownsSdlMouseResampling(EphemeraConfig cfg) {
+		return cfg != null
+			&& cfg.windowsMouseResampling
+			&& Win32BufferedRawMouse.isSupported()
+			&& com.ephemera.core.diagnostics.MixinHealth.isApplied("SdlMouseInputMixin");
+	}
 }

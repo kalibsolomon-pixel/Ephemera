@@ -88,6 +88,14 @@ public final class FrameStallDiagnostics {
 	private static long pollStartCycles;
 	private static boolean pollCyclesOwnedByMixin;
 	private static int frameHandoffReason;
+	private static int frameBoundedAttempts;
+	private static int frameBoundedPolls;
+	private static int frameVanillaPolls;
+	private static long frameBoundedPollNs;
+	private static long frameVanillaPollNs;
+	private static int framePollBudgetExits;
+	private static long framePollMaxPeekNs;
+	private static long framePollMaxDispatchNs;
 	private static long pktNs;
 	private static long slowestPktNs;
 	private static String slowestPktName;
@@ -180,6 +188,14 @@ public final class FrameStallDiagnostics {
 		pollCycles = 0L;
 		pollStartCycles = 0L;
 		frameHandoffReason = BoundedPumpPolicy.HANDOFF_NONE;
+		frameBoundedAttempts = 0;
+		frameBoundedPolls = 0;
+		frameVanillaPolls = 0;
+		frameBoundedPollNs = 0L;
+		frameVanillaPollNs = 0L;
+		framePollBudgetExits = 0;
+		framePollMaxPeekNs = 0L;
+		framePollMaxDispatchNs = 0L;
 		pktNs = 0L;
 		slowestPktNs = 0L;
 		slowestPktName = null;
@@ -277,6 +293,40 @@ public final class FrameStallDiagnostics {
 		boolean ranVanilla,
 		BoundedPumpPolicy.PollMetrics metrics
 	) {
+		recordExecutedPoll(wallNs, cycles, ranBounded, ranVanilla,
+			ranBounded ? wallNs : 0L, ranVanilla ? wallNs : 0L, metrics);
+	}
+
+	/**
+	 * Records matched wall time, CPU cycles, bounded/vanilla split timing, and bounded-pump metrics
+	 * for a single executed OS input poll on the render thread.
+	 */
+	public static void recordExecutedPoll(
+		long wallNs,
+		long cycles,
+		boolean ranBounded,
+		boolean ranVanilla,
+		long boundedNs,
+		long vanillaNs,
+		BoundedPumpPolicy.PollMetrics metrics
+	) {
+		recordExecutedPoll(wallNs, cycles, ranBounded || boundedNs > 0L, ranBounded, ranVanilla, boundedNs, vanillaNs, metrics);
+	}
+
+	/**
+	 * Full variant tracking bounded poll attempts separately from successful bounded polls so
+	 * handoffs after a failed bounded attempt never report {@code b=0} alongside nonzero bounded time.
+	 */
+	public static void recordExecutedPoll(
+		long wallNs,
+		long cycles,
+		boolean attemptedBounded,
+		boolean ranBounded,
+		boolean ranVanilla,
+		long boundedNs,
+		long vanillaNs,
+		BoundedPumpPolicy.PollMetrics metrics
+	) {
 		if (frameStartNs != 0L) {
 			pollCount++;
 			if (wallNs > 0L) {
@@ -285,8 +335,37 @@ public final class FrameStallDiagnostics {
 			if (cycles > 0L) {
 				pollCycles += cycles;
 			}
-			if (metrics != null && metrics.handoffVanilla && metrics.handoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE) {
-				frameHandoffReason = metrics.handoffReason;
+			if (attemptedBounded || ranBounded) {
+				frameBoundedAttempts++;
+			}
+			if (ranBounded) {
+				frameBoundedPolls++;
+			}
+			if (ranVanilla) {
+				frameVanillaPolls++;
+			}
+			if ((attemptedBounded || ranBounded) && boundedNs > 0L) {
+				frameBoundedPollNs += boundedNs;
+			}
+			if (vanillaNs > 0L) {
+				frameVanillaPollNs += vanillaNs;
+			}
+			if (metrics != null) {
+				if (metrics.budgetExhausted) {
+					framePollBudgetExits++;
+				}
+				if (metrics.maxPeekNs > framePollMaxPeekNs) {
+					framePollMaxPeekNs = metrics.maxPeekNs;
+				}
+				if (metrics.maxDispatchNs > framePollMaxDispatchNs) {
+					framePollMaxDispatchNs = metrics.maxDispatchNs;
+				}
+				if (metrics.handoffVanilla && metrics.handoffReason > BoundedPumpPolicy.HANDOFF_NONE) {
+					if (metrics.handoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE
+						|| frameHandoffReason == BoundedPumpPolicy.HANDOFF_NONE) {
+						frameHandoffReason = metrics.handoffReason;
+					}
+				}
 			}
 		}
 		if (!inputDiagEnabled || !frameForegroundGameplay) {
@@ -830,7 +909,19 @@ public final class FrameStallDiagnostics {
 			if (guiNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "gui=%.2fms", guiNs / 1e6)); }
 			sb.append(']');
 		}
-		if (frameHandoffReason > BoundedPumpPolicy.HANDOFF_INELIGIBLE) {
+		if ((frameBoundedAttempts > 0 || frameBoundedPolls > 0 || frameVanillaPolls > 0)
+			&& (pollNs >= 1_000_000L || framePollBudgetExits > 0 || frameHandoffReason > BoundedPumpPolicy.HANDOFF_NONE)) {
+			String boundedCount = frameBoundedAttempts > frameBoundedPolls
+				? frameBoundedPolls + "(" + frameBoundedAttempts + "att)"
+				: Integer.toString(frameBoundedPolls);
+			sb.append(String.format(Locale.ROOT,
+				" pollDet(b=%s/%.2fms v=%d/%.2fms pk=%.2fms dp=%.2fms ex=%d)",
+				boundedCount, frameBoundedPollNs / 1e6,
+				frameVanillaPolls, frameVanillaPollNs / 1e6,
+				framePollMaxPeekNs / 1e6, framePollMaxDispatchNs / 1e6,
+				framePollBudgetExits));
+		}
+		if (frameHandoffReason > BoundedPumpPolicy.HANDOFF_NONE) {
 			sb.append(" handoff=").append(BoundedPumpPolicy.handoffReasonName(frameHandoffReason));
 		}
 		if (workerStallPhase != null) {

@@ -56,6 +56,40 @@ public final class ClientMixinIntrospection {
 		}
 	}
 
+	/**
+	 * For {@code NameTagDisplayCache}'s entity-hierarchy guard: ignores Ephemera, Fabric API,
+	 * accessors/invokers, and verified Aurora Client entity hooks that never touch display name,
+	 * scoreboard name, custom name, type name, or team resolution. Fails closed on any other hook.
+	 */
+	public static boolean hasNonNameTagEntityHooks(Class<?> target) {
+		if (target == null) {
+			return true;
+		}
+		try {
+			String name = GameNames.readableClass(target.getName());
+			for (Method method : target.getDeclaredMethods()) {
+				MixinMerged merged = method.getAnnotation(MixinMerged.class);
+				if (merged == null) {
+					continue;
+				}
+				String mixin = merged.mixin();
+				if (mixin == null) {
+					return true;
+				}
+				if (mixin.startsWith("com.ephemera.")
+						|| mixin.startsWith("net.fabricmc.fabric.")
+						|| isAllowedAccessorMethod(method, true)
+						|| isAllowedAuroraEntityNameHook(name, mixin, method.getName())) {
+					continue;
+				}
+				return true;
+			}
+			return false;
+		} catch (Throwable failure) {
+			return true;
+		}
+	}
+
 	private static final int FOREIGN_STATE = 1;
 	private static final int FOREIGN_HOOKS = 2;
 	private static final int FOREIGN_GEOMETRY = 4;
@@ -202,21 +236,62 @@ public final class ClientMixinIntrospection {
 		return false;
 	}
 
+	private static boolean matchesAuroraHook(String methodName, String hookName) {
+		return hookName.equals(methodName)
+			|| methodName.endsWith("$" + hookName)
+			|| methodName.contains("$" + hookName + "$mixinextras$bridge$");
+	}
+
 	/**
 	 * Strictly target- and method-scoped allowlist for verified orthogonal Aurora Client mixins so
-	 * Ephemera's zero-alloc entity light probe, LivingEntity yaw quaternion reuse, and
-	 * TextureManager MRU cache stay active alongside Aurora while failing closed on any new hook.
+	 * Ephemera's zero-alloc entity light probe, LivingEntity yaw quaternion reuse, TextureManager
+	 * MRU cache, dry-weather rain-fog skip, GUI retained atlas skip, GPU item instancing, and
+	 * equipment layer key cache stay active alongside Aurora while failing closed on any new hook.
 	 */
 	static boolean isAllowedAuroraMixinMethod(String targetName, String mixinName, String methodName) {
 		if ("net.minecraft.client.renderer.entity.EntityRenderer".equals(targetName)
 				&& "com.aurora.client.mixin.memory.MemoryEntityVisibilityMixin".equals(mixinName)) {
 			// Only hooks shouldRender(); never touches getPackedLightCoords / getBlockLightLevel / getSkyLightLevel.
-			return "aurora$memory$hidden".equals(methodName) || methodName.endsWith("$aurora$memory$hidden");
+			return matchesAuroraHook(methodName, "aurora$memory$hidden");
 		}
 		if ("net.minecraft.client.renderer.texture.TextureManager".equals(targetName)
 				&& "com.aurora.client.mixin.TextureManagerAnimationMixin".equals(mixinName)) {
 			// Only hooks tick() to count animation steps; never touches getTexture / register / release / close.
-			return "aurora$countAnimationStep".equals(methodName) || methodName.endsWith("$aurora$countAnimationStep");
+			return matchesAuroraHook(methodName, "aurora$countAnimationStep");
+		}
+		if ("net.minecraft.client.renderer.fog.environment.AtmosphericFogEnvironment".equals(targetName)) {
+			// Both hooks only inject at setupFog TAIL and never touch rainFogMultiplier / updateRainFogState.
+			if ("com.aurora.client.mixin.NoFogMixin".equals(mixinName)) {
+				return matchesAuroraHook(methodName, "aurora$multiplyFog");
+			}
+			if ("com.aurora.client.mixin.memory.MemoryFogMixin".equals(mixinName)) {
+				return matchesAuroraHook(methodName, "aurora$memory$fog");
+			}
+		}
+		if ("net.minecraft.client.renderer.feature.ItemFeatureRenderer".equals(targetName)
+				&& "com.aurora.client.mixin.ItemFeatureRendererFlatFacesMixin".equals(mixinName)) {
+			// Only skips edge-on quads while GuiFlatFaces is active inside GuiItemAtlas.drawToSlot;
+			// world/hand/entity item submits always run with GuiFlatFaces inactive.
+			return matchesAuroraHook(methodName, "aurora$skipEdgeOn");
+		}
+		if ("net.minecraft.client.gui.render.GuiItemAtlas".equals(targetName)
+				&& "com.aurora.client.mixin.GuiItemAtlasFlatFacesMixin".equals(mixinName)) {
+			// Only sets/clears GuiFlatFaces thread state around drawToSlot; never mutates atlas slots/textures.
+			return matchesAuroraHook(methodName, "aurora$scopeFlatFaces");
+		}
+		if ("net.minecraft.client.renderer.entity.layers.EquipmentLayerRenderer".equals(targetName)
+				&& "com.aurora.client.mixin.EquipmentLayerRendererMixin".equals(mixinName)) {
+			// Only adjusts armor/trim RenderType and hurt overlay arg for Hit Color; never touches
+			// LayerTextureKey construction or layerTextureLookup.
+			return matchesAuroraHook(methodName, "aurora$swapArmorRenderType")
+				|| matchesAuroraHook(methodName, "aurora$applyHurtOverlay")
+				|| matchesAuroraHook(methodName, "aurora$swapTrimRenderType")
+				|| matchesAuroraHook(methodName, "aurora$applyTrimHurtOverlay");
+		}
+		if ("net.minecraft.client.gui.GuiGraphicsExtractor".equals(targetName)
+				&& "com.aurora.client.mixin.MenuMouseMixin".equals(mixinName)) {
+			// Only scales mouseX()/mouseY() return values on 26.4+; never touches pose/Matrix3x2fStack.
+			return matchesAuroraHook(methodName, "aurora$menuCoordinate");
 		}
 		if ("net.minecraft.client.renderer.entity.player.AvatarRenderer".equals(targetName)) {
 			// Name decoration, motion sampling and the classic sneak offset fill in or read a render
@@ -233,23 +308,64 @@ public final class ClientMixinIntrospection {
 		if ("net.minecraft.client.renderer.entity.LivingEntityRenderer".equals(targetName)) {
 			// None of these hooks run during setupRotations() or retain its yaw Quaternionf.
 			if ("com.aurora.client.mixin.HitColorFlashLengthMixin".equals(mixinName)) {
-				return "aurora$flashLength".equals(methodName) || methodName.endsWith("$aurora$flashLength");
+				return matchesAuroraHook(methodName, "aurora$flashLength");
 			}
 			if ("com.aurora.client.mixin.LivingEntityRendererExtractMixin".equals(mixinName)) {
-				return "aurora$captureHealth".equals(methodName) || methodName.endsWith("$aurora$captureHealth");
+				return matchesAuroraHook(methodName, "aurora$captureHealth");
 			}
 			if ("com.aurora.client.mixin.LivingEntityRendererNameTagMixin".equals(mixinName)) {
-				return "aurora$allowSelfNameTagInThirdPerson".equals(methodName)
-					|| methodName.endsWith("$aurora$allowSelfNameTagInThirdPerson");
+				return matchesAuroraHook(methodName, "aurora$allowSelfNameTagInThirdPerson");
 			}
 			if ("com.aurora.client.mixin.PlayerHealthLabelMixin".equals(mixinName)) {
-				return "aurora$drawHealth".equals(methodName) || methodName.endsWith("$aurora$drawHealth")
-					|| "healthColor".equals(methodName) || methodName.endsWith("$healthColor")
-					|| "formatHp".equals(methodName) || methodName.endsWith("$formatHp");
+				return matchesAuroraHook(methodName, "aurora$drawHealth")
+					|| matchesAuroraHook(methodName, "aurora$hpLabel")
+					|| matchesAuroraHook(methodName, "healthColor")
+					|| matchesAuroraHook(methodName, "formatHp");
 			}
 			if ("com.aurora.client.mixin.memory.MemoryNametagMixin".equals(mixinName)) {
-				return "aurora$memory$nametag".equals(methodName) || methodName.endsWith("$aurora$memory$nametag");
+				return matchesAuroraHook(methodName, "aurora$memory$nametag");
 			}
+		}
+		return false;
+	}
+
+	/**
+	 * Strictly scoped allowlist for verified Aurora Client entity mixins that never hook
+	 * {@code getDisplayName}, {@code getName}, {@code getTeam}, {@code getScoreboardName},
+	 * {@code getCustomName}, or {@code getTypeName}. Used only by {@link #hasNonNameTagEntityHooks}.
+	 */
+	static boolean isAllowedAuroraEntityNameHook(String targetName, String mixinName, String methodName) {
+		if ("net.minecraft.world.entity.Entity".equals(targetName)
+				&& "com.aurora.client.mixin.EntityMixin".equals(mixinName)) {
+			// Only hooks turn(DD)V for Free Look.
+			return matchesAuroraHook(methodName, "aurora$divertMouseToFreeLook");
+		}
+		if ("net.minecraft.world.entity.LivingEntity".equals(targetName)) {
+			if ("com.aurora.client.mixin.RetroBodyTurnMixin".equals(mixinName)) {
+				return matchesAuroraHook(methodName, "aurora$retroBodyTarget")
+					|| matchesAuroraHook(methodName, "aurora$retroHeadLimit")
+					|| matchesAuroraHook(methodName, "aurora$retro");
+			}
+			if ("com.aurora.client.mixin.hitreg.DamageMixin".equals(mixinName)) {
+				return matchesAuroraHook(methodName, "handleDamageEvent");
+			}
+			if ("com.aurora.client.mixin.pulsar.LivingEntityMixin".equals(mixinName)) {
+				return matchesAuroraHook(methodName, "aurora$pulsar$jump");
+			}
+		}
+		if ("net.minecraft.client.player.AbstractClientPlayer".equals(targetName)
+				&& "com.aurora.client.mixin.StreamerSkinMixin".equals(mixinName)) {
+			return matchesAuroraHook(methodName, "aurora$hideOwnSkin");
+		}
+		if ("net.minecraft.client.player.RemotePlayer".equals(targetName)
+				&& "com.aurora.client.mixin.RemoteItemUseMixin".equals(mixinName)) {
+			return matchesAuroraHook(methodName, "aurora$countUse")
+				|| "getTicksUsingItem".equals(methodName);
+		}
+		if ("net.minecraft.client.player.LocalPlayer".equals(targetName)
+				&& "com.aurora.client.mixin.hitreg.PlayerMixin".equals(mixinName)) {
+			return matchesAuroraHook(methodName, "crit")
+				|| matchesAuroraHook(methodName, "magicCrit");
 		}
 		return false;
 	}

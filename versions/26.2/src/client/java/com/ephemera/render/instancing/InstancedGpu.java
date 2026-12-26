@@ -41,9 +41,11 @@ import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 import net.minecraft.client.renderer.rendertype.LayeringTransform;
+import net.minecraft.client.renderer.rendertype.OutputTarget;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.rendertype.TextureTransform;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.AbstractTexture;
@@ -71,6 +73,7 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class InstancedGpu {
 	private static final Identifier ENTITY_VERTEX = Identifier.withDefaultNamespace("core/entity");
+	private static final Identifier ITEM_VERTEX = Identifier.withDefaultNamespace("core/item");
 	private static final Identifier GLINT_VERTEX = Identifier.withDefaultNamespace("core/glint");
 	private static final Identifier PARTICLE_VERTEX = Identifier.withDefaultNamespace("core/particle");
 	private static final Identifier INSTANCED_ENTITY_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_entity");
@@ -234,6 +237,17 @@ public final class InstancedGpu {
 		if (renderType.format() != DefaultVertexFormat.ENTITY || renderType.primitiveTopology() != PrimitiveTopology.QUADS) {
 			return ModelInstancing.CPU_ONLY;
 		}
+		if (ITEM_VERTEX.equals(pipeline.getVertexShader())) {
+			DepthStencilState depth = pipeline.getDepthStencilState();
+			if (!InstancingPolicy.itemShadersVanilla()
+					|| depth == null || !depth.writeDepth()
+					|| depth.depthTest() != DepthStencilState.DEFAULT.depthTest()
+					|| depth.depthBiasConstant() != 0f || depth.depthBiasScaleFactor() != 0f
+					|| renderType.outputTarget() != OutputTarget.MAIN_TARGET) {
+				return ModelInstancing.CPU_ONLY;
+			}
+			return instancedModelPipeline(pipeline) != null ? ModelInstancing.INSTANCEABLE : ModelInstancing.CPU_ONLY;
+		}
 		return instancedModelPipeline(pipeline) != null ? ModelInstancing.INSTANCEABLE : ModelInstancing.CPU_ONLY;
 	}
 
@@ -364,6 +378,10 @@ public final class InstancedGpu {
 		if (GLINT_VERTEX.equals(base.getVertexShader())) {
 			return derive(MODEL_PIPELINES, base, GLINT_VERTEX, DefaultVertexFormat.POSITION_TEX, INSTANCED_GLINT_VERTEX,
 				MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_glint");
+		}
+		if (ITEM_VERTEX.equals(base.getVertexShader())) {
+			return derive(MODEL_PIPELINES, base, ITEM_VERTEX, DefaultVertexFormat.ENTITY, INSTANCED_ENTITY_VERTEX,
+				MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_item");
 		}
 		return derive(MODEL_PIPELINES, base, ENTITY_VERTEX, DefaultVertexFormat.ENTITY, INSTANCED_ENTITY_VERTEX,
 			MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_model");
@@ -841,5 +859,22 @@ public final class InstancedGpu {
 		InstanceBuffers.finish(ParticleGpuFrame.gpu, true);
 		ParticleGpuFrame.gpu = null;
 		ParticleGpuFrame.uploaded = false;
+	}
+
+	static boolean supportsItemInstancing() {
+		return !RenderSystem.getScissorStateForRenderTypeDraws().enabled();
+	}
+
+	static boolean isMainTarget(RenderType renderType) {
+		return renderType.outputTarget() == OutputTarget.MAIN_TARGET;
+	}
+
+	static boolean isItemRenderType(RenderType renderType) {
+		RenderPipeline pipeline = modelPipeline(renderType);
+		return pipeline != null && ITEM_VERTEX.equals(pipeline.getVertexShader());
+	}
+
+	static @Nullable RenderType standardItemGlintType() {
+		return RenderTypes.glint();
 	}
 }
