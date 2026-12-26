@@ -7,4 +7,7 @@ package com.ephemera.render.backend;
  */
 public interface VulkanSubmissionSingleStage {
 	boolean ephemera$tryPrependWaitSemaphore(long semaphore, long value, long stageMask);
+
+	/** Marks an unsubmitted builder abandoned so subsequent {@code destroy()} calls never submit it. */
+	void ephemera$abandonSubmission();
 }

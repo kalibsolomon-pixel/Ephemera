@@ -1,11 +1,13 @@
 package com.ephemera.mixin.client.gui;
 
 import com.ephemera.core.gui.TextDecorationRunMerger;
+import com.ephemera.mixin.ClientMixinIntrospection;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.PreparedTextCacheable;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.client.gui.font.TextRenderable;
+import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
 import net.minecraft.client.gui.font.glyphs.EffectGlyph;
 import net.minecraft.network.chat.Style;
 import org.spongepowered.asm.mixin.Mixin;
@@ -35,6 +37,27 @@ abstract class FontPreparedTextBuilderMixin implements PreparedTextCacheable {
 	@Unique private TextRenderable ephemera$lastStrikethrough;
 	@Unique private TextRenderable ephemera$lastUnderline;
 	@Unique private boolean ephemera$hasObfuscated;
+	@Unique private EffectGlyph ephemera$bgGlyph;
+	@Unique private TextRenderable ephemera$bgEffect;
+	@Unique private float ephemera$bgMinX;
+	@Unique private float ephemera$bgMinY;
+	@Unique private float ephemera$bgMaxX;
+	@Unique private float ephemera$bgMaxY;
+	@Unique private int ephemera$bgColor;
+	@Unique private static volatile int ephemera$bakedSheetClean = -1;
+
+	@Unique
+	private static boolean ephemera$canCacheEffect(EffectGlyph glyph) {
+		if (glyph == null || glyph.getClass() != BakedSheetGlyph.class) {
+			return false;
+		}
+		int clean = ephemera$bakedSheetClean;
+		if (clean < 0) {
+			clean = ClientMixinIntrospection.hasForeignMethodHooks(BakedSheetGlyph.class) ? 0 : 1;
+			ephemera$bakedSheetClean = clean;
+		}
+		return clean == 1;
+	}
 
 	// Pass-through @ModifyVariable instead of @Inject: runs on every glyph, and an @Inject on this
 	// boolean method allocated a CallbackInfoReturnable per glyph. Descriptor is identical in 26.2 and 26.3.
@@ -57,6 +80,37 @@ abstract class FontPreparedTextBuilderMixin implements PreparedTextCacheable {
 	)
 	private ArrayList<?> ephemera$presizeGlyphList(Operation<ArrayList<?>> original) {
 		return new ArrayList<>(32);
+	}
+
+	@WrapOperation(
+		method = "visit(Lnet/minecraft/client/gui/Font$GlyphVisitor;)V",
+		at = @At(value = "INVOKE", target = CREATE_EFFECT)
+	)
+	private TextRenderable ephemera$cacheBackgroundEffect(
+		EffectGlyph glyph, float minX, float minY, float maxX, float maxY, float depth,
+		int color, int shadowColor, float shadowOffset, Operation<TextRenderable> original
+	) {
+		if (depth == -0.01f && shadowColor == 0 && shadowOffset == 0.0f && ephemera$canCacheEffect(glyph)) {
+			TextRenderable cached = ephemera$bgEffect;
+			if (cached != null && ephemera$bgGlyph == glyph
+					&& ephemera$bgMinX == minX && ephemera$bgMinY == minY
+					&& ephemera$bgMaxX == maxX && ephemera$bgMaxY == maxY
+					&& ephemera$bgColor == color) {
+				return cached;
+			}
+			TextRenderable created = original.call(glyph, minX, minY, maxX, maxY, depth, color, shadowColor, shadowOffset);
+			if (created instanceof Record) {
+				ephemera$bgGlyph = glyph;
+				ephemera$bgEffect = created;
+				ephemera$bgMinX = minX;
+				ephemera$bgMinY = minY;
+				ephemera$bgMaxX = maxX;
+				ephemera$bgMaxY = maxY;
+				ephemera$bgColor = color;
+			}
+			return created;
+		}
+		return original.call(glyph, minX, minY, maxX, maxY, depth, color, shadowColor, shadowOffset);
 	}
 
 	@WrapOperation(method = ACCEPT, at = @At(value = "INVOKE", target = CREATE_EFFECT, ordinal = 0))

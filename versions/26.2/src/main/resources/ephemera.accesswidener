@@ -33,6 +33,7 @@ accessible	method	net/minecraft/client/renderer/state/gui/GuiRenderState$Node	<i
 accessible	field	net/minecraft/client/renderer/rendertype/RenderType	state	Lnet/minecraft/client/renderer/rendertype/RenderSetup;
 accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textures	Ljava/util/Map;
 accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	textureTransform	Lnet/minecraft/client/renderer/rendertype/TextureTransform;
+accessible	field	net/minecraft/client/renderer/rendertype/RenderSetup	layeringTransform	Lnet/minecraft/client/renderer/rendertype/LayeringTransform;
 accessible	class	net/minecraft/client/renderer/rendertype/RenderSetup$TextureBinding
 accessible	class	net/minecraft/server/level/ServerChunkCache$MainThreadExecutor
 accessible	class	net/minecraft/client/multiplayer/ClientChunkCache$Storage
@@ -43,3 +44,4 @@ accessible	class	net/minecraft/client/gui/GuiGraphicsExtractor$ScissorStack
 accessible	field	net/minecraft/client/gui/GuiGraphicsExtractor	guiRenderState	Lnet/minecraft/client/renderer/state/gui/GuiRenderState;
 accessible	field	net/minecraft/client/gui/GuiGraphicsExtractor	scissorStack	Lnet/minecraft/client/gui/GuiGraphicsExtractor$ScissorStack;
 accessible	method	net/minecraft/world/entity/Display$TextDisplay	getFlags	()B
+accessible	class	net/minecraft/client/renderer/entity/layers/EquipmentLayerRenderer$LayerTextureKey

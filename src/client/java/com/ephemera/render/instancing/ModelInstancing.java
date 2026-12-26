@@ -6,6 +6,7 @@ import com.ephemera.platform.ModelSubmitUv;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.List;
@@ -152,6 +153,10 @@ public final class ModelInstancing {
 	public static final class Cycle {
 		private final ArrayList<Batch> pool = new ArrayList<>();
 		private final ArrayList<Batch> active = new ArrayList<>();
+		/** Per-cycle deduplication of {@link RenderType#prepare()} while model-view and scissor stay unchanged. */
+		final Reference2ObjectOpenHashMap<RenderType, PreparedRenderType> preparedTypes = new Reference2ObjectOpenHashMap<>(16);
+		final Matrix4f preparedModelView = new Matrix4f();
+		boolean preparedModelViewValid;
 		private boolean open;
 		private long texels;
 		private long unpairedTexels;
@@ -185,6 +190,8 @@ public final class ModelInstancing {
 			texels = 0L;
 			unpairedTexels = 0L;
 			uploaded = false;
+			preparedTypes.clear();
+			preparedModelViewValid = false;
 			ModelGeometryCache.applyPendingClear();
 		}
 
@@ -200,6 +207,8 @@ public final class ModelInstancing {
 				}
 			}
 			active.clear();
+			preparedTypes.clear();
+			preparedModelViewValid = false;
 			forgetPoses();
 			open = false;
 			texels = 0L;
@@ -607,8 +616,8 @@ public final class ModelInstancing {
 		Batch batch = cycle.acquire();
 		batch.renderType = renderType;
 		batch.geometry = geometry;
-		// Vanilla prepares a render type when it opens its draw; this batch is that draw.
-		batch.prepared = renderType.prepare();
+		// Deduplicate RenderType.prepare() across groups/geometries within this single frame cycle.
+		batch.prepared = InstancedGpu.prepareModelRenderType(cycle, renderType);
 		int kind = InstancedGpu.classify(renderType);
 		if (kind == GLINT || kind == PATTERN) {
 			batches.add(batch);

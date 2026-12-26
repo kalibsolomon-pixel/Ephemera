@@ -1,15 +1,19 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.platform.RenderPlatform;
 import com.mojang.blaze3d.vulkan.VulkanDevice;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,19 +31,34 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanDxgiRetirementTest {
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Throwable {
+		var cfg = new EphemeraConfig();
+		cfg.captureOptimizationMode = EphemeraConfig.CaptureOptimizationMode.OFF;
+		setCaptureConfig(() -> cfg);
 		VulkanQueueWait.useTestOps(null);
 		VulkanDxgiAsyncPresenter.resetForTest();
 		VulkanAsyncPresenter.resetForTest();
 	}
 
 	@AfterEach
-	void tearDown() throws Exception {
+	void tearDown() throws Throwable {
 		VulkanQueueWait.useTestOps(null);
 		VulkanDxgiAsyncPresenter.resetForTest();
+		try {
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (Throwable ignored) {
+		}
 		VulkanAsyncPresenter.stopWorkersForTest();
 		VulkanAsyncPresenter.useTestHooks(null, null);
 		VulkanAsyncPresenter.resetForTest();
+		setCaptureConfig(null);
+	}
+
+	private static void setCaptureConfig(Supplier<EphemeraConfig> supplier) throws Throwable {
+		Class<?> service = Class.forName("com.ephemera.render.pacing.CaptureOptimizationService");
+		MethodHandles.privateLookupIn(service, MethodHandles.lookup())
+			.findStatic(service, "setConfigSupplierForTest", MethodType.methodType(void.class, Supplier.class))
+			.invoke(supplier);
 	}
 
 	@Test
@@ -702,6 +721,233 @@ final class VulkanDxgiRetirementTest {
 		waitRes.set(VK10.VK_SUCCESS);
 		assertEquals(VulkanQueueWait.Result.OK,
 			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "post-teardown"));
+	}
+
+	@Test
+	void vulkanLocalSignalIntervalDefaultsScaleSafelyByRingSize() {
+		assertEquals(1, VulkanDxgiAsyncPresenter.chooseSignalInterval(4), "4K ring=4 must keep signalInterval=1");
+		assertTrue(VulkanDxgiAsyncPresenter.chooseSignalBeforePresent(4), "4K ring=4 must keep signalBeforePresent=true");
+		assertEquals(1, VulkanDxgiAsyncPresenter.chooseSignalInterval(8), "1440p ring=8 must keep signalInterval=1");
+		assertTrue(VulkanDxgiAsyncPresenter.chooseSignalBeforePresent(8), "1440p ring=8 must keep signalBeforePresent=true");
+		assertEquals(1, VulkanDxgiAsyncPresenter.chooseSignalInterval(16), "720p/1080p ring=16 must keep default signalInterval=1 until promoted");
+		assertTrue(VulkanDxgiAsyncPresenter.chooseSignalBeforePresent(16), "720p/1080p ring=16 must keep default signalBeforePresent=true until promoted");
+	}
+
+	@Test
+	void workerTimelineHookFlushesPriorD3dSignalOnFirstWaitSliceAndSeparatesLane0RetryFromGpuDeadline() throws Exception {
+		CountDownLatch submitGate = new CountDownLatch(1);
+		AtomicLong gpuCounter = new AtomicLong(0L);
+		VulkanAsyncPresenter.useTestHooks(new VulkanAsyncPresenter.Backend() {
+			@Override
+			public void submit(VulkanQueue.Submission submission) {
+				try {
+					submitGate.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				gpuCounter.set(10L);
+			}
+			@Override public int present(VulkanAsyncPresenter.Jobs lane, VkQueue q, long sc, long sem, int img, long id) { return VK10.VK_SUCCESS; }
+			@Override public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice dev, long sc, long sem) { return VulkanAsyncPresenter.pack(VK10.VK_SUCCESS, 0); }
+		}, () -> {});
+
+		// Enqueue submit 10 while Lane 0 is blocked in simulated OOM retry longer than the 20 ms GPU deadline.
+		VulkanAsyncPresenter.enqueueSubmit(null, 10L);
+		AtomicInteger waitSlices = new AtomicInteger();
+		AtomicInteger flushCalls = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps ops = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override
+			public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) {
+				outVal[0] = gpuCounter.get();
+				return VK10.VK_SUCCESS;
+			}
+
+			@Override
+			public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) {
+				int n = waitSlices.incrementAndGet();
+				if (gpuCounter.get() >= targetVal) {
+					return VK10.VK_SUCCESS;
+				}
+				// Release Lane 0 after 6 slices (~30 ms > 20 ms GPU deadline, well within 500 ms submit-pending budget).
+				if (n == 6) {
+					submitGate.countDown();
+				}
+				try {
+					Thread.sleep(5L);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				return gpuCounter.get() >= targetVal ? VK10.VK_SUCCESS : VK10.VK_TIMEOUT;
+			}
+		};
+
+		long[] sems = {500L, 500L, 500L, 500L};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, ops, 0L, 5_000_000L, 20_000_000L, 500_000_000L, false);
+		try {
+			assertTrue(hook.awaitReady(0, 1L, 10L, new AtomicBoolean(false), flushCalls::incrementAndGet),
+				"Lane 0 retry must not exhaust the shorter DXGI GPU deadline");
+			assertFalse(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
+			assertFalse(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest());
+			assertEquals(1, flushCalls.get(), "stall flush callback must run once on first wait timeout slice");
+		} finally {
+			submitGate.countDown();
+			VulkanAsyncPresenter.awaitIdle();
+		}
+	}
+
+	@Test
+	void lane0TerminalFailureAbortsWorkerTimelineAndOmitsUnpublishedSubmitsFromRetiredImports() throws Exception {
+		AtomicInteger destroyed = new AtomicInteger();
+		AtomicLong counter = new AtomicLong(9L);
+		VulkanDxgiAsyncPresenter.RetiredOps retiredOps = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] outVal) { outVal[0] = counter.get(); return VK10.VK_SUCCESS; }
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { destroyed.incrementAndGet(); }
+		};
+		VulkanAsyncPresenter.useTestHooks(new VulkanAsyncPresenter.Backend() {
+			@Override
+			public void submit(VulkanQueue.Submission submission) {
+				throw new IllegalStateException("injected submit failure on 10");
+			}
+			@Override public int present(VulkanAsyncPresenter.Jobs lane, VkQueue q, long sc, long sem, int img, long id) { return VK10.VK_SUCCESS; }
+			@Override public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice dev, long sc, long sem) { return VulkanAsyncPresenter.pack(VK10.VK_SUCCESS, 0); }
+		}, () -> {});
+
+		// Submit 9 succeeded directly; submit 10 fails asynchronously on Lane 0.
+		VulkanAsyncPresenter.recordDirectSubmitArrival(9L, System.nanoTime());
+		VulkanAsyncPresenter.enqueueSubmit(null, 10L);
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+		assertTrue(VulkanAsyncPresenter.isSubmitFailed());
+		assertEquals(9L, VulkanAsyncPresenter.lastSubmittedIndex());
+
+		// WorkerTimelineHook waiting for unpublished submit 10 must abort immediately without arming workerVkTimedOut.
+		AtomicInteger waitCalls = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps hookOps = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) { outVal[0] = 9L; return VK10.VK_SUCCESS; }
+			@Override public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) {
+				waitCalls.incrementAndGet();
+				return VK10.VK_TIMEOUT;
+			}
+		};
+		long[] sems = {500L, 500L, 500L, 500L};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, hookOps, 0L, 2_000_000L, 50_000_000L, false);
+		assertFalse(hook.awaitReady(1, 6L, 10L, new AtomicBoolean(false)));
+		assertEquals(0, waitCalls.get(), "failed submit 10 must abort before entering vkWaitSemaphores");
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
+
+		// captureRetiredImports must record published submit 9 and omit unpublished submit 10 so reaping succeeds at counter=9!
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L}; // seq 5 -> val 9 (submitted), seq 6 -> val 10 (unpublished!)
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelinePendingCaptureForTest(
+			fakeDev, new long[]{1L, 2L, 3L, 4L}, new long[]{11L, 12L, 13L, 14L}, slotSems, slotVals, 6L, 4L, retiredOps));
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(1, destroyed.get(), "retired imports must reap at published counter=9 without hanging on unpublished submit 10");
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+	}
+
+	@Test
+	void lateSubmitSuccessAfterWorkerTimeoutPreservesImportsUntilGpuCatchesUp() throws Exception {
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		AtomicInteger destroyed = new AtomicInteger();
+		AtomicLong gpuCounter = new AtomicLong(9L);
+		VulkanDxgiAsyncPresenter.RetiredOps retiredOps = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] outVal) { outVal[0] = gpuCounter.get(); return VK10.VK_SUCCESS; }
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { destroyed.incrementAndGet(); }
+		};
+		VulkanAsyncPresenter.useTestHooks(new VulkanAsyncPresenter.Backend() {
+			@Override
+			public void submit(VulkanQueue.Submission submission) {
+				entered.countDown();
+				try {
+					release.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				// Late native vkQueueSubmit2KHR success AFTER the render-thread wait already timed out!
+			}
+			@Override public int present(VulkanAsyncPresenter.Jobs lane, VkQueue q, long sc, long sem, int img, long id) { return VK10.VK_SUCCESS; }
+			@Override public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice dev, long sc, long sem) { return VulkanAsyncPresenter.pack(VK10.VK_SUCCESS, 0); }
+		}, () -> {});
+
+		VulkanAsyncPresenter.workerWaitWarnNs = 5_000_000L;
+		VulkanAsyncPresenter.workerWaitTimeoutNs = 25_000_000L;
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = 25_000_000L;
+		VulkanAsyncPresenter.recordDirectSubmitArrival(9L, System.nanoTime());
+		VulkanAsyncPresenter.enqueueSubmit(null, 10L);
+		assertTrue(entered.await(5, TimeUnit.SECONDS), "Lane 0 must enter native submit");
+
+		// Render thread times out and arms submitFailed while submit 10 is still inside native vkQueueSubmit2KHR.
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+		assertTrue(VulkanAsyncPresenter.isSubmitFailed());
+		assertFalse(VulkanAsyncPresenter.isSubmitPositivelyUnpublished(10L),
+			"in-flight native submit 10 must NOT be classified as unpublished");
+
+		// Native submit 10 now returns success late while GPU counter is still at 9.
+		release.countDown();
+		long waitEnd = System.nanoTime() + 2_000_000_000L;
+		while (!VulkanAsyncPresenter.isIdle() && System.nanoTime() < waitEnd) {
+			Thread.sleep(1L);
+		}
+		assertTrue(VulkanAsyncPresenter.isIdle(), "Lane 0 should finish cleanly after late submit returns");
+		assertEquals(10L, VulkanAsyncPresenter.lastAcceptedIndex(), "late native success must publish lastAcceptedIndex");
+		assertFalse(VulkanAsyncPresenter.isSubmitPositivelyUnpublished(10L),
+			"late-accepted submit 10 must stay protected for deferred retirement");
+		assertTrue(VulkanAsyncPresenter.isSubmitPositivelyUnpublished(11L),
+			"never-submitted index 11 remains positively unpublished");
+
+		// captureRetiredImports must retain submit 10 and NOT free GPU-referenced imports while gpuCounter == 9!
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L};
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelinePendingCaptureForTest(
+			fakeDev, new long[]{1L, 2L, 3L, 4L}, new long[]{11L, 12L, 13L, 14L}, slotSems, slotVals, 6L, 4L, retiredOps));
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(0, destroyed.get(), "imports referenced by late-accepted submit 10 must NOT be freed while gpuCounter=9");
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+
+		// Once GPU finishes submit 10 (gpuCounter=10), deferred reaping frees the imports safely.
+		gpuCounter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(1, destroyed.get(), "imports must reap once GPU completes late-accepted submit 10");
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+	}
+
+	@Test
+	void rejectedEnqueueAbandonsSubmissionBuilderAndResetPreservesGpuDrainTimeout() throws Exception {
+		// Verify resetSubmittedIndex preserves gpuDrainTimedOut so surface teardown still skips blocking waits.
+		VulkanAsyncPresenter.markGpuDrainTimedOut();
+		VulkanAsyncPresenter.resetSubmittedIndex();
+		assertTrue(VulkanAsyncPresenter.isGpuDrainTimedOut(),
+			"encoder destroy resetSubmittedIndex must not erase a gpuDrainTimedOut needed by surface close");
+		VulkanAsyncPresenter.clearGpuDrainTimedOut();
+
+		// Verify rejected enqueue throws cleanly and our submission-abandonment contract flags the builder closed.
+		VulkanAsyncPresenter.useTestHooks(new VulkanAsyncPresenter.Backend() {
+			@Override public void submit(VulkanQueue.Submission submission) { throw new IllegalStateException("fail 1"); }
+			@Override public int present(VulkanAsyncPresenter.Jobs lane, VkQueue q, long sc, long sem, int img, long id) { return VK10.VK_SUCCESS; }
+			@Override public long acquire(VulkanAsyncPresenter.Jobs lane, VkDevice dev, long sc, long sem) { return VulkanAsyncPresenter.pack(VK10.VK_SUCCESS, 0); }
+		}, () -> {});
+		VulkanAsyncPresenter.enqueueSubmit(null, 1L);
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+		assertTrue(VulkanAsyncPresenter.isSubmitFailed());
+
+		AtomicInteger abandonCalls = new AtomicInteger();
+		VulkanSubmissionSingleStage fakeBuilder = new VulkanSubmissionSingleStage() {
+			@Override public boolean ephemera$tryPrependWaitSemaphore(long s, long v, long m) { return false; }
+			@Override public void ephemera$abandonSubmission() { abandonCalls.incrementAndGet(); }
+		};
+		assertThrows(IllegalStateException.class, () -> {
+			try {
+				VulkanAsyncPresenter.enqueueSubmit(null, 2L);
+			} catch (Throwable t) {
+				fakeBuilder.ephemera$abandonSubmission();
+				throw t;
+			}
+		});
+		assertEquals(1, abandonCalls.get(), "rejected enqueue must abandon the unsubmitted builder before propagating");
 	}
 
 	@SuppressWarnings("unchecked")

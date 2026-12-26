@@ -97,4 +97,10 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 		}
 		return stages.size() == 1;
 	}
+
+	@Override
+	public void ephemera$abandonSubmission() {
+		this.ephemera$submitFailed = true;
+		this.closed = true;
+	}
 }

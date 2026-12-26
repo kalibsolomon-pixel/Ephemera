@@ -589,7 +589,7 @@
  		VulkanLowLatencyRuntime.registerEncoder(this);
  		// Fallback end timestamp if a frame submitted without blitFromTexture (e.g. minimized/headless).
  		if (ephemera$tsStartWritten) {
-@@ -1255,9 +793,6 @@
+@@ -1269,9 +807,6 @@
  	/** {@code destroy()} closes the submission + waits the queue; {@code getTimestampNow()} submits directly. */
  	@Inject(method = "destroy", at = @At("HEAD"))
  	private void ephemera$drainAsyncQueueOnDestroy(CallbackInfo ci) {
@@ -599,7 +599,7 @@
  		VulkanLowLatencyRuntime.unregisterEncoder(this);
  		Throwable drainErr = null;
  		try {
-@@ -1282,8 +817,6 @@
+@@ -1305,8 +840,6 @@
  
  	@Inject(method = "getTimestampNow", at = @At("HEAD"))
  	private void ephemera$drainAsyncQueueOnTimestamp(CallbackInfoReturnable<Long> cir) {
@@ -608,7 +608,7 @@
  		VulkanAsyncPresenter.awaitIdle();
  	}
  
-@@ -1307,9 +840,6 @@
+@@ -1330,9 +863,6 @@
  		if (scratch != 0L) {
  			ephemera$scratch = 0L;
  			MemoryUtil.nmemFree(scratch);
@@ -618,7 +618,7 @@
  		}
  	}
  
-@@ -1466,13 +996,8 @@
+@@ -1489,13 +1019,8 @@
  		}
  	}
  
@@ -632,7 +632,7 @@
  		VulkanRenderPass closing = currentRenderPass;
  		original.call();
  		if (closing instanceof VulkanRenderPassBridge bridge) {
-@@ -1483,25 +1008,6 @@
+@@ -1506,25 +1031,6 @@
  				bridge.ephemera$releaseBindings();
  			}
  		}
@@ -658,7 +658,7 @@
  	}
  
  	@WrapOperation(
-@@ -1556,7 +1062,6 @@
+@@ -1579,7 +1085,6 @@
  			ci.cancel();
  			return;
  		}
@@ -666,7 +666,7 @@
  		if (!VulkanModernCapabilities.modernSyncActive()) {
  			return;
  		}
-@@ -1604,8 +1109,6 @@
+@@ -1627,8 +1132,6 @@
  	@Inject(method = "writeToTexture", at = @At("HEAD"))
  	private void ephemera$syncBeforeWriteTexture(GpuTexture texture, ByteBuffer data, int mip, int depthOrLayer,
  												 int x, int y, int width, int height, CallbackInfo ci) {
@@ -675,7 +675,7 @@
  		if (VulkanModernCapabilities.modernSyncActive()) {
  			// Whole image: sub-rectangle writes share one layout and are not split by range.
  			long handle = texture instanceof VulkanGpuTexture vk ? vk.vkImage() : 0L;
-@@ -1630,7 +1133,6 @@
+@@ -1653,7 +1156,6 @@
  	 */
  	@Inject(method = "copyToBuffer", at = @At("HEAD"), cancellable = true)
  	private void ephemera$syncBeforeCopyBuffer(GpuBufferSlice src, GpuBufferSlice dst, CallbackInfo ci) {
@@ -683,7 +683,7 @@
  		if (!VulkanModernCapabilities.modernSyncActive()) {
  			return;
  		}
-@@ -1670,125 +1172,15 @@
+@@ -1693,125 +1195,15 @@
  		}
  	}
  
@@ -811,7 +811,7 @@
  	}
  
  	@WrapOperation(
-@@ -1808,19 +1200,17 @@
+@@ -1831,19 +1223,17 @@
  	// --- GPU-to-CPU readback (screenshots / pixel reads): flush first, then narrow transfer->host barrier ---
  
  	@Inject(

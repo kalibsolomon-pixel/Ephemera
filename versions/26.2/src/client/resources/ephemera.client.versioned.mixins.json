@@ -75,6 +75,7 @@
     "culling.ShadowFeatureRendererMixin",
     "engine.CameraFluidFastMixin",
     "engine.ClientLevelEntityTickMixin",
+    "engine.EquipmentLayerRendererFastMixin",
     "engine.LevelRendererOutlineFastMixin",
     "engine.LightmapShaderReloadMixin",
     "engine.MinecraftPrePresentPacingMixin",

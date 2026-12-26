@@ -331,10 +331,14 @@ final class PresentPipelineOrderTest {
 		}
 		assertTrue(consumed, "render thread did not observe submit failure");
 
-		// Even if submitFailure is cleared and another submit is queued after asyncError was consumed,
-		// sticky submitFailed must block both further submits and frame 11's present without hanging lane 1.
+		// Even if submitFailure is cleared and another submit is attempted after asyncError was consumed,
+		// sticky submitFailed must reject the new enqueue with the retained root cause and block frame 11's
+		// present without hanging lane 1.
+		Throwable originalFailure = submitFailure;
 		submitFailure = null;
-		VulkanAsyncPresenter.enqueueSubmit(null, 13L);
+		IllegalStateException rejected = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.enqueueSubmit(null, 13L));
+		assertEquals(originalFailure, rejected.getCause());
 		presentGate.countDown();
 
 		long idleStart = System.nanoTime();
@@ -346,9 +350,11 @@ final class PresentPipelineOrderTest {
 		assertTrue(VulkanAsyncPresenter.isSubmitted(10L));
 		VulkanAsyncPresenter.awaitSubmitted(10L);
 		assertFalse(VulkanAsyncPresenter.isSubmitted(11L));
-		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(11L));
+		IllegalStateException err11 = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(11L));
+		assertEquals(originalFailure, err11.getCause());
 		assertFalse(VulkanAsyncPresenter.isSubmitted(13L));
-		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(13L));
+		IllegalStateException err13 = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(13L));
+		assertEquals(originalFailure, err13.getCause());
 	}
 
 	@Test
@@ -426,6 +432,41 @@ final class PresentPipelineOrderTest {
 		assertTrue(VulkanAsyncPresenter.isIdle());
 		VulkanAsyncPresenter.awaitIdle();
 		assertFalse(VulkanAsyncPresenter.isWorkerTimedOut(), "early-return awaitIdle must clear stale workerTimedOut");
+	}
+
+	@Test
+	void stickyTerminalSubmitErrorSurvivesAwaitIdleAndRejectsSubsequentEnqueuesAndAwaits() {
+		IllegalStateException rootCause = new IllegalStateException("synthetic OOM/device-lost");
+		submitFailure = rootCause;
+		VulkanAsyncPresenter.enqueueSubmit(null, 30L);
+		RuntimeException first = assertThrows(RuntimeException.class, VulkanAsyncPresenter::awaitIdle);
+		assertEquals(rootCause, first);
+		assertTrue(VulkanAsyncPresenter.isSubmitFailed());
+		assertEquals(rootCause, VulkanAsyncPresenter.terminalSubmitError());
+
+		// Subsequent enqueueSubmit must reject immediately with the retained original cause instead of silently dropping work.
+		IllegalStateException onEnqueue = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.enqueueSubmit(null, 31L));
+		assertEquals(rootCause, onEnqueue.getCause());
+
+		// Subsequent awaitSubmitted on unpublished indices must also surface the retained original cause.
+		IllegalStateException onAwait = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.awaitSubmitted(30L));
+		assertEquals(rootCause, onAwait.getCause());
+	}
+
+	@Test
+	void isSubmitPendingForTracksLiveLane0RetriesUntilPublishedOrFailed() throws Exception {
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 40L);
+		try {
+			assertTrue(VulkanAsyncPresenter.isSubmitPendingFor(40L), "live queued Lane 0 submit must report pending");
+			assertFalse(VulkanAsyncPresenter.isSubmitPendingFor(Long.MIN_VALUE));
+		} finally {
+			submitGate.countDown();
+		}
+		VulkanAsyncPresenter.awaitSubmitted(40L);
+		assertFalse(VulkanAsyncPresenter.isSubmitPendingFor(40L), "published submit must no longer report pending");
 	}
 
 	@Test

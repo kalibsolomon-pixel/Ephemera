@@ -114,6 +114,14 @@ public final class Win32DxgiFlipCore {
 	public interface BeforeCopyHook {
 		/** Returns {@code true} once the source shared texture is GPU-ready for D3D11 reading. */
 		boolean awaitReady(int slot, long seq, long token, AtomicBoolean stopFlag);
+
+		/**
+		 * Overload receiving a worker-thread callback that signals and flushes any prior presented
+		 * D3D11 frame if waiting on the source GPU takes longer than one wait slice.
+		 */
+		default boolean awaitReady(int slot, long seq, long token, AtomicBoolean stopFlag, Runnable flushPendingSignal) {
+			return awaitReady(slot, seq, token, stopFlag);
+		}
 	}
 
 	// Lazy native libraries (loaded once on Windows).
@@ -238,8 +246,13 @@ public final class Win32DxgiFlipCore {
 	private long[] queueTokens;
 	private final AtomicLong enqueuedSeq = new AtomicLong(0L);
 	private final AtomicLong presentedSeq = new AtomicLong(0L);
+	private final AtomicLong flushedSignaledSeq = new AtomicLong(0L);
 	private final AtomicLong quiesceTarget = new AtomicLong(0L);
 	private final AtomicLong quiesceAck = new AtomicLong(0L);
+	// Worker-thread-only D3D11 fence tracking for flushing pending signals during long beforeCopyHook waits.
+	private long workerPresentedSeq;
+	private long workerLastSignaled;
+	private boolean workerSignalNeedsFlush;
 	private static final int FAIL_NONE = 0;
 	private static final int FAIL_FATAL = 1;
 	private static final int FAIL_BEFORE_COPY = 2;
@@ -539,6 +552,8 @@ public final class Win32DxgiFlipCore {
 	}
 	public String failureReason() { return failureReason; }
 	public long presentedSeq() { return presentedSeq.get(); }
+	/** Highest sequence whose {@code d3dDxDoneFence} signal has been submitted/flushed to WDDM. */
+	public long flushedSignaledSeq() { return flushedSignaledSeq.get(); }
 	public long enqueuedSeq() { return enqueuedSeq.get(); }
 	public long cachedCompletedFence() { return cachedCompletedFence; }
 	public int lastWaitStallPhase() { return lastWaitStallPhase; }
@@ -1055,6 +1070,34 @@ public final class Win32DxgiFlipCore {
 		workerFailed.set(true);
 	}
 
+	/**
+	 * Worker-thread-only: signals and flushes {@code d3dDxDoneFence} through the latest presented
+	 * sequence if an odd frame (skipped under {@code signalInterval > 1}) or a post-Present signal
+	 * has not yet been flushed to WDDM.
+	 */
+	private boolean flushPendingD3dSignalOnWorker(String context) {
+		long pres = workerPresentedSeq;
+		if (pres <= 0L || d3dContext4 == 0L || d3dDxDoneFence == 0L || pCtxSignal == 0L || pCtxFlush == 0L) {
+			return true;
+		}
+		if (workerLastSignaled < pres) {
+			int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, pres, pCtxSignal);
+			if (hr < 0) {
+				markFailed(context + " Signal hr=0x" + Integer.toHexString(hr));
+				return false;
+			}
+			JNI.callPV(d3dContext4, pCtxFlush);
+			workerLastSignaled = pres;
+			workerSignalNeedsFlush = false;
+			flushedSignaledSeq.set(pres);
+		} else if (workerSignalNeedsFlush) {
+			JNI.callPV(d3dContext4, pCtxFlush);
+			workerSignalNeedsFlush = false;
+			flushedSignaledSeq.set(workerLastSignaled);
+		}
+		return true;
+	}
+
 	private void workerLoop() {
 		try {
 			if (WORKER_NORMAL_PRIO) {
@@ -1064,8 +1107,10 @@ public final class Win32DxgiFlipCore {
 			}
 			setWorkerPhase(PHASE_IDLE, 0L);
 			long cur = 0L;
-			long lastSignaled = 0L;
-			boolean signalNeedsFlush = false;
+			workerPresentedSeq = 0L;
+			workerLastSignaled = 0L;
+			workerSignalNeedsFlush = false;
+			final Runnable flushHookSignal = () -> flushPendingD3dSignalOnWorker("BeforeCopy stall");
 			while (true) {
 				if (workerStop.get()) {
 					break;
@@ -1077,18 +1122,8 @@ public final class Win32DxgiFlipCore {
 					}
 					long qTarget = quiesceTarget.get();
 					if (qTarget > quiesceAck.get() && cur >= qTarget) {
-						if (lastSignaled < cur) {
-							int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, cur, pCtxSignal);
-							if (hr < 0) {
-								markFailed("Idle quiesce Signal hr=0x" + Integer.toHexString(hr));
-								break;
-							}
-							JNI.callPV(d3dContext4, pCtxFlush);
-							lastSignaled = cur;
-							signalNeedsFlush = false;
-						} else if (signalNeedsFlush) {
-							JNI.callPV(d3dContext4, pCtxFlush);
-							signalNeedsFlush = false;
+						if (!flushPendingD3dSignalOnWorker("Idle quiesce")) {
+							break;
 						}
 						quiesceAck.set(cur);
 						// Remain cleanly parked until new frames arrive or shutdown.
@@ -1134,7 +1169,10 @@ public final class Win32DxgiFlipCore {
 				long t0 = diag ? System.nanoTime() : 0L;
 				if (beforeCopyHook != null) {
 					setWorkerPhase(PHASE_VK_WAIT, seq);
-					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop)) {
+					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop, flushHookSignal)) {
+						// Ensure any prior presented odd/post-Present frame has a flushed D3D11 fence
+						// before marking the worker failed so transient Vulkan recovery sees true D3D11 progress.
+						flushPendingD3dSignalOnWorker("BeforeCopy exit");
 						if (!workerStop.get()) {
 							markFailed(FAIL_BEFORE_COPY, "beforeCopyHook failed on seq=" + seq);
 						}
@@ -1155,7 +1193,7 @@ public final class Win32DxgiFlipCore {
 						markFailed("Signal(before) hr=0x" + Integer.toHexString(hr));
 						break;
 					}
-					lastSignaled = seq;
+					workerLastSignaled = seq;
 				}
 				if (DUMP_BMP_PATH != null && !bmpDumped && seq == DUMP_BMP_FRAME) {
 					bmpDumped = true;
@@ -1174,10 +1212,14 @@ public final class Win32DxgiFlipCore {
 				long tPres0 = diag ? System.nanoTime() : 0L;
 				setWorkerPhase(PHASE_PRESENT, seq);
 				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);
-				signalNeedsFlush = false;
+				workerSignalNeedsFlush = false;
 				if (hr < 0) {
 					markFailed("Present hr=0x" + Integer.toHexString(hr));
 					break;
+				}
+				// Present() flushes any earlier Signal(after) AND any Signal(before) queued on this frame.
+				if (workerLastSignaled > flushedSignaledSeq.get()) {
+					flushedSignaledSeq.set(workerLastSignaled);
 				}
 				if (!signalBeforePresent && shouldSignal) {
 					setWorkerPhase(PHASE_SIGNAL, seq);
@@ -1186,10 +1228,11 @@ public final class Win32DxgiFlipCore {
 						markFailed("Signal(after) hr=0x" + Integer.toHexString(hr));
 						break;
 					}
-					lastSignaled = seq;
-					signalNeedsFlush = true;
+					workerLastSignaled = seq;
+					workerSignalNeedsFlush = true;
 				}
 				long tEnd = diag ? System.nanoTime() : 0L;
+				workerPresentedSeq = seq;
 				presentedSeq.set(seq);
 				setWorkerPhase(PHASE_IDLE, seq);
 				if (diag) {

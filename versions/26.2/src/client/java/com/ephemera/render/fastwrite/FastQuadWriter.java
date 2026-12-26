@@ -78,6 +78,25 @@ public final class FastQuadWriter {
 	private static final ItemRunCacheEntry[] ITEM_RUN_CACHE = new ItemRunCacheEntry[ITEM_CACHE_SLOTS];
 	private static ItemRunCacheEntry lastBaseRunEntry;
 
+	// Group-local base->foil transformed XYZ scratch for ItemFeatureRenderer.buildGroup():
+	// buildGroup() processes ALL base submits in loop 1 and ALL foil submits in loop 2, so a
+	// 4-slot cache thrashes on crowds. Recording compact 12-byte/vertex (tx,ty,tz) only for
+	// STANDARD-foiled base runs lets loop 2 reuse exact transformed positions in O(1) cursor order.
+	private static final int GROUP_MAX_RUNS = 512;
+	private static final int GROUP_XYZ_MAX_BYTES = 1_048_576; // 1 MiB (~21,845 quads)
+	private static final CachedItemQuadList[] GROUP_CACHED = new CachedItemQuadList[GROUP_MAX_RUNS];
+	private static final int[] GROUP_START = new int[GROUP_MAX_RUNS];
+	private static final int[] GROUP_END = new int[GROUP_MAX_RUNS];
+	private static final int[] GROUP_BYTE_OFF = new int[GROUP_MAX_RUNS];
+	private static final int[] GROUP_POSE_BITS = new int[GROUP_MAX_RUNS * 12];
+	private static long groupXyzAddr;
+	private static int groupXyzCapBytes;
+	private static int groupXyzUsedBytes;
+	private static int groupRunCount;
+	private static int groupFoilCursor;
+	private static boolean inItemGroup;
+	private static int itemCacheMissStreak;
+
 	static {
 		for (int i = 0; i < ITEM_CACHE_SLOTS; i++) {
 			ITEM_RUN_CACHE[i] = new ItemRunCacheEntry();
@@ -169,9 +188,130 @@ public final class FastQuadWriter {
 		return h & (ITEM_CACHE_SLOTS - 1);
 	}
 
+	/** Begins a render-thread {@code ItemFeatureRenderer.buildGroup} pass for group-local base->foil XYZ reuse. */
+	public static void beginItemGroup() {
+		if (!isRenderThreadFast()) {
+			return;
+		}
+		for (int i = 0; i < groupRunCount; i++) {
+			GROUP_CACHED[i] = null;
+		}
+		inItemGroup = true;
+		groupRunCount = 0;
+		groupFoilCursor = 0;
+		groupXyzUsedBytes = 0;
+		itemCacheMissStreak = 0;
+	}
+
+	/** Ends a render-thread {@code ItemFeatureRenderer.buildGroup} pass and drops all model references. */
+	public static void endItemGroup() {
+		if (!inItemGroup) {
+			return;
+		}
+		for (int i = 0; i < groupRunCount; i++) {
+			GROUP_CACHED[i] = null;
+		}
+		groupRunCount = 0;
+		groupFoilCursor = 0;
+		groupXyzUsedBytes = 0;
+		inItemGroup = false;
+	}
+
+	private static long reserveGroupXyz(CachedItemQuadList cached, int start, int end, Matrix4f m) {
+		int idx = groupRunCount;
+		if (idx >= GROUP_MAX_RUNS) {
+			return 0L;
+		}
+		int bytes = (end - start) * 48; // 4 vertices * 3 floats * 4 bytes
+		int off = groupXyzUsedBytes;
+		int needed = off + bytes;
+		if (bytes <= 0 || needed > GROUP_XYZ_MAX_BYTES) {
+			return 0L;
+		}
+		if (needed > groupXyzCapBytes || groupXyzAddr == 0L) {
+			int nextCap = Math.min(GROUP_XYZ_MAX_BYTES, Math.max(needed, Math.max(16384, groupXyzCapBytes << 1)));
+			long nextAddr = groupXyzAddr != 0L ? MemoryUtil.nmemRealloc(groupXyzAddr, nextCap) : MemoryUtil.nmemAlloc(nextCap);
+			if (nextAddr == 0L) {
+				return 0L;
+			}
+			groupXyzAddr = nextAddr;
+			groupXyzCapBytes = nextCap;
+		}
+		GROUP_CACHED[idx] = cached;
+		GROUP_START[idx] = start;
+		GROUP_END[idx] = end;
+		GROUP_BYTE_OFF[idx] = off;
+		int pb = idx * 12;
+		GROUP_POSE_BITS[pb] = Float.floatToRawIntBits(m.m00());
+		GROUP_POSE_BITS[pb + 1] = Float.floatToRawIntBits(m.m01());
+		GROUP_POSE_BITS[pb + 2] = Float.floatToRawIntBits(m.m02());
+		GROUP_POSE_BITS[pb + 3] = Float.floatToRawIntBits(m.m10());
+		GROUP_POSE_BITS[pb + 4] = Float.floatToRawIntBits(m.m11());
+		GROUP_POSE_BITS[pb + 5] = Float.floatToRawIntBits(m.m12());
+		GROUP_POSE_BITS[pb + 6] = Float.floatToRawIntBits(m.m20());
+		GROUP_POSE_BITS[pb + 7] = Float.floatToRawIntBits(m.m21());
+		GROUP_POSE_BITS[pb + 8] = Float.floatToRawIntBits(m.m22());
+		GROUP_POSE_BITS[pb + 9] = Float.floatToRawIntBits(m.m30());
+		GROUP_POSE_BITS[pb + 10] = Float.floatToRawIntBits(m.m31());
+		GROUP_POSE_BITS[pb + 11] = Float.floatToRawIntBits(m.m32());
+		groupRunCount = idx + 1;
+		groupXyzUsedBytes = needed;
+		return groupXyzAddr + off;
+	}
+
+	private static boolean groupEntryMatches(int idx, CachedItemQuadList cached, int start, int end, Matrix4f m) {
+		if (GROUP_CACHED[idx] != cached || GROUP_START[idx] != start || GROUP_END[idx] != end) {
+			return false;
+		}
+		int pb = idx * 12;
+		return GROUP_POSE_BITS[pb] == Float.floatToRawIntBits(m.m00())
+			&& GROUP_POSE_BITS[pb + 1] == Float.floatToRawIntBits(m.m01())
+			&& GROUP_POSE_BITS[pb + 2] == Float.floatToRawIntBits(m.m02())
+			&& GROUP_POSE_BITS[pb + 3] == Float.floatToRawIntBits(m.m10())
+			&& GROUP_POSE_BITS[pb + 4] == Float.floatToRawIntBits(m.m11())
+			&& GROUP_POSE_BITS[pb + 5] == Float.floatToRawIntBits(m.m12())
+			&& GROUP_POSE_BITS[pb + 6] == Float.floatToRawIntBits(m.m20())
+			&& GROUP_POSE_BITS[pb + 7] == Float.floatToRawIntBits(m.m21())
+			&& GROUP_POSE_BITS[pb + 8] == Float.floatToRawIntBits(m.m22())
+			&& GROUP_POSE_BITS[pb + 9] == Float.floatToRawIntBits(m.m30())
+			&& GROUP_POSE_BITS[pb + 10] == Float.floatToRawIntBits(m.m31())
+			&& GROUP_POSE_BITS[pb + 11] == Float.floatToRawIntBits(m.m32());
+	}
+
+	private static long findGroupXyz(CachedItemQuadList cached, int start, int end, Matrix4f m) {
+		int n = groupRunCount;
+		if (n == 0 || groupXyzAddr == 0L) {
+			return 0L;
+		}
+		int cur = groupFoilCursor;
+		if (cur < n && groupEntryMatches(cur, cached, start, end, m)) {
+			groupFoilCursor = cur + 1;
+			return groupXyzAddr + GROUP_BYTE_OFF[cur];
+		}
+		for (int i = cur + 1; i < n; i++) {
+			if (groupEntryMatches(i, cached, start, end, m)) {
+				groupFoilCursor = i + 1;
+				return groupXyzAddr + GROUP_BYTE_OFF[i];
+			}
+		}
+		for (int i = 0; i < cur && i < n; i++) {
+			if (groupEntryMatches(i, cached, start, end, m)) {
+				return groupXyzAddr + GROUP_BYTE_OFF[i];
+			}
+		}
+		return 0L;
+	}
+
 	/** Clears cached held-item vertex slices on world/resource unload (render thread). */
 	public static void clearItemRunCache() {
+		endItemGroup();
+		itemCacheMissStreak = 0;
 		lastBaseRunEntry = null;
+		if (groupXyzAddr != 0L) {
+			MemoryUtil.nmemFree(groupXyzAddr);
+			groupXyzAddr = 0L;
+			groupXyzCapBytes = 0;
+		}
 		for (int i = 0; i < ITEM_CACHE_SLOTS; i++) {
 			ItemRunCacheEntry e = ITEM_RUN_CACHE[i];
 			e.cached = null;
@@ -217,11 +357,23 @@ public final class FastQuadWriter {
 	/** Overload for {@link CachedItemQuadList} callers that already stamped sprites and know the per-run direction mask. */
 	public static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, CachedItemQuadList cached,
 			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords) {
-		return writeItemRun(consumer, pose, cached, start, end, runDirMask, tintLayers, lightCoords, overlayCoords, false);
+		return writeItemRun(consumer, pose, cached, start, end, runDirMask, tintLayers, lightCoords, overlayCoords, false, false);
+	}
+
+	/** Overload also recording group-local transformed XYZ when a matching STANDARD foil run follows in the same group. */
+	public static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, CachedItemQuadList cached,
+			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords, boolean recordForFoil) {
+		return writeItemRun(consumer, pose, cached, start, end, runDirMask, tintLayers, lightCoords, overlayCoords, false, recordForFoil);
 	}
 
 	private static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
 			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords, boolean trackSprites) {
+		return writeItemRun(consumer, pose, quads, start, end, runDirMask, tintLayers, lightCoords, overlayCoords, trackSprites, false);
+	}
+
+	private static boolean writeItemRun(VertexConsumer consumer, PoseStack.Pose pose, List<BakedQuad> quads,
+			int start, int end, int runDirMask, int[] tintLayers, int lightCoords, int overlayCoords, boolean trackSprites,
+			boolean recordForFoil) {
 		int count = end - start;
 		if (count <= 0 || pose == null || !((Object) pose instanceof PoseAccess access)) {
 			return false;
@@ -252,7 +404,8 @@ public final class FastQuadWriter {
 				cached.stampSprites(start, end);
 			}
 			endAddr = writeCachedItemRun(address, stride, pose, access.ephemera$trustedNormals(), cached,
-				start, end, runDirMask, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight);
+				start, end, runDirMask, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight,
+				recordForFoil);
 		} else {
 			endAddr = writeGenericItemRun(address, stride, pose, access.ephemera$trustedNormals(), quads,
 				cached != null ? cached.array : null, cached != null ? cached.slanted : null,
@@ -284,7 +437,7 @@ public final class FastQuadWriter {
 
 	private static long writeCachedItemRun(long address, int stride, PoseStack.Pose pose, boolean trusted,
 			CachedItemQuadList cached, int start, int end, int runDirMask, int[] tintLayers, int lightCoords,
-			int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight) {
+			int packedOverlay, int packedBaseLight, long overlayLow, long baseOverlayAndLight, boolean recordForFoil) {
 		CachedItemQuadList.FastMeta meta = cached.fastMeta();
 		if (cached.slanted == null && meta.emissions == null
 			&& (meta.tintIndices == null || tintLayers == null || tintLayers.length == 0)) {
@@ -296,14 +449,29 @@ public final class FastQuadWriter {
 				ItemRunCacheEntry entry = ITEM_RUN_CACHE[itemCacheSlot(cached, start, 0)];
 				if (entry.matchesEntity(cached, start, end, stride, -1, packedOverlay, packedBaseLight, trusted, mat, nMat)) {
 					MemoryUtil.memCopy(entry.addr, address, byteLen);
+					itemCacheMissStreak = 0;
 					lastBaseRunEntry = entry;
+					if (recordForFoil && inItemGroup) {
+						long xyzOut = reserveGroupXyz(cached, start, end, mat);
+						if (xyzOut != 0L) {
+							copyEntityXyzToGroup(entry.addr, stride, xyzOut, count);
+						}
+					}
 					return address + byteLen;
+				}
+				if (inItemGroup) {
+					itemCacheMissStreak++;
 				}
 				int mask = runDirMask >= 0 ? runDirMask : meta.dirMask;
 				int[] normals = fillCardinalNormals(nMat, trusted, mask);
-				long endAddr = writeCachedEntityUniform(address, stride, mat, meta, normals, start, end,
-					-1, packedOverlay, packedBaseLight, baseOverlayAndLight);
-				if (entry.ensureCapacity(byteLen)) {
+				long xyzOut = (recordForFoil && inItemGroup) ? reserveGroupXyz(cached, start, end, mat) : 0L;
+				long endAddr = xyzOut != 0L
+					? writeCachedEntityUniformAndSaveXyz(address, stride, xyzOut, mat, meta, normals, start, end,
+						-1, packedOverlay, packedBaseLight, baseOverlayAndLight)
+					: writeCachedEntityUniform(address, stride, mat, meta, normals, start, end,
+						-1, packedOverlay, packedBaseLight, baseOverlayAndLight);
+				// Avoid thrashing the 4-slot cache with wasted memCopys across crowded moving items.
+				if ((!inItemGroup || itemCacheMissStreak <= 4) && entry.ensureCapacity(byteLen)) {
 					MemoryUtil.memCopy(address, entry.addr, byteLen);
 					entry.cached = cached;
 					entry.start = start;
@@ -330,6 +498,112 @@ public final class FastQuadWriter {
 		int[] normals = fillCardinalNormals(pose.normal(), trusted, mask);
 		return writeCachedItemComplex(address, stride, pose.pose(), pose.normal(), trusted, meta, cached.slanted,
 			normals, start, end, tintLayers, lightCoords, packedOverlay, packedBaseLight, overlayLow, baseOverlayAndLight);
+	}
+
+	private static void copyEntityXyzToGroup(long srcAddr, int srcStride, long dstXyz, int quads) {
+		for (int v = 0, total = quads << 2; v < total; v++) {
+			MemoryUtil.memPutLong(dstXyz, MemoryUtil.memGetLong(srcAddr));
+			MemoryUtil.memPutInt(dstXyz + 8, MemoryUtil.memGetInt(srcAddr + 8));
+			srcAddr += srcStride;
+			dstXyz += 12L;
+		}
+	}
+
+	private static long writeCachedEntityUniformAndSaveXyz(long address, int stride, long xyzOut, Matrix4f matrix,
+			CachedItemQuadList.FastMeta meta, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		int props = matrix.properties();
+		if ((props & Matrix4fc.PROPERTY_IDENTITY) != 0) {
+			float[] xyz = meta.xyz;
+			long[] packedUvs = meta.packedUvs;
+			byte[] dirOrdinals = meta.dirOrdinals;
+			for (int i = start; i < end; i++) {
+				int normal = normals[dirOrdinals[i]];
+				int offset = i << 2;
+				int x = i * 12;
+				for (int v = 0; v < 4; v++) {
+					float px = xyz[x + v * 3], py = xyz[x + v * 3 + 1], pz = xyz[x + v * 3 + 2];
+					FastVertexBuffer.position(address, px, py, pz);
+					FastVertexBuffer.position(xyzOut, px, py, pz);
+					writeEntityPackedUv(address, packedColor, packedUvs[offset + v], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+					address += stride;
+					xyzOut += 12L;
+				}
+			}
+			return address;
+		}
+		if ((props & Matrix4fc.PROPERTY_TRANSLATION) != 0) {
+			float m30 = matrix.m30(), m31 = matrix.m31(), m32 = matrix.m32();
+			float[] xyz = meta.xyz;
+			long[] packedUvs = meta.packedUvs;
+			byte[] dirOrdinals = meta.dirOrdinals;
+			for (int i = start; i < end; i++) {
+				int normal = normals[dirOrdinals[i]];
+				int offset = i << 2;
+				int x = i * 12;
+				for (int v = 0; v < 4; v++) {
+					float px = xyz[x + v * 3] + m30, py = xyz[x + v * 3 + 1] + m31, pz = xyz[x + v * 3 + 2] + m32;
+					FastVertexBuffer.position(address, px, py, pz);
+					FastVertexBuffer.position(xyzOut, px, py, pz);
+					writeEntityPackedUv(address, packedColor, packedUvs[offset + v], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+					address += stride;
+					xyzOut += 12L;
+				}
+			}
+			return address;
+		}
+		return writeCachedEntityMatrixAndSaveXyz(address, stride, xyzOut, matrix, meta.xyz, meta.packedUvs, meta.dirOrdinals,
+			normals, start, end, packedColor, packedOverlay, packedBaseLight, baseOverlayAndLight);
+	}
+
+	private static long writeCachedEntityMatrixAndSaveXyz(long address, int stride, long xyzOut, Matrix4f matrix,
+			float[] xyz, long[] packedUvs, byte[] dirOrdinals, int[] normals, int start, int end,
+			int packedColor, int packedOverlay, int packedBaseLight, long baseOverlayAndLight) {
+		float m00 = matrix.m00(), m01 = matrix.m01(), m02 = matrix.m02();
+		float m10 = matrix.m10(), m11 = matrix.m11(), m12 = matrix.m12();
+		float m20 = matrix.m20(), m21 = matrix.m21(), m22 = matrix.m22();
+		float m30 = matrix.m30(), m31 = matrix.m31(), m32 = matrix.m32();
+		for (int i = start; i < end; i++) {
+			int normal = normals[dirOrdinals[i]];
+			int offset = i << 2;
+			int x = i * 12;
+			float x0 = xyz[x], y0 = xyz[x + 1], z0 = xyz[x + 2];
+			float tx0 = fma(m00, x0, fma(m10, y0, fma(m20, z0, m30)));
+			float ty0 = fma(m01, x0, fma(m11, y0, fma(m21, z0, m31)));
+			float tz0 = fma(m02, x0, fma(m12, y0, fma(m22, z0, m32)));
+			FastVertexBuffer.position(address, tx0, ty0, tz0);
+			FastVertexBuffer.position(xyzOut, tx0, ty0, tz0);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride; xyzOut += 12L;
+
+			float x1 = xyz[x + 3], y1 = xyz[x + 4], z1 = xyz[x + 5];
+			float tx1 = fma(m00, x1, fma(m10, y1, fma(m20, z1, m30)));
+			float ty1 = fma(m01, x1, fma(m11, y1, fma(m21, z1, m31)));
+			float tz1 = fma(m02, x1, fma(m12, y1, fma(m22, z1, m32)));
+			FastVertexBuffer.position(address, tx1, ty1, tz1);
+			FastVertexBuffer.position(xyzOut, tx1, ty1, tz1);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 1], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride; xyzOut += 12L;
+
+			float x2 = xyz[x + 6], y2 = xyz[x + 7], z2 = xyz[x + 8];
+			float tx2 = fma(m00, x2, fma(m10, y2, fma(m20, z2, m30)));
+			float ty2 = fma(m01, x2, fma(m11, y2, fma(m21, z2, m31)));
+			float tz2 = fma(m02, x2, fma(m12, y2, fma(m22, z2, m32)));
+			FastVertexBuffer.position(address, tx2, ty2, tz2);
+			FastVertexBuffer.position(xyzOut, tx2, ty2, tz2);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 2], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride; xyzOut += 12L;
+
+			float x3 = xyz[x + 9], y3 = xyz[x + 10], z3 = xyz[x + 11];
+			float tx3 = fma(m00, x3, fma(m10, y3, fma(m20, z3, m30)));
+			float ty3 = fma(m01, x3, fma(m11, y3, fma(m21, z3, m31)));
+			float tz3 = fma(m02, x3, fma(m12, y3, fma(m22, z3, m32)));
+			FastVertexBuffer.position(address, tx3, ty3, tz3);
+			FastVertexBuffer.position(xyzOut, tx3, ty3, tz3);
+			writeEntityPackedUv(address, packedColor, packedUvs[offset + 3], packedOverlay, packedBaseLight, baseOverlayAndLight, normal);
+			address += stride; xyzOut += 12L;
+		}
+		return address;
 	}
 
 	private static long writeCachedEntityUniform(long address, int stride, Matrix4f matrix,
@@ -624,6 +898,14 @@ public final class FastQuadWriter {
 		int count = end - start;
 		long[] packedUvs = meta.packedUvs;
 		if (count <= ITEM_CACHE_MAX_QUADS && isRenderThreadFast()) {
+			// Fast path for ItemFeatureRenderer.buildGroup(): copy exact transformed (tx, ty, tz)
+			// recorded during loop 1 (base pass) with zero matrix math and zero cache thrashing.
+			if (inItemGroup && groupRunCount > 0) {
+				long xyzSrc = findGroupXyz(cached, start, end, matrix);
+				if (xyzSrc != 0L) {
+					return writeFoilPosTexFromBase(address, stride, xyzSrc, 12, packedUvs, start, end);
+				}
+			}
 			int byteLen = count * 4 * stride;
 			ItemRunCacheEntry entry = ITEM_RUN_CACHE[itemCacheSlot(cached, start, 1)];
 			if (entry.matchesPosTex(cached, start, end, stride, matrix)) {
@@ -640,7 +922,7 @@ public final class FastQuadWriter {
 			} else {
 				endAddr = writeFoilPosTexCompute(address, stride, matrix, meta.xyz, packedUvs, start, end);
 			}
-			if (entry.ensureCapacity(byteLen)) {
+			if ((!inItemGroup || itemCacheMissStreak <= 4) && entry.ensureCapacity(byteLen)) {
 				MemoryUtil.memCopy(address, entry.addr, byteLen);
 				entry.cached = cached;
 				entry.start = start;

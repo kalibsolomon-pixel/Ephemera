@@ -1186,10 +1186,24 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	private void ephemera$asyncQueueSubmit(VulkanQueue.Submission submission, Operation<Void> original) {
 		if (VulkanAsyncPresenter.isAsyncSubmitEnabled()
 			&& (EPHEMERA$DXGI_ASYNC_SUBMIT || !VulkanDxgiAsyncPresenter.ownsCurrentFrame())) {
-			VulkanAsyncPresenter.enqueueSubmit(submission, currentSubmitIndex);
+			try {
+				VulkanAsyncPresenter.enqueueSubmit(submission, currentSubmitIndex);
+			} catch (Throwable t) {
+				if ((Object) submission instanceof VulkanSubmissionSingleStage stage) {
+					stage.ephemera$abandonSubmission();
+				}
+				throw t;
+			}
 			return;
 		}
-		VulkanAsyncPresenter.awaitIdle();
+		try {
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (Throwable t) {
+			if ((Object) submission instanceof VulkanSubmissionSingleStage stage) {
+				stage.ephemera$abandonSubmission();
+			}
+			throw t;
+		}
 		original.call(submission);
 		VulkanAsyncPresenter.recordDirectSubmitArrival(currentSubmitIndex, System.nanoTime());
 	}
@@ -1264,10 +1278,20 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			VulkanAsyncPresenter.awaitIdle();
 		} catch (Throwable t) {
 			drainErr = t;
-		} finally {
-			if (VulkanAsyncPresenter.isIdle()) {
-				VulkanAsyncPresenter.resetSubmittedIndex();
+		}
+		// Stop and fence off the DXGI presenter worker BEFORE resetting submitted-index/failure flags
+		// so a waiting worker always observes true submitFailed / gpuDrainTimedOut state and never
+		// touches the encoder's timeline semaphore after vanilla destroy() frees it.
+		try {
+			VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(com.ephemera.render.backend.VulkanQueueWait.TEARDOWN_WAIT_NS);
+		} catch (Throwable stopErr) {
+			if (drainErr != null) {
+				stopErr.addSuppressed(drainErr);
 			}
+			throw stopErr;
+		}
+		if (VulkanAsyncPresenter.isIdle()) {
+			VulkanAsyncPresenter.resetSubmittedIndex();
 		}
 		if (drainErr != null) {
 			if (!VulkanAsyncPresenter.isIdle()) {
@@ -1277,7 +1301,6 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			}
 			EphemeraCommon.LOGGER.warn("Vulkan encoder destroy observed prior async failure after lanes idled: {}", drainErr.toString());
 		}
-		VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(com.ephemera.render.backend.VulkanQueueWait.TEARDOWN_WAIT_NS);
 	}
 
 	@Inject(method = "getTimestampNow", at = @At("HEAD"))

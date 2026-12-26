@@ -64,8 +64,10 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final boolean WORKER_TIMELINE =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiWorkerTimeline", "true"));
 	private static final int DEFAULT_MAX_FRAME_LATENCY = 2;
-	private static final int DEFAULT_SIGNAL_INTERVAL = 1;
-	private static final boolean DEFAULT_SIGNAL_BEFORE_PRESENT = true;
+	private static final int VK_SIGNAL_INTERVAL_PROP = Integer.getInteger("ephemera.vulkan.dxgiSignalInterval", 0);
+	private static final String VK_SIGNAL_BEFORE_PRESENT_PROP = System.getProperty("ephemera.vulkan.dxgiSignalBeforePresent");
+	private static final long PRIOR_D3D_FENCE_RECOVERY_WAIT_NS = 50_000_000L;
+	private static final long SUBMIT_PENDING_DEADLINE_NS = 5_000_000_000L;
 	private static final long PRE_INPUT_SLOT_WAIT_MAX_NS = Math.max(2L, Math.min(250L,
 		Long.getLong("ephemera.vulkan.dxgiPreInputMaxMs", 25L))) * 1_000_000L;
 	// Opt-in Vulkan DXGI catch-up smoothing experiment (default OFF until free-spin gating is validated across 720p+1440p).
@@ -393,6 +395,23 @@ public final class VulkanDxgiAsyncPresenter {
 		c.syncChildVisibility();
 	}
 
+	static int chooseSignalInterval(int ringSize) {
+		if (VK_SIGNAL_INTERVAL_PROP == 1 || VK_SIGNAL_INTERVAL_PROP == 2
+			|| VK_SIGNAL_INTERVAL_PROP == 4 || VK_SIGNAL_INTERVAL_PROP == 8) {
+			return Math.min(VK_SIGNAL_INTERVAL_PROP, Math.max(1, ringSize >> 1));
+		}
+		// Keep default per-frame pre-Present signaling across all ring sizes to protect 1%/0.1% lows
+		// (opt-in batching remains available via -Dephemera.vulkan.dxgiSignalInterval / dxgiSignalBeforePresent).
+		return 1;
+	}
+
+	static boolean chooseSignalBeforePresent(int ringSize) {
+		if (VK_SIGNAL_BEFORE_PRESENT_PROP != null) {
+			return "true".equalsIgnoreCase(VK_SIGNAL_BEFORE_PRESENT_PROP);
+		}
+		return true;
+	}
+
 	/**
 	 * Render thread: acquires the next shared DXGI slot for Vulkan blitting, waiting only if the
 	 * DXGI ring is full or D3D11 has not yet retired the slot's previous copy.
@@ -403,6 +422,12 @@ public final class VulkanDxgiAsyncPresenter {
 		// handles are freed as soon as the GPU finishes (required before vkDestroyDevice).
 		if (retiredImports != null && !tryReapRetiredImports(device != null ? device.vkDevice() : null)) {
 			noteNativeFrame();
+			return -1;
+		}
+		if (VulkanAsyncPresenter.isSubmitFailed()) {
+			if (!permanentFallback || core != null) {
+				failAndDisable("async Vulkan submit failed");
+			}
 			return -1;
 		}
 		if (!isEnabled() || windowHandle == 0L || device == null || width <= 0 || height <= 0
@@ -669,9 +694,7 @@ public final class VulkanDxgiAsyncPresenter {
 			if (WORKER_TIMELINE) {
 				WorkerTimelineHook hook = workerHook;
 				long pres = c.presentedSeq();
-				long neededFence = c.coveringFenceFor(pres);
-				long doneFence = neededFence > 0L ? c.completedD3dFence() : 0L;
-				boolean d3dPriorDone = neededFence <= 0L || doneFence >= neededFence;
+				boolean d3dPriorDone = isPriorD3dPresentedDone(c, pres);
 				recoverableTransient = canRecoverWorkerTimelineTimeout(
 					vkDrain,
 					workerVkFatalError.get(),
@@ -831,6 +854,39 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 	}
 
+	/**
+	 * Checks whether all prior D3D11 presented frames through {@code pres} have been signaled,
+	 * flushed, and retired by the D3D11 GPU (tolerates odd frames and post-Present signals under
+	 * {@code signalInterval > 1} once flushed by the worker).
+	 */
+	private static boolean isPriorD3dPresentedDone(Win32DxgiFlipCore c, long pres) {
+		if (pres <= 0L) {
+			return true;
+		}
+		if (c.flushedSignaledSeq() < pres) {
+			return false;
+		}
+		long done = c.completedD3dFence();
+		if (done >= pres) {
+			return true;
+		}
+		if (done == -1L) {
+			return false;
+		}
+		long deadline = System.nanoTime() + PRIOR_D3D_FENCE_RECOVERY_WAIT_NS;
+		while (System.nanoTime() < deadline) {
+			done = c.completedD3dFence();
+			if (done >= pres) {
+				return true;
+			}
+			if (done == -1L) {
+				return false;
+			}
+			Win32DisplayRuntime.parkNanos(250_000L);
+		}
+		return c.completedD3dFence() >= pres;
+	}
+
 	static boolean canRecoverWorkerTimelineTimeout(
 			int vkDrain, boolean vkFatalError, boolean vkTimedOut, boolean hookWaitingInVulkan,
 			boolean coreFailedOnlyFromBeforeCopyOrQuiesce, boolean d3dPriorDone,
@@ -954,9 +1010,11 @@ public final class VulkanDxgiAsyncPresenter {
 			WorkerTimelineHook hook = WORKER_TIMELINE ? new WorkerTimelineHook(dev, ring - 1, queueTimelineSems) : null;
 			workerHook = hook;
 
+			int vkSigInt = chooseSignalInterval(ring);
+			boolean vkSigBefore = chooseSignalBeforePresent(ring);
 			Win32DxgiFlipCore newCore = new Win32DxgiFlipCore(
 				"Vulkan", hwnd, vkLuid, width, height, DIAG, hook,
-				DEFAULT_MAX_FRAME_LATENCY, DEFAULT_SIGNAL_INTERVAL, DEFAULT_SIGNAL_BEFORE_PRESENT);
+				DEFAULT_MAX_FRAME_LATENCY, vkSigInt, vkSigBefore);
 			core = newCore;
 			vkImages = new long[ring];
 			vkMemories = new long[ring];
@@ -1278,6 +1336,11 @@ public final class VulkanDxgiAsyncPresenter {
 			if (sem == 0L || val <= 0L) {
 				return null;
 			}
+			// Only omit a submission positively established as rejected/skipped before vkQueueSubmit2KHR;
+			// preserve any in-flight or late-accepted submit so GPU-referenced imports are never freed early.
+			if (VulkanAsyncPresenter.isSubmitPositivelyUnpublished(val)) {
+				continue;
+			}
 			boolean merged = false;
 			for (int i = 0; i < count; i++) {
 				if (sems[i] == sem) {
@@ -1489,6 +1552,7 @@ public final class VulkanDxgiAsyncPresenter {
 		private final long spinNs;
 		private final long waitSliceNs;
 		private final long drainDeadlineNs;
+		private final long submitPendingDeadlineNs;
 		private volatile long scratchAddr;
 		private final long counterAddr;
 		private final long semAddr;
@@ -1500,11 +1564,17 @@ public final class VulkanDxgiAsyncPresenter {
 		private volatile boolean waitingInVulkan;
 
 		WorkerTimelineHook(VkDevice dev, int ringMask, long[] sems) {
-			this(dev, ringMask, sems, NATIVE_WORKER_TIMELINE_OPS, WORKER_VK_SPIN_NS, WORKER_VK_WAIT_SLICE_NS, VK_DRAIN_DEADLINE_NS, true);
+			this(dev, ringMask, sems, NATIVE_WORKER_TIMELINE_OPS, WORKER_VK_SPIN_NS, WORKER_VK_WAIT_SLICE_NS,
+				VK_DRAIN_DEADLINE_NS, SUBMIT_PENDING_DEADLINE_NS, true);
 		}
 
 		WorkerTimelineHook(VkDevice dev, int ringMask, long[] sems, WorkerTimelineOps ops,
 				long spinNs, long waitSliceNs, long drainDeadlineNs, boolean allocNativeScratch) {
+			this(dev, ringMask, sems, ops, spinNs, waitSliceNs, drainDeadlineNs, SUBMIT_PENDING_DEADLINE_NS, allocNativeScratch);
+		}
+
+		WorkerTimelineHook(VkDevice dev, int ringMask, long[] sems, WorkerTimelineOps ops,
+				long spinNs, long waitSliceNs, long drainDeadlineNs, long submitPendingDeadlineNs, boolean allocNativeScratch) {
 			this.dev = dev;
 			this.ringMask = ringMask;
 			this.sems = sems;
@@ -1512,6 +1582,7 @@ public final class VulkanDxgiAsyncPresenter {
 			this.spinNs = spinNs;
 			this.waitSliceNs = waitSliceNs;
 			this.drainDeadlineNs = drainDeadlineNs;
+			this.submitPendingDeadlineNs = submitPendingDeadlineNs;
 			if (allocNativeScratch) {
 				int total = 24 + VkSemaphoreWaitInfo.SIZEOF;
 				long base = MemoryUtil.nmemCalloc(1L, total);
@@ -1651,6 +1722,11 @@ public final class VulkanDxgiAsyncPresenter {
 
 		@Override
 		public boolean awaitReady(int slot, long seq, long targetVal, AtomicBoolean stopFlag) {
+			return awaitReady(slot, seq, targetVal, stopFlag, null);
+		}
+
+		@Override
+		public boolean awaitReady(int slot, long seq, long targetVal, AtomicBoolean stopFlag, Runnable flushPendingSignal) {
 			if (stopFlag.get() || vkState.get() != STATE_IDLE || targetVal <= 0L || isSubmitFailedFor(targetVal)) {
 				return false;
 			}
@@ -1702,7 +1778,9 @@ public final class VulkanDxgiAsyncPresenter {
 				}
 			}
 			long accountedNs = 0L;
+			long submitPendingNs = 0L;
 			int clockJumps = 0;
+			boolean flushedPending = false;
 			waitingInVulkan = true;
 			try {
 				while (true) {
@@ -1721,11 +1799,12 @@ public final class VulkanDxgiAsyncPresenter {
 					if (r == VK_GUARD_STOPPED) {
 						return false;
 					}
+					long charged;
 					if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
 						clockJumps++;
-						accountedNs += slice;
+						charged = slice;
 					} else {
-						accountedNs += r == VK10.VK_TIMEOUT ? Math.max(slice, step) : step;
+						charged = r == VK10.VK_TIMEOUT ? Math.max(slice, step) : step;
 					}
 					if (r == VK10.VK_SUCCESS) {
 						workerVkCompletedSeq.set(seq);
@@ -1734,6 +1813,19 @@ public final class VulkanDxgiAsyncPresenter {
 					if (r != VK10.VK_TIMEOUT) {
 						workerVkFatalError.set(true);
 						return false;
+					}
+					// After the first >5ms Vulkan wait slice, flush any unsignaled/unflushed prior
+					// D3D11 frame so transient recovery under signalInterval > 1 sees true D3D11 progress.
+					if (!flushedPending && flushPendingSignal != null) {
+						flushedPending = true;
+						flushPendingSignal.run();
+					}
+					// While Lane 0 is alive and still retrying vkQueueSubmit2KHR (e.g., transient OOM retry),
+					// charge wait time against the separate bounded submit-pending budget instead of the 1.5s GPU deadline.
+					if (VulkanAsyncPresenter.isSubmitPendingFor(targetVal) && submitPendingNs < submitPendingDeadlineNs) {
+						submitPendingNs += charged;
+					} else {
+						accountedNs += charged;
 					}
 				}
 			} finally {

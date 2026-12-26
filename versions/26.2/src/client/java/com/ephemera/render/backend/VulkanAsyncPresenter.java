@@ -194,6 +194,10 @@ public final class VulkanAsyncPresenter {
 	private static final long SUBMIT_PREWAKE_HOLD_NS = 60_000L;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
+	/** Highest submit index whose native {@code vkQueueSubmit2KHR} returned success (even late after timeout). */
+	private static volatile long lastAcceptedIndex = Long.MIN_VALUE;
+	/** Submit index currently executing (or about to execute) native {@code vkQueueSubmit2KHR} on Lane 0, or {@code Long.MIN_VALUE}. */
+	private static volatile long inFlightSubmitIndex = Long.MIN_VALUE;
 	/** Render thread: newest submit queued or issued directly, which the next present waits on. */
 	private static long lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 	/**
@@ -213,6 +217,8 @@ public final class VulkanAsyncPresenter {
 	private static final long[] workerArriveId = {-1L, -1L, -1L, -1L};
 	private static final long[] workerArriveNs = new long[4];
 	private static volatile Throwable asyncError;
+	/** Retained cause of the first terminal submit failure so callers after checkAsyncError() still see why it failed. */
+	private static volatile Throwable terminalSubmitError;
 	/** Sticky terminal failure flag so early render-thread consumption of asyncError cannot strand lane 1. */
 	private static volatile boolean submitFailed;
 	private static volatile boolean uncappedPresent;
@@ -397,6 +403,9 @@ public final class VulkanAsyncPresenter {
 				if (asyncError == null) {
 					asyncError = t;
 				}
+				if (terminalSubmitError == null) {
+					terminalSubmitError = t;
+				}
 				submitFailed = true;
 				dualQueue = queue;
 				checkAsyncError();
@@ -450,6 +459,9 @@ public final class VulkanAsyncPresenter {
 	 */
 	public static void enqueueSubmit(VulkanQueue.Submission submission, long submitIndex) {
 		checkAsyncError();
+		if (submitFailed) {
+			throw new IllegalStateException("Async Vulkan queue submission previously failed before submit index " + submitIndex, terminalSubmitError);
+		}
 		long t = tail;
 		if (t - head >= RING_CAP) {
 			awaitCondition(COND_RING_SPACE, 0L);
@@ -550,6 +562,9 @@ public final class VulkanAsyncPresenter {
 		directArriveId[s] = submitIndex;
 		directArriveNs[s] = nowNs;
 		lastEnqueuedSubmitIndex = submitIndex;
+		if (submitIndex > lastAcceptedIndex) {
+			lastAcceptedIndex = submitIndex;
+		}
 		// Direct submits run with both lanes idle, so no worker writes this concurrently.
 		if (!submitFailed && submitIndex > lastSubmittedIndex) {
 			lastSubmittedIndex = submitIndex;
@@ -581,9 +596,13 @@ public final class VulkanAsyncPresenter {
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
 		submitFailed = false;
+		terminalSubmitError = null;
 		workerTimedOut = false;
-		gpuDrainTimedOut = false;
+		// Preserve gpuDrainTimedOut across encoder destroy so subsequent VulkanGpuSurface.close()
+		// still skips blocking GPU waits if DXGI teardown just observed a GPU drain timeout.
 		lastSubmittedIndex = Long.MIN_VALUE;
+		lastAcceptedIndex = Long.MIN_VALUE;
+		inFlightSubmitIndex = Long.MIN_VALUE;
 		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
 		Arrays.fill(workerArriveId, -1L);
@@ -599,9 +618,44 @@ public final class VulkanAsyncPresenter {
 		return submitFailed;
 	}
 
+	/** First retained cause of a terminal submit failure on this encoder, or null if none occurred. */
+	public static Throwable terminalSubmitError() {
+		return terminalSubmitError;
+	}
+
+	/** True while Lane 0 is alive, non-failed, and still has queued submissions that include {@code targetSubmitIndex}. */
+	public static boolean isSubmitPendingFor(long targetSubmitIndex) {
+		if (submitFailed || lastSubmittedIndex >= targetSubmitIndex || head == tail) {
+			return false;
+		}
+		Thread w = worker;
+		return w != null && w.isAlive();
+	}
+
 	/** Highest submit index successfully handed to {@code vkQueueSubmit2KHR} on Lane 0. */
 	public static long lastSubmittedIndex() {
 		return lastSubmittedIndex;
+	}
+
+	/** Highest submit index whose native {@code vkQueueSubmit2KHR} returned success (including late completions). */
+	public static long lastAcceptedIndex() {
+		return lastAcceptedIndex;
+	}
+
+	/**
+	 * True only when {@code submitIndex} is positively known NOT to have been accepted by native
+	 * {@code vkQueueSubmit2KHR} and is not currently inside native submission. Conservative: preserves
+	 * any in-flight or late-succeeding submit so GPU-referenced imports are never prematurely freed.
+	 */
+	public static boolean isSubmitPositivelyUnpublished(long submitIndex) {
+		if (!submitFailed) {
+			return false;
+		}
+		long inFlight = inFlightSubmitIndex;
+		if (inFlight != Long.MIN_VALUE && submitIndex == inFlight) {
+			return false;
+		}
+		return submitIndex > lastAcceptedIndex;
 	}
 
 	/** True when both async lanes have drained all queued work. */
@@ -655,7 +709,8 @@ public final class VulkanAsyncPresenter {
 		}
 		checkAsyncError();
 		if (submitFailed && lastSubmittedIndex < targetSubmitIndex) {
-			throw new IllegalStateException("Async Vulkan queue submission failed before submit index " + targetSubmitIndex);
+			throw new IllegalStateException(
+				"Async Vulkan queue submission failed before submit index " + targetSubmitIndex, terminalSubmitError);
 		}
 	}
 
@@ -860,9 +915,15 @@ public final class VulkanAsyncPresenter {
 				if (park) {
 					if (!workersAlive(cond, arg)) {
 						// Crash instead of freezing the render thread forever on a dead worker.
+						IllegalStateException deadErr = new IllegalStateException(
+							"Ephemera Vulkan submit worker is not running (" + describeState() + ")",
+							asyncError != null ? asyncError : terminalSubmitError);
+						if (terminalSubmitError == null) {
+							terminalSubmitError = deadErr;
+						}
 						submitFailed = true;
 						workerTimedOut = true;
-						throw new IllegalStateException("Ephemera Vulkan submit worker is not running (" + describeState() + ")", asyncError);
+						throw deadErr;
 					}
 					long nowNs = System.nanoTime();
 					long deltaNs = Math.max(0L, nowNs - lastTickNs);
@@ -881,12 +942,17 @@ public final class VulkanAsyncPresenter {
 					}
 					long hardTimeout = workerTimedOut ? hungTeardownTimeoutNs : workerWaitTimeoutNs;
 					if (accountedWaitNs >= hardTimeout) {
-						submitFailed = true;
-						workerTimedOut = true;
 						String msg = "Timed out after " + (accountedWaitNs / 1_000_000L)
 							+ " ms waiting for Vulkan async worker (cond=" + cond + ", arg=" + arg + ", " + describeState() + ")";
 						LOGGER.error(msg);
-						throw new IllegalStateException(msg, asyncError);
+						IllegalStateException timeoutErr = new IllegalStateException(
+							msg, asyncError != null ? asyncError : terminalSubmitError);
+						if (terminalSubmitError == null) {
+							terminalSubmitError = timeoutErr;
+						}
+						submitFailed = true;
+						workerTimedOut = true;
+						throw timeoutErr;
 					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
@@ -1076,7 +1142,12 @@ public final class VulkanAsyncPresenter {
 		VulkanQueue.Submission submission = JOBS.submission[i];
 		long submitIndex = JOBS.submitIndex[i];
 		JOBS.submission[i] = null;
+		// Dekker ordering with awaitCondition timeout (submitFailed = true) and isSubmitPositivelyUnpublished():
+		// publish inFlightSubmitIndex BEFORE reading submitFailed so a concurrent timeout can never
+		// classify a submit that entered native vkQueueSubmit2KHR as positively unpublished.
+		inFlightSubmitIndex = submitIndex;
 		if (submitFailed) {
+			inFlightSubmitIndex = Long.MIN_VALUE;
 			Thread p = presentWorker;
 			if (p != null) {
 				LockSupport.unpark(p);
@@ -1094,7 +1165,17 @@ public final class VulkanAsyncPresenter {
 			if (asyncError == null) {
 				asyncError = t;
 			}
+			if (terminalSubmitError == null) {
+				terminalSubmitError = t;
+			}
 			submitFailed = true;
+		} finally {
+			// Always publish accepted native submissions BEFORE clearing inFlightSubmitIndex,
+			// even if submitFailed was armed concurrently by a render-thread timeout.
+			if (submitted && submitIndex > lastAcceptedIndex) {
+				lastAcceptedIndex = submitIndex;
+			}
+			inFlightSubmitIndex = Long.MIN_VALUE;
 		}
 		if (VulkanDiagTracker.ENABLED) {
 			long dt = System.nanoTime() - t0;
@@ -1349,6 +1430,7 @@ public final class VulkanAsyncPresenter {
 		workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
 		hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
 		workerTimedOut = false;
+		gpuDrainTimedOut = false;
 		LAST_SLOW_WSI_WARN_NS.set(0L);
 		resetSubmittedIndex();
 	}

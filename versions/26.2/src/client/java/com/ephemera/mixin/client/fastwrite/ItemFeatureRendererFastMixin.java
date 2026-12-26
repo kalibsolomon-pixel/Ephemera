@@ -3,9 +3,12 @@ package com.ephemera.mixin.client.fastwrite;
 import com.ephemera.render.fastwrite.FastQuadWriter;
 import com.ephemera.render.fastwrite.CachedItemQuadList;
 import com.ephemera.render.terrain.VisibleSpriteTracker;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.renderer.feature.FeatureFrameContext;
 import net.minecraft.client.renderer.feature.ItemFeatureRenderer;
 import net.minecraft.client.renderer.feature.RenderTypeFeatureRenderer;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
@@ -36,6 +39,17 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 	@Shadow private static PoseStack.Pose computeFoilDecalPose(ItemDisplayContext context, PoseStack.Pose pose) { throw new AssertionError(); }
 	@Shadow private VertexConsumer getFoilBuffer(RenderType itemRenderType, PoseStack.Pose foilPose) { throw new AssertionError(); }
 
+	@WrapMethod(method = "buildGroup")
+	private void ephemera$wrapItemGroup(FeatureFrameContext context, List<ItemFeatureRenderer.Submit> submits,
+			Operation<Void> original) {
+		FastQuadWriter.beginItemGroup();
+		try {
+			original.call(context, submits);
+		} finally {
+			FastQuadWriter.endItemGroup();
+		}
+	}
+
 	@Redirect(
 		method = "prepareSubmit",
 		at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer;prepareMainSubmit(Lnet/minecraft/client/renderer/feature/ItemFeatureRenderer$Submit;)V")
@@ -53,6 +67,7 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 		PoseStack.Pose pose = submit.pose();
 		int[] tintLayers = submit.tintLayers();
 		boolean trackSprites = VisibleSpriteTracker.trackingOnRenderThread();
+		boolean recordForFoil = submit.foilType() == ItemStackRenderState.FoilType.STANDARD;
 		if (quads instanceof CachedItemQuadList cached) {
 			if (trackSprites) {
 				cached.stampAllSprites();
@@ -62,7 +77,7 @@ public abstract class ItemFeatureRendererFastMixin extends RenderTypeFeatureRend
 				int runStart = runs.starts[r];
 				int runEnd = runs.ends[r];
 				VertexConsumer consumer = this.getVertexBuilder(runs.types[r]);
-				if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, runs.dirMasks[r], tintLayers, lightCoords, overlayCoords)) {
+				if (!FastQuadWriter.writeItemRun(consumer, pose, cached, runStart, runEnd, runs.dirMasks[r], tintLayers, lightCoords, overlayCoords, recordForFoil)) {
 					BakedQuad[] arr = cached.array;
 					for (int j = runStart; j < runEnd; j++) {
 						BakedQuad quad = arr[j];

@@ -40,9 +40,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
+import net.minecraft.client.renderer.rendertype.LayeringTransform;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.TextureTransform;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -95,6 +97,7 @@ public final class InstancedGpu {
 	private static final int PARTICLE_INFO_BYTES = 64;
 	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderType, Opacity> OPACITY = new IdentityHashMap<>();
+	private static final IdentityHashMap<RenderType, Boolean> STATIC_PREPARABLE = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();
@@ -160,6 +163,7 @@ public final class InstancedGpu {
 	public static void onResourceReload() {
 		CLASSES.clear();
 		OPACITY.clear();
+		STATIC_PREPARABLE.clear();
 		MODEL_PIPELINES.clear();
 		PARTICLE_PIPELINES.clear();
 		ModelInstancing.clearDispatch();
@@ -262,6 +266,54 @@ public final class InstancedGpu {
 		}
 		return kind != ModelInstancing.ORDER_SENSITIVE && instancedModelPipeline(pipeline) != null
 			? kind : ModelInstancing.ORDER_SENSITIVE;
+	}
+
+	/**
+	 * Deduplicates {@link RenderType#prepare()} within a single {@link ModelInstancing.Cycle}
+	 * while model-view matrix and scissor state remain unchanged, strictly for render types with
+	 * static default texture/layering transforms and no dynamic sampler suppliers (excludes glint
+	 * and custom dynamic bindings). Cleared every frame in {@code Cycle.finish()}.
+	 */
+	static PreparedRenderType prepareModelRenderType(ModelInstancing.Cycle cycle, RenderType renderType) {
+		if (!isStaticPreparable(renderType) || RenderSystem.getScissorStateForRenderTypeDraws().enabled()) {
+			return renderType.prepare();
+		}
+		org.joml.Matrix4f mv = RenderSystem.getModelViewStack();
+		if (!cycle.preparedModelViewValid || !cycle.preparedModelView.equals(mv)) {
+			cycle.preparedModelView.set(mv);
+			cycle.preparedModelViewValid = true;
+			cycle.preparedTypes.clear();
+		}
+		PreparedRenderType cached = cycle.preparedTypes.get(renderType);
+		if (cached != null && !cached.scissorState().enabled()) {
+			return cached;
+		}
+		PreparedRenderType prepared = renderType.prepare();
+		if (!prepared.scissorState().enabled()) {
+			cycle.preparedTypes.put(renderType, prepared);
+		}
+		return prepared;
+	}
+
+	private static boolean isStaticPreparable(RenderType renderType) {
+		Boolean cached = STATIC_PREPARABLE.get(renderType);
+		if (cached != null) {
+			return cached;
+		}
+		RenderSetup state = renderType.state;
+		boolean ok = state != null
+			&& state.textureTransform == TextureTransform.DEFAULT_TEXTURING
+			&& state.layeringTransform == LayeringTransform.NO_LAYERING;
+		if (ok && state.textures != null) {
+			for (RenderSetup.TextureBinding binding : state.textures.values()) {
+				if (binding == null || (binding.sampler() != null && binding.sampler().get() != null)) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		STATIC_PREPARABLE.put(renderType, ok);
+		return ok;
 	}
 
 	/** Whether {@link ModelInstancing#GLINT} and {@link ModelInstancing#BLENDED} are drawn here. */
