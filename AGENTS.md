@@ -44,6 +44,37 @@ Every pull request description and every set of release notes opens with a `## W
 
 A change pushed without a PR carries the same bullets in its commit message, under a plain `What's new:` line (Git drops lines that start with `#`). Releases without their own section are announced from the PR and commit sections since the previous release.
 
-## Performance & Stability Guardrails
+## Performance, Smoothness, & Gameplay-Quality Guardrails
 
-Before designing, modifying, or reviewing FPS, frame-pacing, presentation (Vulkan/OpenGL/DXGI), high-polling-rate input, packet-budgeting, or cross-version porting changes, read [docs/performance-pitfalls.md](docs/performance-pitfalls.md) to avoid repeating known smoothness, synchronization, shutdown-lifetime, and compatibility regressions.
+**Zero-regression rule:** Under no circumstances may an FPS optimization regress frame-pacing smoothness, 1%/0.1% lows, camera/aim feel, input correctness, server/protocol safety, or mod compatibility. Before designing, modifying, or reviewing any FPS, pacing, presentation, input, entity/combat, packet-budgeting, or cross-version change, read both the mandatory guardrails below and the full technical breakdown in [docs/performance-pitfalls.md](docs/performance-pitfalls.md).
+
+### Mandatory Pitfall Warnings (Do Not Regress)
+1. **Smoothness beats headline FPS — measure the full distribution:** Never trade flat frame times, 1%/0.1% lows, camera step p99, or `mouseSampleToCompletion` for higher Avg FPS. Evaluate interleaved, order-balanced quiet-PC A/B runs across **both** GPU/present-bound (`1440p`) and CPU-bound (`720p`) workloads, checking `Avg FPS`, `1% Low`, `0.1% Low`, `p99`, `max`, frames `>1 ms`/`>2 ms`, `Alloc (MB/s)`, and chunk-loading equivalence (`loadedChunksEnd` within `<= 5%`).
+2. **Presentation & DXGI Flip-Model safety:**
+   - Latch transient DXGI state (`frameStartedTransient`) at `onFrameHead` *before* sleep/poll so alt-tab, unpause, and server-transfer frames never drop DXGI mid-frame into a 0.5–1.8 s WSI stall, while still honoring live blockers (VSync, user FPS cap, minimize, capture, native Reflex) and preventing fresh DXGI entry while paused/capped.
+   - **Never** call `PeekMessage` / pump Win32 messages inside mid-frame backpressure or worker-join waits (re-enters GLFW `WM_SIZE` mid-frame and destroys active GL textures / drops resize flags).
+   - Key OpenGL DXGI FBO caches on `GlTexture` object identity (never reusable `int` GL IDs) and keep Vulkan (`maxQ=2/maxLat=2/sigInt=1`) and OpenGL (`maxQ=5/maxLat=6/sigInt=2`) DXGI queues tuned independently.
+   - Always hide the DXGI child HWND and disarm deferred show before any native WSI/WGL swap.
+   - Do not shorten `PRE_INPUT_SLOT_WAIT_MAX_NS` below `25 ms` (splits stalls across input and makes aim stale), do not re-introduce synchronous render-thread GPU pacing (`dxgiPaceGpu=vk|d3d` lost `40–46%` FPS), and do not enable ungated pre-input catch-up spin by default (regresses 720p Avg FPS by `3.7–6.4%`).
+3. **Vulkan synchronization & shutdown lifetimes:**
+   - **Never** issue unbounded `vkQueueWaitIdle()`; use bounded, result-checked fence waits and skip queue-idle waits after a prior drain timeout.
+   - **Never** clear recorded WSI acquire-drain semaphore indices before `vkCreateFence` and `vkQueueSubmit2` succeed; track timed-out fences independently and gate `AcquireSemaphorePool.idle()` on zero pending indices and zero pending fences.
+   - Failed async submits must remain terminal for unpublished indices across submit, present, acquire, and `awaitSubmitted()`; guard `VulkanQueue.Submission.close()` against duplicate submission.
+   - Bracket all off-thread DXGI worker Vulkan calls in the 4-state `WorkerTimelineHook` close interlock before `vkDestroySemaphore`/`vkDestroyDevice`, reap `hasRetiredImports()` unconditionally even after `permanentFallback`, recheck `workerVkFatalError` *after* worker join, and keep hardware GPU timestamps active on capped/VSync AMD Anti-Lag frames.
+4. **High-polling-rate input (1–8 kHz mice) & Win32 pumps:**
+   - Always clear `QS_RAWINPUT` with a filtered `WM_INPUT` `PeekMessageW` (+ bounded `GetRawInputData` safety valve) and clear `desiredRegistered` under `SYNC_LOCK` on permanent raw-mouse registration failure—otherwise the reader thread spins a full core and stalls `glfwPollEvents()`.
+   - In `Win32BoundedPump`: never swallow `WM_QUIT` (`PeekMessageW` always retrieves `WM_QUIT` regardless of filters); drain stale `WM_MOUSEMOVE` *before* removing `VK_CONTROL` so AltGr `GetMessageTime()` stays intact; never arm a poll gate or reorder clicks ahead of `WM_INPUT` when buffered raw mouse is OFF; never invoke `handleAccumulatedMovement()` twice in one frame; and only show high-polling-rate warnings on safe menu screens after stall-verified high-Hz polls.
+   - In `RawMouseResampler` & `Win32RawMouseParser`: permit small (`|x|+|y| <= 2`) orthogonal quantization steps and expired minor-axis wobble without false flushes, while keeping seeded per-report batch replay (`<= TAIL_SIZE`) strictly equivalent to split reports and still flushing genuine reversals immediately.
+5. **CPU scheduling, wait primitives, & audio:**
+   - **Never** call Windows `LockSupport.parkNanos` on short `< 2 ms` waits (1.0–1.5 ms OS timer overshoot halves FPS and crushes 1% lows).
+   - **Never** reserve CPU cores away from `Worker-Main` or starve chunk/worldgen threads to inflate FPS.
+   - **Never** downgrade `Ephemera-DxgiPresent` below its existing Windows priority (causes 10–19 ms priority-inversion stalls under CPU contention).
+   - Keep OpenAL sound-listener updates throttled (~250 Hz) with instant bypass on teleports, snap turns, and lifecycle calls.
+6. **Multiplayer packets, world saves, & mod/multi-version compatibility:**
+   - Keep `BundlePacket` execution atomic and never iterate unknown/single-use `Iterable`s during classification (inspect only `Collection<?>`, O(1) short-circuit `>= 64`, classify non-collections as heavy).
+   - Keep cumulative tick packet budgets bounded between packets (`<= 6 ms`), and keep chunk-resave skipping gated on *every* companion mutation-tracking mixin applying cleanly.
+   - Maintain **zero** `net/fabricmc/fabric/` bytecode references and **zero** transitive access-widener issues across all 6 shipped jars (`26.2`, `26.3`, `26.4`, `26.4.1`, `26.1.2`, `1.21.11`); verify resource availability before calling vanilla `getPostChain(...)` (otherwise missing assets trigger resource-pack wipe or crash without Fabric API).
+   - Keep `src/client/java` free of GLFW imports (26.3+ uses SDL3), preserve LWJGL 3.3.3 compatibility (`1.21.11`), and keep strict `.patch` files aligned across versions.
+7. **Forensics & profiling honesty:**
+   - Check companion mod configs (`aurora.json` directional motion blur, overlays, recording) and background CPU loads before blaming the engine.
+   - Never cite mid-session JFR attach's first `ObjectAllocationSample` per thread as steady-state allocation (it carries the thread's entire lifetime allocation weight); never mix G1 vs ZGC or JFR vs `--no-jfr`; and exclude PresentMon post-gap blind-window rows.
