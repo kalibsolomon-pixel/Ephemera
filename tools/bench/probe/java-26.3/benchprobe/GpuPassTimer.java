@@ -10,6 +10,8 @@ public final class GpuPassTimer {
 
 	public static void nextFrame() {}
 
+	public static void endFrame() {}
+
 	public static void reset() {}
 
 	public static Map<String, Object> report() {

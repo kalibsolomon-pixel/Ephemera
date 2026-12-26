@@ -336,7 +336,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         started = time.time()
         moved = False
         latest_log = run_dir / "logs" / "latest.log"
-        max_wait = 1200 if suite == "all" else 600
+        max_wait = 1200 if suite in ("all", "pvp_crowd") else 600
         while time.time() - started < max_wait:
             if proc.poll() is not None:
                 break
@@ -504,6 +504,15 @@ def validation_errors(run: dict, require_display: bool) -> list[str]:
                     errors.append(f"{name}: no damage observed")
                 if not scene.get("targetPositionPackets") or not scene.get("targetMovingSamples"):
                     errors.append(f"{name}: no moving target with server updates")
+        if name.startswith("pvp_"):
+            expected = scene.get("expectedMannequins", 0)
+            if (scene.get("unfocusedFrames") != 0 or scene.get("dead") is True
+                    or not expected or scene.get("visibleMannequins", 0) < expected
+                    or scene.get("movingMannequins", 0) < expected):
+                errors.append(
+                    f"{name}: invalid crowd scene (unfocused={scene.get('unfocusedFrames')}, "
+                    f"visible={scene.get('visibleMannequins')}/{expected}, moving={scene.get('movingMannequins')})"
+                )
         if require_display:
             capture = run.get("presentation", {}).get("scenes", {}).get(name, {})
             display = capture.get("presentation", {})
@@ -529,7 +538,7 @@ def main() -> None:
                     help="garbage collector for every target (default zgc, as in Minecraft's launcher; "
                          "g1 matches reports made before this option)")
     ap.add_argument("--render-distance", type=int, default=20)
-    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water"])
+    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water", "pvp_crowd"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
     ap.add_argument("--fps-cap", type=int, default=0, help="explicit FPS cap for frame-pacing validation (0 = uncapped)")
     ap.add_argument("--refresh-hz", type=int, default=0, help="reference refresh for motion, flight and combat (0 = off)")
