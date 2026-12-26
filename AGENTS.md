@@ -43,3 +43,7 @@ Every pull request description and every set of release notes opens with a `## W
 - Technical detail, verification and rationale go in the sections after it.
 
 A change pushed without a PR carries the same bullets in its commit message, under a plain `What's new:` line (Git drops lines that start with `#`). Releases without their own section are announced from the PR and commit sections since the previous release.
+
+## Performance & Stability Guardrails
+
+Before designing, modifying, or reviewing FPS, frame-pacing, presentation (Vulkan/OpenGL/DXGI), high-polling-rate input, packet-budgeting, or cross-version porting changes, read [docs/performance-pitfalls.md](docs/performance-pitfalls.md) to avoid repeating known smoothness, synchronization, shutdown-lifetime, and compatibility regressions.

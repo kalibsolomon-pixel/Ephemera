@@ -129,6 +129,7 @@ public final class RenderPlatform {
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		PollingRateService.onLifecycleTransition();
 		if (RenderSystem.isOnRenderThread()) {
 			GlDxgiAsyncPresenter.invalidateSourceBinding();
 		}
@@ -152,19 +153,23 @@ public final class RenderPlatform {
 		}
 	}
 
-	/** Bounded Win32 poll pump (staged on 26.2 first before porting to legacy OpenGL builds). */
+	/** True when the Windows GLFW bounded non-WM_MOUSEMOVE poll pump is enabled on this version. */
 	public static boolean isBoundedWin32PollActive() {
-		return false;
+		return Win32BoundedPump.isEnabled();
 	}
 
-	/** No-op until bounded pump is ported to legacy OpenGL builds. */
+	/** Runs the bounded Win32 poll pump when supported on this version. */
 	public static boolean tryBoundedWin32Poll(com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics metrics) {
-		return false;
+		return Win32BoundedPump.tryPoll(metrics);
 	}
 
-	/** No-op until bounded pump is ported to legacy OpenGL builds. */
-	public static void forceVanillaNextPoll() {}
+	/** Forces the next OS event poll to run vanilla {@code glfwPollEvents()}. */
+	public static void forceVanillaNextPoll() {
+		Win32BoundedPump.forceVanillaNextPoll();
+	}
 
-	/** No-op until bounded pump is ported to legacy OpenGL builds. */
-	public static void clearForceVanillaNextPoll() {}
+	/** Clears the one-shot vanilla poll flag after vanilla {@code glfwPollEvents()} finishes. */
+	public static void clearForceVanillaNextPoll() {
+		Win32BoundedPump.clearForceVanillaNextPoll();
+	}
 }

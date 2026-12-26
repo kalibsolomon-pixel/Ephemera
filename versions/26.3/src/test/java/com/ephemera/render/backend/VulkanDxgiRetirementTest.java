@@ -2,8 +2,12 @@ package com.ephemera.render.backend;
 
 import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.platform.RenderPlatform;
+import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.backend.vulkan.VulkanQueue;
 import java.lang.reflect.Field;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.AfterEach;
@@ -105,6 +109,246 @@ final class VulkanDxgiRetirementTest {
 		VulkanAsyncPresenter.setDualQueue(null);
 		assertEquals(1, waitIdleCalls.get());
 		assertFalse(VulkanAsyncPresenter.isDualQueueActive());
+	}
+
+	@Test
+	void workerTimelinePendingFramesCaptureRetiredImportsAndReapOnRecovery() throws Exception {
+		AtomicLong counter = new AtomicLong(7L);
+		AtomicInteger destroyed = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.RetiredOps ops = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override
+			public int getCounter(VkDevice dev, long sem, long[] outVal) {
+				outVal[0] = counter.get();
+				return VK10.VK_SUCCESS;
+			}
+
+			@Override
+			public void destroyImports(VkDevice dev, long[] imgs, long[] mems) {
+				destroyed.incrementAndGet();
+			}
+		};
+
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] imgs = {1L, 2L, 3L, 4L};
+		long[] mems = {11L, 12L, 13L, 14L};
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L};
+		VulkanAsyncPresenter.markGpuDrainTimedOut();
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelinePendingCaptureForTest(
+			fakeDev, imgs, mems, slotSems, slotVals, 6L, 4L, ops));
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+
+		counter.set(9L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(0, destroyed.get());
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		assertTrue(VulkanAsyncPresenter.isGpuDrainTimedOut());
+
+		counter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(1, destroyed.get());
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		assertFalse(VulkanAsyncPresenter.isGpuDrainTimedOut());
+	}
+
+	@Test
+	void delayedWorkerAfterShutdownStopMakesZeroVulkanCalls() throws Exception {
+		AtomicInteger getCounterCalls = new AtomicInteger();
+		AtomicInteger waitCalls = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps ops = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override
+			public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) {
+				getCounterCalls.incrementAndGet();
+				outVal[0] = 100L;
+				return VK10.VK_SUCCESS;
+			}
+
+			@Override
+			public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) {
+				waitCalls.incrementAndGet();
+				return VK10.VK_SUCCESS;
+			}
+		};
+
+		long[] sems = {500L, 500L, 500L, 500L};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, ops, 0L, 5_000_000L, 50_000_000L, false);
+
+		AtomicBoolean stopFlag = new AtomicBoolean(true);
+		assertFalse(hook.awaitReady(1, 2L, 10L, stopFlag));
+		assertEquals(0, getCounterCalls.get(), "stopFlag must abort before first vkGetSemaphoreCounterValue");
+		assertEquals(0, waitCalls.get());
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest());
+
+		assertTrue(hook.closeVulkanAccess(0L), "idle hook must close immediately without blocking");
+		stopFlag.set(false);
+		assertFalse(hook.awaitReady(1, 2L, 10L, stopFlag));
+		assertEquals(0, getCounterCalls.get(), "closed hook must never execute vkGetSemaphoreCounterValue");
+		assertEquals(0, waitCalls.get());
+	}
+
+	@Test
+	void inProgressWorkerVulkanWaitBlocksShutdownInterlockUntilNativeCallReturns() throws Exception {
+		CountDownLatch enteredWait = new CountDownLatch(1);
+		CountDownLatch releaseWait = new CountDownLatch(1);
+		AtomicInteger getCounterCalls = new AtomicInteger();
+		AtomicInteger waitCalls = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps ops = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override
+			public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) {
+				getCounterCalls.incrementAndGet();
+				outVal[0] = 0L;
+				return VK10.VK_SUCCESS;
+			}
+
+			@Override
+			public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) {
+				waitCalls.incrementAndGet();
+				enteredWait.countDown();
+				try {
+					releaseWait.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				return VK10.VK_TIMEOUT;
+			}
+		};
+
+		long[] sems = {500L, 500L, 500L, 500L};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, ops, 0L, 5_000_000L, 2_000_000_000L, false);
+		AtomicBoolean stopFlag = new AtomicBoolean(false);
+		AtomicBoolean workerResult = new AtomicBoolean(true);
+
+		Thread worker = new Thread(() -> workerResult.set(hook.awaitReady(0, 1L, 10L, stopFlag)), "Test-VkDxgiWorker");
+		worker.setDaemon(true);
+		worker.start();
+		try {
+			assertTrue(enteredWait.await(5, TimeUnit.SECONDS), "worker should enter native waitSemaphore");
+			assertTrue(hook.isWaitingInVulkan(), "hook must report waitingInVulkan while blocked in waitSemaphore");
+
+			stopFlag.set(true);
+			hook.beginClose();
+			assertFalse(hook.closeVulkanAccess(25_000_000L), "closeVulkanAccess must fail while native Vulkan wait is still in flight");
+			VulkanDxgiAsyncPresenter.registerLingeringHookForTest(hook);
+			assertTrue(VulkanDxgiAsyncPresenter.hasLingeringVulkanHooksForTest());
+
+			assertThrows(IllegalStateException.class,
+				() -> VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(30_000_000L));
+			assertTrue(VulkanDxgiAsyncPresenter.hasLingeringVulkanHooksForTest());
+
+			releaseWait.countDown();
+			worker.join(5_000L);
+			assertFalse(worker.isAlive());
+			assertFalse(workerResult.get());
+
+			VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(1_000_000_000L);
+			assertFalse(VulkanDxgiAsyncPresenter.hasLingeringVulkanHooksForTest());
+			int callsBeforeRetry = getCounterCalls.get() + waitCalls.get();
+			assertFalse(hook.awaitReady(1, 2L, 11L, new AtomicBoolean(false)));
+			assertEquals(callsBeforeRetry, getCounterCalls.get() + waitCalls.get(),
+				"closed hook must never touch Vulkan after interlock release");
+		} finally {
+			releaseWait.countDown();
+			worker.join(5_000L);
+		}
+	}
+
+	@Test
+	void workerTimelineHookDistinguishesTimeoutFromFatalVkErrorAndTransientRecoveryEscalatesAtStrikeThree() throws Exception {
+		long[] sems = {500L, 500L, 500L, 500L};
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps timeoutOps = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) { outVal[0] = 0L; return VK10.VK_SUCCESS; }
+			@Override public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) { return VK10.VK_TIMEOUT; }
+		};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook timeoutHook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, timeoutOps, 0L, 2_000_000L, 6_000_000L, false);
+		assertFalse(timeoutHook.awaitReady(0, 1L, 10L, new AtomicBoolean(false)));
+		assertTrue(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest());
+
+		VulkanDxgiAsyncPresenter.resetForTest();
+		VulkanDxgiAsyncPresenter.WorkerTimelineOps fatalOps = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long counterAddr, long[] outVal) { return VK10.VK_ERROR_DEVICE_LOST; }
+			@Override public int waitSemaphore(VkDevice dev, long sem, long targetVal, long semAddr, long valAddr, long waitInfoAddr, long sliceNs) { return VK10.VK_ERROR_DEVICE_LOST; }
+		};
+		VulkanDxgiAsyncPresenter.WorkerTimelineHook fatalHook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(
+			null, 3, sems, fatalOps, 0L, 2_000_000L, 6_000_000L, false);
+		assertFalse(fatalHook.awaitReady(0, 1L, 10L, new AtomicBoolean(false)));
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
+		assertTrue(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest());
+
+		assertTrue(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, true, true, false, 1));
+		assertTrue(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, false, true, true, true, false, 2));
+		assertFalse(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, true, true, false, true, true, false, 1));
+		assertFalse(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, false, true, false, 1));
+		assertFalse(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, true, false, false, 1));
+		assertFalse(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, true, true, true, 1));
+		assertFalse(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, true, true, false, 3));
+
+		VulkanDxgiAsyncPresenter.resetForTest();
+		AtomicLong counter = new AtomicLong(4L);
+		AtomicInteger destroyed = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.RetiredOps retiredOps = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] outVal) { outVal[0] = counter.get(); return VK10.VK_SUCCESS; }
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { destroyed.incrementAndGet(); }
+		};
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L};
+
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelineTransientRecoveryForTest(
+			fakeDev, new long[]{1L, 2L, 3L, 4L}, new long[]{11L, 12L, 13L, 14L}, slotSems, slotVals, 6L, 4L, true, true, retiredOps));
+		assertFalse(VulkanDxgiAsyncPresenter.isPermanentFallbackForTest());
+		assertTrue(VulkanDxgiAsyncPresenter.cooldownUntilNsForTest() > 0L);
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		counter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(1, destroyed.get());
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+
+		counter.set(4L);
+		assertTrue(VulkanDxgiAsyncPresenter.simulateWorkerTimelineTransientRecoveryForTest(
+			fakeDev, new long[]{5L, 6L, 7L, 8L}, new long[]{15L, 16L, 17L, 18L}, slotSems, slotVals, 6L, 4L, true, true, retiredOps));
+		assertFalse(VulkanDxgiAsyncPresenter.isPermanentFallbackForTest());
+		assertEquals(2, VulkanDxgiAsyncPresenter.transientDrainFailuresForTest());
+		counter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(2, destroyed.get());
+
+		counter.set(4L);
+		assertFalse(VulkanDxgiAsyncPresenter.simulateWorkerTimelineTransientRecoveryForTest(
+			fakeDev, new long[]{9L, 10L, 11L, 12L}, new long[]{19L, 20L, 21L, 22L}, slotSems, slotVals, 6L, 4L, true, true, retiredOps));
+		assertTrue(VulkanDxgiAsyncPresenter.isPermanentFallbackForTest());
+		assertTrue(VulkanDxgiAsyncPresenter.hasRetiredImports());
+		counter.set(10L);
+		RenderPlatform.onRenderFrameEnd();
+		assertEquals(3, destroyed.get());
+		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+	}
+
+	@Test
+	void lateWorkerFatalVulkanErrorDuringTeardownForcesPermanentFallback() throws Exception {
+		AtomicInteger destroyed = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.RetiredOps ops = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] outVal) { return VK10.VK_ERROR_DEVICE_LOST; }
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { destroyed.incrementAndGet(); }
+		};
+		VulkanDevice fakeOwner = allocate(VulkanDevice.class);
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L};
+
+		assertTrue(VulkanDxgiAsyncPresenter.simulateLateFatalErrorDuringTransientTeardownForTest(
+			fakeOwner, fakeDev, new long[]{1L, 2L, 3L, 4L}, new long[]{11L, 12L, 13L, 14L},
+			slotSems, slotVals, 6L, 4L, ops),
+			"late workerVkFatalError observed after worker join must force permanentFallback");
+		assertTrue(VulkanDxgiAsyncPresenter.isPermanentFallbackForTest());
+		assertEquals(0L, VulkanDxgiAsyncPresenter.cooldownUntilNsForTest(),
+			"permanent fallback from late fatal error must not arm transient cooldown");
+		assertEquals(0, destroyed.get(), "imports must not be destroyed after a fatal Vulkan device error");
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest(), "flag resets cleanly after teardown");
 	}
 
 	@Test

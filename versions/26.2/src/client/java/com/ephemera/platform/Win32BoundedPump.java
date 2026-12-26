@@ -13,8 +13,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Windows GLFW bounded message pump for MC 26.2 during active grabbed gameplay with
- * {@link Win32BufferedRawMouse} active.
+ * Windows GLFW bounded message pump for GLFW-based Windows releases (1.21.11, 26.1.2, 26.2) during
+ * active grabbed gameplay with {@link Win32BufferedRawMouse} active.
  *
  * <p>Uses filtered {@code PeekMessageW} ranges that skip {@code WM_MOUSEMOVE} ({@code 0x0200}) so
  * 4–8 kHz legacy mouse-move synthesis cannot stall the render thread while Ephemera's off-thread

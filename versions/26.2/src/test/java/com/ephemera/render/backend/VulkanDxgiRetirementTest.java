@@ -2,6 +2,7 @@ package com.ephemera.render.backend;
 
 import com.ephemera.core.render.AcquireSemaphorePool;
 import com.ephemera.platform.RenderPlatform;
+import com.mojang.blaze3d.vulkan.VulkanDevice;
 import com.mojang.blaze3d.vulkan.VulkanQueue;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
@@ -344,6 +345,29 @@ final class VulkanDxgiRetirementTest {
 		RenderPlatform.onRenderFrameEnd();
 		assertEquals(3, destroyed.get());
 		assertFalse(VulkanDxgiAsyncPresenter.hasRetiredImports());
+	}
+
+	@Test
+	void lateWorkerFatalVulkanErrorDuringTeardownForcesPermanentFallback() throws Exception {
+		AtomicInteger destroyed = new AtomicInteger();
+		VulkanDxgiAsyncPresenter.RetiredOps ops = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] outVal) { return VK10.VK_ERROR_DEVICE_LOST; }
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { destroyed.incrementAndGet(); }
+		};
+		VulkanDevice fakeOwner = allocate(VulkanDevice.class);
+		VkDevice fakeDev = allocate(VkDevice.class);
+		long[] slotSems = {500L, 500L, 500L, 500L};
+		long[] slotVals = {9L, 10L, 7L, 8L};
+
+		assertTrue(VulkanDxgiAsyncPresenter.simulateLateFatalErrorDuringTransientTeardownForTest(
+			fakeOwner, fakeDev, new long[]{1L, 2L, 3L, 4L}, new long[]{11L, 12L, 13L, 14L},
+			slotSems, slotVals, 6L, 4L, ops),
+			"late workerVkFatalError observed after worker join must force permanentFallback");
+		assertTrue(VulkanDxgiAsyncPresenter.isPermanentFallbackForTest());
+		assertEquals(0L, VulkanDxgiAsyncPresenter.cooldownUntilNsForTest(),
+			"permanent fallback from late fatal error must not arm transient cooldown");
+		assertEquals(0, destroyed.get(), "imports must not be destroyed after a fatal Vulkan device error");
+		assertFalse(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest(), "flag resets cleanly after teardown");
 	}
 
 	@Test

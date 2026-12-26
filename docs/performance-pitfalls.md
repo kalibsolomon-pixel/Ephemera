@@ -1,0 +1,172 @@
+# Performance, Pacing, and Stability Pitfalls
+
+This guide documents real regressions, subtle driver/OS traps, and compatibility bugs encountered while optimizing Ephemera across Minecraft `1.21.11`, `26.1.2`, `26.2`, `26.3`, `26.4`, and `26.4.1`. Consult it before designing or reviewing any FPS, pacing, presentation, input, or threading optimization.
+
+---
+
+## 1. Core Principle: Smoothness Beats Headline FPS
+
+Average FPS alone is an unreliable proxy for how Minecraft feels in live gameplay—especially in high-speed PvP duels.
+
+- **Never optimize average FPS at the expense of pacing or correctness.** A build running at 3,000 FPS with a deep GPU queue, bursty presentation, or periodic 10–30 ms stalls feels noticeably worse than 2,700 FPS with flat frame times and low camera step error.
+- **Always evaluate the full distribution:** track `Avg FPS`, `1% Low`, `0.1% Low`, `p99`, `max`, frames `> 1 ms` / `> 2 ms`, camera step error `p99`, `mouseSampleToCompletion`, and loaded chunk counts (`loadedChunksEnd`).
+- **Interleave A/B runs when gains are tight (`< 5%`).** Single runs easily swing 3–5% from thermal boost or background OS activity.
+
+---
+
+## 2. Presentation, Swapchains, & DXGI Flip-Model
+
+### 2.1 Mid-frame DXGI ↔ WSI handoffs (Alt-Tab / Unpause / Server-Transfer Freezes)
+- **Pitfall:** Returning window focus or unpausing during Stage 1 frame-head sleep/poll can flip `isTransientDxgiState(mc)` to `false` mid-frame while `frameUncappedThroughput` was sampled earlier as capped. Without latching, the presenter drops DXGI ownership for a single frame, hands back to native Vulkan WSI, and triggers a 0.5–1.8 s acquire/present stall.
+- **Guardrail:** Latch `frameStartedTransient` at `onFrameHead` *before* Stage 1 sleep/poll (`EphemeraPacerRuntime`). Keep DXGI sticky across transient transitions (pause, loading, disconnect, `ServerReconfigScreen`, unfocused), while always letting **live blockers** (`VSync`, active user FPS cap, window minimize, capture tools, native NVIDIA Reflex) override immediately. Never allow the latch to trigger a *fresh* DXGI entry when paused or capped.
+
+### 2.2 Never pump Win32 messages inside mid-frame waits
+- **Pitfall:** Calling `PeekMessage` inside a backpressure or worker-join wait dispatches *sent* Win32 messages (`WM_SIZE`, `WM_KILLFOCUS`) synchronously to GLFW's window procedure mid-frame. On 1.21.11/26.1.2 this can invoke `RenderTarget.resize()` and delete the active GL texture right before `GlDxgiAsyncPresenter` blits it; on 26.2 it can lose `windowSurfaceNeedsReconfiguring`.
+- **Guardrail:** Never pump Win32 messages from presentation waits. Use bounded `Thread.join(...)` / `LockSupport.parkNanos(...)` only.
+
+### 2.3 Stale OpenGL source bindings on same-ID texture recreation
+- **Pitfall:** `RenderTarget.resize()` destroys and recreates OpenGL textures; drivers routinely reuse the same integer GL texture name. Caching FBO attachments by `int glColorTexId` leaves the source FBO attached to an orphaned texture, producing a frozen or black frame.
+- **Guardrail:** Key FBO attachment caches on `GlTexture` object identity, and explicitly invalidate cached bindings on resize and level reset (`GlDxgiAsyncPresenter.invalidateSourceBinding()`).
+
+### 2.4 Tune Vulkan and OpenGL DXGI queues separately
+- **Pitfall:** Assuming both graphics APIs want identical DXGI queue/latency parameters. In controlled 26.2 testing, Vulkan DXGI paced dramatically smoother with tight settings (`maxQ=2, maxLat=2, sigInt=1, signalBeforePresent=true, workerTimeline=true`), whereas applying those same tight settings to OpenGL *hurt* OpenGL 1% lows (`1,143 -> 986 FPS`) because OpenGL blits after render and benefits from deeper batching (`maxQ=5, maxLat=6, sigInt=2, signalBeforePresent=false`).
+- **Guardrail:** Keep backend defaults independent in `Win32DxgiFlipCore` and validate every tuning change on both backends separately.
+
+### 2.5 Stranded Vulkan swapchain images and legacy OpenGL unbounded queues
+- **Pitfall (Vulkan):** Draining pre-acquired WSI semaphores without tracking/retiring their image indices leaks swapchain images back to the driver until `vkAcquireNextImageKHR` blocks for its 5 s timeout and crashes.
+- **Guardrail (Vulkan):** Track acquired semaphore indices explicitly, submit a bounded fence-waited drain on takeover, and invalidate the swapchain whenever drain fails or consumes all spare images (`imageCount - minImageCount`).
+- **Pitfall (Legacy OpenGL 1.21.11 / 26.1.2):** Suppressing `glfwSwapBuffers` removes the driver's implicit in-flight frame cap.
+- **Guardrail (Legacy OpenGL):** Maintain an explicit bounded GL sync fence ring (`LegacyGlDxgiBridge.retireOldestFenceBeforeBlit()`) and drain/delete fences before falling back to native swaps or closing the window.
+- **Guardrail (Both):** Always hide the DXGI child HWND on the render thread and disarm deferred show *before* draining or performing any native WSI/WGL swap so the child window never covers native output.
+
+---
+
+## 3. Vulkan Synchronization, Failure Recovery, & Shutdown Lifetimes
+
+### 3.1 Never issue unbounded `vkQueueWaitIdle()`
+- **Pitfall:** Vanilla `VulkanQueue.waitIdle()` discards its `VkResult` and blocks indefinitely on a hung GPU or driver TDR. Treating a returned `waitIdle()` as proof of GPU idle can destroy in-flight Vulkan imports.
+- **Guardrail:** Replace unbounded queue-idle waits with bounded, result-checked fence waits (`VulkanQueueWait.waitQueueBounded`). Skip queue-idle waits entirely after an earlier timeline/backpressure drain has already timed out.
+
+### 3.2 Never reuse signaled binary semaphores after a failed drain
+- **Pitfall:** Clearing the acquire-drain buffer *before* `vkCreateFence` and `vkQueueSubmit2` succeed loses the indices of still-signaled binary semaphores. Subsequent swapchain recreation can mark the pool idle and reuse a signaled semaphore, triggering Vulkan validation errors or hangs.
+- **Guardrail:** Clear recorded semaphore indices *only* after the queue accepts the drain submission; keep timed-out fences tracked independently until `VK_SUCCESS`, and gate `AcquireSemaphorePool.idle()` on zero pending indices and zero pending fences.
+
+### 3.3 Failed async submits must be terminal for downstream waits and presents
+- **Pitfall:** Consuming `asyncError` on the render thread once can leave another lane or a later `awaitSubmitted()` call believing an empty queue means submit `N` succeeded, allowing `vkWaitSemaphores` or `vkQueuePresentKHR` against an unsignaled semaphore.
+- **Guardrail:** Publish `lastSubmittedIndex` only *after* a successful submit, maintain a sticky `submitFailed` flag that rejects unpublished indices across submit, present, acquire, and `awaitSubmitted()`, and guard `VulkanQueue.Submission.close()` against duplicate submission during `VulkanCommandEncoder.destroy()`.
+
+### 3.4 Barrier chaining to present semaphores
+- **Pitfall:** Transitioning a swapchain image to `PRESENT_SRC_KHR` with `dstStageMask = NONE` while signaling the present semaphore on `BLIT` leaves the layout transition unordered before presentation.
+- **Guardrail:** Match the `PRESENT_SRC_KHR` barrier's `dstStageMask` to the signal stage (`BLIT` / `TRANSFER`), and validate sync changes with Vulkan Synchronization Validation.
+
+### 3.5 Off-thread DXGI worker Vulkan lifetime on shutdown
+- **Pitfall:** When `Ephemera-DxgiPresent` waits on Vulkan timeline semaphores off-thread, a worker stalled in D3D11 `Present` for frame `N` while `N+1` is queued can time out teardown (`1.5 s` join), wake up after Minecraft destroys `submitSemaphore` / `VkDevice`, and crash inside `vkGetSemaphoreCounterValue` / `vkWaitSemaphores`. Checking `stopFlag` alone also leaves an already-entered native Vulkan call unprotected.
+- **Guardrail:**
+  1. Check `workerStop` at the top of `workerLoop()` before consuming any queued frame and again before `CopyResource`/`Present`.
+  2. Bracket every worker Vulkan call in a lock-free 4-state access gate (`IDLE <-> IN_VK`, fenced to `CLOSED` or `CLOSING_IN_VK -> CLOSED` via `beginClose()` before `c.destroy()`).
+  3. Retain any hook still executing a native Vulkan call in `LINGERING_VULKAN_HOOKS` and enforce `ensureWorkerVulkanStoppedForShutdown(TEARDOWN_WAIT_NS)` at `VulkanCommandEncoder.destroy()` HEAD (before `vkDestroySemaphore`) and before `vkDestroyDevice`.
+  4. Free worker native scratch *only* when `workerExited == true`.
+
+### 3.6 Deferred import retirement vs. fatal errors & transient recovery
+- **Pitfall 1:** Gating retired-import polling on `isActive()` or `isEnabled()` prevents deferred cleanup after `permanentFallback`, leaking VRAM and leaving `gpuDrainTimedOut` stuck forever.
+- **Pitfall 2:** Setting `gpuDrainTimedOut` for DXGI-only failures when Vulkan is already drained turns a recoverable fallback into a crash on the next swapchain reconfigure.
+- **Pitfall 3:** Sampling `workerVkFatalError` *before* joining the worker can misclassify a late `VK_ERROR_DEVICE_LOST` as a transient timeout and re-arm DXGI after cooldown.
+- **Pitfall 4:** Skipping hardware GPU timestamps for *capped/VSync* AMD Anti-Lag frames starves `vulkanEstimatedGpuBusyNs()`, collapsing submit pacing to a fixed 450 µs fallback.
+- **Guardrail:** Poll `hasRetiredImports()` unconditionally in frame hooks; record a slot's timeline sync in `commitFrame` *before* tearing down a failed core; recheck `workerVkFatalError` *after* `c.destroy()` joins the worker; keep hardware timestamps active for capped/VSync frames; and map synchronous acquire `VK_TIMEOUT` to recoverable `VK_ERROR_OUT_OF_DATE_KHR`.
+
+---
+
+## 4. High-Polling-Rate Input (1–8 kHz Mice), Win32 Pumps, & Keyboard Layouts
+
+### 4.1 `GetRawInputBuffer` does not clear `QS_RAWINPUT` (full-core spin)
+- **Pitfall:** `GetRawInputBuffer` drains raw mouse packets without clearing the thread queue's `QS_RAWINPUT` wake flag. `WaitMessage()` then returns immediately ~1,000,000 times/s whenever the mouse moves, saturating a CPU core and hammering the `win32k` USER lock needed by the render thread's message pump.
+- **Guardrail:** Clear `QS_RAWINPUT` with a filtered `PeekMessageW(..., WM_INPUT, WM_INPUT, PM_REMOVE | PM_NOYIELD)` and retain a bounded `GetRawInputData` safety valve if consecutive buffer reads return empty while `WM_INPUT` remains queued.
+
+### 4.2 Clear pending registration flags on permanent failure
+- **Pitfall:** If raw-input registration fails and marks the worker `unavailable=true` while leaving `desiredRegistered=true`, a pre-wait check that skips `WaitMessage()` while `desiredRegistered != registered` turns permanent fallback into an infinite full-core spin.
+- **Guardrail:** Under `SYNC_LOCK`, clear `desiredRegistered`, advance `appliedGen`, refuse late activations once unavailable, and wait for `RIDEV_REMOVE` before restoring GLFW.
+
+### 4.3 Unbounded `glfwPollEvents()` under 4–8 kHz mouse floods
+- **Pitfall:** Each legacy `WM_MOUSEMOVE` message costs ~90 µs on Windows; during fast flicks and PvP duels at 4–8 kHz, GLFW's unbounded `PeekMessage` loop causes 8–74 ms render-thread hitches even while off-thread raw mouse owns camera movement.
+- **Guardrail:** On GLFW Windows builds (`1.21.11`, `26.1.2`, `26.2`), use the bounded non-`WM_MOUSEMOVE` message pump (`BoundedPumpPolicy` / `Win32BoundedPump`) during grabbed foreground gameplay with buffered raw mouse active:
+  - **Never swallow `WM_QUIT`:** `PeekMessageW` *always* retrieves `WM_QUIT` regardless of min/max message filters, including during mouse-move cleanup. Always inspect the returned message ID and preserve/repost `WM_QUIT`.
+  - **Preserve AltGr `GetMessageTime()`:** GLFW detects AltGr on international keyboard layouts by comparing `VK_CONTROL`'s message timestamp (`GetMessageTime()`) against the paired `VK_MENU` (Right Alt). Removing a stale `WM_MOUSEMOVE` *after* removing `VK_CONTROL` overwrites `GetMessageTime()` and leaves Left Ctrl stuck. Peek `RANGE_LOW` with `PM_NOREMOVE` and drain stale `WM_MOUSEMOVE`s *before* removing `VK_CONTROL`.
+  - **Never gate `glfwPollEvents()` when buffered raw mouse is OFF:** Leaving a 250 µs poll gate armed when GLFW owns mouse motion starves camera aim across frames.
+  - **Never invoke `MouseHandler.handleAccumulatedMovement()` twice in one frame:** It breaks 1:1 turn pairing and conflicts with mods hooking mouse movement.
+  - **Stall-verified polling-rate warnings only:** Only warn players to lower polling rate after repeated `>= 3 ms` poll stalls coincide with confirmed `>= 2,500 Hz` polling, and display the toast only on safe menu screens—never mid-fight.
+
+---
+
+## 5. CPU Scheduling, Wait Primitives, & Chunk-Loading Equivalence
+
+### 5.1 Windows `parkNanos` timer overshoot (~1.0–1.5 ms)
+- **Pitfall:** Calling `LockSupport.parkNanos(250_000L)` on a normal 0.35 ms DXGI slot wait oversleeps 1.0–1.5 ms on Windows, cutting uncapped FPS in half and crushing 1% lows (`902 -> 355 FPS`).
+- **Guardrail:** Spin with `Thread.onSpinWait()` for short waits up to ~2 ms (`PRE_INPUT_SPIN_NS = 2_000_000L`), and park in bounded slices only once a genuine multi-millisecond stall occurs.
+
+### 5.2 Never starve worldgen/chunk workers to inflate FPS
+- **Pitfall:** Reserving CPU cores away from `Worker-Main` or lowering background worker scheduling too aggressively raises benchmark FPS by silently dropping loaded chunks (`loadedChunksEnd` down 15–25% in `chunk_flight_load` / `worldgen_frontier`).
+- **Guardrail:** Do not reserve CPU cores away from Minecraft's worker pools. Check chunk-count equivalence (`<= 5%` delta) in flight and worldgen workloads whenever changing thread scheduling or packet budgets.
+
+### 5.3 Verify micro-optimizations empirically
+- **Pitfall 1:** User-mode spinning (`600 µs`) on Vulkan timeline counters before `vkWaitSemaphores` hurt 1% lows in both `camera_pan` and `combat`.
+- **Pitfall 2:** Profiler stacks showing 4–6% in a `@WrapMethod` bridge frame are *inclusive* of the wrapped method; check self time before rewriting clean hooks.
+
+---
+
+## 6. Multiplayer Packets, World Saves, & Mod Compatibility
+
+### 6.1 `BundlePacket` atomicity and single-use modded `Iterable`s
+- **Pitfall:** Vanilla executes every sub-packet in a `BundlePacket` atomically and stores the caller's `Iterable` reference directly. Splitting bundles breaks game invariants; iterating an unfamiliar `Iterable` (e.g., a mod's single-use `stream::iterator`) during budget classification consumes and drops the bundle's packets before vanilla handles them.
+- **Guardrail:** Classify only the outer `BundlePacket` in `PacketBudgetClassifier`: inspect `subPackets()` *only* when `subPackets instanceof Collection<?>`, short-circuit `col.size() >= 64` in O(1), count every element against the cap even if `size()` lies, and conservatively classify non-`Collection` iterables, `null`s, malformed entries, and nested bundles as `PKT_HEAVY` without consuming them.
+- **Also classify chunk-cache shifts:** Treat `ClientboundSetChunkCacheCenterPacket` and `ClientboundSetChunkCacheRadiusPacket` as heavy while keeping `ClientboundChunkBatchFinishedPacket` exempt so server chunk-batch timing is never artificially inflated.
+- **Bound tick packet budgets:** Never let backlog-age scaling grow a single frame's packet drain to 16+ ms.
+
+### 6.2 All-or-nothing gates for chunk-save & shared-state optimizations
+- **Pitfall 1:** Clearing a chunk's unsaved flag (`ChunkResaveMixin`) when any companion mutation-tracking mixin failed to apply can silently lose player world edits. Gate on *every* companion mixin applying cleanly, and fail safe.
+- **Pitfall 2:** Reusing mutable matrices or color objects across deferred/batched draws (`SkyRendererBatchMixin`) silently corrupts earlier draws unless copied immediately on submission.
+
+---
+
+## 7. Packaging, No-Fabric-API, Access Wideners, & Multi-Version Porting
+
+### 7.1 Zero Fabric API bytecode dependencies & safe resource lookups
+- **Pitfall 1:** Any direct `net/fabricmc/fabric/*` bytecode reference crashes Fabric-Loader-only setups. Keep integrations optional via reflection.
+- **Pitfall 2:** Without Fabric API, mod assets like `ephemera:video_settings` post-chains may not mount. Calling vanilla `getPostChain(...)` on an unmounted asset does **not** just return `null`—it invokes `Minecraft.triggerResourcePackRecovery()`, which either wipes all of the player's enabled resource packs or triggers `emergencySaveAndCrash`.
+- **Guardrail:** Check resource availability before calling `getPostChain(...)`, scan every shipped jar for `0` `net/fabricmc/fabric/` bytecode refs, and run a live no-Fabric-API smoke test (including opening Ephemera's settings screen).
+
+### 7.2 Transitive access wideners
+- **Pitfall:** Loom dev workspaces with Fabric API on the classpath can hide private/package-private Minecraft accesses that throw `IllegalAccessError` when launched without Fabric API.
+- **Guardrail:** Audit every production jar's bytecode against unmodified Minecraft plus Ephemera's own `.accesswidener` (must report `0` issues).
+
+### 7.3 Shared-source portability across all 6 versions
+- **No GLFW imports in shared `src/client/java`:** MC `26.3`, `26.4`, and `26.4.1` ship SDL3 with no `lwjgl-glfw`. Route native window handles and input polling through `RenderPlatform`.
+- **LWJGL 3.3.3 compatibility for `1.21.11`:** Check `JNI.invoke*` and `User32.*` overloads against LWJGL 3.3.3 (not only 3.4.1).
+- **Strict `.patch` alignment:** `versions/opengl/patches/` and `versions/26.4/patches/` apply at exact line numbers (`java-diff-utils`). Moving or inserting lines in patched files (`SettingsTab.java`, `VulkanCommandEncoderMixin.java`, `RenderPlatform.java`) breaks builds until patches are regenerated.
+- **Use `-Pephemera.minecraft=<ver>`:** That is the Gradle property that selects a target version (into `build/minecraft-<ver>/`). Verify all 6 versions (`26.2`, `26.3`, `26.4`, `26.4.1`, `26.1.2`, `1.21.11`) compile and pass tests after shared or 26.2 edits.
+
+---
+
+## 8. Benchmarking, Forensics, & External Confounders
+
+### 8.1 Check companion mods and overlays first during live jitter forensics
+- **Pitfall:** External client visual effects can mimic engine/presentation stutter. For example, Aurora Client's directional motion blur (`motionBlurDirectional=true`) divides single-frame yaw delta by `60 * dt`; at 3,000–4,000 FPS with 1,000–2,000 Hz mice, alternating zero-delta and full-delta frames create continuous camera blur flicker even with clean frame pacing.
+- **Guardrail:** Always inspect active companion mod configs (e.g., `aurora.json`), disable extra HUD/visual overlays during controlled benchmarks, and A/B suspect external settings before rewriting presentation pipelines.
+
+### 8.2 PresentMon capture pitfalls at 3,000–6,000 FPS
+- **Pitfall:** At multi-thousand FPS, PresentMon's ETW buffer drops ~70% of frames in periodic ~750 ms blind gaps, writing bogus `700+ ms` `FrameTime` rows immediately after each gap. CSV timestamps can also have timezone offsets that produce `captureStatus: no-overlap` in automated summaries.
+- **Guardrail:** Analyze only gap-free steady segments of PresentMon CSVs, cross-check against in-game probe JSONs and JFR wall-time/CPU-cycle counters, and never cite unverified summary fields.
+
+### 8.3 Keep benchmark baselines strictly comparable
+- Never compare G1 runs against ZGC runs (G1 pauses depress 1% lows).
+- Never mix JFR-instrumented runs with `--no-jfr` benchmark numbers.
+- Follow the 10-workload uninstrumented ZGC protocol in [AGENTS.md](../AGENTS.md) and pair it with `camera_pan`, high-poll `combat`, focus/resize stress harnesses, and live multiplayer sessions.
+
+---
+
+## 9. Pre-Ship Checklist for Performance Changes
+
+1. **Unit & regression tests:** 100% pass with 0 failures/errors across `:core:test`, `:api:test`, and all 6 Minecraft versions (`-Pephemera.minecraft=<ver> test`).
+2. **Packaging & compatibility:** ZIP integrity clean, `0` `net/fabricmc/fabric/` bytecode refs, `0` transitive access-widener issues against unmodified Minecraft, strict patches clean across all 6 versions.
+3. **Runtime safety:** Live Vulkan + OpenGL focus/resize/VSync/cap stress (`failures=0`, `focusDroppedDxgi=0`), live no-Fabric-API smoke (`0` failed mixins, settings screen opens cleanly), and live smoke launch per shipped version.
+4. **Performance honesty:** Report `Avg FPS`, `1% Low`, `0.1% Low`, `p99`, `max`, `> 1 ms` / `> 2 ms` outliers, allocation rate, and `loadedChunksEnd`—including any trade-offs or caveats.
+5. **Dual-advisor review:** Independently audit concurrency, Vulkan/Win32 lifetimes, bytecode, and test artifacts before shipping.

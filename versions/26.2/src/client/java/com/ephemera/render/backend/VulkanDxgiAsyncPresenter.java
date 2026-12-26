@@ -1243,13 +1243,19 @@ public final class VulkanDxgiAsyncPresenter {
 			VulkanAsyncPresenter.markGpuDrainTimedOut();
 			LOGGER.warn("DXGI presenter worker remained inside a Vulkan semaphore wait after teardown timeout; retaining shutdown interlock");
 		}
+		// Recheck fatal Vulkan status AFTER joining the worker (and before resetting flags below) so a
+		// late VK_ERROR_DEVICE_LOST / fatal VkResult observed during teardown is never misclassified as transient.
+		boolean workerFatal = workerVkFatalError.get();
+		if (workerFatal) {
+			permanentFallback = true;
+		}
 		VulkanDevice od = ownerDevice;
 		VkDevice dev = vkDevice;
 		if (od != null && dev != null) {
 			boolean queueIdle = false;
 			// Use a bounded, result-checked fence wait on the graphics queue, and skip it whenever
 			// an earlier timeline/worker/backpressure drain already timed out.
-			if (asyncIdle && !effectiveSkipQueueWait) {
+			if (asyncIdle && !effectiveSkipQueueWait && !workerFatal) {
 				try {
 					VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(
 						dev, od.graphicsQueue().vkQueue(), null,
@@ -1262,13 +1268,13 @@ public final class VulkanDxgiAsyncPresenter {
 					LOGGER.warn("Bounded queue idle during Vulkan->DXGI teardown failed ({}); deferring/leaking imports safely", t.toString());
 				}
 			}
-			// Never destroy Vulkan handles while a hung worker or un-idled graphics queue may still reference them.
-			// Separate permanent presentation disablement from deferred resource retirement so even permanent
-			// fallbacks release their imported VkImage/VkDeviceMemory handles as soon as the GPU finishes.
-			if (workerExited && asyncIdle && queueIdle) {
+			// Never destroy Vulkan handles while a hung worker, fatal device error, or un-idled graphics queue
+			// may still reference them. Separate permanent presentation disablement from deferred resource
+			// retirement so non-fatal fallbacks release imported VkImage/VkDeviceMemory as soon as GPU finishes.
+			if (workerExited && asyncIdle && queueIdle && !workerFatal) {
 				releaseVulkanImports(dev);
 				VulkanAsyncPresenter.clearGpuDrainTimedOut();
-			} else if (workerExited && asyncIdle && retiredImports == null) {
+			} else if (workerExited && asyncIdle && !workerFatal && retiredImports == null) {
 				RetiredImports pending = captureRetiredImports(dev, ringMask);
 				if (pending != null && pending.syncCount == 0) {
 					releaseVulkanImports(dev);
@@ -1756,6 +1762,37 @@ public final class VulkanDxgiAsyncPresenter {
 		nextToDxgi = 1L;
 		workerVkCompletedSeq.set(0L);
 		return retiredImports != null;
+	}
+
+	/** Tests only: exercises a late workerVkFatalError arriving concurrently right before teardown joins the worker. */
+	static boolean simulateLateFatalErrorDuringTransientTeardownForTest(VulkanDevice ownerDev, VkDevice dev,
+			long[] imgs, long[] mems, long[] slotSems, long[] slotVals, long seqRendered, long seqVkCompleted,
+			RetiredOps ops) {
+		retiredOps = ops != null ? ops : NATIVE_RETIRED_OPS;
+		vkImages = imgs;
+		vkMemories = mems;
+		slotTimelineSems = slotSems;
+		slotTimelineVals = slotVals;
+		renderSeq = seqRendered;
+		nextToDxgi = seqVkCompleted + 1L;
+		workerVkCompletedSeq.set(seqVkCompleted);
+		workerVkTimedOut.set(true);
+		workerVkFatalError.set(false);
+		transientDrainFailures++;
+		// Initial pre-join snapshot in hideAndDrain sees recoverable timeout (workerVkFatalError == false).
+		boolean recoverableBeforeJoin = canRecoverWorkerTimelineTimeout(
+			DRAIN_TIMEOUT, workerVkFatalError.get(), workerVkTimedOut.get(), true,
+			true, true, retiredImports != null, transientDrainFailures);
+		// Worker encounters fatal VK_ERROR_DEVICE_LOST right before exiting during destroyInternal's join.
+		workerVkFatalError.set(true);
+		// destroyInternal runs with permanent=false, skipQueueWait=true and rechecks workerVkFatalError after join.
+		ownerDevice = ownerDev;
+		vkDevice = dev;
+		destroyInternal(false, true);
+		if (recoverableBeforeJoin && !permanentFallback) {
+			cooldownUntilNs = System.nanoTime() + TRANSIENT_COOLDOWN_NS;
+		}
+		return permanentFallback;
 	}
 
 	/** Tests only: restores static presenter state between test cases. */
