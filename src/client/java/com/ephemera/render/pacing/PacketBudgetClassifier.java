@@ -1,5 +1,6 @@
 package com.ephemera.render.pacing;
 
+import java.util.Collection;
 import net.minecraft.network.protocol.BundlePacket;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -44,12 +45,22 @@ public final class PacketBudgetClassifier {
 			return true;
 		}
 		if (packet instanceof BundlePacket<?> bundle) {
+			Iterable<? extends Packet<?>> subPackets = bundle.subPackets();
+			if (!(subPackets instanceof Collection<?> col)) {
+				// Non-Collection Iterables (e.g., mod-supplied single-use stream iterators) or null
+				// must not be consumed before vanilla handles the bundle; classify conservatively as heavy.
+				return true;
+			}
+			if (col.size() >= MAX_LIGHT_BUNDLE_SUBPACKETS) {
+				return true;
+			}
 			int inspected = 0;
-			for (Packet<?> sub : bundle.subPackets()) {
-				if (sub == null) {
-					continue;
+			for (Object entry : col) {
+				if (!(entry instanceof Packet<?> sub)) {
+					// Malformed or null entry: treat conservatively as heavy.
+					return true;
 				}
-				if (isHeavySinglePacket(sub, tick)) {
+				if (isHeavySinglePacket(sub, tick) || sub instanceof BundlePacket<?>) {
 					return true;
 				}
 				if (++inspected >= MAX_LIGHT_BUNDLE_SUBPACKETS) {

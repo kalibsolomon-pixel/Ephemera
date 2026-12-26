@@ -221,9 +221,14 @@ public final class Win32DxgiFlipCore {
 	private final AtomicLong presentedSeq = new AtomicLong(0L);
 	private final AtomicLong quiesceTarget = new AtomicLong(0L);
 	private final AtomicLong quiesceAck = new AtomicLong(0L);
+	private static final int FAIL_NONE = 0;
+	private static final int FAIL_FATAL = 1;
+	private static final int FAIL_BEFORE_COPY = 2;
+	private static final int FAIL_QUIESCE_TIMEOUT = 3;
 	private final AtomicBoolean workerParked = new AtomicBoolean(false);
 	private final AtomicBoolean workerStop = new AtomicBoolean(false);
 	private final AtomicBoolean workerFailed = new AtomicBoolean(false);
+	private final AtomicInteger failureKind = new AtomicInteger(FAIL_NONE);
 	private volatile String failureReason;
 	private Thread workerThread;
 	private long lastPrepareNs;
@@ -499,6 +504,11 @@ public final class Win32DxgiFlipCore {
 	public boolean gpuPriorityVerified() { return gpuPriorityVerified; }
 	public long sharedHandle(int slot) { return d3dSharedHandles[slot]; }
 	public boolean hasFailed() { return workerFailed.get(); }
+	/** True iff the core failed solely due to a beforeCopyHook rejection or quiesce timeout (no D3D11/DXGI error). */
+	public boolean failedOnlyFromBeforeCopyOrQuiesceTimeout() {
+		int k = failureKind.get();
+		return workerFailed.get() && (k == FAIL_BEFORE_COPY || k == FAIL_QUIESCE_TIMEOUT);
+	}
 	public String failureReason() { return failureReason; }
 	public long presentedSeq() { return presentedSeq.get(); }
 	public long enqueuedSeq() { return enqueuedSeq.get(); }
@@ -871,7 +881,7 @@ public final class Win32DxgiFlipCore {
 					accountedNs += step;
 				}
 				if (accountedNs >= QUIESCE_DEADLINE_NS) {
-					markFailed("quiesceAndDrain timed out (target=" + targetSeq
+					markFailed(FAIL_QUIESCE_TIMEOUT, "quiesceAndDrain timed out (target=" + targetSeq
 						+ " ack=" + quiesceAck.get() + " pres=" + presentedSeq.get() + " fence=" + done + ")");
 					return false;
 				}
@@ -968,8 +978,18 @@ public final class Win32DxgiFlipCore {
 	}
 
 	private void markFailed(String reason) {
+		markFailed(FAIL_FATAL, reason);
+	}
+
+	private void markFailed(int kind, String reason) {
 		if (failureReason == null) {
 			failureReason = reason;
+		}
+		if (kind == FAIL_FATAL) {
+			failureKind.set(FAIL_FATAL);
+		} else {
+			// Never downgrade an existing fatal D3D11/DXGI error.
+			failureKind.compareAndSet(FAIL_NONE, kind);
 		}
 		workerFailed.set(true);
 	}
@@ -985,6 +1005,9 @@ public final class Win32DxgiFlipCore {
 			long lastSignaled = 0L;
 			boolean signalNeedsFlush = false;
 			while (true) {
+				if (workerStop.get()) {
+					break;
+				}
 				long avail = enqueuedSeq.get();
 				if (cur >= avail) {
 					long qTarget = quiesceTarget.get();
@@ -1047,10 +1070,13 @@ public final class Win32DxgiFlipCore {
 				if (beforeCopyHook != null) {
 					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop)) {
 						if (!workerStop.get()) {
-							markFailed("beforeCopyHook failed on seq=" + seq);
+							markFailed(FAIL_BEFORE_COPY, "beforeCopyHook failed on seq=" + seq);
 						}
 						break;
 					}
+				}
+				if (workerStop.get()) {
+					break;
 				}
 				long tCopy0 = diag ? System.nanoTime() : 0L;
 				JNI.callPPPV(d3dContext4, back, tex, pCtxCopyRes);

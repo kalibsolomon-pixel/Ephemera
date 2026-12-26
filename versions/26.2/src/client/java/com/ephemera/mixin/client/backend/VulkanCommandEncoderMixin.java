@@ -1277,6 +1277,7 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 			}
 			EphemeraCommon.LOGGER.warn("Vulkan encoder destroy observed prior async failure after lanes idled: {}", drainErr.toString());
 		}
+		VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(com.ephemera.render.backend.VulkanQueueWait.TEARDOWN_WAIT_NS);
 	}
 
 	@Inject(method = "getTimestampNow", at = @At("HEAD"))

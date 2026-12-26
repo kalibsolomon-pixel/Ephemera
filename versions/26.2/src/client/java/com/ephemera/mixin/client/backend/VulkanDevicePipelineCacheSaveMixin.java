@@ -1,7 +1,9 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanPipelineCacheStore;
+import com.ephemera.render.backend.VulkanQueueWait;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.ephemera.visuals.AnisotropyService;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -41,6 +43,7 @@ abstract class VulkanDevicePipelineCacheSaveMixin {
 	@Inject(method = "close", at = @At(value = "INVOKE",
 		target = "Lcom/mojang/blaze3d/vulkan/VulkanCommandEncoder;destroy()V", shift = At.Shift.AFTER))
 	private void ephemera$destroyReflexSemaphore(CallbackInfo ci) {
+		VulkanDxgiAsyncPresenter.ensureWorkerVulkanStoppedForShutdown(VulkanQueueWait.TEARDOWN_WAIT_NS);
 		VulkanNativeLowLatency.onDeviceClosed(this.vkDevice());
 	}
 }
