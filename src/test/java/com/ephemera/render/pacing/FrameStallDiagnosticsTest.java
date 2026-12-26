@@ -253,4 +253,49 @@ class FrameStallDiagnosticsTest {
 		assertFalse(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(2, 1));
 		assertFalse(com.ephemera.platform.Win32DisplayRuntime.shouldRaiseThreadPriority(0x7FFFFFFF, 1));
 	}
+
+	@Test
+	void attributesSoundInclusiveRenderPhasesSlowestBufferLabelAndTickSplit() {
+		List<String> logged = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(3_000_000L, logged::add);
+		FrameStallDiagnostics.configureInputDiagForTest(true, logged::add);
+
+		long t0 = 15_000_000_000L;
+		FrameStallDiagnostics.beginFrame(t0);
+		FrameStallDiagnostics.beginInputDiagFrame(true, "buffered+bounded", 2000);
+		// Sound nested inside tick subtracts from tickNs without double counting.
+		FrameStallDiagnostics.beginTick();
+		FrameStallDiagnostics.addSoundNs(1_500_000L);
+		FrameStallDiagnostics.endTick(2_500_000L); // net tick = 1.00ms, snd = 1.50ms
+		// Two buffer creations: slowest label wins.
+		FrameStallDiagnostics.addBufferCreateNs(2_000_000L, "TerrainVertex");
+		FrameStallDiagnostics.addBufferCreateNs(300_000L, "SmallStaging");
+		// Inclusive sub-phases appear in brackets without subtracting from otherNs.
+		FrameStallDiagnostics.addExtractNs(1_200_000L);
+		FrameStallDiagnostics.addUploadNs(800_000L);
+		FrameStallDiagnostics.addRenderNs(2_400_000L);
+		FrameStallDiagnostics.addGuiNs(400_000L);
+		// Total = 6.00ms -> disjoint measured = 1.00 + 1.50 + 2.30 = 4.80ms -> other = 1.20ms.
+		FrameStallDiagnostics.recordGameplayFrameForInputDiag(t0 + 6_000_000L, true, "buffered+bounded", 2000);
+		assertTrue(FrameStallDiagnostics.finishFrame(t0 + 6_000_000L, true));
+		assertEquals(1, logged.size());
+		String stall = logged.get(0);
+		assertTrue(stall.contains("tick=1.00ms"), stall);
+		assertTrue(stall.contains("snd=1.50ms"), stall);
+		assertTrue(stall.contains("buf=2.30ms(2:TerrainVertex)"), stall);
+		assertTrue(stall.contains("other=1.20ms"), stall);
+		assertTrue(stall.contains("[ext=1.20ms upl=0.80ms ren=2.40ms gui=0.40ms]"), stall);
+
+		// Add a fast non-tick frame, then flush InputDiag via mode switch.
+		long t1 = t0 + 10_000_000L;
+		FrameStallDiagnostics.beginFrame(t1);
+		FrameStallDiagnostics.recordGameplayFrameForInputDiag(t1 + 400_000L, true, "buffered+bounded", 2000);
+		assertFalse(FrameStallDiagnostics.finishFrame(t1 + 400_000L, true));
+		FrameStallDiagnostics.beginFrame(t1 + 1_000_000L);
+		FrameStallDiagnostics.beginInputDiagFrame(true, "unbuffered+vanilla(raw)", 2000);
+		assertEquals(2, logged.size());
+		String diag = logged.get(1);
+		assertTrue(diag.contains("frames=2 (>2ms=1 >4.17ms=1 >8ms=0 max=6.00ms)"), diag);
+		assertTrue(diag.contains("tickFrames=1(>2ms=1 >4.17ms=1 >8ms=0)"), diag);
+	}
 }

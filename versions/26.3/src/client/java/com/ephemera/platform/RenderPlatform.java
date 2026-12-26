@@ -396,4 +396,9 @@ public final class RenderPlatform {
 
 	/** No-op on SDL3 builds. */
 	public static void clearForceVanillaNextPoll() {}
+
+	/** Effective mouse resampling status on SDL3 builds (SDL resamples independently of Win32 buffered input). */
+	public static String mouseResamplingState(boolean bufferedActive) {
+		return SdlMouseInput.resamplingStateLabel();
+	}
 }

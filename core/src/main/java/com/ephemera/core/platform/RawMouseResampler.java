@@ -8,6 +8,9 @@ package com.ephemera.core.platform;
 public final class RawMouseResampler {
 	private static final long MAX_HOLD_NS = 1_000_000;
 	private static final long MAX_PHASE_CORRECTION_NS = 750_000;
+	// Small orthogonal 1-2 count steps during shallow diagonal tracking keep the turn continuous,
+	// while deliberate large 90-degree flicks still flush immediately.
+	private static final double MAX_ORTHOGONAL_QUANT_STEP = 2.0;
 	// Gradually establish the interpolation hold after a turn starts or reverses so report 2 never
 	// stalls to zero and short flicks do not retain a full period of opposite-direction carry.
 	private static final int RAMP_REPORTS = 3;
@@ -22,11 +25,32 @@ public final class RawMouseResampler {
 	private long lastNs, lastDeadlineNs, sampleNs;
 	private long periodNs, reportNs;
 	private double lastX, lastY;
+	private double dirX, dirY;
 	private double carryX, carryY;
 	private double dx, dy;
 	private double correctionX, correctionY;
 	private int steadyReports;
 	private boolean started;
+
+	/**
+	 * Shared directional-continuity predicate for individual reports, batch internals, and batch
+	 * boundaries. Rejects any genuine reversal against either the previous report or recent turn
+	 * direction, preserves positive alignment, and permits small axis-quantization steps (1-2 counts)
+	 * orthogonal to an axis-aligned sweep without smoothing large deliberate 90-degree flicks or
+	 * reversals routed through a perpendicular report such as {@code (+1,0) -> (0,+1) -> (-1,0)}.
+	 */
+	static boolean continuesDirection(double prevX, double prevY, double refDirX, double refDirY,
+									  double nextX, double nextY) {
+		double dotLast = nextX * prevX + nextY * prevY;
+		double dotDir = nextX * refDirX + nextY * refDirY;
+		if (dotLast < 0.0 || dotDir < 0.0) {
+			return false;
+		}
+		if (dotLast > 0.0 || dotDir > 0.0) {
+			return true;
+		}
+		return Math.abs(nextX) + Math.abs(nextY) <= MAX_ORTHOGONAL_QUANT_STEP;
+	}
 
 	/** GetRawInputBuffer can deliver several reports at once with one arrival timestamp. */
 	public synchronized void add(long x, long y, int reports, long nowNs) {
@@ -43,6 +67,8 @@ public final class RawMouseResampler {
 				size = 0;
 				periodNs = 0;
 				steadyReports = 0;
+				dirX = 0;
+				dirY = 0;
 				started = false;
 			}
 			return;
@@ -80,6 +106,8 @@ public final class RawMouseResampler {
 		size = 0;
 		periodNs = 0;
 		steadyReports = 0;
+		dirX = 0;
+		dirY = 0;
 	}
 
 	private void add(double x, double y, int reports, long nowNs, Win32RawMouseParser.BatchResult batch,
@@ -102,7 +130,9 @@ public final class RawMouseResampler {
 			&& interval > 0 && interval < periodNs * 2
 			&& Math.abs(phaseError) < periodNs;
 		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
-			&& (batch == null ? x * lastX + y * lastY > 0 : batch.continuesTurn(lastX, lastY));
+			&& (batch == null
+				? continuesDirection(lastX, lastY, dirX, dirY, x, y)
+				: batch.continuesTurn(lastX, lastY, dirX, dirY));
 		lastX = batch == null ? x / reports : batch.xFromEnd(0);
 		lastY = batch == null ? y / reports : batch.yFromEnd(0);
 		lastNs = nowNs;
@@ -110,11 +140,21 @@ public final class RawMouseResampler {
 		if (!steady) {
 			size = 0;
 			steadyReports = 0;
+			dirX = batch == null ? lastX : batch.batchDirX();
+			dirY = batch == null ? lastY : batch.batchDirY();
 			// Emit the first delta immediately. SDL can already know the report spacing
 			// on the next event, even just after a click or reversal.
 			periodNs = spacingNs;
 			reportNs = nowNs;
 			return;
+		}
+		if (batch == null && reports == 1) {
+			dirX = dirX * 0.75 + x;
+			dirY = dirY * 0.75 + y;
+		} else {
+			double keep = reports == 1 ? 0.75 : 0.5;
+			dirX = dirX * keep + x;
+			dirY = dirY * keep + y;
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
 		// separately from arrival jitter and only backdate motion that has already arrived.

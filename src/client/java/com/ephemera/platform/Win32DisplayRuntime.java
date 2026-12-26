@@ -994,10 +994,10 @@ public final class Win32DisplayRuntime {
 	}
 
 	private static boolean raiseThreadPriorityAtLeast(long hThread, int minPriority) {
-		if (pSetThreadPriority == 0L) {
+		if (pSetThreadPriority == 0L || pGetThreadPriority == 0L) {
 			return false;
 		}
-		int curPrio = pGetThreadPriority != 0L ? JNI.invokePI(hThread, pGetThreadPriority) : THREAD_PRIORITY_NORMAL;
+		int curPrio = JNI.invokePI(hThread, pGetThreadPriority);
 		if (!shouldRaiseThreadPriority(curPrio, minPriority)) {
 			return false;
 		}

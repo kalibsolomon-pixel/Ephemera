@@ -43,10 +43,27 @@ public final class Win32RawMouseParser {
 		public boolean sawAbsolute;
 		private int motions;
 		private int firstX, firstY;
+		private double batchDirX, batchDirY;
 		private boolean changedDirection;
 
-		boolean continuesTurn(double x, double y) {
-			return !changedDirection && x * firstX + y * firstY > 0;
+		boolean continuesTurn(double lastX, double lastY, double refDirX, double refDirY) {
+			if (changedDirection || motions <= 0) {
+				return false;
+			}
+			if (!RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, firstX, firstY)) {
+				return false;
+			}
+			// Guard against a reversal or large perpendicular flick hidden inside a multi-report
+			// batch after an orthogonal first report, e.g. prior (+1,0) -> [(0,+1), (-1,0)].
+			return RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, dx, dy);
+		}
+
+		double batchDirX() {
+			return batchDirX;
+		}
+
+		double batchDirY() {
+			return batchDirY;
 		}
 
 		public boolean hasMotion() {
@@ -71,6 +88,8 @@ public final class Win32RawMouseParser {
 			this.mousePackets = 0;
 			this.sawAbsolute = false;
 			this.motions = 0;
+			this.batchDirX = 0.0;
+			this.batchDirY = 0.0;
 			changedDirection = false;
 		}
 	}
@@ -126,12 +145,27 @@ public final class Win32RawMouseParser {
 							if (out.motions == 0) {
 								out.firstX = lLastX;
 								out.firstY = lLastY;
-							} else if ((double) out.xFromEnd(0) * lLastX + (double) out.yFromEnd(0) * lLastY <= 0) {
-								out.changedDirection = true;
+								out.batchDirX = lLastX;
+								out.batchDirY = lLastY;
+							} else {
+								if (!RawMouseResampler.continuesDirection(
+										out.xFromEnd(0), out.yFromEnd(0), out.batchDirX, out.batchDirY, lLastX, lLastY)) {
+									out.changedDirection = true;
+									out.batchDirX = lLastX;
+									out.batchDirY = lLastY;
+								} else {
+									out.batchDirX = out.batchDirX * 0.75 + lLastX;
+									out.batchDirY = out.batchDirY * 0.75 + lLastY;
+								}
 							}
 							int slot = out.motions & (BatchResult.TAIL_SIZE - 1);
 							out.xs[slot] = lLastX;
 							out.ys[slot] = lLastY;
+						} else {
+							out.firstX = lLastX;
+							out.firstY = lLastY;
+							out.batchDirX = lLastX;
+							out.batchDirY = lLastY;
 						}
 						out.motions++;
 					}

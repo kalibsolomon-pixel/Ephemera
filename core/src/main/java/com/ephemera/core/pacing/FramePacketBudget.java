@@ -39,8 +39,8 @@ public final class FramePacketBudget {
 	 */
 	public static final long GAMEPLAY_TAIL_EXTRA_NS = 1_500_000L;
 	public static final int MAX_GAMEPLAY_TAIL_PACKETS = 64;
-	/** Generous but bounded gameplay tail cap on simulation tick frames (guards against pathological packet floods while keeping crowded fights atomic). */
-	public static final long TICK_GAMEPLAY_TAIL_EXTRA_NS = 4_000_000L;
+	/** Bounded gameplay tail cap on simulation tick frames (4 ms base + 2 ms tail = 6 ms cumulative ceiling). */
+	public static final long TICK_GAMEPLAY_TAIL_EXTRA_NS = 2_000_000L;
 	public static final int MAX_TICK_GAMEPLAY_TAIL_PACKETS = 1024;
 
 	/** Only split a single simulation tick's queue when uncapped with many render frames per tick (capped play wakes early for ticks via Stage 1). */
@@ -60,14 +60,35 @@ public final class FramePacketBudget {
 	}
 
 	public static boolean shouldYieldAtDeadline(boolean heavy, int tail, long nowNs, long deadlineNs, boolean tick) {
+		long maxTail = tick ? TICK_GAMEPLAY_TAIL_EXTRA_NS : GAMEPLAY_TAIL_EXTRA_NS;
+		long hardDeadlineNs = deadlineNs <= Long.MAX_VALUE - maxTail ? deadlineNs + maxTail : Long.MAX_VALUE;
+		return shouldYieldAtDeadline(heavy, tail, nowNs, deadlineNs, hardDeadlineNs, tick);
+	}
+
+	/**
+	 * Decides whether a budgeted packet drain should yield once {@code deadlineNs} has elapsed,
+	 * enforcing a single cumulative {@code hardDeadlineNs} ceiling (typically {@code startNs + 6 ms})
+	 * so escalated slices plus gameplay tails never combine into an 8-10 ms spike.
+	 */
+	public static boolean shouldYieldAtDeadline(
+		boolean heavy,
+		int tail,
+		long nowNs,
+		long deadlineNs,
+		long hardDeadlineNs,
+		boolean tick
+	) {
 		if (nowNs < deadlineNs) {
 			return false;
 		}
 		if (heavy) {
 			return true;
 		}
+		if (nowNs >= hardDeadlineNs) {
+			return true;
+		}
 		if (tick) {
-			// Let the tick see normal contiguous combat/movement bursts while still bounding pathological floods.
+			// Let the tick see normal contiguous combat/movement bursts while bounding cumulative drain.
 			return tail >= MAX_TICK_GAMEPLAY_TAIL_PACKETS
 				|| (nowNs - deadlineNs) >= TICK_GAMEPLAY_TAIL_EXTRA_NS;
 		}

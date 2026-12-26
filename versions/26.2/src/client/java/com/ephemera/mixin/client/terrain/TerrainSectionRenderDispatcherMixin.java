@@ -9,6 +9,7 @@ import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.StagingUploadBudget;
 import com.ephemera.mixin.client.backend.StagingBufferUsageAccessor;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.pacing.StagingFlushState;
 import com.ephemera.render.terrain.ChunkRenderBatcher;
 import com.ephemera.render.terrain.SectionDispatcherEpoch;
@@ -61,6 +62,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	@Unique private int ephemera$epoch;
 	@Unique private TerrainUploadQueue ephemera$uploads;
 	@Unique private ExecutorService ephemera$dedicatedChunkPool;
+	@Unique private long ephemera$uploadStartNs;
 
 	@Unique private static final AtomicLong EPHEMERA$CHUNK_BUILD_THREAD = new AtomicLong();
 	// Reusable rotated layer order for the paced upload (<= 4 layers; render-thread confined).
@@ -133,6 +135,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 
 	@Inject(method = "uploadTerrainBuffersToGpu", at = @At("HEAD"), cancellable = true)
 	private void ephemera$pacedUploadTerrainBuffers(CallbackInfo ci) {
+		long uplStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
+		ephemera$uploadStartNs = uplStart;
 		if (this.stagingBuffer instanceof SlabStagingBuffer slabs) {
 			slabs.frameTick(RenderSystem.getDevice().createCommandEncoder());
 		}
@@ -157,6 +161,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		if (totalStaged == 0 && !DirectMeshletUploads.hasPending()) {
 			if (ephemera$uploads != null) ephemera$uploads.clear();
 			if (!anySkipped && !UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
+				ephemera$uploadStartNs = 0L;
 				ci.cancel();
 			}
 			return;
@@ -174,6 +179,19 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			if (!heldLock) {
 				this.copyLock.unlock();
 			}
+			if (ci.isCancelled() && uplStart != 0L) {
+				ephemera$uploadStartNs = 0L;
+				FrameStallDiagnostics.addUploadNs(System.nanoTime() - uplStart);
+			}
+		}
+	}
+
+	@Inject(method = "uploadTerrainBuffersToGpu", at = @At("RETURN"))
+	private void ephemera$endUploadTerrainBuffersDiag(CallbackInfo ci) {
+		long start = ephemera$uploadStartNs;
+		ephemera$uploadStartNs = 0L;
+		if (start != 0L) {
+			FrameStallDiagnostics.addUploadNs(System.nanoTime() - start);
 		}
 	}
 

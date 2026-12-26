@@ -399,4 +399,12 @@ public final class RenderPlatform {
 	public static void clearForceVanillaNextPoll() {
 		Win32BoundedPump.clearForceVanillaNextPoll();
 	}
+
+	/** Effective mouse resampling status for GLFW-based 26.2 (requires buffered raw mouse input). */
+	public static String mouseResamplingState(boolean bufferedActive) {
+		if (!com.ephemera.EphemeraCommon.config().windowsMouseResampling) {
+			return "off";
+		}
+		return bufferedActive ? "active" : "inactive(buffered=false)";
+	}
 }

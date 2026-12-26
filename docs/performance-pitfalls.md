@@ -41,7 +41,11 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 
 ### 2.6 Don't split DXGI backpressure across a short pre-input wait ceiling
 - **Pitfall:** Setting `PRE_INPUT_SLOT_WAIT_MAX_NS` too short (e.g. `6 ms`) causes `awaitSlotBeforeInput` to give up mid-stall; Minecraft then polls input, advances `DeltaTracker`, and renders the frame before hitting the remaining `5–35 ms` stall inside `prepareFrame()` (`acq`). That does *not* shorten the freeze and makes the presented frame's aim/animation `10–40 ms` stale.
-- **Guardrail:** Keep the pre-input wait ceiling long enough to absorb typical backpressure stalls (`25 ms` default, configurable via `-Dephemera.vulkan.dxgiPreInputMaxMs`) while staying bounded well below DWM message-pump deadlock windows, and sample the live DXGI worker phase (`IDLE/VK_WAIT/COPY/SIGNAL/PRESENT`) *during* the wait rather than after recovery.
+- **Guardrail:** Keep the accounted pre-input wait budget long enough to absorb typical backpressure stalls (`25 ms` default, configurable via `-Dephemera.vulkan.dxgiPreInputMaxMs`, with each spin check clamped to `10 ms` so OS sleeps cannot spuriously abort it) while staying bounded well below DWM message-pump deadlock windows, and sample the live DXGI worker phase (`IDLE/VK_WAIT/COPY/SIGNAL/LATENCY/PRESENT`) *during* the wait rather than after recovery.
+
+### 2.7 Watch for Vulkan DXGI long/short frame alternation (`-0.60` lag-1 correlation)
+- **Pitfall:** Even with smooth mean FPS, DXGI `Present()` backpressure at `maxQ=2/maxLat=2` can alternate a ~0.70 ms Present-blocked frame with a ~0.14 ms catch-up frame (`-0.60` lag-1 correlation), nearly doubling camera step p99 error (`0.0308°`) compared to OpenGL DXGI (`0.0176°`, `-0.17` lag-1).
+- **Guardrail:** Never alter default Vulkan DXGI pacing blindly; evaluate opt-in pacing experiments (`-Dephemera.vulkan.dxgiPaceGpu=vk|d3d`, `-Dephemera.vulkan.dxgiCatchupSmoothUs=<us>`) in interleaved quiet-PC A/B runs measuring both lag-1 correlation and camera step error before changing defaults.
 
 ---
 
@@ -101,6 +105,10 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
   - **Never reuse a button-before-`WM_INPUT` bounded pump in unbuffered GLFW raw mode:** When `windowsBufferedRawMouseInput` is `false`, GLFW receives camera motion from `WM_INPUT`; prioritizing `WM_LBUTTONDOWN` ahead of `WM_INPUT` reorders clicks ahead of aim. Remember also that disabling `windowsBufferedRawMouseInput` disables *both* `Win32BoundedPump` and `RawMouseResampler` on GLFW builds—log the effective resampling state explicitly.
   - **Stall-verified polling-rate warnings only:** Only warn players to lower polling rate after repeated `>= 3 ms` poll stalls coincide with confirmed `>= 2,500 Hz` polling, and display the toast only on safe menu screens—never mid-fight.
 
+### 4.4 Never treat 1–2 count orthogonal mouse steps as direction reversals
+- **Pitfall:** Checking strict `dot > 0` in `RawMouseResampler` treats orthogonal integer quantization steps during shallow diagonal tracking (`(+1,0) -> (0,+1) -> (+1,0)` at 1–8 kHz) as reversals, flushing the interpolation buffer hundreds to thousands of times per second and causing visible micro-jitter during slow strafing/tracking.
+- **Guardrail:** Track a decayed recent turn direction (`dirX/Y`), permit small (`|x|+|y| <= 2`) orthogonal quantization steps (`dotLast >= 0 && dotDir >= 0`), and still flush immediately on any negative dot against either `last` or `dir` (catching reversals routed through a perpendicular report such as `(+1,0) -> (0,+1) -> (-1,0)`), on zero-sum opposite batches, and on deliberate large 90° snap flicks (`|x|+|y| > 2`). Keep `Win32RawMouseParser` batch-boundary and intra-batch direction checks aligned with the exact same predicate.
+
 ---
 
 ## 5. CPU Scheduling, Wait Primitives, & Chunk-Loading Equivalence
@@ -133,7 +141,7 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 - **Pitfall:** Vanilla executes every sub-packet in a `BundlePacket` atomically and stores the caller's `Iterable` reference directly. Splitting bundles breaks game invariants; iterating an unfamiliar `Iterable` (e.g., a mod's single-use `stream::iterator`) during budget classification consumes and drops the bundle's packets before vanilla handles them.
 - **Guardrail:** Classify only the outer `BundlePacket` in `PacketBudgetClassifier`: inspect `subPackets()` *only* when `subPackets instanceof Collection<?>`, short-circuit `col.size() >= 64` in O(1), count every element against the cap even if `size()` lies, and conservatively classify non-`Collection` iterables, `null`s, malformed entries, and nested bundles as `PKT_HEAVY` without consuming them.
 - **Also classify chunk-cache shifts:** Treat `ClientboundSetChunkCacheCenterPacket` and `ClientboundSetChunkCacheRadiusPacket` as heavy while keeping `ClientboundChunkBatchFinishedPacket` exempt so server chunk-batch timing is never artificially inflated.
-- **Bound tick packet budgets:** Never let backlog-age scaling grow a single frame's packet drain to 16+ ms.
+- **Bound tick packet budgets cumulatively:** Never let backlog-age scaling plus a gameplay tail grow a single frame's packet drain to 10–16+ ms (`6 ms` escalated slice + `4 ms` tail = `10 ms`). Enforce a single cumulative `hardDeadlineNs` (`startNs + 6 ms`) across both the slice and gameplay tail (reducing `TICK_GAMEPLAY_TAIL_EXTRA_NS` to `2 ms` so base `4 ms + 2 ms = 6 ms`, and escalated `5–6 ms` slices shrink their tail to stay within `6 ms`).
 
 ### 6.2 All-or-nothing gates for chunk-save & shared-state optimizations
 - **Pitfall 1:** Clearing a chunk's unsaved flag (`ChunkResaveMixin`) when any companion mutation-tracking mixin failed to apply can silently lose player world edits. Gate on *every* companion mixin applying cleanly, and fail safe.

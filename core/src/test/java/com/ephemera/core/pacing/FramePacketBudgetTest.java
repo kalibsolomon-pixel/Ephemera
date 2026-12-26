@@ -16,7 +16,7 @@ final class FramePacketBudgetTest {
 		assertTrue(FramePacketBudget.sliceTickBurst(frame, 1));
 		assertFalse(FramePacketBudget.sliceTickBurst(frame, 2));
 		long deadline = 1_000_000_000L;
-		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 256, deadline + 2_000_000, deadline, true));
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 256, deadline + FramePacketBudget.TICK_GAMEPLAY_TAIL_EXTRA_NS - 1L, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, FramePacketBudget.MAX_TICK_GAMEPLAY_TAIL_PACKETS, deadline, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 0, deadline + FramePacketBudget.TICK_GAMEPLAY_TAIL_EXTRA_NS, deadline, true));
 		assertTrue(FramePacketBudget.shouldYieldAtDeadline(true, 0, deadline, deadline, true));
@@ -324,5 +324,26 @@ final class FramePacketBudgetTest {
 		// chunk1 (2.5 ms) + chunk2 (5.0 ms >= 4 ms deadline) finish, then chunk3 yields cleanly before blowing the frame.
 		assertEquals(List.of("chunk1", "chunk2"), handled);
 		assertEquals("chunk3", queue.peek().name());
+	}
+
+	@Test
+	void cumulativeSixMsHardDeadlineCapsEscalatedTickAndNonTickSlices() {
+		long start = 10_000_000_000L;
+		long hard = start + FramePacketBudget.MAX_BUDGETED_SLICE_NS; // +6 ms
+
+		// Base 4 ms tick slice: allows 2 ms gameplay tail up to the 6 ms cumulative ceiling.
+		long d4 = start + 4_000_000L;
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 10, d4 + 1_999_999L, d4, hard, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 10, hard, d4, hard, true));
+
+		// Backlog-escalated 5 ms tick slice: tail shrinks to 1 ms so total never exceeds 6 ms.
+		long d5 = start + 5_000_000L;
+		assertFalse(FramePacketBudget.shouldYieldAtDeadline(false, 10, d5 + 999_999L, d5, hard, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 10, hard, d5, hard, true));
+
+		// Max-escalated 6 ms tick slice: yields immediately at 6 ms (zero 6+4=10 ms overshoot).
+		long d6 = start + 6_000_000L;
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 0, d6, d6, hard, true));
+		assertTrue(FramePacketBudget.shouldYieldAtDeadline(false, 0, d6, d6, hard, false));
 	}
 }

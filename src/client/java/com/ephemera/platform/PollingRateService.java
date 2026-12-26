@@ -25,6 +25,7 @@ public final class PollingRateService {
 	private static final PollingRateMonitor MONITOR = new PollingRateMonitor();
 
 	private static String lastLoggedMode = "";
+	private static String lastLoggedResampling = "";
 
 	private PollingRateService() {}
 
@@ -76,12 +77,11 @@ public final class PollingRateService {
 
 		if (foregroundGameplay && grabbed) {
 			String mode = describeMode(bufferedActive, boundedPollActive, vanillaRaw);
-			if (!mode.equals(lastLoggedMode)) {
+			String resamplingState = RenderPlatform.mouseResamplingState(bufferedActive);
+			if (!mode.equals(lastLoggedMode) || !resamplingState.equals(lastLoggedResampling)) {
 				lastLoggedMode = mode;
+				lastLoggedResampling = resamplingState;
 				var cfg = EphemeraCommon.config();
-				String resamplingState = cfg.windowsMouseResampling
-					? (bufferedActive ? "active" : "inactive(buffered=false)")
-					: "off";
 				LOGGER.info("Active mouse input mode: {} (bufferedConfig={}, rawInput={}, resampling={})",
 					mode, cfg.windowsBufferedRawMouseInput, vanillaRaw, resamplingState);
 			}

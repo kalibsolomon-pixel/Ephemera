@@ -44,7 +44,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	}
 
 	@Override
-	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
+	public boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, long hardDeadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
 		if (deadlineNs == Long.MAX_VALUE) {
 			this.processQueuedPackets();
 			return false;
@@ -88,7 +88,8 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 				}
 				int kind = ephemera$classifyPacket(next, tick);
 				if (kind != PacketBudgetClassifier.PKT_EXEMPT
-					&& FramePacketBudget.shouldYieldAtDeadline(kind == PacketBudgetClassifier.PKT_HEAVY, gameplayTailPackets, nowNs, deadlineNs, tick)) {
+					&& FramePacketBudget.shouldYieldAtDeadline(
+						kind == PacketBudgetClassifier.PKT_HEAVY, gameplayTailPackets, nowNs, deadlineNs, hardDeadlineNs, tick)) {
 					return !this.closed && !this.packetsToBeHandled.isEmpty();
 				}
 				gameplayTailPackets++;

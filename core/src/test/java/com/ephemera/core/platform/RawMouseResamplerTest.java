@@ -448,4 +448,140 @@ class RawMouseResamplerTest {
 		assertEquals(x, measuredX + mouse.dx(), 1e-8);
 		assertEquals(y, measuredY + mouse.dy(), 1e-8);
 	}
+
+	@Test
+	void shallowDiagonalQuantizationStaysContinuousWithoutFlushSpikes() {
+		for (int hz : new int[]{1000, 2000, 4000, 8000}) {
+			var mouse = new RawMouseResampler();
+			long period = 1_000_000_000L / hz;
+			long t = 0L;
+			double totalX = 0.0, totalY = 0.0;
+			int sentX = 0, sentY = 0;
+			// Establish steady +X sweep, then alternate small orthogonal (0,+1) quantization steps
+			// typical of shallow diagonal tracking at 1-8 kHz.
+			for (int i = 1; i <= 40; i++) {
+				t += period;
+				int rx = (i > 10 && i % 4 == 0) ? 0 : 1;
+				int ry = (i > 10 && i % 4 == 0) ? 1 : 0;
+				mouse.add(rx, ry, 1, t);
+				sentX += rx;
+				sentY += ry;
+				mouse.sample(t);
+				totalX += mouse.dx();
+				totalY += mouse.dy();
+				if (i > 12) {
+					// If (0,+1) wrongly reset smoothing, held +X carry would dump (~1.0 extra count)
+					// on the orthogonal report and make the next (+1,0) stall.
+					assertTrue(mouse.dx() <= 1.25, hz + " Hz step " + i + " dx spike=" + mouse.dx());
+					assertTrue(mouse.dy() <= 1.25, hz + " Hz step " + i + " dy spike=" + mouse.dy());
+				}
+			}
+			mouse.sample(t + 2_000_000L);
+			totalX += mouse.dx();
+			totalY += mouse.dy();
+			assertEquals(sentX, totalX, 1e-8);
+			assertEquals(sentY, totalY, 1e-8);
+		}
+	}
+
+	@Test
+	void reversalThroughPerpendicularAndLargeOrthogonalFlickFlushImmediately() {
+		// 1. Single-report reversal routed through a perpendicular report: (+1,0) -> (0,+1) -> (-1,0).
+		var mouse = new RawMouseResampler();
+		long p = 250_000L; // 4 kHz
+		long t = 0L;
+		double totalX = 0.0, totalY = 0.0;
+		for (int i = 0; i < 8; i++) {
+			t += p;
+			mouse.add(1, 0, 1, t);
+			mouse.sample(t);
+			totalX += mouse.dx();
+			totalY += mouse.dy();
+		}
+		// Small orthogonal step keeps smoothing continuous (still holding partial motion).
+		t += p;
+		mouse.add(0, 1, 1, t);
+		mouse.sample(t);
+		totalX += mouse.dx();
+		totalY += mouse.dy();
+		assertTrue(totalY < 1.0 - 1e-6, "small orthogonal step should stay interpolated: totalY=" + totalY);
+		// Immediate (-1, 0) reverses the recent +X turn direction despite dotLast == 0 with (0,+1):
+		// must flush all held carry immediately.
+		t += p;
+		mouse.add(-1, 0, 1, t);
+		mouse.sample(t);
+		totalX += mouse.dx();
+		totalY += mouse.dy();
+		assertEquals(7.0, totalX, 1e-8, "reversal through perpendicular must flush X immediately");
+		assertEquals(1.0, totalY, 1e-8, "reversal through perpendicular must flush Y immediately");
+
+		// 2. Deliberate large 90-degree snap flick: (+8,0) steady -> (0,+8) must flush immediately.
+		var flick = new RawMouseResampler();
+		double fX = 0.0, fY = 0.0;
+		long ft = 0L;
+		for (int i = 0; i < 6; i++) {
+			ft += p;
+			flick.add(8, 0, 1, ft);
+			flick.sample(ft);
+			fX += flick.dx();
+			fY += flick.dy();
+		}
+		ft += p;
+		flick.add(0, 8, 1, ft);
+		flick.sample(ft);
+		fX += flick.dx();
+		fY += flick.dy();
+		assertEquals(48.0, fX, 1e-8, "large 90-degree snap flick must flush prior X immediately");
+		assertEquals(8.0, fY, 1e-8, "large 90-degree snap flick must apply new Y immediately");
+
+		// 3. Multi-report Win32 batch containing hidden reversal through perpendicular: [(0,+1), (-1,0)].
+		var batched = new RawMouseResampler();
+		var batch = new Win32RawMouseParser.BatchResult();
+		double bX = 0.0, bY = 0.0;
+		long bt = 0L;
+		for (int i = 0; i < 8; i++) {
+			bt += p;
+			batched.add(1, 0, 1, bt);
+			batched.sample(bt);
+			bX += batched.dx();
+			bY += batched.dy();
+		}
+		java.nio.ByteBuffer raw = packRawMouseBatch(new int[][]{{0, 1}, {-1, 0}});
+		Win32RawMouseParser.parseBuffer(raw, raw.capacity(), 2, batch, true);
+		bt += p * 2;
+		batched.add(batch, bt);
+		batched.sample(bt);
+		bX += batched.dx();
+		bY += batched.dy();
+		assertEquals(7.0, bX, 1e-8, "batched reversal through perpendicular must flush X");
+		assertEquals(1.0, bY, 1e-8, "batched reversal through perpendicular must flush Y");
+
+		// 4. Multi-report Win32 batch reversing internally [(+5,0), (-1,0)] resets batchDir so the
+		// following (-1,0) report continues cleanly in the new negative direction.
+		var internalRev = new RawMouseResampler();
+		java.nio.ByteBuffer revBuf = packRawMouseBatch(new int[][]{{5, 0}, {-1, 0}});
+		Win32RawMouseParser.parseBuffer(revBuf, revBuf.capacity(), 2, batch, true);
+		internalRev.add(batch, p * 2);
+		internalRev.sample(p * 2);
+		assertEquals(4.0, internalRev.dx(), 1e-8);
+		internalRev.add(-1, 0, 1, p * 3);
+		internalRev.sample(p * 3);
+		assertTrue(internalRev.dx() > -1.0 && internalRev.dx() < 0.0,
+			"following (-1,0) after internal reversal must ramp smoothly instead of resetting twice: " + internalRev.dx());
+	}
+
+	private static java.nio.ByteBuffer packRawMouseBatch(int[][] deltas) {
+		int recSize = Win32RawMouseParser.MIN_MOUSE_RECORD_SIZE_X64;
+		java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(recSize * deltas.length)
+			.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+		for (int i = 0; i < deltas.length; i++) {
+			int off = i * recSize;
+			buf.putInt(off, Win32RawMouseParser.RIM_TYPEMOUSE);
+			buf.putInt(off + 4, recSize);
+			buf.putShort(off + 24, (short) 0);
+			buf.putInt(off + 36, deltas[i][0]);
+			buf.putInt(off + 40, deltas[i][1]);
+		}
+		return buf;
+	}
 }

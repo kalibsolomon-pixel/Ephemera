@@ -5,6 +5,7 @@ import com.ephemera.render.gui.GuiElementOrder;
 import com.ephemera.render.gui.GuiFeatures;
 import com.ephemera.render.gui.GuiItemBatchAccess;
 import com.ephemera.render.gui.GuiItemBlitCache;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -36,6 +37,21 @@ import java.util.function.Consumer;
 abstract class GuiRendererMixin {
 	@Unique private final GuiItemBlitCache ephemera$itemBlits = new GuiItemBlitCache();
 	@Unique private final GuiDrawCache ephemera$guiDraws = new GuiDrawCache();
+	@Unique private long ephemera$guiRenderStartNs;
+
+	@Inject(method = "render", at = @At("HEAD"))
+	private void ephemera$beginGuiRenderDiag(CallbackInfo ci) {
+		ephemera$guiRenderStartNs = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
+	}
+
+	@Inject(method = "render", at = @At("RETURN"))
+	private void ephemera$endGuiRenderDiag(CallbackInfo ci) {
+		long start = ephemera$guiRenderStartNs;
+		ephemera$guiRenderStartNs = 0L;
+		if (start != 0L) {
+			FrameStallDiagnostics.addGuiNs(System.nanoTime() - start);
+		}
+	}
 
 	@Redirect(
 		method = "clearUnusedOversizedItemRenderers",

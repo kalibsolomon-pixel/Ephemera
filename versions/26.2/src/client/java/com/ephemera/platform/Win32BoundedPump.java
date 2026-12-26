@@ -1,7 +1,9 @@
 package com.ephemera.platform;
 
 import com.ephemera.core.platform.BoundedPumpPolicy;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.mojang.blaze3d.systems.RenderSystem;
+import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.system.JNI;
@@ -37,6 +39,7 @@ public final class Win32BoundedPump {
 	private static final int VK_RWIN = 0x5C;
 
 	private static final BoundedPumpPolicy POLICY = new BoundedPumpPolicy();
+	private static final BoundedPumpPolicy.PollMetrics INSTRUMENTED_METRICS = new BoundedPumpPolicy.PollMetrics();
 
 	private static volatile boolean sessionDisabled;
 	private static boolean initialized;
@@ -247,5 +250,57 @@ public final class Win32BoundedPump {
 		}
 		// Win64 GetKeyState returns SHORT in AX; bit 15 (0x8000) indicates key currently down.
 		return (JNI.invokeI(vk, pGetKeyState) & 0x8000) == 0;
+	}
+
+	/**
+	 * Shared instrumented GLFW poll entry point used by both {@code RenderSystem.pollEvents()}
+	 * (via {@code RenderSystemPollEventsMixin}) and direct refresh polls on legacy versions
+	 * ({@code 26.1.2}, {@code 1.21.11}). Applies the poll gate, bounded Win32 pump, one-shot
+	 * vanilla fallback, and matched wall/cycle diagnostics identically across every call site.
+	 */
+	public static void pollGlfwInstrumented(Runnable vanillaPoll) {
+		pollGlfwInstrumented(Runnable::run, vanillaPoll);
+	}
+
+	/** Zero-allocation overload allowing {@code @WrapOperation} callers to pass a static non-capturing invoker. */
+	public static <T> void pollGlfwInstrumented(Consumer<T> vanillaPoll, T arg) {
+		FrameStallDiagnostics.markPollCyclesOwnedByMixin();
+		if (!Win32DisplayRuntime.shouldRunGlfwPollEvents()) {
+			FrameStallDiagnostics.recordSkippedPoll();
+			return;
+		}
+		long startNs = System.nanoTime();
+		long startCycles = FrameStallDiagnostics.isEnabled() ? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+		boolean ranBounded = false;
+		boolean ranVanilla = false;
+		INSTRUMENTED_METRICS.reset();
+		try {
+			ranBounded = RenderPlatform.isBoundedWin32PollActive()
+				&& RenderPlatform.tryBoundedWin32Poll(INSTRUMENTED_METRICS);
+			if (ranBounded) {
+				if (INSTRUMENTED_METRICS.budgetExhausted) {
+					Win32DisplayRuntime.forceNextPollEvents();
+				}
+			} else {
+				ranVanilla = true;
+				try {
+					vanillaPoll.accept(arg);
+				} finally {
+					RenderPlatform.clearForceVanillaNextPoll();
+				}
+			}
+		} finally {
+			long endNs = System.nanoTime();
+			long wallNs = Math.max(0L, endNs - startNs);
+			long cycles = 0L;
+			if (startCycles != 0L) {
+				long endCycles = Win32DisplayRuntime.renderThreadCyclesFast();
+				if (endCycles > startCycles) {
+					cycles = endCycles - startCycles;
+				}
+			}
+			FrameStallDiagnostics.recordExecutedPoll(wallNs, cycles, ranBounded, ranVanilla, INSTRUMENTED_METRICS);
+			PollingRateService.onPollCompleted(wallNs, endNs);
+		}
 	}
 }

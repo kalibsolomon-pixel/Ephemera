@@ -155,8 +155,9 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		long deadlineNs = nowNs + budgetNs;
+		long hardDeadlineNs = Math.max(deadlineNs, nowNs + FramePacketBudget.MAX_BUDGETED_SLICE_NS);
 		this.ephemera$taskDeadlineNs = deadlineNs;
-		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting, tick);
+		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, hardDeadlineNs, this.ephemera$keepBudgeting, tick);
 		long endNs = System.nanoTime();
 		packetBudget.observeDrainDuration(endNs - nowNs);
 		this.ephemera$packetsDeferredThisFrame = hasRemaining;

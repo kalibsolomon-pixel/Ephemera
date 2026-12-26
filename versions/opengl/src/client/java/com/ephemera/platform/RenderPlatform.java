@@ -63,7 +63,7 @@ public final class RenderPlatform {
 	public static void refreshLateMouse(Minecraft mc) {}
 
 	public static void pollInputEvents(Minecraft mc) {
-		GLFW.glfwPollEvents();
+		Win32BoundedPump.pollGlfwInstrumented(GLFW::glfwPollEvents);
 	}
 
 	public static String deviceBackendName() {
@@ -171,5 +171,13 @@ public final class RenderPlatform {
 	/** Clears the one-shot vanilla poll flag after vanilla {@code glfwPollEvents()} finishes. */
 	public static void clearForceVanillaNextPoll() {
 		Win32BoundedPump.clearForceVanillaNextPoll();
+	}
+
+	/** Effective mouse resampling status for GLFW-based builds (requires buffered raw mouse input). */
+	public static String mouseResamplingState(boolean bufferedActive) {
+		if (!com.ephemera.EphemeraCommon.config().windowsMouseResampling) {
+			return "off";
+		}
+		return bufferedActive ? "active" : "inactive(buffered=false)";
 	}
 }

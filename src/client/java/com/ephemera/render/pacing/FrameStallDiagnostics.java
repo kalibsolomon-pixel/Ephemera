@@ -54,6 +54,10 @@ public final class FrameStallDiagnostics {
 	private static long inputFramesGt2ms;
 	private static long inputFramesGt4_17ms;
 	private static long inputFramesGt8ms;
+	private static long inputTickFrames;
+	private static long inputTickGt2ms;
+	private static long inputTickGt4_17ms;
+	private static long inputTickGt8ms;
 	private static long inputMaxFrameNs;
 	private static long inputPolls;
 	private static long inputBoundedPolls;
@@ -88,6 +92,11 @@ public final class FrameStallDiagnostics {
 	private static long tickNs;
 	private static int tickDepth;
 	private static long tickNestedNs;
+	private static long sndNs;
+	private static long extNs;
+	private static long uplNs;
+	private static long renNs;
+	private static long guiNs;
 	private static long acqNs;
 	private static String workerStallPhase;
 	private static long workerStallNs;
@@ -96,6 +105,8 @@ public final class FrameStallDiagnostics {
 	private static int pipeCount;
 	private static long bufNs;
 	private static int bufCount;
+	private static long slowestBufNs;
+	private static String slowestBufLabel;
 	private static long fenceNs;
 	private static int fenceCount;
 	private static long submitNs;
@@ -166,6 +177,11 @@ public final class FrameStallDiagnostics {
 		tickNs = 0L;
 		tickDepth = 0;
 		tickNestedNs = 0L;
+		sndNs = 0L;
+		extNs = 0L;
+		uplNs = 0L;
+		renNs = 0L;
+		guiNs = 0L;
 		acqNs = 0L;
 		workerStallPhase = null;
 		workerStallNs = 0L;
@@ -174,6 +190,8 @@ public final class FrameStallDiagnostics {
 		pipeCount = 0;
 		bufNs = 0L;
 		bufCount = 0;
+		slowestBufNs = 0L;
+		slowestBufLabel = null;
 		fenceNs = 0L;
 		fenceCount = 0;
 		submitNs = 0L;
@@ -320,6 +338,12 @@ public final class FrameStallDiagnostics {
 		if (dur >= 2_000_000L) inputFramesGt2ms++;
 		if (dur >= 4_170_000L) inputFramesGt4_17ms++;
 		if (dur >= 8_000_000L) inputFramesGt8ms++;
+		if (tickNs > 0L) {
+			inputTickFrames++;
+			if (dur >= 2_000_000L) inputTickGt2ms++;
+			if (dur >= 4_170_000L) inputTickGt4_17ms++;
+			if (dur >= 8_000_000L) inputTickGt8ms++;
+		}
 		if (inputActiveNs >= INPUT_DIAG_INTERVAL_NS) {
 			flushInputDiag(rawHz);
 		}
@@ -331,10 +355,15 @@ public final class FrameStallDiagnostics {
 		String handoffDetail = inputHandoffs > 0L
 			? inputHandoffs + "/" + BoundedPumpPolicy.handoffReasonName(inputLastHandoffReason)
 			: "0";
+		String tickSummary = inputTickFrames > 0L
+			? String.format(Locale.ROOT, " tickFrames=%d(>2ms=%d >4.17ms=%d >8ms=%d)",
+				inputTickFrames, inputTickGt2ms, inputTickGt4_17ms, inputTickGt8ms)
+			: "";
 		sink.log(String.format(Locale.ROOT,
-			"InputDiag [%.1fs active mode=%s hz=%d]: frames=%d (>2ms=%d >4.17ms=%d >8ms=%d max=%.2fms) polls=%d (bounded=%d vanilla=%d skip=%d handoff=%s msgs=%d movesRm=%d budgetExits=%d maxPeek=%dus maxDisp=%dus maxPoll=%dus >=3ms=%d) motion=%d zeroGaps=%d",
+			"InputDiag [%.1fs active mode=%s hz=%d]: frames=%d (>2ms=%d >4.17ms=%d >8ms=%d max=%.2fms)%s polls=%d (bounded=%d vanilla=%d skip=%d handoff=%s msgs=%d movesRm=%d budgetExits=%d maxPeek=%dus maxDisp=%dus maxPoll=%dus >=3ms=%d) motion=%d zeroGaps=%d",
 			sec, mode, rawHz,
 			inputFrames, inputFramesGt2ms, inputFramesGt4_17ms, inputFramesGt8ms, inputMaxFrameNs / 1e6,
+			tickSummary,
 			inputPolls, inputBoundedPolls, inputVanillaPolls, inputSkippedPolls, handoffDetail,
 			inputMsgs, inputMovesRemoved, inputBudgetExits,
 			inputMaxPeekNs / 1_000L, inputMaxDispatchNs / 1_000L, inputMaxPollNs / 1_000L, inputPollsGe3ms,
@@ -349,6 +378,10 @@ public final class FrameStallDiagnostics {
 		inputFramesGt2ms = 0L;
 		inputFramesGt4_17ms = 0L;
 		inputFramesGt8ms = 0L;
+		inputTickFrames = 0L;
+		inputTickGt2ms = 0L;
+		inputTickGt4_17ms = 0L;
+		inputTickGt8ms = 0L;
 		inputMaxFrameNs = 0L;
 		inputPolls = 0L;
 		inputBoundedPolls = 0L;
@@ -444,6 +477,43 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
+	public static void addSoundNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			sndNs += ns;
+			if (tickDepth > 0) {
+				tickNestedNs += ns;
+			}
+		}
+	}
+
+	/** Inclusive wall time of {@code GameRenderer.extract()} (reported separately to avoid double-subtracting nested GPU calls). */
+	public static void addExtractNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			extNs += ns;
+		}
+	}
+
+	/** Inclusive wall time of terrain/meshlet GPU upload pacing. */
+	public static void addUploadNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			uplNs += ns;
+		}
+	}
+
+	/** Inclusive wall time of {@code GameRenderer.render()}. */
+	public static void addRenderNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			renNs += ns;
+		}
+	}
+
+	/** Inclusive wall time of {@code GuiRenderer.render()}. */
+	public static void addGuiNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) {
+			guiNs += ns;
+		}
+	}
+
 	public static void addAcquireNs(long ns) {
 		if (frameStartNs != 0L && ns > 0L) {
 			acqNs += ns;
@@ -461,9 +531,17 @@ public final class FrameStallDiagnostics {
 	}
 
 	public static void addBufferCreateNs(long ns) {
+		addBufferCreateNs(ns, null);
+	}
+
+	public static void addBufferCreateNs(long ns, String label) {
 		if (frameStartNs != 0L && ns > 0L) {
 			bufNs += ns;
 			bufCount++;
+			if (label != null && !label.isEmpty() && ns >= slowestBufNs) {
+				slowestBufNs = ns;
+				slowestBufLabel = label;
+			}
 			if (tickDepth > 0) {
 				tickNestedNs += ns;
 			}
@@ -643,9 +721,9 @@ public final class FrameStallDiagnostics {
 			return false;
 		}
 		tokens--;
-		long measured = preInNs + reflexNs + pollNs + pktNs + taskNs + tickNs + acqNs + pipeNs + bufNs + fenceNs + submitNs + commitNs;
+		long measured = preInNs + reflexNs + pollNs + pktNs + taskNs + tickNs + sndNs + acqNs + pipeNs + bufNs + fenceNs + submitNs + commitNs;
 		long otherNs = Math.max(0L, totalNs - measured);
-		StringBuilder sb = new StringBuilder(280);
+		StringBuilder sb = new StringBuilder(320);
 		String pollSuffix;
 		if (pollCycles > 0L && pollCount > 1) {
 			pollSuffix = String.format(Locale.ROOT, "(%.1fMcyc,%dx)", pollCycles / 1e6, pollCount);
@@ -657,8 +735,10 @@ public final class FrameStallDiagnostics {
 			pollSuffix = "";
 		}
 		String taskSegment = taskNs > 0L ? String.format(Locale.ROOT, " task=%.2fms", taskNs / 1e6) : "";
+		String sndSegment = sndNs > 0L ? String.format(Locale.ROOT, " snd=%.2fms", sndNs / 1e6) : "";
+		String bufDetail = slowestBufLabel != null ? bufCount + ":" + slowestBufLabel : Integer.toString(bufCount);
 		sb.append(String.format(Locale.ROOT,
-			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms%s tick=%.2fms acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%d) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
+			"Frame stall %.2fms: preIn=%.2fms(%d) reflex=%.2fms poll=%.2fms%s pkt=%.2fms%s tick=%.2fms%s acq=%.2fms pipe=%.2fms(%d) buf=%.2fms(%s) fence=%.2fms(%d) submit=%.2fms(%d) commit=%.2fms other=%.2fms",
 			totalNs / 1e6,
 			preInNs / 1e6, preInReason,
 			reflexNs / 1e6,
@@ -666,13 +746,23 @@ public final class FrameStallDiagnostics {
 			pktNs / 1e6,
 			taskSegment,
 			tickNs / 1e6,
+			sndSegment,
 			acqNs / 1e6,
 			pipeNs / 1e6, pipeCount,
-			bufNs / 1e6, bufCount,
+			bufNs / 1e6, bufDetail,
 			fenceNs / 1e6, fenceCount,
 			submitNs / 1e6, submitCount,
 			commitNs / 1e6,
 			otherNs / 1e6));
+		if (extNs > 0L || uplNs > 0L || renNs > 0L || guiNs > 0L) {
+			sb.append(" [");
+			boolean sep = false;
+			if (extNs > 0L) { sb.append(String.format(Locale.ROOT, "ext=%.2fms", extNs / 1e6)); sep = true; }
+			if (uplNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "upl=%.2fms", uplNs / 1e6)); sep = true; }
+			if (renNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "ren=%.2fms", renNs / 1e6)); sep = true; }
+			if (guiNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "gui=%.2fms", guiNs / 1e6)); }
+			sb.append(']');
+		}
 		if (workerStallPhase != null) {
 			sb.append(String.format(Locale.ROOT, " wStall=%s(%.2fms,#%d)", workerStallPhase, workerStallNs / 1e6, workerStallSeq));
 		}

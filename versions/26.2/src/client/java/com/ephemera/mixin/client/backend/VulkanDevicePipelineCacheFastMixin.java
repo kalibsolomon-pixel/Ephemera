@@ -58,7 +58,15 @@ abstract class VulkanDevicePipelineCacheFastMixin {
 		long start = ephemera$bufCreateStartNs;
 		ephemera$bufCreateStartNs = 0L;
 		if (start != 0L) {
-			FrameStallDiagnostics.addBufferCreateNs(System.nanoTime() - start);
+			long elapsed = System.nanoTime() - start;
+			String bufLabel = null;
+			if (elapsed >= 500_000L && label != null) {
+				try {
+					bufLabel = label.get();
+				} catch (Throwable ignored) {
+				}
+			}
+			FrameStallDiagnostics.addBufferCreateNs(elapsed, bufLabel);
 		}
 	}
 
