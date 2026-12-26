@@ -143,10 +143,15 @@ public final class RawMouseResampler {
 		boolean fastJitter = reports <= SLOTS && periodNs >= 100_000 && periodNs <= 250_000
 			&& interval > 0 && interval < periodNs * 2
 			&& Math.abs(phaseError) < periodNs;
-		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
-			&& (batch == null
-				? continuesDirection(lastX, lastY, dirX, dirY, x, y)
-				: batch.continuesTurn(lastX, lastY, dirX, dirY));
+		boolean cadenceOk = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport);
+		boolean steady;
+		if (!cadenceOk) {
+			steady = false;
+		} else if (batch == null) {
+			steady = continuesDirection(lastX, lastY, dirX, dirY, x, y);
+		} else {
+			steady = batch.replayDirection(lastX, lastY, dirX, dirY);
+		}
 		lastX = batch == null ? x / reports : batch.xFromEnd(0);
 		lastY = batch == null ? y / reports : batch.yFromEnd(0);
 		lastNs = nowNs;
@@ -154,8 +159,18 @@ public final class RawMouseResampler {
 		if (!steady) {
 			size = 0;
 			steadyReports = 0;
-			dirX = batch == null ? lastX : batch.batchDirX();
-			dirY = batch == null ? lastY : batch.batchDirY();
+			if (batch == null) {
+				dirX = lastX;
+				dirY = lastY;
+			} else if (cadenceOk) {
+				// Preserve exact seeded post-reversal direction for <= TAIL_SIZE batches so
+				// subsequent samples match split-report replay identically.
+				dirX = batch.replayedDirX();
+				dirY = batch.replayedDirY();
+			} else {
+				dirX = batch.batchDirX();
+				dirY = batch.batchDirY();
+			}
 			// Emit the first delta immediately. SDL can already know the report spacing
 			// on the next event, even just after a click or reversal.
 			periodNs = spacingNs;
@@ -176,8 +191,8 @@ public final class RawMouseResampler {
 				}
 			}
 		} else {
-			dirX = batch.advanceDirX(dirX);
-			dirY = batch.advanceDirY(dirY);
+			dirX = batch.replayedDirX();
+			dirY = batch.replayedDirY();
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
 		// separately from arrival jitter and only backdate motion that has already arrived.

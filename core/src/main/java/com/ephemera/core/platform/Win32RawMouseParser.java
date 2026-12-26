@@ -44,33 +44,47 @@ public final class Win32RawMouseParser {
 		private int motions;
 		private int firstX, firstY;
 		private double batchDirX, batchDirY;
+		private double replayedDirX, replayedDirY;
 		private boolean changedDirection;
 
-		boolean continuesTurn(double lastX, double lastY, double refDirX, double refDirY) {
+		/**
+		 * Replays this batch against the incoming turn state and stores the resulting decayed
+		 * direction in {@link #replayedDirX()} / {@link #replayedDirY()}. For batches up to
+		 * {@link #TAIL_SIZE} reports, seeded replay is authoritative and bit-for-bit identical to
+		 * receiving each report individually, including post-reversal direction seeding.
+		 */
+		boolean replayDirection(double lastX, double lastY, double refDirX, double refDirY) {
 			if (motions <= 0) {
+				replayedDirX = refDirX;
+				replayedDirY = refDirY;
 				return false;
 			}
-			double curLastX = lastX;
-			double curLastY = lastY;
-			double curDirX = refDirX;
-			double curDirY = refDirY;
 			if (motions <= TAIL_SIZE) {
-				// Exact per-report replay seeded with incoming direction matches receiving each
-				// report individually (split == batched). Parser-local changedDirection is computed
-				// without the incoming turn direction, so seeded replay is authoritative here.
+				double curLastX = lastX;
+				double curLastY = lastY;
+				double curDirX = refDirX;
+				double curDirY = refDirY;
+				boolean allSteady = true;
 				for (int i = 0; i < motions; i++) {
 					int rx = xs[i];
 					int ry = ys[i];
-					if (!RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
-						return false;
+					if (RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
+						curDirX = RawMouseResampler.decayAxis(curDirX, rx);
+						curDirY = RawMouseResampler.decayAxis(curDirY, ry);
+					} else {
+						allSteady = false;
+						curDirX = rx;
+						curDirY = ry;
 					}
 					curLastX = rx;
 					curLastY = ry;
-					curDirX = RawMouseResampler.decayAxis(curDirX, rx);
-					curDirY = RawMouseResampler.decayAxis(curDirY, ry);
 				}
-				return true;
+				replayedDirX = curDirX;
+				replayedDirY = curDirY;
+				return allSteady;
 			}
+			replayedDirX = batchDirX;
+			replayedDirY = batchDirY;
 			if (changedDirection) {
 				return false;
 			}
@@ -81,10 +95,10 @@ public final class Win32RawMouseParser {
 				return false;
 			}
 			int start = motions - TAIL_SIZE;
-			curDirX = RawMouseResampler.decayAxis(curDirX, firstX);
-			curDirY = RawMouseResampler.decayAxis(curDirY, firstY);
-			curLastX = firstX;
-			curLastY = firstY;
+			double curDirX = RawMouseResampler.decayAxis(refDirX, firstX);
+			double curDirY = RawMouseResampler.decayAxis(refDirY, firstY);
+			double curLastX = firstX;
+			double curLastY = firstY;
 			for (int i = start; i < motions; i++) {
 				int slot = i & (TAIL_SIZE - 1);
 				int rx = xs[slot];
@@ -100,24 +114,12 @@ public final class Win32RawMouseParser {
 			return true;
 		}
 
-		double advanceDirX(double dirX) {
-			if (motions <= 0) return dirX;
-			if (motions <= TAIL_SIZE) {
-				double d = dirX;
-				for (int i = 0; i < motions; i++) d = RawMouseResampler.decayAxis(d, xs[i]);
-				return d;
-			}
-			return batchDirX;
+		double replayedDirX() {
+			return replayedDirX;
 		}
 
-		double advanceDirY(double dirY) {
-			if (motions <= 0) return dirY;
-			if (motions <= TAIL_SIZE) {
-				double d = dirY;
-				for (int i = 0; i < motions; i++) d = RawMouseResampler.decayAxis(d, ys[i]);
-				return d;
-			}
-			return batchDirY;
+		double replayedDirY() {
+			return replayedDirY;
 		}
 
 		double batchDirX() {
@@ -152,6 +154,8 @@ public final class Win32RawMouseParser {
 			this.motions = 0;
 			this.batchDirX = 0.0;
 			this.batchDirY = 0.0;
+			this.replayedDirX = 0.0;
+			this.replayedDirY = 0.0;
 			changedDirection = false;
 		}
 	}

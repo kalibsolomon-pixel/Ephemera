@@ -664,6 +664,24 @@ class RawMouseResamplerTest {
 		assertEquals(2.0, sy, 1e-8);
 		assertEquals(2.0, by, 1e-8);
 
+		// Subsequent samples after seeded in-batch reversal (Astra P2 repro):
+		// deliver (0,1) then (3,1) and verify post-reversal direction memory matches split exactly.
+		long tAfter = t + 2 * p;
+		split1.add(0, 1, 1, tAfter + p);
+		split1.sample(tAfter + p);
+		batch1.add(0, 1, 1, tAfter + p);
+		batch1.sample(tAfter + p);
+		assertEquals(split1.dx(), batch1.dx(), 1e-8, "post-reversal (0,1) dx must match split");
+		assertEquals(split1.dy(), batch1.dy(), 1e-8, "post-reversal (0,1) dy must match split");
+
+		split1.add(3, 1, 1, tAfter + 2 * p);
+		split1.sample(tAfter + 2 * p);
+		batch1.add(3, 1, 1, tAfter + 2 * p);
+		batch1.sample(tAfter + 2 * p);
+		assertEquals(3.0, split1.dx(), 1e-8, "split post-reversal (3,1) must flush horizontal reversal");
+		assertEquals(split1.dx(), batch1.dx(), 1e-8, "batched post-reversal (3,1) dx must match split");
+		assertEquals(split1.dy(), batch1.dy(), 1e-8, "batched post-reversal (3,1) dy must match split");
+
 		// Case 2 (Astra P2): After steady +X, [(0,1),(0,1),(0,1)] must continue identically whether split or batched.
 		var split2 = new RawMouseResampler();
 		var batch2 = new RawMouseResampler();
