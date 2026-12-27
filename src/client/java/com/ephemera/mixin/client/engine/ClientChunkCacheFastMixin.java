@@ -29,7 +29,13 @@ import org.spongepowered.asm.mixin.injection.Coerce;
 @Mixin(ClientChunkCache.class)
 abstract class ClientChunkCacheFastMixin implements ClientChunkCacheFastAccess, FastLightUpdateTarget {
 	@Shadow @Final private LevelChunk emptyChunk;
+	@Shadow volatile ClientChunkCache.Storage storage;
 	@Unique private volatile @Nullable ClientChunkStorageFastLookup ephemera$storage;
+
+	@Shadow
+	private static boolean isValidChunk(@Nullable LevelChunk chunk, int x, int z) {
+		throw new AssertionError();
+	}
 
 	@Override
 	public @Nullable ClientChunkStorageFastLookup ephemera$storageLookup() {
@@ -70,6 +76,15 @@ abstract class ClientChunkCacheFastMixin implements ClientChunkCacheFastAccess, 
 		if (lookup != null) {
 			LevelChunk chunk = lookup.ephemera$getChunkIfValid(x, z);
 			if (chunk != null) {
+				return chunk;
+			}
+			return load ? this.emptyChunk : null;
+		}
+		// Companion ClientChunkCacheStorageMixin absent: fall back cleanly to vanilla storage lookup.
+		ClientChunkCache.Storage s = this.storage;
+		if (s != null && s.inRange(x, z)) {
+			LevelChunk chunk = s.getChunk(s.getIndex(x, z));
+			if (isValidChunk(chunk, x, z)) {
 				return chunk;
 			}
 		}

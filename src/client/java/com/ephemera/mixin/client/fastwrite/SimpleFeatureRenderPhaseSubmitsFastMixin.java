@@ -10,6 +10,8 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Eliminates per-frame {@code HashMap$ValueIterator} allocations in
@@ -25,6 +27,18 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 	@Unique private boolean ephemera$hasBatched;
 	@Unique private ArrayList<Object> ephemera$batchKeys;
 	@Unique private ArrayList<List<SubmitNode>> ephemera$batchLists;
+	@Unique @SuppressWarnings("unchecked")
+	private final ArrayList<SubmitNode>[] ephemera$recycledBatchLists = new ArrayList[8];
+	@Unique private int ephemera$recycledCount;
+	@Unique private int ephemera$batchInitialCap = 64;
+
+	@Redirect(
+		method = "<init>",
+		at = @At(value = "NEW", target = "()Ljava/util/ArrayList;")
+	)
+	private static ArrayList<SubmitNode> ephemera$presizeUnbatchedList() {
+		return new ArrayList<>(64);
+	}
 
 	/**
 	 * @author Ephemera
@@ -40,7 +54,12 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 		this.ephemera$hasBatched = true;
 		List<SubmitNode> list = this.batches.get(key);
 		if (list == null) {
-			list = new ArrayList<>();
+			if (this.ephemera$recycledCount > 0) {
+				list = this.ephemera$recycledBatchLists[--this.ephemera$recycledCount];
+				this.ephemera$recycledBatchLists[this.ephemera$recycledCount] = null;
+			} else {
+				list = new ArrayList<>(this.ephemera$batchInitialCap);
+			}
 			this.batches.put(key, list);
 			if (this.ephemera$batchKeys == null) {
 				this.ephemera$batchKeys = new ArrayList<>(4);
@@ -83,6 +102,9 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 			List<SubmitNode> list = lists.get(i);
 			if (list.isEmpty()) {
 				this.batches.remove(keys.get(i));
+				if (list instanceof ArrayList<SubmitNode> al && this.ephemera$recycledCount < 8) {
+					this.ephemera$recycledBatchLists[this.ephemera$recycledCount++] = al;
+				}
 				int last = keys.size() - 1;
 				if (i != last) {
 					keys.set(i, keys.get(last));
@@ -91,6 +113,10 @@ abstract class SimpleFeatureRenderPhaseSubmitsFastMixin {
 				keys.remove(last);
 				lists.remove(last);
 			} else {
+				int sz = list.size();
+				if (sz > this.ephemera$batchInitialCap && sz <= 512) {
+					this.ephemera$batchInitialCap = sz;
+				}
 				list.clear();
 			}
 		}

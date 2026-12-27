@@ -18,11 +18,14 @@ import java.util.Set;
 @Mixin(GameRenderer.class)
 abstract class VideoSettingsBlurMixin {
 	@Unique private static final Identifier EPHEMERA_BLUR = Identifier.fromNamespaceAndPath("ephemera", "video_settings");
+	@Unique private static final Identifier EPHEMERA_BLUR_ASSET = Identifier.fromNamespaceAndPath("ephemera", "post_effect/video_settings.json");
 
 	@WrapOperation(method = "processBlurEffect", at = @At(value = "INVOKE",
 		target = "Lnet/minecraft/client/renderer/ShaderManager;getPostChain(Lnet/minecraft/resources/Identifier;Ljava/util/Set;)Lnet/minecraft/client/renderer/PostChain;"))
 	private PostChain ephemera$videoBlur(ShaderManager shaders, Identifier id, Set<Identifier> targets, Operation<PostChain> original) {
-		if (Minecraft.getInstance().gui.screen() instanceof EphemeraSettingsScreen) {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.gui.screen() instanceof EphemeraSettingsScreen
+			&& mc.getResourceManager().getResource(EPHEMERA_BLUR_ASSET).isPresent()) {
 			PostChain blur = shaders.getPostChain(EPHEMERA_BLUR, targets);
 			if (blur != null) return blur;
 		}

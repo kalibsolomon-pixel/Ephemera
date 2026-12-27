@@ -75,7 +75,10 @@ abstract class ChunkResaveMixin implements ChunkResave.Source {
 
 	@Unique
 	private void ephemera$unmark(ChunkAccess chunk, ChunkPos pos) {
-		if (chunk instanceof LevelChunk && (Object) chunk instanceof ChunkResave.Chunk
+		// All-or-nothing guard: never clear the unsaved flag unless every silent-change tracker
+		// (upgrades, ticks, light, structures, block entities) is confirmed applied.
+		if (ChunkResave.companionsApplied()
+				&& chunk instanceof LevelChunk && (Object) chunk instanceof ChunkResave.Chunk
 				&& ChunkResave.upToDate(ephemera$upgraded, chunkPos.equals(pos), lightCorrect, upgradeData.isEmpty(),
 					entities.isEmpty(), heightmaps.keySet().containsAll(chunkStatus.heightmapsAfter()), postProcessingSections)) {
 			chunk.tryMarkSaved();

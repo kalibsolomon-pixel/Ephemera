@@ -5,18 +5,19 @@ param(
   [string]$RunId = ""
 )
 # Move or close a specific Ephemera dev/bench Minecraft window.
-Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class WinMove {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr val);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 }
 "@
-[WinMove]::SetProcessDPIAware() | Out-Null
+try { [WinMove]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch { [WinMove]::SetProcessDPIAware() | Out-Null }
+Add-Type -AssemblyName System.Drawing
 
 $allProcs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine
 $parentMap = @{}
@@ -63,7 +64,10 @@ if ($Action -eq "locate") {
   Write-Output "LOCATED pid=$($p.Id)"
 } elseif ($Action -eq "move") {
   Add-Type -AssemblyName System.Windows.Forms
-  $scr = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
+  $scr = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary -and $_.Bounds.Height -gt $_.Bounds.Width } | Select-Object -First 1
+  if (-not $scr) {
+    $scr = [System.Windows.Forms.Screen]::AllScreens | Where-Object { -not $_.Primary } | Select-Object -First 1
+  }
   $wr = New-Object WinMove+RECT
   if (-not [WinMove]::GetWindowRect($h, [ref]$wr)) {
     Write-Output "MOVE_FAILED pid=$($p.Id) reason=GetWindowRect"
@@ -76,9 +80,16 @@ if ($Action -eq "locate") {
   }
   if ($scr) {
     $b = $scr.WorkingArea
-    if ($w -gt $b.Width - 20) { $hh = [int]($hh * ($b.Width - 20) / $w); $w = $b.Width - 20 }
+    $maxW = [Math]::Max(320, $b.Width - 20)
+    $maxH = [Math]::Max(240, $b.Height - 20)
+    if ($w -gt $maxW) { $hh = [int]([Math]::Round($hh * $maxW / [double]$w)); $w = $maxW }
+    if ($hh -gt $maxH) { $w = [int]([Math]::Round($w * $maxH / [double]$hh)); $hh = $maxH }
     $X = $b.X + [int](($b.Width - $w) / 2)
     $Y = $b.Y + [int](($b.Height - $hh) / 2)
+    if ($X -lt $b.Left) { $X = $b.Left }
+    if ($Y -lt $b.Top) { $Y = $b.Top }
+    if ($X + $w -gt $b.Right) { $X = [Math]::Max($b.Left, $b.Right - $w) }
+    if ($Y + $hh -gt $b.Bottom) { $Y = [Math]::Max($b.Top, $b.Bottom - $hh) }
   } else {
     $X = 100; $Y = 100
   }
@@ -86,6 +97,17 @@ if ($Action -eq "locate") {
   if (-not $ok) {
     Write-Output "MOVE_FAILED pid=$($p.Id) reason=SetWindowPos"
     exit 2
+  }
+  if ($scr -and [WinMove]::GetWindowRect($h, [ref]$wr)) {
+    $b = $scr.WorkingArea
+    $aw = $wr.R - $wr.L; $ah = $wr.B - $wr.T
+    if ($wr.L -lt $b.Left -or $wr.R -gt $b.Right -or $wr.T -lt $b.Top -or $wr.B -gt $b.Bottom) {
+      $cw = [Math]::Min($aw, [Math]::Max(320, $b.Width - 20))
+      $ch = [Math]::Min($ah, [Math]::Max(240, $b.Height - 20))
+      $cx = $b.X + [int](($b.Width - $cw) / 2)
+      $cy = $b.Y + [int](($b.Height - $ch) / 2)
+      [WinMove]::SetWindowPos($h, [IntPtr]::Zero, $cx, $cy, $cw, $ch, 0x0004 -bor 0x0010) | Out-Null
+    }
   }
   Write-Output "MOVED pid=$($p.Id)"
 } elseif ($Action -eq "close") {

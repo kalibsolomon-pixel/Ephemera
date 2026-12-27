@@ -360,6 +360,14 @@ public final class FastShadowCache {
             java.util.Arrays.copyOf(COL_SCAN_BRI, yRange));
     }
 
+    private static void addFullCubePiece(List<EntityRenderState.ShadowPiece> out, float rx, float ry, float rz, float alpha) {
+        if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+            fast.addFullCube(rx, ry, rz, alpha);
+            return;
+        }
+        out.add(internPiece(rx, ry, rz, alpha));
+    }
+
     /** Emits one cached column's pieces in exact scan-loop order with only relative math. */
     static void emitColumn(List<EntityRenderState.ShadowPiece> out, EntityRenderState state,
                                    float pow, int bx, int bz, ColGround col) {
@@ -371,6 +379,15 @@ public final class FastShadowCache {
         int y = col.y0;
         byte[] pieceAt = col.pieceAt;
         float[] bri = col.brightness;
+        if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+            for (int i = 0; i < col.yRange; i++, y++) {
+                if (pieceAt[i] != 0) {
+                    float dy = (float) (state.y - y);
+                    fast.addFullCube(rx, (float) (y - state.y), rz, columnAlpha(pow, dy, bri[i]));
+                }
+            }
+            return;
+        }
         for (int i = 0; i < col.yRange; i++, y++) {
             if (pieceAt[i] != 0) {
                 float dy = (float) (state.y - y);
@@ -426,8 +443,12 @@ public final class FastShadowCache {
             }
         }
         List<EntityRenderState.ShadowPiece> out = state.shadowPieces;
-        if (totalPieces > 0 && out instanceof ArrayList<?> al) {
-            al.ensureCapacity(out.size() + totalPieces);
+        if (totalPieces > 0) {
+            if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+                fast.ensureFastCapacity(fast.fastSize() + totalPieces);
+            } else if (out instanceof ArrayList<?> al) {
+                al.ensureCapacity(Math.max(16, out.size() + totalPieces));
+            }
         }
         int idx = 0;
         for (int z = z0; z <= z1; z++) {
@@ -571,16 +592,18 @@ public final class FastShadowCache {
                             count++;
                         } else {
                             if (canPromote) {
-                                if (out instanceof ArrayList<?> al) {
+                                if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+                                    fast.ensureFastCapacity(footprintCells);
+                                } else if (out instanceof ArrayList<?> al) {
                                     al.ensureCapacity(footprintCells);
                                 }
                                 for (int k = 0; k < count; k++) {
-                                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
-                                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k])));
+                                    addFullCubePiece(out, SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
+                                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k]));
                                 }
                                 canPromote = false;
                             }
-                            out.add(internPiece(rx, ry, rz, alpha));
+                            addFullCubePiece(out, rx, ry, rz, alpha);
                         }
                     } else if (colCacheable) {
                         COL_SCAN_FLAGS[y - y0] = 0;
@@ -594,12 +617,14 @@ public final class FastShadowCache {
 
         if (canPromote) {
             if (count > 0) {
-                if (out instanceof ArrayList<?> al) {
+                if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+                    fast.ensureFastCapacity(fast.fastSize() + count);
+                } else if (out instanceof ArrayList<?> al) {
                     al.ensureCapacity(out.size() + count);
                 }
                 for (int k = 0; k < count; k++) {
-                    out.add(internPiece(SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
-                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k])));
+                    addFullCubePiece(out, SCRATCH_RX[k], SCRATCH_RY[k], SCRATCH_RZ[k],
+                        columnAlpha(pow, SCRATCH_DY[k], SCRATCH_BRI[k]));
                 }
             }
             if (matchedSlot >= 0) {
@@ -637,8 +662,16 @@ public final class FastShadowCache {
         if (count == 0) {
             return;
         }
+        if (out instanceof ShadowPieceList fast && fast.isFastMode()) {
+            fast.ensureFastCapacity(fast.fastSize() + count);
+            float[] rx = geom.rx, ry = geom.ry, rz = geom.rz, dy = geom.dy, bri = geom.brightness;
+            for (int i = 0; i < count; i++) {
+                fast.addFullCube(rx[i], ry[i], rz[i], columnAlpha(pow, dy[i], bri[i]));
+            }
+            return;
+        }
         if (out instanceof ArrayList<?> al) {
-            al.ensureCapacity(out.size() + count);
+            al.ensureCapacity(Math.max(16, out.size() + count));
         }
         int powBits = Float.floatToRawIntBits(pow);
         EntityRenderState.ShadowPiece[] cached = geom.lastPieces;
@@ -720,7 +753,7 @@ public final class FastShadowCache {
             float rx = (float) (x - state.x);
             float ry = (float) (pos.getY() - state.y);
             float rz = (float) (z - state.z);
-            state.shadowPieces.add(internPiece(rx, ry, rz, alpha));
+            addFullCubePiece(state.shadowPieces, rx, ry, rz, alpha);
         }
         return true;
     }

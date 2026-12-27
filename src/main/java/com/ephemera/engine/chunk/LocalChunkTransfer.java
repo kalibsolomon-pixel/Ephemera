@@ -10,6 +10,7 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.local.LocalChannel;
 import io.netty.handler.flow.FlowControlHandler;
+import io.netty.handler.flush.FlushConsolidationHandler;
 import net.minecraft.network.Connection;
 import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.FriendlyByteBuf;
@@ -34,10 +35,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.BitSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Opt in per packet, never per process or per network protocol. */
 public final class LocalChunkTransfer {
 	private static final String NAME = "ephemera_local_chunks";
+	private static final AtomicBoolean LOGGED_ACTIVE = new AtomicBoolean();
 	private static final ThreadLocal<Scope> SCOPE = new ThreadLocal<>();
 	private static final String[] REQUIRED = {
 		"LocalChunkBlockEntityMixin", "LocalChunkCodecMixin", "LocalChunkConnectionMixin",
@@ -50,17 +53,28 @@ public final class LocalChunkTransfer {
 
 	private record Scope(Connection connection, MinecraftServer server, LevelChunk chunk) {}
 
-	public static ClientboundLevelChunkWithLightPacket create(ServerGamePacketListenerImpl listener, ServerLevel level,
-			LevelChunk chunk, LevelLightEngine engine, BitSet sky, BitSet block) {
+	public static boolean beginCapture(ServerGamePacketListenerImpl listener, ServerLevel level, LevelChunk chunk) {
 		if (!((Object) listener instanceof LocalChunkTransferAccess.Listener access)
 				|| !eligible(access.ephemera$connection(), level.getServer()) || SCOPE.get() != null) {
-			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
+			return false;
 		}
 		SCOPE.set(new Scope(access.ephemera$connection(), level.getServer(), chunk));
+		return true;
+	}
+
+	public static void endCapture() {
+		SCOPE.remove();
+	}
+
+	public static ClientboundLevelChunkWithLightPacket create(ServerGamePacketListenerImpl listener, ServerLevel level,
+			LevelChunk chunk, LevelLightEngine engine, BitSet sky, BitSet block) {
+		if (!beginCapture(listener, level, chunk)) {
+			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
+		}
 		try {
 			return new ClientboundLevelChunkWithLightPacket(chunk, engine, sky, block);
 		} finally {
-			SCOPE.remove();
+			endCapture();
 		}
 	}
 
@@ -156,10 +170,13 @@ public final class LocalChunkTransfer {
 		// Pipeline.iterator() copies every entry into a LinkedHashMap. Only names are needed here.
 		List<String> names = pipeline.names();
 		for (int i = 0; i < names.size(); i++) {
-			ChannelHandler handler = pipeline.get(names.get(i));
+			String name = names.get(i);
+			ChannelHandler handler = pipeline.get(name);
 			if (handler == null) continue; // Netty's synthetic tail context
-			if (!(handler instanceof DirectHandler) && handler.getClass() != FlowControlHandler.class
-					&& !handler.getClass().getName().startsWith("net.minecraft.network.")) return false;
+			if (handler instanceof DirectHandler || handler.getClass() == FlowControlHandler.class
+					|| (handler.getClass() == FlushConsolidationHandler.class && "ephemera_flush".equals(name))
+					|| handler.getClass().getName().startsWith("net.minecraft.network.")) continue;
+			return false;
 		}
 		return true;
 	}
@@ -184,6 +201,9 @@ public final class LocalChunkTransfer {
 						&& vanillaPipeline(context.pipeline()) && vanillaPipeline(peer.pipeline()) && snapshot.admit(connection)) {
 					// Skip only PacketEncoder. Preserve unbundling, ordering, the local frame handlers,
 					// the original promise, the receiver's bundler and normal client dispatch.
+					if (LOGGED_ACTIVE.compareAndSet(false, true)) {
+						EphemeraCommon.LOGGER.info("Enabled direct singleplayer local chunk transfer");
+					}
 					encoder.write(message, promise);
 					return;
 				}

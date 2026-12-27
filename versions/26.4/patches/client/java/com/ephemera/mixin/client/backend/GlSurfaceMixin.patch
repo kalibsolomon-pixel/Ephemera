@@ -1,0 +1,26 @@
+--- client/java/com/ephemera/mixin/client/backend/GlSurfaceMixin.java
++++ client/java/com/ephemera/mixin/client/backend/GlSurfaceMixin.java
+@@ -9,7 +9,6 @@
+ import com.mojang.renderpearl.api.textures.GpuTextureView;
+ import com.mojang.renderpearl.backend.api.CommandEncoderBackend;
+ import com.mojang.renderpearl.backend.opengl.GlDevice;
+-import com.mojang.renderpearl.backend.opengl.GlStateManager;
+ import com.mojang.renderpearl.backend.opengl.GlSurface;
+ import com.mojang.renderpearl.backend.opengl.GlTexture;
+ import net.minecraft.client.Minecraft;
+@@ -86,10 +85,12 @@
+ 			bridge.ephemera$flushBeforeExternalPresent();
+ 			priorSubmitIdx = bridge.ephemera$currentSubmitIndex() - 1L;
+ 		}
+-		GlStateManager._disableScissorTest();
+-		GlStateManager._viewport(0, 0, textureView.getWidth(0), textureView.getHeight(0));
+-		GlStateManager._depthMask(true);
+-		GlStateManager._colorMask(15);
++		var stateManager = this.device.stateManager();
++		stateManager._disableScissorTest();
++		org.lwjgl.opengl.GL33C.glViewport(0, 0, textureView.getWidth(0), textureView.getHeight(0));
++		stateManager._depthMask(true);
++		stateManager._colorMask(15);
+ 		if (GlDxgiAsyncPresenter.tryBlitAndQueue(
+ 			this.windowHandle,
+ 			glTex,

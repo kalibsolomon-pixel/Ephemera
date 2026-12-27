@@ -17,21 +17,24 @@
  import java.nio.ByteBuffer;
  import java.util.ArrayList;
  import java.util.EnumMap;
-@@ -32,12 +33,11 @@
+@@ -32,7 +33,6 @@
  import net.minecraft.client.particle.SingleQuadParticle;
  import net.minecraft.client.renderer.StagedVertexBuffer;
  import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 -import net.minecraft.client.renderer.oit.OitPipelineSet;
  import net.minecraft.client.renderer.oit.OitStage;
+ import net.minecraft.client.renderer.rendertype.LayeringTransform;
  import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+@@ -40,7 +40,7 @@
  import net.minecraft.client.renderer.rendertype.RenderType;
+ import net.minecraft.client.renderer.rendertype.TextureTransform;
  import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 -import net.minecraft.client.renderer.texture.AbstractTexture;
 +import net.minecraft.client.renderer.texture.TextureHandle;
  import net.minecraft.resources.Identifier;
  import org.jspecify.annotations.Nullable;
  import org.lwjgl.opengl.GL11;
-@@ -45,7 +45,9 @@
+@@ -48,7 +48,9 @@
  import org.lwjgl.system.MemoryUtil;
  
  /**
@@ -42,7 +45,7 @@
   *
   * <p>Instanced pipelines copy the vanilla pipeline (fragment shader, defines, blend, depth, cull,
   * bind groups) and swap only the vertex shader and vertex format. Per-instance data lives in
-@@ -86,6 +88,17 @@
+@@ -90,6 +92,17 @@
  	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
  	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
  	private static final Object FAILED = new Object();
@@ -60,7 +63,32 @@
  
  	private static @Nullable GpuBuffer arena;
  	private static long arenaVersion;
-@@ -211,7 +224,7 @@
+@@ -202,7 +215,7 @@
+ 	 * static default texture/layering transforms and no dynamic sampler suppliers.
+ 	 */
+ 	static PreparedRenderType prepareModelRenderType(ModelInstancing.Cycle cycle, RenderType renderType) {
+-		if (!isStaticPreparable(renderType) || RenderSystem.getScissorStateForRenderTypeDraws().enabled()) {
++		if (!isStaticPreparable(renderType)) {
+ 			return renderType.prepare();
+ 		}
+ 		org.joml.Matrix4f mv = RenderSystem.getModelViewStack();
+@@ -212,13 +225,11 @@
+ 			cycle.preparedTypes.clear();
+ 		}
+ 		PreparedRenderType cached = cycle.preparedTypes.get(renderType);
+-		if (cached != null && !cached.scissorState().enabled()) {
++		if (cached != null) {
+ 			return cached;
+ 		}
+ 		PreparedRenderType prepared = renderType.prepare();
+-		if (!prepared.scissorState().enabled()) {
+-			cycle.preparedTypes.put(renderType, prepared);
+-		}
++		cycle.preparedTypes.put(renderType, prepared);
+ 		return prepared;
+ 	}
+ 
+@@ -263,7 +274,7 @@
  	}
  
  	private static @Nullable RenderPipeline modelPipeline(RenderType renderType) {
@@ -69,7 +97,7 @@
  	}
  
  	private static boolean isOrderSensitive(RenderType renderType, @Nullable RenderPipeline pipeline) {
-@@ -247,15 +260,19 @@
+@@ -299,15 +310,19 @@
  
  	/** True when this layer's instanced particle pipeline compiled, for every OIT stage it may draw in. */
  	public static boolean particleLayerReady(SingleQuadParticle.Layer layer) {
@@ -98,7 +126,7 @@
  			}
  		}
  		return true;
-@@ -263,11 +280,7 @@
+@@ -315,11 +330,7 @@
  
  	/** The pipeline vanilla would draw {@code layer} with in {@code stage}, or {@code null} if it would throw. */
  	private static @Nullable RenderPipeline particleBasePipeline(SingleQuadParticle.Layer layer, @Nullable OitStage stage) {
@@ -111,7 +139,7 @@
  	}
  
  	/**
-@@ -314,15 +327,10 @@
+@@ -366,15 +377,10 @@
  				stages.put(ShaderType.VERTEX, vertex);
  				Identifier location = Identifier.fromNamespaceAndPath("ephemera",
  					tag + "/" + base.getLocation().getNamespace() + "/" + base.getLocation().getPath());
@@ -130,7 +158,7 @@
  			}
  		} catch (Throwable t) {
  			InstancingPolicy.pipelineUnavailable(tag, base.getLocation().toString(), t);
-@@ -460,13 +468,7 @@
+@@ -512,26 +518,14 @@
  	/** Mirrors {@code PreparedRenderType.draw} with the instanced pipeline and geometry. */
  	private static void drawModelBatch(ModelInstancing.Batch batch, Slot slot, RenderPass pass, @Nullable OitStage stage) {
  		PreparedRenderType prepared = batch.prepared();
@@ -145,7 +173,7 @@
  		RenderPipeline pipeline = base != null ? instancedModelPipeline(base) : null;
  		if (pipeline == null || batch.instances() == 0) {
  			return;
-@@ -474,10 +476,4 @@
+ 		}
  		ModelGeometry geometry = batch.geometry();
  		int indexCount = geometry.quadCount() * 6;
 -		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
@@ -157,7 +185,9 @@
 -		}
 +		pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline, pass.activeSubpass()));
  		pass.setUniform("DynamicTransforms", prepared.dynamicTransforms());
-@@ -602,7 +598,7 @@
+ 		List<PreparedRenderType.Texture> textures = prepared.textures();
+ 		for (int i = 0, n = textures.size(); i < n; i++) {
+@@ -654,7 +648,7 @@
  	 * layer's staged draw), then its GPU run. Returns {@code false} to let vanilla draw.
  	 */
  	public static boolean drawParticleLayers(StagedVertexBuffer staged, Map<SingleQuadParticle.Layer, StagedVertexBuffer.Draw> layers,
@@ -166,7 +196,7 @@
  			List<QuadParticleFeatureRenderer.Submit> submits) {
  		if (ParticleGpuFrame.runCount() == 0 || !anyRuns(submits)) {
  			return false;
-@@ -621,7 +617,7 @@
+@@ -673,7 +667,7 @@
  			for (int i = 0; i < PARTICLE_LAYERS.size; i++) {
  				SingleQuadParticle.Layer layer = PARTICLE_LAYERS.keys[i];
  				StagedVertexBuffer.ExecuteInfo info = staged.getExecuteInfo(PARTICLE_LAYERS.draws[i]);
@@ -175,7 +205,7 @@
  				RenderPipeline layerPipeline = particleBasePipeline(layer, stage);
  				if (layerPipeline == null) {
  					throw new IllegalStateException("No OIT pipeline for particle layer " + layer);
-@@ -635,10 +631,10 @@
+@@ -687,10 +681,10 @@
  					}
  					int cpu = info == null ? 0 : Math.min(cpuQuads(state, layer), info.indexCount() / 6 - quadCursor);
  					if (cpu > 0) {
@@ -188,7 +218,8 @@
  						pass.drawIndexed(cpu * 6, 1, info.firstIndex() + quadCursor * 6, info.baseVertex(), 0);
  						quadCursor += cpu;
  						drew = true;
-@@ -650,7 +646,7 @@
+@@ -701,8 +695,8 @@
+ 						if (pipeline == null) {
  							continue;
  						}
 -						pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
@@ -198,7 +229,7 @@
  						// CPU layers in this same pass bind slot 0. The attribute-less pipeline has
  						// no stride for that slot and the GL VAO code trusts every non-null slice.
  						if (!"Vulkan".equals(backend)) pass.setVertexBuffer(0, null);
-@@ -665,10 +661,10 @@
+@@ -717,10 +711,10 @@
  				}
  				if (info != null && quadCursor * 6 < info.indexCount()) {
  					// Quads this reconstruction did not attribute to a submit: draw them as vanilla would.

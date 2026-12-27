@@ -336,7 +336,7 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         started = time.time()
         moved = False
         latest_log = run_dir / "logs" / "latest.log"
-        max_wait = 1200 if suite == "all" else 600
+        max_wait = 1200 if suite in ("all", "pvp_crowd") else 600
         while time.time() - started < max_wait:
             if proc.poll() is not None:
                 break
@@ -425,6 +425,11 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         for cr in sorted(cr_dir.glob("*.txt")):
             shutil.copy2(cr, out_dir / f"crash-{label}-{backend.lower()}-{cr.name}")
 
+    if latest_log.exists():
+        failure = presentation_failure(latest_log.read_text(encoding="utf-8", errors="replace"), suite)
+        if failure:
+            # Keep the raw result and crash reports, including when shutdown failed after measurement.
+            raise PresentationFailure(f"{failure}. See {copied_log}")
     if result_file.exists():
         data = json.loads(result_file.read_text(encoding="utf-8"))
         if disable_flip:
@@ -471,6 +476,41 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         return None
 
 
+class PresentationFailure(RuntimeError):
+    """Continuing the sweep after this run would risk another device failure."""
+
+
+def presentation_failure(log_text: str, suite: str) -> str | None:
+    """Identify a failed presenter even when the probe wrote a complete, focused result."""
+    for failure in ("VK_ERROR_DEVICE_LOST", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_HUNG",
+                    "DXGI_ERROR_DEVICE_RESET", "Render thread backpressure wait exceeded 1s",
+                    "ID3D11Fence::GetCompletedValue returned UINT64_MAX", "Device removed during quiesceAndDrain"):
+        if failure in log_text:
+            return failure
+    # Win32DxgiFlipCore logs failed Present/Signal HRESULTs numerically.
+    removed = re.search(r"\bhr=0x887a000[567]\b", log_text, re.IGNORECASE)
+    if removed:
+        return removed[0]
+    if suite != "pvp_crowd":
+        return None
+
+    # During a driver interruption the window can stay focused while the bounded
+    # pump repeatedly loses eligibility and the DXGI worker blocks in Present.
+    # Keep isolated stalls in the measurements, including genuine slow frames.
+    stalls = handoffs = 0
+    for line in log_text.splitlines():
+        if "Ephemera/StallDiag" not in line or "Frame stall " not in line:
+            continue
+        if "handoff=lost_elig" in line:
+            handoffs += 1
+        match = re.search(r"wStall=PRESENT\(([0-9]+(?:\.[0-9]+)?)ms", line)
+        if match and float(match[1]) > 8:
+            stalls += 1
+    if stalls >= 3 and handoffs >= 3:
+        return f"{stalls} DXGI PRESENT stalls over 8 ms and {handoffs} input pump handoffs"
+    return None
+
+
 def validation_errors(run: dict, require_display: bool) -> list[str]:
     errors = []
     scenes = run.get("scenes", {})
@@ -504,6 +544,15 @@ def validation_errors(run: dict, require_display: bool) -> list[str]:
                     errors.append(f"{name}: no damage observed")
                 if not scene.get("targetPositionPackets") or not scene.get("targetMovingSamples"):
                     errors.append(f"{name}: no moving target with server updates")
+        if name.startswith("pvp_"):
+            expected = scene.get("expectedMannequins", 0)
+            if (scene.get("unfocusedFrames") != 0 or scene.get("dead") is True
+                    or not expected or scene.get("visibleMannequins", 0) < expected
+                    or scene.get("movingMannequins", 0) < expected):
+                errors.append(
+                    f"{name}: invalid crowd scene (unfocused={scene.get('unfocusedFrames')}, "
+                    f"visible={scene.get('visibleMannequins')}/{expected}, moving={scene.get('movingMannequins')})"
+                )
         if require_display:
             capture = run.get("presentation", {}).get("scenes", {}).get(name, {})
             display = capture.get("presentation", {})
@@ -529,7 +578,7 @@ def main() -> None:
                     help="garbage collector for every target (default zgc, as in Minecraft's launcher; "
                          "g1 matches reports made before this option)")
     ap.add_argument("--render-distance", type=int, default=20)
-    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water"])
+    ap.add_argument("--suite", default="default", choices=["default", "gameplay", "all", "motion", "flight", "combat", "server", "water", "pvp_crowd"])
     ap.add_argument("--minecraft", default="", help="comma-separated Minecraft versions (default: gradle.properties)")
     ap.add_argument("--fps-cap", type=int, default=0, help="explicit FPS cap for frame-pacing validation (0 = uncapped)")
     ap.add_argument("--refresh-hz", type=int, default=0, help="reference refresh for motion, flight and combat (0 = off)")
@@ -578,13 +627,18 @@ def main() -> None:
             for target in targets:
                 suffix = "" if minecraft == default_minecraft() else f"-mc{minecraft}"
                 key = f"{target}{suffix}_{backend.lower()}"
-                res = run_one(
-                    target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
-                    args.render_distance, args.suite, args.spark, minecraft,
-                    fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
-                    clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
-                    overrides=overrides, gc=args.gc,
-                )
+                try:
+                    res = run_one(
+                        target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
+                        args.render_distance, args.suite, args.spark, minecraft,
+                        fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
+                        clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
+                        overrides=overrides, gc=args.gc,
+                    )
+                except PresentationFailure as exc:
+                    summary[key] = {"validationErrors": [str(exc)]}
+                    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                    sys.exit(f"Stopped after {key}. {exc}")
                 if res:
                     errors = validation_errors(res, args.require_display_timing)
                     if errors:

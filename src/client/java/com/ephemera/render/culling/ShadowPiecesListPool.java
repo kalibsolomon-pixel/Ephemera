@@ -19,7 +19,8 @@ public final class ShadowPiecesListPool {
 	}
 
 	// Dense worlds (e.g., dense_world_crowd / large PvP arenas) render 700-1500 entities per frame;
-	// 2048 pooled small ArrayLists retain <100 KB while avoiding pool-overflow churn every frame.
+	// 2048 pooled ShadowPieceLists retain <= 2 MiB (trimmed at <= MAX_RETAINED_SIZE pieces each)
+	// while avoiding per-entity ArrayList/ShadowPiece churn every frame.
 	static final int MAX_POOLED = 2048;
 	static final int MAX_RETAINED_SIZE = 64;
 
@@ -50,7 +51,7 @@ public final class ShadowPiecesListPool {
 			POOL[count] = null;
 			return list;
 		}
-		return new ArrayList<>(8);
+		return new ShadowPieceList();
 	}
 
 	/**
@@ -103,11 +104,19 @@ public final class ShadowPiecesListPool {
 	}
 
 	public static boolean recycle(List<EntityRenderState.ShadowPiece> list) {
-		if (list == null || list.getClass() != ArrayList.class || !isRenderThread()) {
+		if (list == null || !isRenderThread()) {
+			return false;
+		}
+		Class<?> cls = list.getClass();
+		if (cls != ShadowPieceList.class && cls != ArrayList.class) {
 			return false;
 		}
 		boolean retain = list.size() <= MAX_RETAINED_SIZE && count < MAX_POOLED;
-		list.clear();
+		if (list instanceof ShadowPieceList fast) {
+			fast.trimForPool(MAX_RETAINED_SIZE);
+		} else {
+			list.clear();
+		}
 		if (retain) {
 			POOL[count++] = (ArrayList<EntityRenderState.ShadowPiece>) list;
 		}

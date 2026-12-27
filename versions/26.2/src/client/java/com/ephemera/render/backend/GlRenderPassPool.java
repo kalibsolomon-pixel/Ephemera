@@ -56,6 +56,9 @@ public final class GlRenderPassPool {
 	private static final GlSampler[] TEX_CACHE_SAMPLERS = new GlSampler[TEX_CACHE_SIZE];
 	private static final Object[] TEX_CACHE_BINDINGS = new Object[TEX_CACHE_SIZE];
 	private static final byte[] TEX_CACHE_NEXT_VICTIM = new byte[TEX_CACHE_SETS];
+	private static GlTextureView lastTexView;
+	private static GlSampler lastTexSampler;
+	private static Object lastTexBinding;
 
 	private static final MethodHandle TEXTURE_BINDING_CTOR = resolveTextureBindingCtor();
 
@@ -90,6 +93,9 @@ public final class GlRenderPassPool {
 			|| view.isClosed() || sampler.isClosed()) {
 			return allocateTextureBinding(view, sampler);
 		}
+		if (view == lastTexView && sampler == lastTexSampler) {
+			return lastTexBinding;
+		}
 		int h = System.identityHashCode(view) * 0x9E3779B1 + System.identityHashCode(sampler);
 		int set = (h ^ (h >>> 15)) & (TEX_CACHE_SETS - 1);
 		int base = set * TEX_CACHE_WAYS;
@@ -97,7 +103,11 @@ public final class GlRenderPassPool {
 		for (int i = base; i < base + TEX_CACHE_WAYS; i++) {
 			GlTextureView cachedView = TEX_CACHE_VIEWS[i];
 			if (cachedView == view && TEX_CACHE_SAMPLERS[i] == sampler) {
-				return TEX_CACHE_BINDINGS[i];
+				Object hit = TEX_CACHE_BINDINGS[i];
+				lastTexView = view;
+				lastTexSampler = sampler;
+				lastTexBinding = hit;
+				return hit;
 			}
 			if (free < 0 && (cachedView == null || cachedView.isClosed() || TEX_CACHE_SAMPLERS[i].isClosed())) {
 				free = i;
@@ -112,6 +122,9 @@ public final class GlRenderPassPool {
 		TEX_CACHE_VIEWS[free] = view;
 		TEX_CACHE_SAMPLERS[free] = sampler;
 		TEX_CACHE_BINDINGS[free] = created;
+		lastTexView = view;
+		lastTexSampler = sampler;
+		lastTexBinding = created;
 		return created;
 	}
 
@@ -120,6 +133,9 @@ public final class GlRenderPassPool {
 		if (!RenderSystem.isOnRenderThread()) {
 			return;
 		}
+		lastTexView = null;
+		lastTexSampler = null;
+		lastTexBinding = null;
 		Arrays.fill(TEX_CACHE_VIEWS, null);
 		Arrays.fill(TEX_CACHE_SAMPLERS, null);
 		Arrays.fill(TEX_CACHE_BINDINGS, null);

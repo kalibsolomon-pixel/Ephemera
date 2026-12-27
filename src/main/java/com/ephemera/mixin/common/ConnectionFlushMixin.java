@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
+import io.netty.channel.local.LocalChannel;
 import io.netty.handler.flush.FlushConsolidationHandler;
 import net.minecraft.network.Connection;
 import org.spongepowered.asm.mixin.Mixin;
@@ -24,7 +25,11 @@ abstract class ConnectionFlushMixin {
 
 	@Inject(method = "configurePacketHandler", at = @At("HEAD"))
 	private void ephemera$batchFlushes(ChannelPipeline pipeline, CallbackInfo ci) {
-		if (EphemeraCommon.config().networkFlushConsolidation && pipeline.get(FlushConsolidationHandler.class) == null) {
+		// In-memory LocalChannel has no socket syscalls to coalesce; keeping its pipeline clean
+		// also avoids interfering with LocalChunkTransfer's strict vanilla-pipeline check.
+		if (EphemeraCommon.config().networkFlushConsolidation
+			&& !(pipeline.channel() instanceof LocalChannel)
+			&& pipeline.get(FlushConsolidationHandler.class) == null) {
 			pipeline.addFirst("ephemera_flush", new FlushConsolidationHandler(256, false));
 		}
 	}

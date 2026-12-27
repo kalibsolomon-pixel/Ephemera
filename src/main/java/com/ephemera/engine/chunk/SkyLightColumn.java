@@ -79,6 +79,19 @@ public final class SkyLightColumn {
 			for (int y = 15; y >= 0; y--) {
 				BlockState lower = section.getBlockState(x, y, z);
 				if ((upper != air || lower != air) && occluded.test(upper, lower)) return base + y + 1;
+				// Only the verified vanilla four-bit layout supplies packed rows.
+				// Within a run the entry edge and the first interior edge can differ
+				// (e.g. bottom slabs). Every further edge has the same pair of states.
+				if (rows != null && y > 0) {
+					long mask = 15L << (x * 4);
+					long index = rows[(y << 4) | z] & mask;
+					if ((rows[((y - 1) << 4) | z] & mask) == index) {
+						if (upper != lower && lower != air && occluded.test(lower, lower)) return base + y;
+						do {
+							y--;
+						} while (y > 0 && (rows[((y - 1) << 4) | z] & mask) == index);
+					}
+				}
 				upper = lower;
 			}
 		}

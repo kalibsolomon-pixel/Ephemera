@@ -8,6 +8,17 @@ package com.ephemera.core.platform;
 public final class RawMouseResampler {
 	private static final long MAX_HOLD_NS = 1_000_000;
 	private static final long MAX_PHASE_CORRECTION_NS = 750_000;
+	// Small orthogonal 1-2 count steps during shallow diagonal tracking keep the turn continuous,
+	// while deliberate large 90-degree flicks still flush immediately.
+	private static final double MAX_ORTHOGONAL_QUANT_STEP = 2.0;
+	// Decay deadband for recent turn direction: once a minor axis decays below 12.5% of the
+	// dominant axis (or 0.05 counts), it expires so tiny +-1 sideways wobble no longer triggers
+	// false reversals dozens of reports later.
+	private static final double DIR_EXPIRE_ABS = 0.05;
+	private static final double DIR_EXPIRE_RATIO = 0.125;
+	// Gradually establish the interpolation hold after a turn starts or reverses so report 2 never
+	// stalls to zero and short flicks do not retain a full period of opposite-direction carry.
+	private static final int RAMP_REPORTS = 3;
 	// A late tick can span multiple 8 kHz reports. Only the most recent millisecond matters.
 	private static final int SLOTS = Win32RawMouseParser.BatchResult.TAIL_SIZE;
 	private final long[] times = new long[SLOTS];
@@ -19,10 +30,41 @@ public final class RawMouseResampler {
 	private long lastNs, lastDeadlineNs, sampleNs;
 	private long periodNs, reportNs;
 	private double lastX, lastY;
+	private double dirX, dirY;
 	private double carryX, carryY;
 	private double dx, dy;
 	private double correctionX, correctionY;
+	private int steadyReports;
 	private boolean started;
+
+	/**
+	 * Shared directional-continuity predicate for individual reports, batch internals, and batch
+	 * boundaries. Rejects any genuine reversal against either the previous report or non-expired
+	 * recent turn direction, preserves positive alignment, and permits small axis-quantization
+	 * steps (1-2 counts) orthogonal to an axis-aligned sweep without smoothing large deliberate
+	 * 90-degree flicks or reversals routed through a perpendicular report such as
+	 * {@code (+1,0) -> (0,+1) -> (-1,0)}.
+	 */
+	static boolean continuesDirection(double prevX, double prevY, double refDirX, double refDirY,
+									  double nextX, double nextY) {
+		double eps = Math.max(DIR_EXPIRE_ABS, Math.max(Math.abs(refDirX), Math.abs(refDirY)) * DIR_EXPIRE_RATIO);
+		double effDirX = Math.abs(refDirX) < eps ? 0.0 : refDirX;
+		double effDirY = Math.abs(refDirY) < eps ? 0.0 : refDirY;
+		double dotLast = nextX * prevX + nextY * prevY;
+		double dotDir = nextX * effDirX + nextY * effDirY;
+		if (dotLast < 0.0 || dotDir < 0.0) {
+			return false;
+		}
+		if (dotLast > 0.0 || dotDir > 0.0) {
+			return true;
+		}
+		return Math.abs(nextX) + Math.abs(nextY) <= MAX_ORTHOGONAL_QUANT_STEP;
+	}
+
+	static double decayAxis(double prev, double sample) {
+		double next = prev * 0.75 + sample;
+		return Math.abs(next) < DIR_EXPIRE_ABS ? 0.0 : next;
+	}
 
 	/** GetRawInputBuffer can deliver several reports at once with one arrival timestamp. */
 	public synchronized void add(long x, long y, int reports, long nowNs) {
@@ -38,6 +80,9 @@ public final class RawMouseResampler {
 			if (batch.hasMotion()) {
 				size = 0;
 				periodNs = 0;
+				steadyReports = 0;
+				dirX = 0;
+				dirY = 0;
 				started = false;
 			}
 			return;
@@ -74,6 +119,9 @@ public final class RawMouseResampler {
 		started = false;
 		size = 0;
 		periodNs = 0;
+		steadyReports = 0;
+		dirX = 0;
+		dirY = 0;
 	}
 
 	private void add(double x, double y, int reports, long nowNs, Win32RawMouseParser.BatchResult batch,
@@ -95,19 +143,56 @@ public final class RawMouseResampler {
 		boolean fastJitter = reports <= SLOTS && periodNs >= 100_000 && periodNs <= 250_000
 			&& interval > 0 && interval < periodNs * 2
 			&& Math.abs(phaseError) < periodNs;
-		boolean steady = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport)
-			&& (batch == null ? x * lastX + y * lastY > 0 : batch.continuesTurn(lastX, lastY));
+		boolean cadenceOk = started && (interval >= 60_000 || fastJitter) && (interval <= 1_250_000 || lateReport);
+		boolean steady;
+		if (!cadenceOk) {
+			steady = false;
+		} else if (batch == null) {
+			steady = continuesDirection(lastX, lastY, dirX, dirY, x, y);
+		} else {
+			steady = batch.replayDirection(lastX, lastY, dirX, dirY);
+		}
 		lastX = batch == null ? x / reports : batch.xFromEnd(0);
 		lastY = batch == null ? y / reports : batch.yFromEnd(0);
 		lastNs = nowNs;
 		started = true;
 		if (!steady) {
 			size = 0;
+			steadyReports = 0;
+			if (batch == null) {
+				dirX = lastX;
+				dirY = lastY;
+			} else if (cadenceOk) {
+				// Preserve exact seeded post-reversal direction for <= TAIL_SIZE batches so
+				// subsequent samples match split-report replay identically.
+				dirX = batch.replayedDirX();
+				dirY = batch.replayedDirY();
+			} else {
+				dirX = batch.batchDirX();
+				dirY = batch.batchDirY();
+			}
 			// Emit the first delta immediately. SDL can already know the report spacing
 			// on the next event, even just after a click or reversal.
 			periodNs = spacingNs;
 			reportNs = nowNs;
 			return;
+		}
+		if (batch == null) {
+			if (reports == 1) {
+				dirX = decayAxis(dirX, x);
+				dirY = decayAxis(dirY, y);
+			} else {
+				double stepX = x / reports;
+				double stepY = y / reports;
+				int steps = Math.min(reports, SLOTS);
+				for (int i = 0; i < steps; i++) {
+					dirX = decayAxis(dirX, stepX);
+					dirY = decayAxis(dirY, stepY);
+				}
+			}
+		} else {
+			dirX = batch.replayedDirX();
+			dirY = batch.replayedDirY();
 		}
 		// A delayed report often arrives just before an early one. Estimate their spacing
 		// separately from arrival jitter and only backdate motion that has already arrived.
@@ -139,13 +224,17 @@ public final class RawMouseResampler {
 		}
 		int count = Math.min(reports, SLOTS);
 		while ((count - 1) * periodNs >= MAX_HOLD_NS) count--;
+		int baseSteady = steadyReports;
+		steadyReports = Math.min(RAMP_REPORTS, baseSteady + reports);
 		for (int i = count - 1; i >= 0; i--) {
 			head = (head + 1) & (SLOTS - 1);
 			size = Math.min(size + 1, SLOTS);
 			times[head] = latest - i * periodNs;
 			durations[head] = Math.min(periodNs, MAX_HOLD_NS);
-			xCounts[head] = batch == null ? lastX : batch.xFromEnd(i);
-			yCounts[head] = batch == null ? lastY : batch.yFromEnd(i);
+			int rampStep = Math.min(RAMP_REPORTS, baseSteady + reports - i);
+			double weight = rampStep >= RAMP_REPORTS ? 1.0 : (double) rampStep / RAMP_REPORTS;
+			xCounts[head] = (batch == null ? lastX : batch.xFromEnd(i)) * weight;
+			yCounts[head] = (batch == null ? lastY : batch.yFromEnd(i)) * weight;
 		}
 	}
 

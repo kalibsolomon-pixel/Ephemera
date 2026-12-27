@@ -1,6 +1,7 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.visuals.VisualsDiagnostics;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
@@ -21,6 +22,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class MinecraftFramePacingMixin {
 	@Unique private MouseHandler ephemera$pendingMouse;
 	@Unique private boolean ephemera$singleTick;
+	@Unique private long ephemera$tickStartNs;
 
 	@Inject(
 		method = "run",
@@ -53,7 +55,22 @@ abstract class MinecraftFramePacingMixin {
 
 	@Inject(method = "tick", at = @At("HEAD"))
 	private void ephemera$onGameTick(CallbackInfo ci) {
+		if (FrameStallDiagnostics.isEnabled()) {
+			ephemera$tickStartNs = System.nanoTime();
+			FrameStallDiagnostics.beginTick();
+		} else {
+			ephemera$tickStartNs = 0L;
+		}
 		EphemeraPacerRuntime.onGameTickRan();
+	}
+
+	@Inject(method = "tick", at = @At("RETURN"))
+	private void ephemera$onGameTickEnd(CallbackInfo ci) {
+		long start = ephemera$tickStartNs;
+		ephemera$tickStartNs = 0L;
+		if (start != 0L) {
+			FrameStallDiagnostics.endTick(System.nanoTime() - start);
+		}
 	}
 
 	@WrapWithCondition(method = "runTick", at = @At(value = "INVOKE",

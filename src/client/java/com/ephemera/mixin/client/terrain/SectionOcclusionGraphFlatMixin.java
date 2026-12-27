@@ -38,28 +38,60 @@ abstract class SectionOcclusionGraphFlatMixin implements FlatGraphAccess {
 	@Shadow private void scheduleFullUpdate(CameraRenderState camera) { throw new AssertionError(); }
 	@Shadow private void runPartialUpdate(CameraRenderState camera, LongSet loadedExpected) { throw new AssertionError(); }
 	@Unique private volatile FlatSectionGraph ephemera$graph;
+	@Unique private FlatSectionGraph ephemera$pendingReuse;
 
 	@Override
 	public FlatSectionGraph ephemera$flatGraph() {
 		return ephemera$graph;
 	}
 
-	@Inject(method = "waitAndReset", at = @At("HEAD"))
-	private void ephemera$close(ViewArea area, CallbackInfo ci) {
-		FlatSectionGraph old = ephemera$graph;
-		ephemera$graph = null;
-		if (old != null) old.close();
-	}
-
-	@Inject(method = "waitAndReset", at = @At("RETURN"))
-	private void ephemera$attach(ViewArea area, CallbackInfo ci) {
+	@Unique
+	private static RotatingSectionStorageFastAccess ephemera$storageFor(ViewArea area) {
 		var cfg = EphemeraCommon.config();
 		if (cfg.terrainFastOcclusionGraph && cfg.terrainAsyncGraphUpdates && cfg.terrainFastFrustumAndGrid
 				&& area instanceof ViewAreaStorageAccessor view
 				&& (Object) view.ephemera$sectionStorage() instanceof RotatingSectionStorageFastAccess storage
 				&& storage.ephemera$values() != null) {
-			ephemera$graph = new FlatSectionGraph((SectionOcclusionGraph) (Object) this, storage);
+			return storage;
 		}
+		return null;
+	}
+
+	@Inject(method = "waitAndReset", at = @At("HEAD"))
+	private void ephemera$close(ViewArea area, CallbackInfo ci) {
+		// Clean up any stalled reuse candidate if a previous vanilla waitAndReset threw.
+		FlatSectionGraph stale = ephemera$pendingReuse;
+		ephemera$pendingReuse = null;
+		if (stale != null) stale.close();
+
+		FlatSectionGraph old = ephemera$graph;
+		ephemera$graph = null;
+		if (old == null) return;
+		if (ephemera$storageFor(area) != null && old.cancelForReset()) {
+			// Hold the parked worker until vanilla waitAndReset completes cleanly at RETURN.
+			ephemera$pendingReuse = old;
+			return;
+		}
+		old.close();
+	}
+
+	@Inject(method = "waitAndReset", at = @At("RETURN"))
+	private void ephemera$attach(ViewArea area, CallbackInfo ci) {
+		FlatSectionGraph pending = ephemera$pendingReuse;
+		ephemera$pendingReuse = null;
+		RotatingSectionStorageFastAccess storage = ephemera$storageFor(area);
+		if (storage == null) {
+			if (pending != null) pending.close();
+			return;
+		}
+		if (pending != null) {
+			if (pending.finishReset(storage)) {
+				ephemera$graph = pending;
+				return;
+			}
+			pending.close();
+		}
+		ephemera$graph = new FlatSectionGraph((SectionOcclusionGraph) (Object) this, storage);
 	}
 
 	// Keep the vanilla load/empty diffs, camera-capture check and movement/FOV/smartCull invalidation.

@@ -102,6 +102,8 @@ final class EphemeraClientBridge implements EphemeraSettingsBridge {
 			map.put("setAuroraLimits", (BiConsumer<IntUnaryOperator, BooleanSupplier>)
 				EphemeraPacerRuntime::setAuroraLimits);
 			map.put("ownsAuroraPacing", (BooleanSupplier) EphemeraPacerRuntime::ownsAuroraPacing);
+			map.put("ownsInputSampling", (BooleanSupplier) EphemeraPacerRuntime::ownsInputSampling);
+			map.put("onExternalInputConsumed", (Runnable) EphemeraPacerRuntime::onExternalInputConsumed);
 			map.put("statusLine", (Supplier<String>) EphemeraPacerRuntime::statusLine);
 			return Map.copyOf(map);
 		} catch (Throwable t) {

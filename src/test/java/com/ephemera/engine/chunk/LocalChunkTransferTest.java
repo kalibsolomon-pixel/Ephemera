@@ -3,6 +3,7 @@ package com.ephemera.engine.chunk;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.flush.FlushConsolidationHandler;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.IdMapper;
 import net.minecraft.network.Connection;
@@ -141,6 +142,22 @@ class LocalChunkTransferTest {
 			assertFalse(LocalChunkTransfer.vanillaPipeline(channel.pipeline()));
 			assertFalse(LocalChunkTransfer.capturing());
 			assertNull(LocalChunkTransfer.capture(null));
+		} finally {
+			channel.finishAndReleaseAll();
+		}
+	}
+
+	@Test
+	void acceptsEphemeraFlushHandlerAndRejectsForeignFlushHandlers() {
+		EmbeddedChannel channel = new EmbeddedChannel(new LocalFrameEncoder());
+		try {
+			channel.pipeline().addFirst("ephemera_flush", new FlushConsolidationHandler(256, false));
+			assertTrue(LocalChunkTransfer.vanillaPipeline(channel.pipeline()),
+				"ephemera_flush must not disable LocalChunkTransfer");
+			channel.pipeline().remove("ephemera_flush");
+			channel.pipeline().addFirst("foreign_flush", new FlushConsolidationHandler(256, false));
+			assertFalse(LocalChunkTransfer.vanillaPipeline(channel.pipeline()),
+				"foreign flush handlers must still fail closed");
 		} finally {
 			channel.finishAndReleaseAll();
 		}

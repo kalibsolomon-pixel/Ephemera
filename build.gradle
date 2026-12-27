@@ -247,6 +247,7 @@ tasks.withType(ProcessResources).configureEach {
 	inputs.property 'minecraft_version', mcVersion
 	inputs.property 'java_release', javaRelease
 	inputs.property 'world_visual_ownership', worldVisuals
+	inputs.property 'gui_layering', !openGlOnly
 	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
 	if (port) {
@@ -257,7 +258,7 @@ tasks.withType(ProcessResources).configureEach {
 
 	filesMatching('fabric.mod.json') {
 		expand 'version': version, 'minecraft_version': mcVersion, 'minecraft_dependency': (port || openGlOnly ? mcVersion : '~' + mcVersion),
-			'world_visual_ownership': worldVisuals, 'java_release': javaRelease,
+			'world_visual_ownership': worldVisuals, 'gui_layering': !openGlOnly, 'java_release': javaRelease,
 			'graphics_backends': (openGlOnly ? 'OpenGL' : 'native Vulkan and OpenGL')
 	}
 }

@@ -24,7 +24,9 @@ public final class FrameSubmitMatrixPool {
 	private static final int MAX_MATRICES = 8192;
 	private static final int TRIM_POSES = 256;
 	private static final int TRIM_MATRICES = 128;
-	private static final int IDLE_FRAMES_BEFORE_TRIM = 600; // ~10 s at 60 fps
+	private static final int IDLE_FRAMES_BEFORE_TRIM = 600;
+	private static final long MIN_QUIET_NS = 10_000_000_000L;
+	private static long quietSinceNs;
 
 	private static PoseStack.Pose[] poses = new PoseStack.Pose[128];
 	private static int poseUsed;
@@ -128,24 +130,40 @@ public final class FrameSubmitMatrixPool {
 	/**
 	 * Rewinds the frame arena once all top-level storages for the frame have finished rendering.
 	 * After a sustained quiet stretch the backing arrays shrink back to the trim baseline so a
-	 * one-off dense-crowd spike does not retain its peak footprint forever; entries are dead at
-	 * rewind, so the trimmed arrays re-populate lazily on the next busy frame.
+	 * one-off dense-crowd spike does not retain its peak footprint forever. The arena
+	 * rewinds at both frame boundaries, so counting rewinds alone trims it far too
+	 * often in uncapped play. Keep initialized slots in the retained prefix.
 	 */
 	public static void resetFrame() {
-		if (poseUsed <= TRIM_POSES && matrixUsed <= TRIM_MATRICES) {
+		boolean oversized = poses.length > TRIM_POSES || matrices.length > TRIM_MATRICES;
+		resetFrame(oversized && (idleFrames == 0 || idleFrames >= IDLE_FRAMES_BEFORE_TRIM - 1)
+			? System.nanoTime() : 0L);
+	}
+
+	static void resetFrame(long nowNs) {
+		if (poseUsed > TRIM_POSES || matrixUsed > TRIM_MATRICES
+				|| (poses.length <= TRIM_POSES && matrices.length <= TRIM_MATRICES)) {
+			idleFrames = 0;
+			quietSinceNs = 0L;
+		} else {
+			if (idleFrames == 0) quietSinceNs = nowNs;
 			if (++idleFrames >= IDLE_FRAMES_BEFORE_TRIM) {
-				idleFrames = 0;
-				if (poses.length > TRIM_POSES) {
-					poses = new PoseStack.Pose[TRIM_POSES];
-					poseAllocated = 0;
-				}
-				if (matrices.length > TRIM_MATRICES) {
-					matrices = new Matrix4f[TRIM_MATRICES];
-					matrixAllocated = 0;
+				if (nowNs - quietSinceNs >= MIN_QUIET_NS) {
+					if (poses.length > TRIM_POSES) {
+						poses = java.util.Arrays.copyOf(poses, TRIM_POSES);
+						poseAllocated = Math.min(poseAllocated, TRIM_POSES);
+					}
+					if (matrices.length > TRIM_MATRICES) {
+						matrices = java.util.Arrays.copyOf(matrices, TRIM_MATRICES);
+						matrixAllocated = Math.min(matrixAllocated, TRIM_MATRICES);
+					}
+					idleFrames = 0;
+					quietSinceNs = 0L;
+				} else {
+					// Recheck at the next quiet interval to keep clock reads infrequent.
+					idleFrames = 1;
 				}
 			}
-		} else {
-			idleFrames = 0;
 		}
 		poseUsed = 0;
 		matrixUsed = 0;
@@ -161,6 +179,7 @@ public final class FrameSubmitMatrixPool {
 		matrixUsed = 0;
 		matrixAllocated = 0;
 		idleFrames = 0;
+		quietSinceNs = 0L;
 		if (poses.length > 256) {
 			poses = new PoseStack.Pose[128];
 		} else {

@@ -3,6 +3,9 @@ package com.ephemera.render.culling;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.mixin.ClientMixinIntrospection;
 import com.mojang.blaze3d.systems.RenderSystem;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -720,11 +723,42 @@ public final class RenderStatePool {
 		}
 	}
 
-	private static void clearFabricExtraData(net.fabricmc.fabric.api.client.rendering.v1.FabricRenderState state) {
+	private static final Class<?> FABRIC_RENDER_STATE_CLASS;
+	private static final MethodHandle CLEAR_FABRIC_EXTRA_DATA;
+
+	static {
+		Class<?> cls = null;
+		MethodHandle mh = null;
 		try {
-			state.clearExtraData();
+			cls = Class.forName(
+				"net.fabricmc.fabric.api.client.rendering.v1.FabricRenderState",
+				false,
+				RenderStatePool.class.getClassLoader());
+			mh = MethodHandles.publicLookup()
+				.findVirtual(cls, "clearExtraData", MethodType.methodType(void.class))
+				.asType(MethodType.methodType(void.class, Object.class));
+		} catch (Throwable ignored) {
+			cls = null;
+			mh = null;
+		}
+		FABRIC_RENDER_STATE_CLASS = cls;
+		CLEAR_FABRIC_EXTRA_DATA = mh;
+	}
+
+	private static void clearFabricExtraData(Object state) {
+		Class<?> iface = FABRIC_RENDER_STATE_CLASS;
+		MethodHandle clear = CLEAR_FABRIC_EXTRA_DATA;
+		if (clear == null || iface == null || !iface.isInstance(state)) {
+			return;
+		}
+		try {
+			clear.invokeExact(state);
 		} catch (UnsupportedOperationException ignored) {
 			// Default interface stub throws only in unmixed unit tests.
+		} catch (Throwable t) {
+			if (t instanceof Error e) {
+				throw e;
+			}
 		}
 	}
 

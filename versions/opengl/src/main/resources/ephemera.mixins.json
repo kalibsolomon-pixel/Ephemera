@@ -1,11 +1,15 @@
 {
   "required": false,
   "minVersion": "0.8",
+  "mixinextras": {
+    "minVersion": "0.5.0"
+  },
   "package": "com.ephemera.mixin.common",
   "compatibilityLevel": "JAVA_${java_release}",
   "plugin": "com.ephemera.mixin.EphemeraCommonMixinPlugin",
   "mixins": [
     "ArrayVoxelShapeMixin",
+    "AttributeMapFastMixin",
     "BlockCollisionsFastMixin",
     "BlockGetterFastMixin",
     "BlockLightMapCopyMixin",
@@ -16,6 +20,7 @@
     "BulkSectionAccessFastMixin",
     "ChatFormattingFastLookupMixin",
     "ChunkHolderLightMixin",
+    "ChunkInhabitedTimeMixin",
     "ChunkLightFlagMixin",
     "ChunkModuloMixin",
     "ChunkResaveMixin",
@@ -31,6 +36,7 @@
     "CollisionGetterFastMixin",
     "ConnectionFlushMixin",
     "CubeVoxelShapeFastMixin",
+    "EntityCustomNameCacheMixin",
     "EntityEquipmentFastMixin",
     "EntitySectionStorageFastMixin",
     "FlowingFluidFastMixin",
@@ -68,6 +74,7 @@
     "SkyLightMapCopyMixin",
     "StructureReferenceMixin",
     "StyleFastHashMixin",
+    "SynchedEntityDataCustomNameMixin",
     "TrackedEntityFastMixin",
     "Utf8StringFastMixin",
     "UtilWorkerPriorityMixin",

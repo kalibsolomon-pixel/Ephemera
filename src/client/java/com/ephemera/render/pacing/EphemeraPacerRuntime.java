@@ -5,6 +5,7 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.FrameRecorder;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.CapturePacingPolicy;
+import com.ephemera.core.pacing.DxgiOwnershipPolicy;
 import com.ephemera.core.pacing.EphemeraFramePacer;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
@@ -14,6 +15,7 @@ import com.ephemera.core.pacing.SubMsTimerMath;
 import com.ephemera.core.pacing.UncappedMotion;
 import com.ephemera.core.pacing.VsyncEffectivenessMonitor;
 import com.ephemera.mixin.client.engine.DeltaTrackerTimerAccessor;
+import com.ephemera.platform.PollingRateService;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -72,6 +74,7 @@ public final class EphemeraPacerRuntime {
 	private static final SubMsTimerMath.VsyncDeltaQuantizer VSYNC_QUANTIZER = new SubMsTimerMath.VsyncDeltaQuantizer();
 
 	private static volatile boolean externalBeforeWaitActive;
+	private static boolean externalInputConsumedThisFrame;
 	private static volatile AuroraLimits auroraLimits;
 	private static int postSwapTargetWithoutNativeLimiter;
 	private static int prePresentTarget;
@@ -91,6 +94,15 @@ public final class EphemeraPacerRuntime {
 	private static boolean uncappedTickSampling;
 	/** This frame runs uncapped, without VSync or capture, in a visible window. */
 	private static boolean frameUncappedThroughput;
+	/**
+	 * Latched at {@code runTick} HEAD before Stage 1 sleep/poll so a mid-frame focus return or
+	 * unpause (which flips live {@code isTransientDxgiState} to {@code false} while
+	 * {@code frameUncappedThroughput} is still {@code false}) retains sticky DXGI ownership
+	 * instead of causing a single-frame DXGI->WSI->DXGI stall.
+	 */
+	private static boolean frameStartedTransient;
+	/** Latched during active in-level foreground frames so Aurora/external gameplay caps remain known on pause/menus. */
+	private static boolean lastGameplayUserCapActive;
 	private static final UncappedMotion UNCAPPED_MOTION = new UncappedMotion();
 	private static long preInputAcquireWaitNs;
 	private static SubMsDeltaTrackerBridge renderTimer;
@@ -178,6 +190,120 @@ public final class EphemeraPacerRuntime {
 			&& !MixinHealth.hasFailed("FramerateLimiterPacingMixin");
 	}
 
+	/**
+	 * Effective runtime ownership of per-frame mouse/input sampling, published to companion mods
+	 * (such as Aurora Client) via {@code ephemera:frame_pacer.ownsInputSampling}.
+	 *
+	 * <p>Returns {@code true} only when Ephemera actively owns mouse input delivery on this frame
+	 * (active Win32 buffered raw mouse, active SDL3 mouse resampling, or enabled and applied
+	 * frame-pacer Stage 1 / late-mouse hooks). On unsupported platforms, with Raw Input or buffered
+	 * input disabled, after registration failure or absolute-pointer fallback, when Ixeris forces
+	 * stand-down, or when pacing is disabled/uncapped without an active Ephemera mouse path,
+	 * returns {@code false} so companion mods retain their fallback decoupled input.
+	 */
+	public static boolean ownsInputSampling() {
+		return ownsInputSampling(Minecraft.getInstance());
+	}
+
+	/**
+	 * Invoked by companion mods (e.g. Aurora Client's decoupled input at {@code runTick} HEAD)
+	 * after consuming this frame's accumulated cursor delta when Ephemera did not claim input
+	 * ownership, so Ephemera's mid-frame pre-tick/pre-movement re-poll hooks skip injecting a
+	 * second nonzero {@code player.turn()} into the same frame.
+	 */
+	public static void onExternalInputConsumed() {
+		externalInputConsumedThisFrame = true;
+	}
+
+	static boolean isExternalInputConsumedThisFrame() {
+		return externalInputConsumedThisFrame;
+	}
+
+	static boolean consumeExternalInputConsumedThisFrame() {
+		boolean consumed = externalInputConsumedThisFrame;
+		externalInputConsumedThisFrame = false;
+		return consumed;
+	}
+
+	static boolean ownsInputSampling(Minecraft mc) {
+		EphemeraConfig cfg = EphemeraCommon.config();
+		if (cfg == null) {
+			return false;
+		}
+		if (RenderPlatform.ownsBufferedRawMouse(mc, cfg) || RenderPlatform.ownsSdlMouseResampling(cfg)) {
+			return true;
+		}
+		boolean pacerHooksApplied = ownsFrameDiagnostics();
+		if (!pacerHooksApplied || !cfg.framePacerEnabled) {
+			return false;
+		}
+		boolean prePresentApplied = isPrePresentHookApplied();
+		long now = System.nanoTime();
+		boolean managedAurora = ownsAuroraPacing();
+		boolean externalPacerOwnsWait = !managedAurora && BUDGET.isExternalPacerActive(now);
+		boolean softwareStage1 = false;
+		boolean lateMouseDefer = false;
+		if (!externalPacerOwnsWait && mc != null && mc.getFramerateLimitTracker() != null) {
+			int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
+			int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
+			boolean vsync = usesVsync(mc, managedAurora);
+			boolean activeFifoLatestReady = RenderPlatform.isVulkanFifoLatestReadyActive();
+			boolean fifoLatestReady = vsync && activeFifoLatestReady;
+			boolean bypassed = vsync && !fifoLatestReady && VSYNC_MONITOR.isBypassed();
+			int refresh = safeRefreshRate(mc, now);
+			int target = resolveTargetFps(nativeLimit, activeLimit, managedAurora);
+			boolean captureActive = CaptureOptimizationService.isCaptureActive();
+			if (captureActive) {
+				target = CapturePacingPolicy.resolveCaptureFpsCap(cfg.captureFpsCapMode, refresh, target);
+			}
+			boolean effectiveVsync = VsyncEffectivenessMonitor.defersToVsync(vsync, fifoLatestReady, bypassed, target);
+			boolean subRefreshTwoStage = VsyncEffectivenessMonitor.prePresentPacesUnderVsync(
+				vsync, fifoLatestReady, bypassed, target, refresh);
+			if (!effectiveVsync && VsyncEffectivenessMonitor.capsToRefresh(vsync, fifoLatestReady, effectiveVsync, target)) {
+				target = refresh;
+			}
+			softwareStage1 = !(effectiveVsync && !subRefreshTwoStage) && target > 0;
+			lateMouseDefer = activeFifoLatestReady
+				&& !RenderPlatform.isVulkanAsyncPresentActive()
+				&& RenderPlatform.canDeferMouse(mc, cfg)
+				&& canSampleInGame(mc);
+		}
+		return evaluateInputSamplingOwnership(
+			false,
+			false,
+			pacerHooksApplied,
+			cfg.framePacerEnabled,
+			cfg.framePacerLowLatency,
+			prePresentApplied,
+			externalPacerOwnsWait,
+			softwareStage1,
+			lateMouseDefer
+		);
+	}
+
+	static boolean evaluateInputSamplingOwnership(
+		boolean bufferedRawMouseOwned,
+		boolean sdlMouseResamplingOwned,
+		boolean pacerHooksApplied,
+		boolean framePacerEnabled,
+		boolean framePacerLowLatency,
+		boolean prePresentHookApplied,
+		boolean externalPacerOwnsWait,
+		boolean softwareStage1PacingActive,
+		boolean lateMouseDeferActive
+	) {
+		if (bufferedRawMouseOwned || sdlMouseResamplingOwned) {
+			return true;
+		}
+		if (!pacerHooksApplied || !framePacerEnabled || externalPacerOwnsWait) {
+			return false;
+		}
+		if (softwareStage1PacingActive && (prePresentHookApplied || framePacerLowLatency)) {
+			return true;
+		}
+		return framePacerLowLatency && lateMouseDeferActive;
+	}
+
 	private static boolean isPrePresentHookApplied() {
 		if (!prePresentHookConfirmed) {
 			prePresentHookConfirmed = MixinHealth.isApplied("MinecraftPrePresentPacingMixin");
@@ -240,6 +366,125 @@ public final class EphemeraPacerRuntime {
 		return RenderPlatform.isVulkanAsyncPresentActive();
 	}
 
+	/**
+	 * True when an already-active DXGI Flip-Model presenter may retain window ownership across a
+	 * transient capped/menu/loading/disconnect/pause/unfocused frame instead of handing the HWND
+	 * back to native WSI/WGL. Reads live {@code Minecraft} state so out-of-{@code runTick} renders
+	 * (such as {@code Minecraft.disconnect} and {@code clearClientLevel}) never observe stale flags.
+	 */
+	public static boolean canStayOnDxgiForTransientFrame(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		boolean managedAurora = ownsAuroraPacing();
+		boolean nativeRequired = usesVsync(mc, managedAurora)
+			|| RenderPlatform.isWindowMinimized(mc)
+			|| CaptureOptimizationService.isCaptureActive();
+		boolean userCap = hasUserGameplayFpsCap(mc, managedAurora);
+		boolean transientState = isTransientDxgiState(mc) || frameStartedTransient;
+		return DxgiOwnershipPolicy.shouldUseDxgi(true, nativeRequired, false, userCap, transientState);
+	}
+
+	/** Read-only check for whether an explicit user/Aurora gameplay FPS cap is currently active. */
+	public static boolean isUserGameplayFpsCapActive(Minecraft mc) {
+		return mc != null && hasUserGameplayFpsCap(mc, ownsAuroraPacing());
+	}
+
+	/** True when the client is in a transient state (no level, loading/disconnect/pause screen, or unfocused). */
+	public static boolean isTransientDxgiState(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (mc.isPaused() || !mc.isWindowActive() || needsModalPromptDisplay(mc)) {
+			return true;
+		}
+		return mc.gui != null && mc.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen;
+	}
+
+	/**
+	 * True when fresh DXGI window ownership may be entered on this frame: requires an active,
+	 * focused, uncapped gameplay frame (not paused, out-of-level, or on a modal/menu screen so
+	 * removing an FPS cap while paused never re-enters DXGI until gameplay resumes).
+	 */
+	public static boolean canEnterDxgiFresh(Minecraft mc) {
+		return frameUncappedThroughput && !isTransientDxgiState(mc);
+	}
+
+	/**
+	 * True when a DXGI-presented frame needs a brief bounded prompt-display drain so it appears
+	 * immediately without waiting for another render tick:
+	 * - Any modal/out-of-level transition screen (disconnect, server reconfig, loading, progress,
+	 *   overlay, or null level), even if rendered outside {@code runTick()}.
+	 * - Any paused frame ({@code mc.isPaused()} or {@code PauseScreen}).
+	 * - Any rate-limited transient frame (e.g. unfocused FPS limiter active, {@code targetFps > 0}).
+	 * Plain uncapped unfocused gameplay ({@code targetFps <= 0}, in-level, unpaused, no modal
+	 * screen) returns {@code false} so it never pays a synchronous per-frame GPU drain.
+	 */
+	public static boolean needsDxgiPromptDisplay(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (needsModalPromptDisplay(mc) || mc.isPaused()) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.screen() instanceof net.minecraft.client.gui.screens.PauseScreen) {
+			return true;
+		}
+		return !frameUncappedThroughput && BUDGET.effectiveTargetFps() > 0;
+	}
+
+	/**
+	 * True when the client is on an out-of-level or modal transition screen (disconnect, server
+	 * reconfig, loading, progress, overlay, or null level) that may render outside
+	 * {@code runTick()} while {@code frameUncappedThroughput} is still stale {@code true}.
+	 */
+	public static boolean needsModalPromptDisplay(Minecraft mc) {
+		if (mc == null) {
+			return false;
+		}
+		if (mc.level == null) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.overlay() != null) {
+			return true;
+		}
+		if (mc.gui != null && mc.gui.screen() != null) {
+			var screen = mc.gui.screen();
+			return screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen
+				|| screen instanceof net.minecraft.client.gui.screens.ProgressScreen
+				|| screen instanceof net.minecraft.client.gui.screens.GenericMessageScreen
+				|| screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen
+				|| screen instanceof net.minecraft.client.gui.screens.ConnectScreen
+				|| screen instanceof net.minecraft.client.gui.screens.multiplayer.ServerReconfigScreen;
+		}
+		return false;
+	}
+
+	private static boolean hasUserGameplayFpsCap(Minecraft mc, boolean managedAurora) {
+		EphemeraConfig cfg = EphemeraCommon.config();
+		if (FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0) {
+			return true;
+		}
+		int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+		if (mc.options != null && mc.options.framerateLimit().get() < unlimited) {
+			return true;
+		}
+		if (managedAurora) {
+			return auroraLimits.cap().applyAsInt(unlimited) > 0;
+		}
+		long now = System.nanoTime();
+		if (!BUDGET.isExternalPacerActive(now)) {
+			lastGameplayUserCapActive = false;
+			return false;
+		}
+		if (mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			boolean extCap = BUDGET.effectiveTargetFps(now, 0) > 0;
+			lastGameplayUserCapActive = extCap;
+			return extCap;
+		}
+		return lastGameplayUserCapActive;
+	}
+
 	/** Submission latency is independent of mouse capture. Inventory screens can keep rendering. */
 	public static boolean allowGlDeepQueue() {
 		if (!frameUncappedThroughput) return false;
@@ -266,8 +511,14 @@ public final class EphemeraPacerRuntime {
 		return PACER.adaptiveOvershootMicros();
 	}
 
+	private static boolean lastPollGateGrabbed;
+	private static Object lastPollGateScreen;
+	private static long lastInputPollNs;
+
 	/** Called when the window swapchain/surface is configured (VSync toggle, resize, fullscreen switch). */
 	public static void onSurfaceConfigured() {
+		externalInputConsumedThisFrame = false;
+		Win32DisplayRuntime.setPollEventsGateArmed(false);
 		PACER.refreshLock().reset();
 		refreshLockLogged = false;
 		UNCAPPED_MOTION.reset();
@@ -296,14 +547,18 @@ public final class EphemeraPacerRuntime {
 		if ((!enabled && probe == null) || !canSampleInGame(mc) || frameWorkStartNs == 0) return;
 		long now = System.nanoTime();
 		long gap = now - frameWorkStartNs;
-		boolean refresh = enabled && EphemeraFramePacer.inputPollDue(gap) && !CaptureOptimizationService.isCaptureActive();
+		boolean refresh = enabled && !externalInputConsumedThisFrame
+			&& EphemeraFramePacer.inputPollDue(gap) && !CaptureOptimizationService.isCaptureActive();
 		if (probe != null) probe.beforeTick(gap, refresh);
 		if (!refresh) return;
 		try {
 			RenderPlatform.pollInputEvents(mc);
 		} finally {
-			// Leave the post-wait work clock untouched for the regular post-tick mouse check.
-			if (probe != null) probe.endPoll(System.nanoTime() - now);
+			long afterPoll = System.nanoTime();
+			lastInputPollNs = afterPoll;
+			// Leave frameWorkStartNs untouched for frame-work budgeting while advancing lastInputPollNs
+			// so a fast tick right after a pre-tick refresh does not trigger a redundant second poll.
+			if (probe != null) probe.endPoll(afterPoll - now);
 		}
 	}
 
@@ -320,36 +575,99 @@ public final class EphemeraPacerRuntime {
 	 * Reflex sees the display and queue itself, so it runs on every frame.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
+		long beforeInputNow = System.nanoTime();
+		if (FrameStallDiagnostics.isEnabled()) {
+			FrameStallDiagnostics.beginFrame(beforeInputNow);
+		}
 		nativeReflexPacedFrame = false;
 		preInputAcquireWaitNs = 0L;
+		boolean cappedOrVsync = isCappedOrVsyncFrame(mc);
+		boolean bufferedActive = Win32BufferedRawMouse.isActive();
+		PollingRateService.onFrameContext(mc, bufferedActive, RenderPlatform.isBoundedWin32PollActive(), beforeInputNow);
+		if (mc != null) {
+			Object screen = mc.gui != null ? mc.gui.screen() : null;
+			boolean overlayOpen = mc.gui != null && mc.gui.overlay() != null;
+			boolean grabbed = mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+			if (screen != lastPollGateScreen || grabbed != lastPollGateGrabbed) {
+				lastPollGateScreen = screen;
+				lastPollGateGrabbed = grabbed;
+				Win32DisplayRuntime.forceNextPollEvents();
+				RenderPlatform.forceVanillaNextPoll();
+			}
+			boolean activeGrabbedGameplay = mc.level != null
+				&& mc.isWindowActive()
+				&& grabbed
+				&& screen == null
+				&& !overlayOpen
+				&& !mc.isPaused()
+				&& !RenderPlatform.isWindowMinimized(mc);
+			FrameStallDiagnostics.beginInputDiagFrame(
+				activeGrabbedGameplay, PollingRateService.activeModeLabel(), PollingRateService.rawObservedHz());
+			// Only throttle glfwPollEvents() while Ephemera's off-thread raw mouse worker actively
+			// owns WM_INPUT. When buffered raw mouse is OFF, vanilla GLFW must poll every frame so
+			// high-FPS aiming never drops frames between polls.
+			boolean gatePoll = bufferedActive
+				&& activeGrabbedGameplay
+				&& !CaptureOptimizationService.isCaptureActive()
+				&& !cappedOrVsync;
+			Win32DisplayRuntime.setPollEventsGateArmed(gatePoll);
+		} else {
+			FrameStallDiagnostics.setFrameForegroundGameplay(false);
+			Win32DisplayRuntime.setPollEventsGateArmed(false);
+		}
 		if (RenderPlatform.isVulkanFifoLatestReadyActive() && RenderPlatform.isVulkanAsyncPresentActive()
 				&& LatestReadyOverlap.canWaitBeforeInput(mc.isWindowActive(), RenderPlatform.isWindowMinimized(mc))) {
 			long start = System.nanoTime();
-			if (RenderPlatform.awaitVulkanAcquireReady()) preInputAcquireWaitNs = System.nanoTime() - start;
+			if (RenderPlatform.awaitVulkanAcquireReady()) {
+				preInputAcquireWaitNs = System.nanoTime() - start;
+				if (FrameStallDiagnostics.isEnabled()) {
+					FrameStallDiagnostics.addAcquireNs(preInputAcquireWaitNs);
+				}
+			}
+		}
+		if (!cappedOrVsync && mc != null && mc.isWindowActive() && !RenderPlatform.isWindowMinimized(mc)) {
+			RenderPlatform.awaitDxgiSlotBeforeInput();
 		}
 		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
 		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			// A capable swapchain still needs the OFF transition sent to the driver.
 			// Only a successful Reflex wait owns timing for the rest of this frame.
+			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
 			PerformanceRecorder.exit();
+			if (refStart != 0L) {
+				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);
+			}
 		} else if (!RenderPlatform.hasVulkanEncoder()) {
+			if (FrameStallDiagnostics.isEnabled()) {
+				long pollCyclesStart = FrameStallDiagnostics.wantsOuterPollCycles()
+					? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+				FrameStallDiagnostics.markBeforePollEvents(System.nanoTime(), pollCyclesStart);
+			}
 			return;
-		} else if (!isCappedOrVsyncFrame(mc)) {
+		} else if (!cappedOrVsync) {
 			long untilTick = nsUntilNextGameTick(mc);
 			timeToNextTickNs = untilTick;
 			long ewmaFrameNs = Math.round(BUDGET.meanFrameMs() * 1_000_000.0);
 			long frameLeadWindowNs = Math.min(1_500_000L, Math.max(400_000L, ewmaFrameNs + 200_000L));
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
+			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
 			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
 			PerformanceRecorder.exit();
+			if (refStart != 0L) {
+				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);
+			}
 		} else {
 			RenderPlatform.skipVulkanLowLatencyPreFrame();
 		}
-		runPollInputNs = System.nanoTime();
+		long afterPrePoll = System.nanoTime();
+		runPollInputNs = afterPrePoll;
+		long pollCyclesStart = FrameStallDiagnostics.wantsOuterPollCycles()
+			? Win32DisplayRuntime.renderThreadCyclesFast() : 0L;
+		FrameStallDiagnostics.markBeforePollEvents(afterPrePoll, pollCyclesStart);
 	}
 
 	/** Only defer if the platform can collect movement across the surface wait. */
@@ -361,10 +679,17 @@ public final class EphemeraPacerRuntime {
 			return false;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
-		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
+		boolean eligible = cfg.framePacerEnabled && cfg.framePacerLowLatency
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
+		return prepareLateMouse(eligible, pacedInput);
+	}
+
+	static boolean prepareLateMouse(boolean eligible, boolean pacedInput) {
+		// A companion can consume the motion before a pacing transition. Keep the tick
+		// deadline and its work estimate, but never schedule a second input refresh.
+		boolean defer = eligible && !isExternalInputConsumedThisFrame();
 		if (defer && Win32BufferedRawMouse.isActive()) Win32BufferedRawMouse.markDeferred();
-		if (defer && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
+		if (eligible && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
 			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
 			PerformanceRecorder.exit();
@@ -377,20 +702,25 @@ public final class EphemeraPacerRuntime {
 	}
 
 	private static boolean canSampleInGame(Minecraft mc) {
-		return mc.level != null && mc.isWindowActive() && mc.mouseHandler.isMouseGrabbed()
-			&& !mc.isPaused() && mc.gui.screen() == null && mc.gui.overlay() == null;
+		return mc != null && mc.level != null && mc.isWindowActive()
+			&& mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed()
+			&& !mc.isPaused() && mc.gui != null && mc.gui.screen() == null && mc.gui.overlay() == null;
 	}
 
 	/** Pick up motion that arrived during simulation before vanilla consumes its deltas.
-	 * The Win32 reader already drains at this point. Never poll again for UI or paused frames. */
+	 * The Win32 reader already drains at this point. Never poll again for UI, paused frames, or
+	 * frames whose cursor deltas were already consumed at frame head by a companion mod. */
 	public static void beforeMouseMovement(Minecraft mc) {
-		if (!frameHadGameTick || Win32BufferedRawMouse.isActive() || !canSampleInGame(mc)) {
+		if (consumeExternalInputConsumedThisFrame()
+			|| !frameHadGameTick || Win32BufferedRawMouse.isActive() || !canSampleInGame(mc)) {
 			return;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
+		long sincePollStart = lastInputPollNs != 0L ? lastInputPollNs : frameWorkStartNs;
 		if (cfg.framePacerEnabled && cfg.framePacerLowLatency
-			&& PACER.shouldRefreshMouseInput(frameHadGameTick, frameWorkStartNs)) {
+			&& PACER.shouldRefreshMouseInput(frameHadGameTick, sincePollStart)) {
 			RenderPlatform.pollInputEvents(mc);
+			lastInputPollNs = System.nanoTime();
 		}
 	}
 
@@ -403,6 +733,15 @@ public final class EphemeraPacerRuntime {
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
 		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
+		if (mc != null && mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+			boolean optCap = (mc.options != null && mc.options.framerateLimit().get() < unlimited)
+				|| FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0;
+			boolean extCap = managedAurora
+				? auroraLimits.cap().applyAsInt(unlimited) > 0
+				: (BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0);
+			lastGameplayUserCapActive = optCap || extCap;
+		}
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			return BUDGET.effectiveTargetFps(now, activeLimit) > 0;
 		}
@@ -427,10 +766,14 @@ public final class EphemeraPacerRuntime {
 	 * Called at {@code Minecraft.runTick} HEAD before input and render work.
 	 */
 	public static void onFrameHead(Minecraft mc) {
+		long headNow = System.nanoTime();
+		if (FrameStallDiagnostics.markAfterPollEvents(headNow)) {
+			FrameStallDiagnostics.finishOuterPollCycles(Win32DisplayRuntime.renderThreadCyclesFast());
+		}
 		RenderPlatform.onFrameHead();
 		ReusableListIterators.resetFrame();
 		EphemeraConfig cfg = EphemeraCommon.config();
-		long now = System.nanoTime();
+		long now = headNow;
 		int nativeLimit = mc.getFramerateLimitTracker().getFramerateLimit();
 		int activeLimit = resolveUserLimit(mc, nativeLimit, cfg);
 		boolean managedAurora = ownsAuroraPacing();
@@ -446,6 +789,7 @@ public final class EphemeraPacerRuntime {
 		frameHadGameTick = false;
 		uncappedTickSampling = false;
 		frameUncappedThroughput = false;
+		frameStartedTransient = isTransientDxgiState(mc);
 		clearTickSample();
 		frameWorkEnded = false;
 		vsyncMonitorActive = false;
@@ -453,6 +797,15 @@ public final class EphemeraPacerRuntime {
 		vsyncMouseClockReady = false;
 		diagnosticsSampledThisFrame = false;
 
+		if (mc != null && mc.level != null && mc.isWindowActive() && !mc.isPaused()) {
+			int unlimited = FrameRateLimitPolicy.VANILLA_UNLIMITED_CUTOFF;
+			boolean optCap = (mc.options != null && mc.options.framerateLimit().get() < unlimited)
+				|| FrameRateLimitPolicy.sanitizeExtended(cfg.extendedFpsLimit) > 0;
+			boolean extCap = managedAurora
+				? auroraLimits.cap().applyAsInt(unlimited) > 0
+				: (BUDGET.isExternalPacerActive(now) && BUDGET.effectiveTargetFps(now, 0) > 0);
+			lastGameplayUserCapActive = optCap || extCap;
+		}
 		if (!managedAurora && BUDGET.isExternalPacerActive(now)) {
 			// Aurora owns the blocking wait; Ephemera only updates frame work & budget state.
 			VSYNC_MONITOR.reset();
@@ -648,6 +1001,7 @@ public final class EphemeraPacerRuntime {
 
 	private static void beginCpuWorkAfterLowLatencySync(long currentNow) {
 		frameWorkStartNs = currentNow;
+		lastInputPollNs = currentNow;
 		BUDGET.beginFrameWork(currentNow);
 	}
 
@@ -880,8 +1234,45 @@ public final class EphemeraPacerRuntime {
 	public static void onRenderFrameEnd() {
 		RenderPlatform.onRenderFrameEnd();
 		long now = System.nanoTime();
+		if (FrameStallDiagnostics.isInputDiagEnabled()) {
+			Minecraft mc = Minecraft.getInstance();
+			boolean grabbedGameplay = mc != null && mc.level != null && mc.isWindowActive()
+				&& !mc.isPaused()
+				&& (mc.gui == null || (mc.gui.screen() == null && mc.gui.overlay() == null))
+				&& mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed();
+			FrameStallDiagnostics.recordGameplayFrameForInputDiag(
+				now, grabbedGameplay, PollingRateService.activeModeLabel(), PollingRateService.rawObservedHz());
+		}
+		if (FrameStallDiagnostics.needsFrameCheck(now)) {
+			Minecraft mc = Minecraft.getInstance();
+			boolean foregroundGameplay = mc != null && mc.level != null && mc.isWindowActive()
+				&& !mc.isPaused() && (mc.gui == null || (mc.gui.screen() == null && mc.gui.overlay() == null));
+			if (FrameStallDiagnostics.isOutlierFrame(now)) {
+				long expectedPeriodNs = 0L;
+				if (foregroundGameplay) {
+					int targetFps = 0;
+					if (mc.options != null && mc.options.enableVsync().get()) {
+						targetFps = lastRefreshHz > 0 ? lastRefreshHz : 60;
+					}
+					int limit = resolveUserLimit(mc, mc.getFramerateLimitTracker().getFramerateLimit(), EphemeraCommon.config());
+					if (limit > 0 && (targetFps <= 0 || limit < targetFps)) {
+						targetFps = limit;
+					}
+					if (targetFps > 0) {
+						expectedPeriodNs = 1_000_000_000L / targetFps;
+					}
+				}
+				long ewmaFrameNs = foregroundGameplay ? Math.round(BUDGET.meanFrameMs() * 1_000_000.0) : 0L;
+				FrameStallDiagnostics.finishFrame(now, foregroundGameplay, expectedPeriodNs, ewmaFrameNs);
+			} else {
+				FrameStallDiagnostics.finishSubThresholdFrame(now, foregroundGameplay);
+			}
+		} else {
+			FrameStallDiagnostics.clearFrame();
+		}
 		finishCpuWork(now);
 		externalBeforeWaitActive = false;
+		externalInputConsumedThisFrame = false;
 
 		int preTarget = prePresentTarget;
 		prePresentTarget = 0;

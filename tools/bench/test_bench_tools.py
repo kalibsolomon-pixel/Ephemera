@@ -38,6 +38,46 @@ class AuroraBenchmarkTest(unittest.TestCase):
             self.assertFalse((root / "standalone/config/aurora.json").exists())
 
 
+class PresentationHealthTest(unittest.TestCase):
+    def test_repeated_presentation_stalls_and_input_handoffs_stop_crowd_sweep(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        slow = "(Ephemera/StallDiag) Frame stall 17.90ms: wStall=PRESENT(16.95ms,#215969)\n"
+        handoff = "(Ephemera/StallDiag) Frame stall 10.40ms: pollDet(b=0) handoff=lost_elig\n"
+        self.assertIsNone(run_bench.presentation_failure(slow + handoff, "pvp_crowd"))
+        self.assertIsNone(run_bench.presentation_failure(slow * 4, "pvp_crowd"))
+        self.assertIsNone(run_bench.presentation_failure((slow.replace("16.95", "1.25") + handoff) * 4, "pvp_crowd"))
+        self.assertIsNone(run_bench.presentation_failure((slow + handoff) * 4, "motion"))
+        self.assertIn("PRESENT", run_bench.presentation_failure((slow + handoff) * 4, "pvp_crowd"))
+
+    def test_device_loss_or_dxgi_timeout_stops_any_suite(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        for message in ("GpuDeviceLossException: VK_ERROR_DEVICE_LOST: Failed to wait for semaphore",
+                        "Present hr=0x887a0005", "Signal(before) hr=0x887A0006", "Signal(after) hr=0x887a0007",
+                        "ID3D11Fence::GetCompletedValue returned UINT64_MAX (device removed)",
+                        "Device removed during quiesceAndDrain",
+                        "(Ephemera/VkDxgi) Vulkan->DXGI backpressure failed (Render thread backpressure wait exceeded 1s)"):
+            with self.subTest(message=message):
+                self.assertTrue(run_bench.presentation_failure(message, "default"))
+        self.assertIsNone(run_bench.presentation_failure("Present hr=0x887a0001", "default"))
+
+    def test_device_loss_keeps_earlier_results_and_never_launches_the_next_arm(self):
+        with patch.dict("os.environ", LOCALAPPDATA=".", APPDATA="."):
+            import run_bench
+        first = {"scenes": {"terrain_vista_rd20": {"avgFps": 1000}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["run_bench.py", "--targets", "vanilla,ephemera,sodium", "--backends", "VULKAN", "--out", tmp]
+            with patch.object(sys, "argv", argv), patch.object(run_bench, "run_one", side_effect=[
+                    first, run_bench.PresentationFailure("VK_ERROR_DEVICE_LOST")]) as launch:
+                with self.assertRaisesRegex(SystemExit, "VK_ERROR_DEVICE_LOST"):
+                    run_bench.main()
+            self.assertEqual(launch.call_count, 2)
+            summary = json.loads((Path(tmp) / "summary.json").read_text())
+            self.assertEqual(summary["vanilla_vulkan"], first)
+            self.assertIn("VK_ERROR_DEVICE_LOST", summary["ephemera_vulkan"]["validationErrors"])
+
+
 class MotionValidationTest(unittest.TestCase):
     @staticmethod
     def motion_scene():

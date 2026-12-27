@@ -1,7 +1,11 @@
 package com.ephemera.mixin.client.engine;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.platform.PollingRateService;
+import com.ephemera.platform.RenderPlatform;
 import com.ephemera.platform.Win32BufferedRawMouse;
+import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.visuals.VisualsDiagnostics;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
@@ -69,24 +73,36 @@ abstract class MouseBufferedRawInputMixin {
 			} else if (this.ignoreFirstMove) {
 				this.ignoreFirstMove = false;
 			}
+			Win32DisplayRuntime.forceNextPollEvents();
+			RenderPlatform.forceVanillaNextPoll();
 			Win32BufferedRawMouse.reassertRegistrationAsync();
 			ci.cancel();
+		} else if (this.mouseGrabbed
+			&& this.minecraft.isWindowActive()
+			&& this.minecraft.options.rawMouseInput().get()
+			&& !this.ignoreFirstMove
+			&& this.minecraft.getWindow() != null
+			&& window == this.minecraft.getWindow().handle()
+			&& (x != this.xpos || y != this.ypos)) {
+			PollingRateService.recordVanillaRawMove();
 		}
 	}
 
 	@Inject(method = "handleAccumulatedMovement", at = @At("HEAD"))
 	private void ephemera$drainBufferedRawMouse(CallbackInfo ci) {
 		Win32BufferedRawMouse.onFrame();
+		boolean rawOpt = this.minecraft.options.rawMouseInput().get();
+		boolean windowActive = this.minecraft.isWindowActive();
 		if (!Win32BufferedRawMouse.isSupported()) {
-			if (Win32BufferedRawMouse.consumeNeedsGlfwRestore()) {
+			if (Win32BufferedRawMouse.tryCompletePendingGlfwRestore(
+					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
 				this.ignoreFirstMove = true;
-				this.minecraft.getWindow().updateRawMouseInput(this.minecraft.options.rawMouseInput().get());
 			}
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
-		boolean rawOpt = this.minecraft.options.rawMouseInput().get();
 		boolean shouldBeActive = this.mouseGrabbed
-			&& this.minecraft.isWindowActive()
+			&& windowActive
 			&& rawOpt
 			&& EphemeraCommon.config().windowsBufferedRawMouseInput;
 		// isRequested() covers a registration still pending on the input thread, so neither branch
@@ -95,11 +111,20 @@ abstract class MouseBufferedRawInputMixin {
 			Win32BufferedRawMouse.activate();
 		} else if (!shouldBeActive && Win32BufferedRawMouse.isRequested()) {
 			this.ignoreFirstMove = true;
-			Win32BufferedRawMouse.deactivate();
-			this.minecraft.getWindow().updateRawMouseInput(rawOpt);
+			Win32BufferedRawMouse.deactivateAndRestoreGlfw(
+				this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive);
+			ephemera$recordDiagMouseSample(windowActive);
+			return;
+		} else if (!shouldBeActive) {
+			if (Win32BufferedRawMouse.tryCompletePendingGlfwRestore(
+					this.minecraft.getWindow()::updateRawMouseInput, rawOpt, this.mouseGrabbed, windowActive)) {
+				this.ignoreFirstMove = true;
+			}
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
 		if (!Win32BufferedRawMouse.isActive()) {
+			ephemera$recordDiagMouseSample(windowActive);
 			return;
 		}
 		var sampled = Win32BufferedRawMouse.sampleMotion(VisualsDiagnostics.inputProbe());
@@ -112,6 +137,24 @@ abstract class MouseBufferedRawInputMixin {
 			this.accumulatedDX += sampled.dx();
 			this.accumulatedDY += sampled.dy();
 			// Vanilla handleAccumulatedMovement immediately reports nonzero motion to the limiter.
+		}
+		ephemera$recordDiagMouseSample(windowActive);
+	}
+
+	private void ephemera$recordDiagMouseSample(boolean windowActive) {
+		if (!FrameStallDiagnostics.isInputDiagEnabled()) {
+			return;
+		}
+		boolean foregroundGameplay = this.mouseGrabbed
+			&& windowActive
+			&& this.minecraft.level != null
+			&& !this.minecraft.isPaused()
+			&& (this.minecraft.gui == null || (this.minecraft.gui.screen() == null && this.minecraft.gui.overlay() == null));
+		if (foregroundGameplay) {
+			FrameStallDiagnostics.recordGameplayMouseSample(
+				this.accumulatedDX != 0.0 || this.accumulatedDY != 0.0,
+				System.nanoTime()
+			);
 		}
 	}
 }

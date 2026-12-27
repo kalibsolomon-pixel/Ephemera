@@ -16,8 +16,11 @@ abstract class ChunkTicketBacklogMixin implements ChunkLoadParallelism.Backlog {
 
 	@Override
 	public int ephemera$backlog() {
+		if (!(queue instanceof ChunkTaskPriorityQueueAccessor acc)) {
+			return 0;
+		}
 		int waiting = 0;
-		for (Map<?, ?> level : ((ChunkTaskPriorityQueueAccessor) queue).ephemera$levels()) waiting += level.size();
+		for (Map<?, ?> level : acc.ephemera$levels()) waiting += level.size();
 		return waiting;
 	}
 }

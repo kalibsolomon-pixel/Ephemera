@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import net.minecraft.client.model.geom.ModelPart;
 import org.joml.Vector3fc;
 import org.jspecify.annotations.Nullable;
@@ -51,6 +52,13 @@ public final class ModelGeometry {
 	final int[] subtreeEnd;
 	/** Drawable index of each part, or {@code -1} when it has no cubes. */
 	final int[] drawable;
+	/**
+	 * Semantic humanoid limb code for exact-value pose sharing:
+	 * {@code 0=root, 1=head(depth 1), 2=hat(depth 2 under head), 3=body(depth 1),
+	 * 4=right_arm(depth 1), 5=left_arm(depth 1), 6=right_leg(depth 1), 7=left_leg(depth 1), -1=other}.
+	 */
+	final byte[] semanticPart;
+	final boolean hasSemanticLimbs;
 	final int drawableParts;
 	final int vertexCount;
 	final int quadCount;
@@ -71,7 +79,12 @@ public final class ModelGeometry {
 	int baseVertex = -1;
 	private long validatedStamp;
 
-	private ModelGeometry(ModelPart root, ModelPart[] parts, int[] depth, int[] subtreeEnd, int[] drawable, int drawableParts,
+	private static final ModelPart[] EMPTY_PARTS = new ModelPart[0];
+	private static final int[] EMPTY_INTS = new int[0];
+	private static final byte[] EMPTY_BYTES = new byte[0];
+
+	private ModelGeometry(ModelPart root, ModelPart[] parts, int[] depth, int[] subtreeEnd, int[] drawable,
+			byte[] semanticPart, boolean hasSemanticLimbs, int drawableParts,
 			List<?>[] cubeLists, Map<?, ?>[] childMaps, ModelPart[][] children, ModelPart.Cube[] cubes,
 			ModelPart.Polygon[][] polygonArrays, ModelPart.Polygon[] polygons, ModelPart.Vertex[][] vertexArrays, ByteBuffer vertices) {
 		this.root = root;
@@ -79,6 +92,8 @@ public final class ModelGeometry {
 		this.depth = depth;
 		this.subtreeEnd = subtreeEnd;
 		this.drawable = drawable;
+		this.semanticPart = semanticPart;
+		this.hasSemanticLimbs = hasSemanticLimbs;
 		this.drawableParts = drawableParts;
 		this.cubeLists = cubeLists;
 		this.childMaps = childMaps;
@@ -94,6 +109,35 @@ public final class ModelGeometry {
 		this.vertices = vertices;
 		this.vertexCount = polygons.length * 4;
 		this.quadCount = polygons.length;
+	}
+
+	/** Single-part geometry descriptor for a static baked held item stored in the shared vertex arena. */
+	private ModelGeometry(int quadCount, int baseVertex) {
+		this.root = null;
+		this.parts = EMPTY_PARTS;
+		this.depth = EMPTY_INTS;
+		this.subtreeEnd = EMPTY_INTS;
+		this.drawable = EMPTY_INTS;
+		this.semanticPart = EMPTY_BYTES;
+		this.hasSemanticLimbs = false;
+		this.drawableParts = 1;
+		this.cubeLists = null;
+		this.childMaps = null;
+		this.children = null;
+		this.cubes = null;
+		this.polygonArrays = null;
+		this.polygons = null;
+		this.vertexArrays = null;
+		this.vertexFlat = null;
+		this.vertices = null;
+		this.vertexCount = quadCount * 4;
+		this.quadCount = quadCount;
+		this.baseVertex = baseVertex;
+	}
+
+	/** Creates a single-part geometry handle for an immutable item quad run already placed in the arena. */
+	public static ModelGeometry forItem(int quadCount, int baseVertex) {
+		return new ModelGeometry(quadCount, baseVertex);
 	}
 
 	public int drawableParts() {
@@ -120,12 +164,15 @@ public final class ModelGeometry {
 	public static @Nullable ModelGeometry bake(ModelPart root) {
 		ArrayList<ModelPart> order = new ArrayList<>();
 		ArrayList<Integer> depths = new ArrayList<>();
-		collect(root, 0, order, depths);
+		ArrayList<Byte> semantics = new ArrayList<>();
+		collect(root, 0, (byte) 0, order, depths, semantics);
 		int n = order.size();
 		ModelPart[] parts = order.toArray(new ModelPart[0]);
 		int[] depth = new int[n];
 		int[] subtreeEnd = new int[n];
 		int[] drawable = new int[n];
+		byte[] semanticPart = new byte[n];
+		boolean hasSemanticLimbs = false;
 		List<?>[] cubeLists = new List<?>[n];
 		Map<?, ?>[] childMaps = new Map<?, ?>[n];
 		ModelPart[][] children = new ModelPart[n][];
@@ -134,6 +181,11 @@ public final class ModelGeometry {
 		ArrayList<Integer> polygonPart = new ArrayList<>();
 		for (int i = 0; i < n; i++) {
 			depth[i] = depths.get(i);
+			byte sem = semantics.get(i);
+			semanticPart[i] = sem;
+			if (sem >= 1) {
+				hasSemanticLimbs = true;
+			}
 		}
 		for (int i = 0; i < n; i++) {
 			int end = i + 1;
@@ -194,16 +246,41 @@ public final class ModelGeometry {
 			}
 		}
 		data.flip();
-		return new ModelGeometry(root, parts, depth, subtreeEnd, drawable, drawableParts, cubeLists, childMaps, children,
-			cubes.toArray(new ModelPart.Cube[0]), polygonArrays, polygons.toArray(new ModelPart.Polygon[0]), vertexArrays, data);
+		return new ModelGeometry(root, parts, depth, subtreeEnd, drawable, semanticPart, hasSemanticLimbs, drawableParts,
+			cubeLists, childMaps, children, cubes.toArray(new ModelPart.Cube[0]), polygonArrays,
+			polygons.toArray(new ModelPart.Polygon[0]), vertexArrays, data);
 	}
 
-	private static void collect(ModelPart part, int depth, List<ModelPart> order, List<Integer> depths) {
+	private static byte semanticForChild(int childDepth, byte parentSemantic, Object key) {
+		if (!(key instanceof String name)) {
+			return -1;
+		}
+		if (childDepth == 1 && parentSemantic == 0) {
+			return switch (name) {
+				case "head" -> 1;
+				case "body" -> 3;
+				case "right_arm" -> 4;
+				case "left_arm" -> 5;
+				case "right_leg" -> 6;
+				case "left_leg" -> 7;
+				default -> -1;
+			};
+		}
+		if (childDepth == 2 && parentSemantic == 1 && "hat".equals(name)) {
+			return 2;
+		}
+		return -1;
+	}
+
+	private static void collect(ModelPart part, int depth, byte semantic, List<ModelPart> order,
+			List<Integer> depths, List<Byte> semantics) {
 		order.add(part);
 		depths.add(depth);
+		semantics.add(semantic);
 		Map<?, ?> map = (Map<?, ?>) CHILDREN.get(part);
-		for (Object child : map.values()) {
-			collect((ModelPart) child, depth + 1, order, depths);
+		for (Map.Entry<?, ?> entry : map.entrySet()) {
+			byte childSem = semanticForChild(depth + 1, semantic, entry.getKey());
+			collect((ModelPart) entry.getValue(), depth + 1, childSem, order, depths, semantics);
 		}
 	}
 
@@ -235,6 +312,9 @@ public final class ModelGeometry {
 			if (map != childMaps[i] || map.size() != expected.length) {
 				return false;
 			}
+			// Leaf parts are common on armor and held models. Identity and size already
+			// prove that the empty child sequence is unchanged.
+			if (expected.length == 0) continue;
 			int c = 0;
 			for (Object child : map.values()) {
 				if (child != expected[c++]) {
@@ -246,31 +326,58 @@ public final class ModelGeometry {
 		int polygon = 0;
 		for (int i = 0; i < parts.length; i++) {
 			List<?> list = cubeLists[i];
-			if (list.size() + cube > cubes.length) {
+			int listSize = list.size();
+			if (listSize + cube > cubes.length) {
 				return false;
 			}
-			for (Object o : list) {
-				ModelPart.Cube current = cubes[cube];
-				if (o != current) {
-					return false;
-				}
-				ModelPart.Polygon[] array = current.polygons;
-				if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
-					return false;
-				}
-				for (ModelPart.Polygon p : array) {
-					if (p != polygons[polygon]) {
+			if (list instanceof RandomAccess) {
+				for (int j = 0; j < listSize; j++) {
+					ModelPart.Cube current = cubes[cube];
+					if (list.get(j) != current) {
 						return false;
 					}
-					ModelPart.Vertex[] verts = p.vertices();
-					int v = polygon * 4;
-					if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
-							|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+					ModelPart.Polygon[] array = current.polygons;
+					if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
 						return false;
 					}
-					polygon++;
+					for (ModelPart.Polygon p : array) {
+						if (p != polygons[polygon]) {
+							return false;
+						}
+						ModelPart.Vertex[] verts = p.vertices();
+						int v = polygon * 4;
+						if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
+								|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+							return false;
+						}
+						polygon++;
+					}
+					cube++;
 				}
-				cube++;
+			} else {
+				for (Object o : list) {
+					ModelPart.Cube current = cubes[cube];
+					if (o != current) {
+						return false;
+					}
+					ModelPart.Polygon[] array = current.polygons;
+					if (array != polygonArrays[cube] || polygon + array.length > polygons.length) {
+						return false;
+					}
+					for (ModelPart.Polygon p : array) {
+						if (p != polygons[polygon]) {
+							return false;
+						}
+						ModelPart.Vertex[] verts = p.vertices();
+						int v = polygon * 4;
+						if (verts != vertexArrays[polygon] || verts[0] != vertexFlat[v] || verts[1] != vertexFlat[v + 1]
+								|| verts[2] != vertexFlat[v + 2] || verts[3] != vertexFlat[v + 3]) {
+							return false;
+						}
+						polygon++;
+					}
+					cube++;
+				}
 			}
 		}
 		if (cube != cubes.length || polygon != polygons.length) {

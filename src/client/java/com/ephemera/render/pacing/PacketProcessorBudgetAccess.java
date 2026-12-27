@@ -14,5 +14,13 @@ public interface PacketProcessorBudgetAccess {
 	 *
 	 * @return {@code true} if packets remain queued after the deadline expired
 	 */
-	boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick);
+	default boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, BooleanSupplier keepBudgeting, boolean tick) {
+		long extra = tick
+			? com.ephemera.core.pacing.FramePacketBudget.TICK_GAMEPLAY_TAIL_EXTRA_NS
+			: com.ephemera.core.pacing.FramePacketBudget.GAMEPLAY_TAIL_EXTRA_NS;
+		long hardDeadlineNs = deadlineNs <= Long.MAX_VALUE - extra ? deadlineNs + extra : Long.MAX_VALUE;
+		return ephemera$processQueuedPacketsBudgeted(deadlineNs, hardDeadlineNs, keepBudgeting, tick);
+	}
+
+	boolean ephemera$processQueuedPacketsBudgeted(long deadlineNs, long hardDeadlineNs, BooleanSupplier keepBudgeting, boolean tick);
 }

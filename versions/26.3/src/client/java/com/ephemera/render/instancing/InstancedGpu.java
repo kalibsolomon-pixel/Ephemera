@@ -34,8 +34,11 @@ import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 import net.minecraft.client.renderer.oit.OitPipelineSet;
 import net.minecraft.client.renderer.oit.OitStage;
+import net.minecraft.client.renderer.rendertype.LayeringTransform;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
+import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.TextureTransform;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.resources.Identifier;
@@ -82,7 +85,8 @@ public final class InstancedGpu {
 
 	static final int MODEL_INFO_BYTES = 16;
 	private static final int PARTICLE_INFO_BYTES = 64;
-	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
+	private static final com.ephemera.core.render.RenderTypeMemo<RenderType, Integer> CLASSES = new com.ephemera.core.render.RenderTypeMemo<>();
+	private static final com.ephemera.core.render.RenderTypeMemo<RenderType, Boolean> STATIC_PREPARABLE = new com.ephemera.core.render.RenderTypeMemo<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();
@@ -147,6 +151,7 @@ public final class InstancedGpu {
 	/** Resource reload: shaders and render types may have changed. */
 	public static void onResourceReload() {
 		CLASSES.clear();
+		STATIC_PREPARABLE.clear();
 		MODEL_PIPELINES.clear();
 		PARTICLE_PIPELINES.clear();
 		ModelInstancing.clearDispatch();
@@ -189,6 +194,53 @@ public final class InstancedGpu {
 		int kind = computeClass(renderType);
 		CLASSES.put(renderType, kind);
 		return kind;
+	}
+
+	/**
+	 * Deduplicates {@link RenderType#prepare()} within a single {@link ModelInstancing.Cycle}
+	 * while model-view matrix and scissor state remain unchanged, strictly for render types with
+	 * static default texture/layering transforms and no dynamic sampler suppliers.
+	 */
+	static PreparedRenderType prepareModelRenderType(ModelInstancing.Cycle cycle, RenderType renderType) {
+		if (!isStaticPreparable(renderType) || RenderSystem.getScissorStateForRenderTypeDraws().enabled()) {
+			return renderType.prepare();
+		}
+		org.joml.Matrix4f mv = RenderSystem.getModelViewStack();
+		if (!cycle.preparedModelViewValid || !cycle.preparedModelView.equals(mv)) {
+			cycle.preparedModelView.set(mv);
+			cycle.preparedModelViewValid = true;
+			cycle.preparedTypes.clear();
+		}
+		PreparedRenderType cached = cycle.preparedTypes.get(renderType);
+		if (cached != null && !cached.scissorState().enabled()) {
+			return cached;
+		}
+		PreparedRenderType prepared = renderType.prepare();
+		if (!prepared.scissorState().enabled()) {
+			cycle.preparedTypes.put(renderType, prepared);
+		}
+		return prepared;
+	}
+
+	private static boolean isStaticPreparable(RenderType renderType) {
+		Boolean cached = STATIC_PREPARABLE.get(renderType);
+		if (cached != null) {
+			return cached;
+		}
+		RenderSetup state = renderType.state;
+		boolean ok = state != null
+			&& state.textureTransform == TextureTransform.DEFAULT_TEXTURING
+			&& state.layeringTransform == LayeringTransform.NO_LAYERING;
+		if (ok && state.textures != null) {
+			for (RenderSetup.TextureBinding binding : state.textures.values()) {
+				if (binding == null || (binding.sampler() != null && binding.sampler().get() != null)) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		STATIC_PREPARABLE.put(renderType, ok);
+		return ok;
 	}
 
 	/**
@@ -733,5 +785,21 @@ public final class InstancedGpu {
 		InstanceBuffers.finish(ParticleGpuFrame.gpu, true);
 		ParticleGpuFrame.gpu = null;
 		ParticleGpuFrame.uploaded = false;
+	}
+
+	static boolean supportsItemInstancing() {
+		return false;
+	}
+
+	static boolean isMainTarget(RenderType renderType) {
+		return false;
+	}
+
+	static boolean isItemRenderType(RenderType renderType) {
+		return false;
+	}
+
+	static @Nullable RenderType standardItemGlintType() {
+		return null;
 	}
 }

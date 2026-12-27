@@ -23,6 +23,8 @@ public final class FrameRecorder {
 	private final String[] names = new String[SECTIONS];
 	private final int[] parent = new int[SECTIONS], child = new int[SECTIONS], sibling = new int[SECTIONS];
 	private final long[] now = new long[SECTIONS], all = new long[SECTIONS], inSlow = new long[SECTIONS], second = new long[SECTIONS], calls = new long[SECTIONS];
+	private final int[] frameCalls = new int[SECTIONS];
+	private GpuSample pendingSample;
 	private final int[] stack = new int[DEPTH];
 	private final long[] started = new long[DEPTH];
 	private int sections = 1, depth, skipped;
@@ -33,10 +35,19 @@ public final class FrameRecorder {
 	private long frameStart, total, slowTotal, jumps, previous, collections = -1;
 	private int frames, slow, withCollection;
 	private double usual;
-	private long rowTime, rowWorst, gpuBusy, gpuLate, allGpuBusy, allGpuLate;
-	private int rowFrames, rowSlow, gpuFrames, allGpuFrames, lateFrames, allLateFrames;
+	private long rowTime, rowWorst, allGpuBusy, allGpuLate;
+	private int rowFrames, rowSlow, allGpuFrames, allLateFrames;
+	private GpuRow rowGpu = new GpuRow();
 
-	private record Row(float at, int frames, float seconds, float worstMs, int slow, float gpuMs, float lateMs, float[] sections, String extra) {}
+	private static final class GpuRow {
+		long busy, late;
+		int samples, lateSamples;
+
+		float busyMs() { return samples == 0 ? -1 : busy / 1e6f / samples; }
+		float lateMs() { return lateSamples == 0 ? -1 : late / 1e6f / lateSamples; }
+	}
+
+	private record Row(float at, int frames, float seconds, float worstMs, int slow, GpuRow gpu, float[] sections, String extra) {}
 	private record Frame(float at, long ns, boolean collected, long[] sections) {}
 
 	public FrameRecorder() {
@@ -55,9 +66,14 @@ public final class FrameRecorder {
 		long ns = time - frameStart;
 		boolean collected = collections >= 0 && gc > collections;
 		boolean valid = frameStart != 0L && counts && ns > 0L && ns < LONGEST;
+		if (pendingSample != null) {
+			pendingSample.row = valid ? rowGpu : null;
+			pendingSample = null;
+		}
 		if (valid) finish(ns, collected);
 		else previous = 0L;
 		Arrays.fill(now, 0, sections, 0L);
+		Arrays.fill(frameCalls, 0, sections, 0);
 		depth = skipped = 0;
 		frameStart = counts ? time : 0L;
 		collections = gc;
@@ -80,6 +96,7 @@ public final class FrameRecorder {
 			rowSlow++;
 		}
 		for (int i = 0; i < sections; i++) {
+			calls[i] += frameCalls[i];
 			all[i] += now[i];
 			second[i] += now[i];
 			if (isSlow) inSlow[i] += now[i];
@@ -99,22 +116,46 @@ public final class FrameRecorder {
 	public void second(String extra) {
 		float[] parts = new float[sections];
 		for (int i = 0; i < sections; i++) parts[i] = second[i] / 1e6f / rowFrames;
-		rows.add(new Row(total / 1e9f, rowFrames, rowTime / 1e9f, rowWorst / 1e6f, rowSlow,
-			gpuFrames == 0 ? -1 : gpuBusy / 1e6f / gpuFrames, lateFrames == 0 ? -1 : gpuLate / 1e6f / lateFrames, parts, extra));
+		rows.add(new Row(total / 1e9f, rowFrames, rowTime / 1e9f, rowWorst / 1e6f, rowSlow, rowGpu, parts, extra));
+		rowGpu = new GpuRow();
 		Arrays.fill(second, 0, sections, 0L);
-		rowTime = rowWorst = gpuBusy = gpuLate = 0L;
-		rowFrames = rowSlow = gpuFrames = lateFrames = 0;
+		rowTime = rowWorst = 0L;
+		rowFrames = rowSlow = 0;
 	}
 
-	/** How long the graphics card took for one frame, and how long after the processor it was done, or -1. */
+	/** One per query slot. The next frame boundary decides whether this frame was gameplay,
+	 * even when the GPU results arrive several frames later. */
+	public static final class GpuSample {
+		private GpuRow row;
+		private long submitted;
+
+		public boolean counted() { return row != null; }
+		public long submitted() { return submitted; }
+	}
+
+	public void submitGpu(GpuSample sample, long time) {
+		sample.submitted = time;
+		sample.row = null;
+		pendingSample = sample;
+	}
+
+	/** Attribute delayed timestamps to the second that issued the work. */
+	public void gpu(GpuSample sample, long busyNs, long lateNs) {
+		if (sample.counted()) gpu(sample.row, busyNs, lateNs);
+	}
+
 	public void gpu(long busyNs, long lateNs) {
-		gpuBusy += busyNs;
-		gpuFrames++;
+		gpu(rowGpu, busyNs, lateNs);
+	}
+
+	private void gpu(GpuRow row, long busyNs, long lateNs) {
+		row.busy += busyNs;
+		row.samples++;
 		allGpuBusy += busyNs;
 		allGpuFrames++;
 		if (lateNs < 0L) return;
-		gpuLate += lateNs;
-		lateFrames++;
+		row.late += lateNs;
+		row.lateSamples++;
 		allGpuLate += lateNs;
 		allLateFrames++;
 	}
@@ -141,7 +182,7 @@ public final class FrameRecorder {
 			if (last < 0) child[in] = found;
 			else sibling[last] = found;
 		}
-		calls[found]++;
+		frameCalls[found]++;
 		stack[depth] = found;
 		started[depth++] = time;
 	}
@@ -227,7 +268,7 @@ public final class FrameRecorder {
 		for (int c : columns) head.append(String.format(Locale.ROOT, " %" + width(c) + "s", names[c]));
 		out.append(head).append(' ').append(extraColumns).append('\n');
 		for (Row row : rows) {
-			out.append(String.format(Locale.ROOT, "%5.0f %4.0f %6.1f %4d %6.1f %6.1f", row.at, row.frames / row.seconds, row.worstMs, row.slow, row.gpuMs, row.lateMs));
+			out.append(String.format(Locale.ROOT, "%5.0f %4.0f %6.1f %4d %6.1f %6.1f", row.at, row.frames / row.seconds, row.worstMs, row.slow, row.gpu.busyMs(), row.gpu.lateMs()));
 			for (int c : columns) out.append(String.format(Locale.ROOT, " %" + width(c) + ".2f", c < row.sections.length ? row.sections[c] : 0f));
 			out.append(' ').append(row.extra).append('\n');
 		}

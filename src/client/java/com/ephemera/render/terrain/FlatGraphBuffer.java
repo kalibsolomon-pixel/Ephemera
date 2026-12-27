@@ -21,6 +21,8 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jspecify.annotations.Nullable;
 
 /** Owned by exactly one thread, except for the separately synchronized propagation inbox. */
 final class FlatGraphBuffer {
@@ -32,7 +34,7 @@ final class FlatGraphBuffer {
 	final ClusterOrder order;
 	final long[] occupied, nodes;
 	final LongOpenHashSet expected;
-	private final RotatingSectionStorage.Value[] values;
+	private RotatingSectionStorage.Value[] values;
 	private final long[] seeds;
 	private final int[] emptySlots, events;
 	private final boolean[] scheduled;
@@ -64,6 +66,36 @@ final class FlatGraphBuffer {
 		scheduled = new boolean[size];
 	}
 
+	boolean matchesShape(RotatingSectionStorageFastAccess storage) {
+		RotatingSectionStorage.Value[] nextValues = storage.ephemera$values();
+		return values != null && nextValues != null
+			&& width == storage.ephemera$gridXZ()
+			&& height == storage.ephemera$gridY()
+			&& minY == storage.ephemera$minY()
+			&& values.length == nextValues.length;
+	}
+
+	void rebind(RotatingSectionStorageFastAccess storage) {
+		values = storage.ephemera$values();
+		window = null;
+		visibleCount = 0;
+		emptyCount = 0;
+		expected.clear();
+		Arrays.fill(occupied, 0L);
+		bfs.reset();
+		while (eventCount != 0) scheduled[events[--eventCount]] = false;
+	}
+
+	void detachValues() {
+		values = null;
+		window = null;
+		visibleCount = 0;
+		emptyCount = 0;
+		expected.clear();
+		Arrays.fill(occupied, 0L);
+		while (eventCount != 0) scheduled[events[--eventCount]] = false;
+	}
+
 	RenderSection section(int slot) {
 		return (RenderSection) values[slot];
 	}
@@ -87,8 +119,10 @@ final class FlatGraphBuffer {
 	}
 
 	void schedule(RenderSection section) {
+		RotatingSectionStorage.Value[] vals = values;
+		if (vals == null) return;
 		int slot = section.index;
-		if (slot < 0 || slot >= values.length || values[slot] != section) return;
+		if (slot < 0 || slot >= vals.length || vals[slot] != section) return;
 		scheduledNodes[slot] = section.getSectionNode();
 		if (!scheduled[slot]) {
 			events[eventCount++] = slot;
@@ -108,15 +142,21 @@ final class FlatGraphBuffer {
 	}
 
 	void rebuild(LongOpenHashSet empty, LongOpenHashSet loaded) {
+		rebuild(empty, loaded, null);
+	}
+
+	boolean rebuild(LongOpenHashSet empty, LongOpenHashSet loaded, @Nullable AtomicBoolean cancel) {
+		if (cancel != null && cancel.get()) return false;
 		order.rebuild(window, cy);
+		if (cancel != null && cancel.get()) return false;
 		Arrays.fill(occupied, 0L);
 		visibleCount = emptyCount = 0;
 		expected.clear();
 		bfs.reset();
 		int start = slot(cx, cy, cz);
 		if (start >= 0) discover(start, cx, cy, cz, 0, 0, 0);
-		else seedBoundary();
-		expand(empty, loaded);
+		else if (!seedBoundary(cancel)) return false;
+		return expand(empty, loaded, cancel);
 	}
 
 	private int slot(int sx, int sy, int sz) {
@@ -128,19 +168,22 @@ final class FlatGraphBuffer {
 		bfs.discover(slot, source, path, step);
 	}
 
-	private void seedBoundary() {
+	private boolean seedBoundary(@Nullable AtomicBoolean cancel) {
 		int sy = cy < minY ? minY : minY + height - 1;
 		int vertical = 1 << (cy < minY ? Direction.UP : Direction.DOWN).ordinal();
 		int count = 0;
 		for (int dx = -radius; dx <= radius; dx++) {
+			if (cancel != null && cancel.get()) return false;
 			for (int dz = -radius; dz <= radius; dz++) {
 				if (!ChunkTrackingView.isInViewDistance(cx, cz, radius, cx + dx, cz + dz)) continue;
 				int index = (dx + radius) * width + dz + radius;
 				seeds[count++] = FlatVisibilityMath.seedKey(cx + dx, cz + dz, blockX, blockZ, index);
 			}
 		}
+		if (cancel != null && cancel.get()) return false;
 		Arrays.sort(seeds, 0, count);
 		for (int i = 0; i < count; i++) {
+			if (cancel != null && (i & 127) == 0 && cancel.get()) return false;
 			int index = (int) seeds[i];
 			int dx = index / width - radius, dz = index % width - radius;
 			int path = vertical;
@@ -149,6 +192,7 @@ final class FlatGraphBuffer {
 			int slot = slot(cx + dx, sy, cz + dz);
 			if (slot >= 0) discover(slot, cx + dx, sy, cz + dz, vertical, path, 0);
 		}
+		return true;
 	}
 
 	private int column(long chunk) {
@@ -165,7 +209,15 @@ final class FlatGraphBuffer {
 	}
 
 	void expand(LongOpenHashSet empty, LongOpenHashSet loaded) {
+		expand(empty, loaded, null);
+	}
+
+	boolean expand(LongOpenHashSet empty, LongOpenHashSet loaded, @Nullable AtomicBoolean cancel) {
+		int polled = 0;
 		for (int slot; (slot = bfs.poll()) >= 0;) {
+			if (cancel != null && (++polled & 127) == 0 && cancel.get()) {
+				return false;
+			}
 			long node = nodes[slot];
 			RenderSection section = section(slot);
 			if (section.getSectionNode() != node) continue;
@@ -203,6 +255,7 @@ final class FlatGraphBuffer {
 				discover(next, nx, ny, nz, 1 << d, path | (1 << d), bfs.step(slot) + 1);
 			}
 		}
+		return true;
 	}
 
 	private static boolean allows(SectionMesh mesh, int incoming, Direction out) {

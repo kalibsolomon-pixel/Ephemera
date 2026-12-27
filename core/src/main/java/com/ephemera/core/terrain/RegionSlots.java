@@ -5,31 +5,35 @@ import java.util.Arrays;
 
 /**
  * Maps a baked region to its nonnegative uniform or instance slot for one draw plan.
- * The low bits of all three coordinates distinguish an 8 x 4 x 8 region window,
+ * The low bits of all three coordinates distinguish a 16 x 4 x 16 region window (1,024 slots),
  * including across zero. Full keys disambiguate taller worlds and distant sections.
  */
 public final class RegionSlots {
-	private final long[] keys = new long[256];
-	private final int[] slots = new int[256];
+	private static final int TABLE_SIZE = 1024;
+	private final long[] keys = new long[TABLE_SIZE];
+	private final int[] slots = new int[TABLE_SIZE];
+	private final int[] epochs = new int[TABLE_SIZE];
+	private int epoch = 1;
 	private Long2IntOpenHashMap overflow;
 
 	static int index(long key) {
-		return (RegionKey.regionX(key) & 7) | ((RegionKey.regionZ(key) & 7) << 3)
-			| ((RegionKey.regionY(key) & 3) << 6);
+		return (RegionKey.regionX(key) & 15) | ((RegionKey.regionZ(key) & 15) << 4)
+			| ((RegionKey.regionY(key) & 3) << 8);
 	}
 
 	/** Returns -1 until a slot is assigned in this plan. */
 	public int get(long key) {
 		int i = index(key);
-		if (keys[i] == key) return slots[i] - 1;
-		return overflow == null ? -1 : overflow.get(key);
+		if (epochs[i] == epoch && keys[i] == key) return slots[i];
+		return overflow == null || overflow.isEmpty() ? -1 : overflow.get(key);
 	}
 
 	public void put(long key, int slot) {
 		int i = index(key);
-		if (slots[i] == 0 || keys[i] == key) {
+		if (epochs[i] != epoch || keys[i] == key) {
+			epochs[i] = epoch;
 			keys[i] = key;
-			slots[i] = slot + 1;
+			slots[i] = slot;
 			return;
 		}
 		if (overflow == null) {
@@ -40,8 +44,11 @@ public final class RegionSlots {
 	}
 
 	public void clear() {
-		Arrays.fill(slots, 0);
-		if (overflow != null) overflow.clear();
+		if (++epoch == 0) {
+			Arrays.fill(epochs, 0);
+			epoch = 1;
+		}
+		if (overflow != null && !overflow.isEmpty()) overflow.clear();
 	}
 
 	/** Release any overflow storage on world unload. */

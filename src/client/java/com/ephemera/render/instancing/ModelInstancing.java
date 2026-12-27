@@ -6,9 +6,11 @@ import com.ephemera.platform.ModelSubmitUv;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.model.Model;
 import net.minecraft.client.model.geom.ModelPart;
 import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
@@ -152,12 +154,23 @@ public final class ModelInstancing {
 	public static final class Cycle {
 		private final ArrayList<Batch> pool = new ArrayList<>();
 		private final ArrayList<Batch> active = new ArrayList<>();
+		/** Per-cycle deduplication of {@link RenderType#prepare()} while model-view and scissor stay unchanged. */
+		final Reference2ObjectOpenHashMap<RenderType, PreparedRenderType> preparedTypes = new Reference2ObjectOpenHashMap<>(16);
+		final Matrix4f preparedModelView = new Matrix4f();
+		boolean preparedModelViewValid;
+		/** Cycle-local exact-value humanoid limb pose sharing across body and armor layers. */
+		final HumanoidPoseShare humanoidPoseShare = new HumanoidPoseShare();
 		private boolean open;
 		private long texels;
 		private long unpairedTexels;
 		/** GPU upload state, owned by {@code InstancedGpu}. */
 		public @Nullable Object gpu;
 		public boolean uploaded;
+
+		/** Package-private helpers so {@code ItemInstancing} can reuse {@link Cycle}/{@link Plan}/{@link Batch}. */
+		void addTexels(long count) {
+			this.texels += count;
+		}
 
 		public int batchCount() {
 			return active.size();
@@ -185,6 +198,9 @@ public final class ModelInstancing {
 			texels = 0L;
 			unpairedTexels = 0L;
 			uploaded = false;
+			preparedTypes.clear();
+			preparedModelViewValid = false;
+			humanoidPoseShare.clear();
 			ModelGeometryCache.applyPendingClear();
 		}
 
@@ -200,6 +216,9 @@ public final class ModelInstancing {
 				}
 			}
 			active.clear();
+			preparedTypes.clear();
+			preparedModelViewValid = false;
+			humanoidPoseShare.clear();
 			forgetPoses();
 			open = false;
 			texels = 0L;
@@ -278,6 +297,10 @@ public final class ModelInstancing {
 		return true;
 	}
 
+	static boolean isDrawHookPresent() {
+		return drawHookPresent;
+	}
+
 	/** Mark only after the injector actually runs. An optional injection can match zero sites. */
 	private static void markScanHookPresent() {
 		scanHookPresent = true;
@@ -309,13 +332,15 @@ public final class ModelInstancing {
 		posedOffsets.add(offset);
 	}
 
-	/** Address of the record of the same model, state and pose, or 0. */
+	/** Address of the record of the same model, state, pose, normal and trusted flag, or 0. */
 	private static long findPose(ModelFeatureRenderer.Submit<?> submit) {
 		int i = posed.get(place(submit) ^ System.identityHashCode(submit.model()));
 		if (i < 0) return 0L;
 		ModelFeatureRenderer.Submit<?> base = posedSubmits.get(i);
 		return base.model() == submit.model() && base.state() == submit.state()
 			&& base.pose().pose().equals(submit.pose().pose())
+			&& base.pose().normal().equals(submit.pose().normal())
+			&& ModelPoseCapture.isPoseTrusted(base.pose()) == ModelPoseCapture.isPoseTrusted(submit.pose())
 			? posedBatches.get(i).data.address() + posedOffsets.getLong(i) : 0L;
 	}
 
@@ -564,25 +589,48 @@ public final class ModelInstancing {
 		Batch batch = batchFor(plan, cycle, renderType, geometry);
 		long bytes = (long) texels * InstanceRecordLayout.TEXEL_BYTES;
 		boolean glint = glinted && InstancedGpu.classify(renderType) == GLINT;
+		boolean isHumanoid = submit.model() instanceof HumanoidModel<?>;
 		long address = batch.data.reserve(bytes);
+		long recordOffset = address - batch.data.address();
+		HumanoidPoseShare.Entry share = null;
 		try {
-			// Reserve first: it may move this batch's memory, never the base's.
+			// Reserve first: it may move this batch's memory, never a different batch's, and donor
+			// addresses are always resolved from batch.data.address() + offset after reserve.
 			long base = glint ? findPose(submit) : 0L;
 			if (base != 0L) {
 				MemoryUtil.memCopy(base, address, bytes);
-				ModelPoseCapture.writeUv(address, UV);
+				ModelPoseCapture.writeHeader(address, submit.tintedColor(), submit.lightCoords(), submit.overlayCoords(), UV);
 			} else {
 				setupAnim(submit);
-				ModelPoseCapture.write(geometry, submit.pose(), address, submit.tintedColor(), submit.lightCoords(),
-					submit.overlayCoords(), UV);
-				if (glinted && !glint) rememberPose(submit, batch, address - batch.data.address());
+				share = (isHumanoid && geometry.hasSemanticLimbs && submit.state() != null)
+					? cycle.humanoidPoseShare.lookupOrAllocate(submit.state(), submit.pose(), ModelPoseCapture.isPoseTrusted(submit.pose()))
+					: null;
+				if (share != null) {
+					ModelPoseCapture.writeWithShare(geometry, submit.pose(), address, submit.tintedColor(), submit.lightCoords(),
+						submit.overlayCoords(), UV, batch.data, recordOffset, share);
+				} else {
+					ModelPoseCapture.write(geometry, submit.pose(), address, submit.tintedColor(), submit.lightCoords(),
+						submit.overlayCoords(), UV);
+				}
+				if (glinted && !glint) {
+					rememberPose(submit, batch, recordOffset);
+				}
 			}
 		} catch (Throwable t) {
+			if (share != null) {
+				share.clear();
+			}
+			forgetPoses();
 			batch.data.unreserve(bytes);
 			if (batch.instances == 0) {
-				if (plan.batches.indexOf(batch) < plan.surfaces) plan.surfaces--;
-				plan.batches.remove(batch);
+				int idx = plan.batches.indexOf(batch);
+				if (idx >= 0) {
+					if (idx < plan.surfaces) plan.surfaces--;
+					plan.batches.remove(idx);
+				}
 			}
+			currentPlan = null;
+			currentCycle = null;
 			InstancingPolicy.disableModels("pose capture failed", t);
 			return false;
 		}
@@ -596,7 +644,7 @@ public final class ModelInstancing {
 		submit.model().setupAnim(submit.state());
 	}
 
-	private static Batch batchFor(Plan plan, Cycle cycle, RenderType renderType, ModelGeometry geometry) {
+	static Batch batchFor(Plan plan, Cycle cycle, RenderType renderType, ModelGeometry geometry) {
 		ArrayList<Batch> batches = plan.batches;
 		for (int i = batches.size() - 1; i >= 0; i--) {
 			Batch batch = batches.get(i);
@@ -607,8 +655,8 @@ public final class ModelInstancing {
 		Batch batch = cycle.acquire();
 		batch.renderType = renderType;
 		batch.geometry = geometry;
-		// Vanilla prepares a render type when it opens its draw; this batch is that draw.
-		batch.prepared = renderType.prepare();
+		// Deduplicate RenderType.prepare() across groups/geometries within this single frame cycle.
+		batch.prepared = InstancedGpu.prepareModelRenderType(cycle, renderType);
 		int kind = InstancedGpu.classify(renderType);
 		if (kind == GLINT || kind == PATTERN) {
 			batches.add(batch);

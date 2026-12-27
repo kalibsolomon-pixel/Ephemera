@@ -255,4 +255,68 @@ final class FlatSectionGraphTest {
 		assertEquals(0, draws.count);
 		assertNull(draws.states[511]);
 	}
+
+	@Test
+	@Timeout(10)
+	void resetCancelsCooperativelyReusesBuffersAndSingleWorkerAcrossFiftyResets() {
+		Grid first = new Grid();
+		var none = new LongOpenHashSet();
+		var camera = camera(false);
+		var frustum = new AtomicBoolean();
+		try (var graph = new FlatSectionGraph(new SectionOcclusionGraph(), first)) {
+			Thread worker = graph.workerThreadForTest();
+			FlatGraphBuffer initialFront = graph.frontBufferForTest();
+
+			// Trigger an async rebuild and reset 50 times across fresh storage instances of identical shape.
+			for (int i = 0; i < 50; i++) {
+				Grid next = new Grid();
+				graph.update(camera, true, none, none, first.loaded, frustum);
+				long genBefore = graph.generation();
+				assertTrue(graph.tryReset(next), "tryReset should reuse live worker on iteration " + i);
+				assertSame(worker, graph.workerThreadForTest(), "worker thread must be reused across resets");
+				assertTrue(graph.generation() > genBefore, "reset must bump generation for downstream caches");
+				// After reset before rebuild, no stale sections from the previous world may be emitted.
+				var beforePublish = new ArrayList<RenderSection>();
+				graph.appendMeshCandidates(null, beforePublish);
+				assertTrue(beforePublish.isEmpty(), "reset must clear visible occupancy immediately");
+				first = next;
+			}
+			// Buffer identity should still be one of the original two persistent buffers (never reallocated on matching shape).
+			assertSame(initialFront, graph.frontBufferForTest(), "same-shape reset should reuse front buffer in place");
+
+			// Confirm the reused worker still publishes cleanly after 50 resets.
+			long genAfterResets = graph.generation();
+			boolean rebuild = true;
+			long deadline = System.nanoTime() + 5_000_000_000L;
+			do {
+				rebuild = graph.update(camera, rebuild, none, none, first.loaded, frustum);
+				LockSupport.parkNanos(100_000);
+			} while (graph.generation() == genAfterResets && System.nanoTime() < deadline);
+			assertTrue(graph.generation() > genAfterResets, "reused worker must publish after resets");
+			var visible = new ArrayList<RenderSection>();
+			graph.appendMeshCandidates(null, visible);
+			assertTrue(visible.size() > 100);
+		}
+	}
+
+	@Test
+	void cooperativeCancelStopsExpandEarlyAndGuardsDebugNodeBounds() {
+		Grid grid = new Grid();
+		var flat = new FlatGraphBuffer(grid);
+		flat.prepare(grid.window, camera(false));
+		var cancel = new AtomicBoolean(true);
+		assertFalse(flat.rebuild(new LongOpenHashSet(), grid.loaded, cancel));
+		assertEquals(0, flat.visibleCount);
+
+		// Verify split two-phase reset (cancelForReset -> finishReset) and out-of-range debugNode guard.
+		try (var graph = new FlatSectionGraph(new SectionOcclusionGraph(), grid)) {
+			assertTrue(graph.cancelForReset());
+			assertTrue(graph.finishReset(new Grid()));
+			var outOfRange = dispatcher.new RenderSection(999_999, SectionPos.asLong(0, 0, 0)) {
+				@Override public void reset() {}
+			};
+			assertNull(graph.debugNode(outOfRange));
+			assertNull(graph.debugNode(null));
+		}
+	}
 }

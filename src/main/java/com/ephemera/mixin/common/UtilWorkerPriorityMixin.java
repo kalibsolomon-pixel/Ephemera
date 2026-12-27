@@ -1,7 +1,9 @@
 package com.ephemera.mixin.common;
 
+import com.ephemera.EphemeraCommon;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.util.Util;
@@ -13,17 +15,19 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Prevents background {@code Worker-Main} ForkJoin threads from oversubscribing all CPU cores
- * and preempting the Render Thread or Integrated Server Thread during mouse movement, chunk
- * streaming, and frontier worldgen.
+ * and preempting the Render Thread, Vulkan present lanes, GPU driver threads, or Integrated
+ * Server Thread during mouse movement, chunk streaming, and frontier worldgen.
  *
  * <ul>
- *   <li>Lowers background ForkJoin worker priority to {@code NORM_PRIORITY - 1} (4) so the OS
- *       scheduler keeps Render (6) and Server (5) threads on performance cores.</li>
+ *   <li>Lowers background ForkJoin worker priority to {@code NORM_PRIORITY - 1} (4) and invokes
+ *       {@link EphemeraCommon#configureCurrentBackgroundWorker()} on each worker's OS thread
+ *       start so Windows hybrid CPU sets steer background work off reserved foreground P-cores.</li>
  *   <li>On CPUs with &gt;= 8 hardware threads (unless {@code -Dmax.bg.threads} is explicitly set),
- *       reserves headroom for Render, Server, Occlusion, AsyncPresent, and GPU driver threads.</li>
+ *       bounds background worker parallelism to preserve cache/memory-bandwidth headroom.</li>
  * </ul>
  *
  * <p>Dedicated servers have no Render thread to protect, so both changes stand down there and
@@ -43,22 +47,49 @@ abstract class UtilWorkerPriorityMixin {
 		ForkJoinPool.ForkJoinWorkerThreadFactory factory,
 		Thread.UncaughtExceptionHandler handler,
 		boolean asyncMode,
-		Operation<ForkJoinPool> original
+		Operation<ForkJoinPool> original,
+		@Local(argsOnly = true) String name
 	) {
 		if (ephemera$isDedicatedServer()) {
 			return original.call(parallelism, factory, handler, asyncMode);
 		}
+		AtomicInteger workerId = new AtomicInteger(1);
 		ForkJoinPool.ForkJoinWorkerThreadFactory wrapped = pool -> {
-			ForkJoinWorkerThread thread = factory.newThread(pool);
-			if (thread != null) {
-				try {
-					thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
-				} catch (SecurityException ignored) {
+			String threadName = "Worker-" + name + "-" + workerId.getAndIncrement();
+			ForkJoinWorkerThread thread = new ForkJoinWorkerThread(pool) {
+				@Override
+				protected void onStart() {
+					com.mojang.jtracy.TracyClient.setThreadName(threadName, name.hashCode());
+					super.onStart();
+					EphemeraCommon.configureCurrentBackgroundWorker();
 				}
+
+				@Override
+				protected void onTermination(Throwable exception) {
+					try {
+						EphemeraCommon.unregisterCurrentBackgroundWorker();
+					} finally {
+						if (exception != null) {
+							EphemeraCommon.LOGGER.warn("{} died", getName(), exception);
+						} else {
+							EphemeraCommon.LOGGER.debug("{} shutdown", getName());
+						}
+						super.onTermination(exception);
+					}
+				}
+			};
+			thread.setName(threadName);
+			try {
+				thread.setPriority(Math.max(Thread.MIN_PRIORITY, Thread.NORM_PRIORITY - 1));
+			} catch (SecurityException ignored) {
 			}
 			return thread;
 		};
-		return original.call(parallelism, wrapped, handler, asyncMode);
+		ForkJoinPool created = original.call(parallelism, wrapped, handler, asyncMode);
+		if ("Main".equals(name)) {
+			EphemeraCommon.registerBackgroundPool(created);
+		}
+		return created;
 	}
 
 	@Inject(method = "maxAllowedExecutorThreads", at = @At("RETURN"), cancellable = true)
@@ -67,6 +98,11 @@ abstract class UtilWorkerPriorityMixin {
 			return;
 		}
 		if (System.getProperty("max.bg.threads") != null) {
+			return;
+		}
+		Integer explicit = Integer.getInteger("ephemera.bgThreads");
+		if (explicit != null && explicit > 0) {
+			cir.setReturnValue(Math.min(cir.getReturnValueI(), explicit));
 			return;
 		}
 		int cpus = Runtime.getRuntime().availableProcessors();

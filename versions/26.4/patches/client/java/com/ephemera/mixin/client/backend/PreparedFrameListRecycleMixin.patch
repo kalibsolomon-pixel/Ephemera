@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/mixin/client/backend/PreparedFrameListRecycleMixin.java
 +++ client/java/com/ephemera/mixin/client/backend/PreparedFrameListRecycleMixin.java
-@@ -16,7 +16,7 @@
+@@ -21,7 +21,7 @@
   * Parks the group lists {@code FeatureRenderDispatcher$PreparedFrame.close()} drops, for
   * {@link PhaseSubmitGrouperPoolMixin} to hand back instead of growing a new list from capacity 0,
   * and avoids per-pass {@code Int2ObjectAVLTreeMap$ValueIterator} allocations when iterating empty
@@ -8,10 +8,10 @@
 + * or single-order {@code submitsPerOrder} maps in {@code executeSolid} /
   * {@code executeTranslucent} / {@code executeTranslucentAfterTerrain}.
   *
-  * <p>In MC 26.2 and 26.3 {@code clearGroups} runs {@code removeIf} over the values of
-@@ -28,7 +28,7 @@
- @Mixin(targets = "net.minecraft.client.renderer.feature.FeatureRenderDispatcher$PreparedFrame")
- abstract class PreparedFrameListRecycleMixin {
+  * <p>In MC 26.2+ {@code close()} calls {@code clearGroups(map.values())} on {@code IdentityHashMap}
+@@ -39,7 +39,7 @@
+ 	@Unique private BiConsumer<Object, List<?>> ephemera$checkEmpty;
+ 
  	@Redirect(
 -		method = {"executeOpaque", "executeTranslucent", "executeTranslucentAfterTerrain"},
 +		method = {"executeSolid", "executeTranslucent", "executeTranslucentAfterTerrain"},

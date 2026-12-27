@@ -70,42 +70,93 @@ abstract class StagedVertexBufferUploadMixin {
 			}
 			return Collections.emptyList();
 		}
-		for (int i = 0; i < count; i++) {
-			ByteBufferBuilder.Result slice = slices.get(i);
-			if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
-					|| !(slice instanceof ByteBufferBuilderResultAccess) || slice.size() < 0) {
-				return slices;
-			}
-		}
 		long dstBase = MemoryUtil.memAddress0(mappedData);
 		if (dstBase == 0L) {
 			return slices;
 		}
-		int dstPos = mappedData.position();
+		int startDstPos = mappedData.position();
+		int dstPos = startDstPos;
+		int committedPos = startDstPos;
 		int dstLim = mappedData.limit();
+		long runSrc = 0L;
+		long runDst = 0L;
+		int runLen = 0;
 		try {
 			for (int i = 0; i < count; i++) {
 				ByteBufferBuilder.Result slice = slices.get(i);
-				long srcAddr = ((ByteBufferBuilderResultAccess) slice).ephemera$validatedAddress();
+				if (slice == null || slice.getClass() != ByteBufferBuilder.Result.class
+						|| !(slice instanceof ByteBufferBuilderResultAccess access)) {
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+						committedPos = dstPos;
+					}
+					if (committedPos == startDstPos) {
+						return slices;
+					}
+					// Already copied earlier slices; copy remaining slices via vanilla ByteBuffer path.
+					mappedData.position(committedPos);
+					for (int j = i; j < count; j++) {
+						mappedData.put(slices.get(j).byteBuffer());
+					}
+					committedPos = mappedData.position();
+					return Collections.emptyList();
+				}
 				int len = slice.size();
+				if (len < 0) {
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+						committedPos = dstPos;
+					}
+					if (committedPos == startDstPos) {
+						return slices;
+					}
+					throw new IllegalArgumentException("Negative staged buffer slice length: " + len);
+				}
 				if (len > dstLim - dstPos) {
 					throw new BufferOverflowException();
 				}
-				if (len > 0) {
-					long dstAddr = dstBase + dstPos;
-					// Guard against any exotic overlapping mapping by delegating that slice to ByteBuffer.put.
-					if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
-						MemoryUtil.memCopy(srcAddr, dstAddr, len);
-						dstPos += len;
+				long srcAddr = access.ephemera$validatedAddress();
+				if (len == 0) {
+					continue;
+				}
+				long dstAddr = dstBase + dstPos;
+				// Coalesce contiguous non-overlapping source slices into one memCopy (checking whole combined range).
+				if (srcAddr + len <= dstAddr || dstAddr + len <= srcAddr) {
+					long combinedLen = (long) runLen + len;
+					if (runLen > 0 && srcAddr == runSrc + runLen && dstAddr == runDst + runLen
+							&& combinedLen <= Integer.MAX_VALUE
+							&& (runSrc + combinedLen <= runDst || runDst + combinedLen <= runSrc)) {
+						runLen = (int) combinedLen;
 					} else {
-						mappedData.position(dstPos);
-						mappedData.put(slice.byteBuffer());
-						dstPos = mappedData.position();
+						if (runLen > 0) {
+							MemoryUtil.memCopy(runSrc, runDst, runLen);
+							committedPos = dstPos;
+						}
+						runSrc = srcAddr;
+						runDst = dstAddr;
+						runLen = len;
 					}
+					dstPos += len;
+				} else {
+					if (runLen > 0) {
+						MemoryUtil.memCopy(runSrc, runDst, runLen);
+						runLen = 0;
+						committedPos = dstPos;
+					}
+					mappedData.position(dstPos);
+					mappedData.put(slice.byteBuffer());
+					dstPos = mappedData.position();
+					committedPos = dstPos;
 				}
 			}
+			if (runLen > 0) {
+				MemoryUtil.memCopy(runSrc, runDst, runLen);
+				committedPos = dstPos;
+			}
 		} finally {
-			mappedData.position(dstPos);
+			mappedData.position(committedPos);
 		}
 		return Collections.emptyList();
 	}

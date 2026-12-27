@@ -1,0 +1,11 @@
+--- client/java/com/ephemera/mixin/client/engine/EquipmentLayerRendererFastMixin.java
++++ client/java/com/ephemera/mixin/client/engine/EquipmentLayerRendererFastMixin.java
+@@ -31,7 +31,7 @@
+ 		"renderLayers(Lnet/minecraft/client/resources/model/EquipmentClientInfo$LayerType;"
+ 			+ "Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/client/model/Model;Ljava/lang/Object;"
+ 			+ "Lnet/minecraft/world/item/ItemStack;Lcom/mojang/blaze3d/vertex/PoseStack;"
+-			+ "Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/resources/Identifier;II)V";
++			+ "Lnet/minecraft/client/renderer/SubmitNodeCollector;ILnet/minecraft/resources/Identifier;II)I";
+ 
+ 	@Unique private static volatile int ephemera$vanillaClean = -1;
+ 

@@ -19,9 +19,11 @@ import net.minecraft.world.level.levelgen.synth.Noise;
 import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * Eliminates the per-call {@code MutableFloat}, {@code MutableDouble}, {@code MutableObject}, and
@@ -37,6 +39,7 @@ abstract class BlenderFastMixin {
 
 	// Flat biome-column table built once lazily in exact fastIterator order (preserves strict-< tie-breaking).
 	@Unique private boolean ephemera$biomeColsReady;
+	@Unique private boolean ephemera$biomeColsUnsupported;
 	@Unique private int ephemera$biomeColCount;
 	@Unique private int[] ephemera$colQX;
 	@Unique private int[] ephemera$colQZ;
@@ -53,7 +56,10 @@ abstract class BlenderFastMixin {
 	private float ephemera$getDensityAtChunk(int chunkX, int chunkZ, int quartX, int cellY, int quartZ) {
 		BlendingData data = this.heightAndBiomeBlendingData.get(ChunkPos.pack(chunkX, chunkZ));
 		if (data != null) {
-			return ((BlendingDataFastAccess) (Object) data).ephemera$getDensity(
+			if (!((Object) data instanceof BlendingDataFastAccess access)) {
+				return Float.NaN;
+			}
+			return access.ephemera$getDensity(
 				quartX - QuartPos.fromSection(chunkX), cellY, quartZ - QuartPos.fromSection(chunkZ));
 		}
 		return Float.MAX_VALUE;
@@ -66,49 +72,61 @@ abstract class BlenderFastMixin {
 		boolean xOnBorder = (quartX & 3) == 0;
 		boolean zOnBorder = (quartZ & 3) == 0;
 		float value = ephemera$getDensityAtChunk(chunkX, chunkZ, quartX, cellY, quartZ);
+		if (Float.isNaN(value)) {
+			return Float.NaN;
+		}
 		if (value == Float.MAX_VALUE) {
 			if (xOnBorder && zOnBorder) {
 				value = ephemera$getDensityAtChunk(chunkX - 1, chunkZ - 1, quartX, cellY, quartZ);
+				if (Float.isNaN(value)) return Float.NaN;
 			}
 			if (value == Float.MAX_VALUE) {
 				if (xOnBorder) {
 					value = ephemera$getDensityAtChunk(chunkX - 1, chunkZ, quartX, cellY, quartZ);
+					if (Float.isNaN(value)) return Float.NaN;
 				}
 				if (value == Float.MAX_VALUE && zOnBorder) {
 					value = ephemera$getDensityAtChunk(chunkX, chunkZ - 1, quartX, cellY, quartZ);
+					if (Float.isNaN(value)) return Float.NaN;
 				}
 			}
 		}
 		return value;
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Zero-allocation ThreadLocal accumulator + coarse chunk AABB pruning for density blending.
-	 */
-	@Overwrite
-	public float blendDensity(int blockX, int blockY, int blockZ, float initialDensity) {
+	@Inject(method = "blendDensity", at = @At("HEAD"), cancellable = true)
+	private void ephemera$fastBlendDensity(int blockX, int blockY, int blockZ, float initialDensity,
+										   CallbackInfoReturnable<Float> cir) {
 		int quartX = QuartPos.fromBlock(blockX);
 		int cellY = blockY / 8;
 		int quartZ = QuartPos.fromBlock(blockZ);
 		// Exact-cell lookup reads heightAndBiomeBlendingData, so it must run before checking densityBlendingData.
 		if (!this.heightAndBiomeBlendingData.isEmpty()) {
 			float direct = ephemera$getDirectDensity(quartX, cellY, quartZ);
+			if (Float.isNaN(direct)) {
+				return; // Companion BlendingDataFastMixin absent: fall back to untouched vanilla.
+			}
 			if (direct != Float.MAX_VALUE) {
-				return direct;
+				cir.setReturnValue(direct);
+				return;
 			}
 		}
 		if (this.densityBlendingData.isEmpty()) {
-			return initialDensity;
+			cir.setReturnValue(initialDensity);
+			return;
 		}
 		BlenderDensityAccumulator acc = BlenderDensityAccumulator.resetFor(quartX, cellY, quartZ);
 		this.densityBlendingData.forEach(acc);
+		if (acc.missingAccess) {
+			return; // Companion BlendingDataFastMixin absent: fall back to untouched vanilla.
+		}
 		if (acc.closestDist == Double.POSITIVE_INFINITY) {
-			return initialDensity;
+			cir.setReturnValue(initialDensity);
+			return;
 		}
 		double avgDensity = acc.weightedDensity / acc.totalWeight;
 		double alpha = Math.clamp(acc.closestDist / 3.0, 0.0, 1.0);
-		return (float) Mth.lerp(alpha, avgDensity, (double) initialDensity);
+		cir.setReturnValue((float) Mth.lerp(alpha, avgDensity, (double) initialDensity));
 	}
 
 	@Unique
@@ -130,10 +148,14 @@ abstract class BlenderFastMixin {
 			if (data == null) {
 				continue;
 			}
+			if (!((Object) data instanceof BlendingDataFastAccess access)) {
+				this.ephemera$biomeColsUnsupported = true;
+				this.ephemera$biomeColsReady = true;
+				return;
+			}
 			long chunkKey = entry.getLongKey();
 			int baseQX = QuartPos.fromSection(ChunkPos.getX(chunkKey));
 			int baseQZ = QuartPos.fromSection(ChunkPos.getZ(chunkKey));
-			BlendingDataFastAccess access = (BlendingDataFastAccess) (Object) data;
 			LevelHeightAccessor area = access.ephemera$areaWithOldGeneration();
 			int minQ = QuartPos.fromBlock(area.getMinY());
 			int maxQ = QuartPos.fromBlock(area.getMaxY());
@@ -190,21 +212,23 @@ abstract class BlenderFastMixin {
 		return v;
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Flat candidate column array (built lazily in fastIterator order) + 4x4 SHIFT_NOISE cache.
-	 */
-	@Overwrite
-	private @Nullable Holder<Biome> blendBiome(int quartX, int quartY, int quartZ) {
+	@Inject(method = "blendBiome", at = @At("HEAD"), cancellable = true)
+	private void ephemera$fastBlendBiome(int quartX, int quartY, int quartZ,
+										 CallbackInfoReturnable<@Nullable Holder<Biome>> cir) {
 		if (this.heightAndBiomeBlendingData.isEmpty()) {
-			return null;
+			cir.setReturnValue(null);
+			return;
 		}
 		if (!this.ephemera$biomeColsReady) {
 			ephemera$initBiomeColumns();
 		}
+		if (this.ephemera$biomeColsUnsupported) {
+			return; // Companion BlendingDataFastMixin absent: fall back to untouched vanilla.
+		}
 		int n = this.ephemera$biomeColCount;
 		if (n == 0) {
-			return null;
+			cir.setReturnValue(null);
+			return;
 		}
 		int range = HEIGHT_BLENDING_RANGE_CELLS;
 		float rangeSq = (float) range * (float) range;
@@ -234,11 +258,12 @@ abstract class BlenderFastMixin {
 		}
 
 		if (bestDistSq == Float.POSITIVE_INFINITY) {
-			return null;
+			cir.setReturnValue(null);
+			return;
 		}
 		float closestDist = (float) Math.sqrt(bestDistSq);
 		float shift = ephemera$shiftNoise(quartX, quartZ);
 		float blended = Math.clamp((closestDist + shift) / (float) (range + 1), 0.0f, 1.0f);
-		return blended > 0.5f ? null : closestBiome;
+		cir.setReturnValue(blended > 0.5f ? null : closestBiome);
 	}
 }

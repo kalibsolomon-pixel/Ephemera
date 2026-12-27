@@ -48,6 +48,7 @@ public final class VisualsRuntime {
 	private static volatile Gates gates;
 	private static volatile long gatesAtNs;
 	private static volatile int gateVersion;
+	private static volatile boolean compiledUnderPack;
 	/** Block-atlas anisotropy last applied from {@link #tickFrame}; render thread only. */
 	private static int frameAnisotropy = Integer.MIN_VALUE;
 
@@ -71,13 +72,16 @@ public final class VisualsRuntime {
 	}
 
 	/**
-	 * Refreshes cached gates at most every 100 ms; called once per frame on the render thread.
+	 * Refreshes config gates every 100 ms and shader transitions immediately; called once per frame on the render thread.
 	 * Re-applies the block atlas sampler when effective anisotropy changes (e.g. an Iris shader
 	 * pack was toggled), so the atlas never keeps Ephemera's AF under a pack or loses it after one.
 	 */
 	public static void tickFrame(long nowNs) {
 		Gates current = gates;
-		if (current == null || nowNs - gatesAtNs > GATE_TTL_NS) {
+		// A toggle can happen between any two frames, including during a resource reload.
+		boolean iris = IrisCompatService.INSTANCE.installed();
+		boolean active = iris && liveShaderPack();
+		if (current == null || (iris && current.external() != active) || nowNs - gatesAtNs > GATE_TTL_NS) {
 			current = compute();
 			gates = current;
 			gatesAtNs = nowNs;
@@ -87,7 +91,7 @@ public final class VisualsRuntime {
 		if (anisotropy != frameAnisotropy) {
 			boolean firstFrame = frameAnisotropy == Integer.MIN_VALUE;
 			frameAnisotropy = anisotropy;
-			if (!firstFrame) {
+			if (!firstFrame || current.external()) {
 				try {
 					RenderPlatform.refreshBlockAtlasAnisotropy();
 				} catch (RuntimeException ignored) {
@@ -102,14 +106,34 @@ public final class VisualsRuntime {
 	 * Iris pack activated moments ago never sees Ephemera-patched core shaders.
 	 */
 	public static void syncExternalShadersForCompile() {
-		EphemeraShaderHooks hooks = hooks();
-		boolean live = hooks instanceof IrisCompatService iris
-			? iris.isExternalShaderPackActiveLive()
-			: hooks.isExternalShaderPackActive();
+		if (refreshShaderPack()) compiledUnderPack = true;
+	}
+
+	/** Refreshing a menu must not count as compiling a shader. */
+	public static boolean refreshShaderPack() {
+		boolean live = liveShaderPack();
 		Gates current = gates;
 		if (current == null || current.external() != live) {
 			invalidate();
 		}
+		return live;
+	}
+
+	// An Iris toggle does not necessarily recompile the game's core programs. Offer the
+	// normal settings reload rather than interrupting a frame when a keybind turns Iris off.
+	public static boolean needsShaderRestore() {
+		return compiledUnderPack && !liveShaderPack();
+	}
+
+	public static void shaderReloadComplete() {
+		if (!liveShaderPack()) compiledUnderPack = false;
+	}
+
+	private static boolean liveShaderPack() {
+		EphemeraShaderHooks hooks = hooks();
+		return hooks instanceof IrisCompatService iris
+			? iris.isExternalShaderPackActiveLive()
+			: hooks.isExternalShaderPackActive();
 	}
 
 	public static EphemeraConfig cfg() {
@@ -117,7 +141,9 @@ public final class VisualsRuntime {
 	}
 
 	public static EphemeraShaderHooks hooks() {
-		return EphemeraApi.get().map(EphemeraApi.Service::shaders).orElse(IrisCompatService.INSTANCE);
+		EphemeraApi.Service service = EphemeraApi.currentRegistration().service();
+		EphemeraShaderHooks hooks = service == null ? null : service.shaders();
+		return hooks != null ? hooks : IrisCompatService.INSTANCE;
 	}
 
 	public static boolean externalShadersActive() {
@@ -250,11 +276,11 @@ public final class VisualsRuntime {
 			&& hooks.ownsHeldWorldLight();
 		return new Gates(
 			external,
-			hooks.ownsSmoothFog(),
-			hooks.ownsGradientDithering(),
+			!external && hooks.ownsSmoothFog(),
+			!external && hooks.ownsGradientDithering(),
 			c.visualAtmosphericHorizon && !external,
 			c.visualUnderwaterClarity && !external,
-			!DYNAMIC_LIGHT_COMPETITOR && hooks.ownsDynamicLighting(),
+			!external && !DYNAMIC_LIGHT_COMPETITOR && hooks.ownsDynamicLighting(),
 			heldWorld,
 			c.visualSmoothChunkFade && !external,
 			c.visualSmoothEntityLighting && !external && !DYNAMIC_LIGHT_COMPETITOR,

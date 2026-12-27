@@ -107,6 +107,46 @@ final class SkyLightColumnTest {
 	}
 
 	@Test
+	void packedAirAndGlassRunsDecodeOncePerRunAndStillCheckTheSecondSlabFace() {
+		var section = new CountingSection(Blocks.AIR.defaultBlockState());
+		var storage = new SimpleBitStorage(4, 4096);
+		for (int z = 0; z < 16; z++) {
+			for (int x = 0; x < 16; x++) {
+				for (int y = 0; y < 8; y++) {
+					boolean slab = x == z;
+					section.setBlockState(x, y, z, (slab ? Blocks.STONE_SLAB : Blocks.GLASS).defaultBlockState());
+					storage.set((y << 8) | (z << 4) | x, slab ? 1 : 2);
+				}
+			}
+		}
+		section.packedRows = storage.getRaw();
+		compare(chunk(-32, section));
+		assertEquals(512, section.reads, "one air run and one glass or slab run per column");
+	}
+
+	@Test
+	void packedRunsMatchVanillaAcrossSectionsWithIndependentPalettes() {
+		var random = new Random(841);
+		var states = new BlockState[]{Blocks.AIR.defaultBlockState(), Blocks.GLASS.defaultBlockState(),
+			Blocks.STONE_SLAB.defaultBlockState(), Blocks.WATER.defaultBlockState()};
+		var sections = new CountingSection[6];
+		for (int i = 0; i < sections.length; i++) {
+			var storage = new SimpleBitStorage(4, 4096);
+			var section = sections[i] = new CountingSection(states[i % 4]);
+			for (int column = 0; column < 256; column++) {
+				int index = 0;
+				for (int y = 15; y >= 0; y--) {
+					if (random.nextInt(4) == 0) index = random.nextInt(4);
+					storage.set((y << 8) | column, index);
+					section.setBlockState(column & 15, y, column >> 4, states[(index + i) % 4]);
+				}
+			}
+			section.packedRows = storage.getRaw();
+		}
+		compare(chunk(-64, sections));
+	}
+
+	@Test
 	void transparentSingleValueSectionsNeedOnlyOneBlockReadAboveTheFirstMixedSection() {
 		var sections = new CountingSection[24];
 		for (int i = 0; i < sections.length; i++) sections[i] = new CountingSection(Blocks.GLASS.defaultBlockState());

@@ -112,6 +112,14 @@ public final class SdlMouseInput {
 		return sampler;
 	}
 
+	/** Effective SDL mouse resampling status for diagnostics logging (independent of Win32 buffered worker). */
+	public static String resamplingStateLabel() {
+		if (!EphemeraCommon.config().windowsMouseResampling) {
+			return "off";
+		}
+		return Win32BufferedRawMouse.isSupported() ? "active(sdl)" : "inactive(unsupported)";
+	}
+
 	static RawMouseResampler releaseRemainder() {
 		var previous = sampler;
 		if (previous != null) {

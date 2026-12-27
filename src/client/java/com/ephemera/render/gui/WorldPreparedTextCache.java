@@ -75,6 +75,7 @@ public final class WorldPreparedTextCache {
 		Arrays.fill(FONTS, null);
 		Arrays.fill(SEQS, null);
 		Arrays.fill(PREPARED, null);
+		NameTagDisplayCache.invalidateWidths();
 	}
 
 	private static int sequenceHash(FormattedCharSequence seq) {

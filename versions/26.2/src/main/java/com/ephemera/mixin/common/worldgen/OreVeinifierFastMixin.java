@@ -25,7 +25,7 @@ abstract class OreVeinifierFastMixin {
 	 * @reason Primitive Xoroshiro128++ stack evaluation produces bit-exact ore veins with zero heap allocation.
 	 */
 	@Overwrite
-	static NoiseChunk.BlockStateFiller create(
+	public static NoiseChunk.BlockStateFiller create(
 		DensityFunction veinToggle,
 		DensityFunction veinRidged,
 		DensityFunction veinGap,

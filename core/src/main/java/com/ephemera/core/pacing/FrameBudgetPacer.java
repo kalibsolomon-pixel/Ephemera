@@ -74,6 +74,7 @@ public final class FrameBudgetPacer {
 	private long completedFrames;
 	private long frameSequence;
 	private long drainStagingFrame = -1;
+	private long reserveUploadFrame = -1;
 
 	// Unified per-frame chunk-streaming budget shared across section snapshots and Vulkan mesh uploads.
 	// Uncapped frames budget ACTUAL streaming work spent (so unrelated CPU work between stages never
@@ -103,6 +104,7 @@ public final class FrameBudgetPacer {
 
 	public void reset() {
 		drainStagingFrame = -1;
+		reserveUploadFrame = -1;
 		lastFrameStartNs = 0L;
 		currentFrameWorkStartNs = 0L;
 		lastCadenceRefNs = 0L;
@@ -519,7 +521,7 @@ public final class FrameBudgetPacer {
 	/**
 	 * Fast check for whether the shared streaming budget still has unspent headroom for the
 	 * snapshot stage (stopping at 75% of the shared budget when {@code reserveGpuUploadSlice} is
-	 * true so Vulkan mesh uploads later in the frame are never starved by snapshot bursts).
+	 * true to leave room for terrain uploads later in the frame).
 	 */
 	public boolean hasSnapshotStreamingHeadroom(boolean reserveGpuUploadSlice) {
 		if (!frameStreamingDeadlineSet) {
@@ -534,7 +536,7 @@ public final class FrameBudgetPacer {
 
 	/**
 	 * Snapshot-stage gate respecting both the shared budget (optionally leaving 25% reserved for
-	 * Vulkan mesh uploads within the same single frame budget) and the nearby priority floor.
+	 * terrain uploads within the same single frame budget) and the nearby priority floor.
 	 */
 	public boolean allowSnapshotStreamingWork(int priorityFloor, boolean reserveGpuUploadSlice) {
 		if (!frameStreamingDeadlineSet) {
@@ -744,5 +746,21 @@ public final class FrameBudgetPacer {
 
 	public boolean drainingStaging() {
 		return frameSequence == drainStagingFrame;
+	}
+
+	/** Call only for real meshes still queued after upload. If most of the shared
+	 * budget was spent, leave the last quarter for uploads on the next frame.
+	 * Never extend the deadline or slow an urgent staging drain. */
+	public void recordUploadBacklog() {
+		if (effectiveTargetFps == 0 && frameStreamingBudgetNs > 0
+				&& frameStreamingSpentNs >= frameStreamingBudgetNs * 3L / 4L) {
+			reserveUploadFrame = frameSequence + 1;
+		}
+	}
+
+	public boolean reserveUploadSlice(boolean vulkanMeshEngine) {
+		// On capped frames the wall-clock deadline can expire during intervening
+		// draw work. Preserve the existing capped policy even across cap changes.
+		return vulkanMeshEngine || (effectiveTargetFps == 0 && frameSequence == reserveUploadFrame);
 	}
 }

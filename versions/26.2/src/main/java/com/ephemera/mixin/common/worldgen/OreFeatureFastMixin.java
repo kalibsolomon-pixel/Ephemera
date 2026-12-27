@@ -33,7 +33,7 @@ public abstract class OreFeatureFastMixin {
 	 *         lambdas, and scratch array/BitSet allocations during worldgen ore placement (~3.6 MB/6 s saved).
 	 */
 	@Overwrite
-	protected boolean doPlace(WorldGenLevel level, RandomSource random, OreConfiguration config,
+	public boolean doPlace(WorldGenLevel level, RandomSource random, OreConfiguration config,
 							  double x0, double x1, double z0, double z1, double y0, double y1,
 							  int xStart, int yStart, int zStart, int sizeXZ, int sizeY) {
 		int size = config.size;

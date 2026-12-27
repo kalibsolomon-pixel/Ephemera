@@ -1,5 +1,6 @@
 package com.ephemera.render.culling;
 
+import com.ephemera.visuals.IrisCompatService;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.GameNames;
 import com.ephemera.core.culling.DirectMappedSweepCache;
@@ -313,6 +314,7 @@ public final class EntityOcclusionManager {
     }
 
     public static boolean cullEntity(Entity entity, EntityRenderer<?, ?> renderer, AABB currentBounds) {
+        if (IrisCompatService.INSTANCE.renderingShadowPass()) return false;
         if (!EphemeraCommon.config().entityOcclusionCulling || !ready() || entity.level() != level) return false;
         boolean isDisplay = entity instanceof Display;
         if (!isDisplay && !(entity instanceof Mob || entity instanceof ArmorStand
@@ -326,6 +328,7 @@ public final class EntityOcclusionManager {
         boolean hit = memo != null && memo.matches(exclusionEpoch, terrainStamp, block, camCellX, camCellY, camCellZ);
         // Returning visible is safe even if a name, leash, team or renderer changed mid-tick.
         if (hit && memo.visible()) return false;
+        boolean shadowsOn = frameActive ? entityShadowsEnabled : Minecraft.getInstance().options.entityShadows().get();
         if (excluded(entity) || !isVanillaEntityRenderer(renderer)) return false;
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (isDisplay) {
@@ -382,7 +385,7 @@ public final class EntityOcclusionManager {
         Mob mob = entity instanceof Mob m ? m : null;
         float mobScale = mob != null ? mob.getScale() : 1.0f;
         BOUNDS.entity(minX, minY, minZ, maxX, maxY, maxZ, dx, dy, dz, mobScale);
-        if (frameActive ? entityShadowsEnabled : Minecraft.getInstance().options.entityShadows().get()) {
+        if (shadowsOn) {
             // Vanilla EntityRenderer/MobRenderer contracts, inspected from 26.2 bytecode. Unknown
             // radius overrides use the engine's absolute 32-block cap instead of an estimate.
             float radius;
@@ -404,10 +407,13 @@ public final class EntityOcclusionManager {
         }
         boolean hidden = cached(ENTITIES, entity.getId(), BOUNDS.x0, BOUNDS.y0, BOUNDS.z0,
                 BOUNDS.x1, BOUNDS.y1, BOUNDS.z1, memo, block, hit);
-        if (hidden) occludedEntities++;
+        if (hidden) {
+            occludedEntities++;
+        }
         return hidden;
     }
     public static boolean cullBlockEntity(BlockEntity entity, boolean global, BlockEntityRenderer<?, ?> renderer) {
+        if (IrisCompatService.INSTANCE.renderingShadowPass()) return false;
         if (!EphemeraCommon.config().blockEntityOcclusionCulling || global || !ready()
                 || entity.getLevel() != level || entity instanceof BeaconBlockEntity
                 || (hasGlobalBlockEntities && level.getGloballyRenderedBlockEntities().contains(entity))

@@ -5,6 +5,7 @@ import com.ephemera.visuals.VisualsDiagnostics;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.pacing.FramePacketBudget;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -52,7 +53,7 @@ abstract class MinecraftTaskPacingMixin {
 
 	@Unique
 	private boolean ephemera$pollOneTask() {
-		return ((BlockableEventLoopInvoker) (Object) this).ephemera$pollTask();
+		return (Object) this instanceof BlockableEventLoopInvoker loop && loop.ephemera$pollTask();
 	}
 
 	@ModifyExpressionValue(
@@ -76,7 +77,8 @@ abstract class MinecraftTaskPacingMixin {
 			|| this.pendingReload != null
 			|| mc.gui == null
 			|| mc.gui.overlay() != null
-			|| ((BlockableEventLoopInvoker) (Object) this).ephemera$shouldRunAllTasks()) {
+			|| !((Object) this instanceof BlockableEventLoopInvoker loop)
+			|| loop.ephemera$shouldRunAllTasks()) {
 			return false;
 		}
 		Screen screen = mc.gui.screen();
@@ -103,7 +105,8 @@ abstract class MinecraftTaskPacingMixin {
 		budget.beginOptionalWork(ephemera$ticksDueThisFrame, EphemeraCommon.config().framePacerAdaptiveUploadBudget
 			&& ephemera$canBudgetClientQueue());
 		boolean record = VisualsDiagnostics.recording();
-		boolean measure = record || (budget.sharingOptionalWork() && processor instanceof PacketProcessorBudgetAccess a
+		boolean stallTrack = FrameStallDiagnostics.isEnabled();
+		boolean measure = record || stallTrack || (budget.sharingOptionalWork() && processor instanceof PacketProcessorBudgetAccess a
 			&& a.ephemera$hasQueuedPackets());
 		long start = measure ? System.nanoTime() : 0L;
 		try {
@@ -113,6 +116,7 @@ abstract class MinecraftTaskPacingMixin {
 				long elapsed = System.nanoTime() - start;
 				budget.chargeOptional(elapsed);
 				if (record) VisualsDiagnostics.packetsProcessed(elapsed);
+				if (stallTrack) FrameStallDiagnostics.addPacketNs(elapsed);
 			}
 		}
 	}
@@ -125,14 +129,18 @@ abstract class MinecraftTaskPacingMixin {
 		FrameBudgetPacer frameBudget = EphemeraPacerRuntime.budget();
 		FramePacketBudget packetBudget = EphemeraPacerRuntime.packetBudget();
 		boolean tick = this.ephemera$ticksDueThisFrame > 0;
-		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame)) {
+		if (!(processor instanceof PacketProcessorBudgetAccess budgeted) || !ephemera$canBudgetClientQueue()) {
 			packetBudget.clearBacklog();
 			original.call(processor);
 			return;
 		}
-		if (!(processor instanceof PacketProcessorBudgetAccess budgeted) || !ephemera$canBudgetClientQueue()) {
+		if (tick && !FramePacketBudget.sliceTickBurst(frameBudget, this.ephemera$ticksDueThisFrame, packetBudget.hasBacklog())) {
 			packetBudget.clearBacklog();
-			original.call(processor);
+			if (FrameStallDiagnostics.isEnabled()) {
+				budgeted.ephemera$processQueuedPacketsBudgeted(Long.MAX_VALUE, Long.MAX_VALUE, this.ephemera$keepBudgeting, true);
+			} else {
+				original.call(processor);
+			}
 			return;
 		}
 		if (!budgeted.ephemera$hasQueuedPackets()) {
@@ -140,19 +148,32 @@ abstract class MinecraftTaskPacingMixin {
 			return;
 		}
 		long nowNs = System.nanoTime();
-		long budgetNs = packetBudget.computeBudgetNs(frameBudget, nowNs);
+		long budgetNs = tick
+			? packetBudget.computeTickBudgetNs(frameBudget, nowNs)
+			: packetBudget.computeBudgetNs(frameBudget, nowNs);
 		if (budgetNs == Long.MAX_VALUE) {
 			this.ephemera$escalatedThisFrame = true;
 			packetBudget.recordEscalationDrain();
-			original.call(processor);
+			if (FrameStallDiagnostics.isEnabled()) {
+				budgeted.ephemera$processQueuedPacketsBudgeted(Long.MAX_VALUE, Long.MAX_VALUE, this.ephemera$keepBudgeting, tick);
+			} else {
+				original.call(processor);
+			}
+			packetBudget.observeDrainDuration(System.nanoTime() - nowNs);
 			return;
 		}
 		long deadlineNs = nowNs + budgetNs;
+		long hardDeadlineNs = Math.max(deadlineNs, nowNs + FramePacketBudget.MAX_BUDGETED_SLICE_NS);
 		this.ephemera$taskDeadlineNs = deadlineNs;
-		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, this.ephemera$keepBudgeting, tick);
+		boolean hasRemaining = budgeted.ephemera$processQueuedPacketsBudgeted(deadlineNs, hardDeadlineNs, this.ephemera$keepBudgeting, tick);
+		long endNs = System.nanoTime();
+		packetBudget.observeDrainDuration(endNs - nowNs);
 		this.ephemera$packetsDeferredThisFrame = hasRemaining;
 		if (hasRemaining) {
-			packetBudget.observeDrainResult(true, System.nanoTime());
+			packetBudget.observeDrainResult(true, endNs);
+			if (tick) {
+				packetBudget.observeTickDeferred();
+			}
 		}
 	}
 
@@ -172,21 +193,34 @@ abstract class MinecraftTaskPacingMixin {
 		if (this.ephemera$packetsDeferredThisFrame) {
 			return;
 		}
+		boolean stallDiag = FrameStallDiagnostics.isEnabled();
 		if (ticksDue > 1 || (ticksDue == 1 && !frameBudget.sharingOptionalWork()) || !ephemera$canBudgetClientQueue() || this.ephemera$escalatedThisFrame) {
 			packetBudget.clearBacklog();
+			long diagStart = stallDiag ? System.nanoTime() : 0L;
 			original.call(instance);
+			if (diagStart != 0L) FrameStallDiagnostics.addTaskNs(System.nanoTime() - diagStart);
 			return;
 		}
-		BlockableEventLoopInvoker loop = (BlockableEventLoopInvoker) (Object) instance;
+		if (!((Object) instance instanceof BlockableEventLoopInvoker loop)) {
+			packetBudget.clearBacklog();
+			long diagStart = stallDiag ? System.nanoTime() : 0L;
+			original.call(instance);
+			if (diagStart != 0L) FrameStallDiagnostics.addTaskNs(System.nanoTime() - diagStart);
+			return;
+		}
 		boolean measure = frameBudget.sharingOptionalWork() && !loop.ephemera$pendingRunnables().isEmpty();
-		long start = measure ? System.nanoTime() : 0;
+		long start = (measure || stallDiag) ? System.nanoTime() : 0L;
 		try {
 			if (packetBudget.drainTasks(frameBudget, this.ephemera$taskDeadlineNs,
 					loop.ephemera$pendingRunnables(), this.ephemera$pollNextTask, this.ephemera$keepBudgeting)) {
 				original.call(instance);
 			}
 		} finally {
-			if (measure) frameBudget.chargeOptional(System.nanoTime() - start);
+			if (start != 0L) {
+				long elapsed = System.nanoTime() - start;
+				if (measure) frameBudget.chargeOptional(elapsed);
+				if (stallDiag) FrameStallDiagnostics.addTaskNs(elapsed);
+			}
 		}
 	}
 }

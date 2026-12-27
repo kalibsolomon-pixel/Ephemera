@@ -17,6 +17,10 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	private static final Set<String> LEGACY_AURORA_ADAPTERS = Set.of(
 		"AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin"
 	);
+	private static final Set<String> LEGACY_DXGI_MIXINS = Set.of(
+		"GlCommandEncoderDxgiMixin", "GlDeviceDxgiSwapMixin",
+		"RenderSystemDxgiSwapMixin", "WindowDxgiLifecycleMixin"
+	);
 
 	private static boolean auroraHasNativeBridge() {
 		return FabricLoader.getInstance().isModLoaded("aurora")
@@ -148,11 +152,20 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("PreparedGroupSliceMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
-		registerYield("GlFallbackTransientMemoryMixin", "vulkanmod");
+		registerYield("GlFallbackMappingMixin", "vulkanmod");
+		// Only newer Sodium versions redirect the same allocation retirement call.
+		if (EphemeraClientMixinPlugin.class.getResource("/net/caffeinemc/mods/sodium/mixin/core/GlFallbackAllocatorMixin.class") != null) {
+			registerYield("GlFallbackTransientMemoryMixin", "sodium", "vulkanmod");
+		} else {
+			registerYield("GlFallbackTransientMemoryMixin", "vulkanmod");
+		}
 		registerYield("GlIntelGen7BufferStorageMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlSurfaceMixin", "vulkanmod");
+		for (String m : LEGACY_DXGI_MIXINS) {
+			registerYield(m, "vulkanmod");
+		}
 		registerYield("GpuSurfacePresentModeMixin", "vulkanmod");
 		registerYield("MouseBufferedRawInputMixin", "ixeris");
 		registerYield("SdlMotionEventMixin", "ixeris");
@@ -172,12 +185,16 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			"CommandEncoderBackendAccessor", "DestructionQueueFastMixin", "RenderPassBackendAccessor",
 			"VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
 			"VulkanDevicePipelineInvoker",
-			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
+			"VulkanGpuSurfaceMixin", "VulkanInstanceMixin", "VulkanQueueMixin", "VulkanQueueSubmissionMixin",
+			"VulkanSubmitDepthMixin", "VulkanRenderPipelineCacheMixin", "VulkanDevicePipelineCacheSaveMixin",
+			"VulkanTransientMemoryMixin",
 			"VulkanRenderPassMixin", "VulkanRenderPassFormatsMixin",
 			"VulkanTextureBindingAccess", "VulkanBufferViewMixin", "VulkanDirectBufferMixin"
 		}) {
 			registerYield(m, "vulkanmod");
 		}
+		registerYield("DynamicUniformStorageMixin", "sodium", "iris", "oculus", "vulkanmod");
+		registerYield("CountedUniformStorageMixin", "sodium", "iris", "oculus", "vulkanmod");
 		for (String m : new String[] {
 			"BufferBuilderAccess", "ByteBufferBuilderAccess", "BufferBuilderFastWriteMixin",
 			"BlitRenderStateFastWriteMixin", "ColoredRectangleRenderStateFastWriteMixin",
@@ -192,6 +209,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			registerYield(m, "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
 		}
 		registerYield("BakedSheetGlyphFastWriteMixin", "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		registerRequires("IrisPipelineLibraryMixin", "iris");
+		for (String adapter : new String[]{"BobbyFakeChunkManagerMixin", "BobbyBlockEntityMixin"}) {
+			registerRequires(adapter, "bobby");
+			registerYield(adapter, "sodium", "iris", "vulkanmod", "nvidium", "distanthorizons");
+		}
 		registerRequires("AuroraMemoryCaptureMixin", "aurora");
 		registerRequires("AuroraMemoryRecorderMixin", "aurora");
 		for (String adapter : LEGACY_AURORA_ADAPTERS) {
@@ -304,8 +326,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("LightmapShaderReloadMixin", "badoptimizations");
 		registerYield("LightmapExtractorZeroAllocRgbMixin", "badoptimizations");
 		registerYield("DebugEntryMixin", "badoptimizations");
-		// Replay renderers step ticks and frames themselves.
+		// Replay renderers step ticks, packets and frames themselves.
 		registerYield("MinecraftTickSpreadMixin", "asyncparticles", "replaymod", "flashback");
+		registerYield("PacketProcessorBudgetMixin", "replaymod", "flashback");
+		registerYield("PacketProcessorEntryAccess", "replaymod", "flashback");
+		registerYield("MinecraftTaskPacingMixin", "replaymod", "flashback");
 		registerYield("SoundEngineTickMixin", "badoptimizations");
 		registerYield("SoundListenerMixin", "badoptimizations");
 		registerYield("ToastIdleMixin", "badoptimizations");
@@ -321,6 +346,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("ServerNameResolverFastMixin", "fast-ip-ping");
 		registerYield("ScreenEffectRendererFastMixin", "badoptimizations");
 		registerYield("CameraFluidFastMixin", "badoptimizations");
+		registerYield("LevelRendererOutlineFastMixin", "iris", "oculus", "vulkanmod");
+		registerYield("SkyRendererBatchMixin", "aurora", "iris", "oculus", "vulkanmod", "sodium", "fabricskyboxes", "skyboxify", "polytone");
+		registerYield("SkyRendererAccessor", "aurora", "iris", "oculus", "vulkanmod", "sodium", "fabricskyboxes", "skyboxify", "polytone");
 		registerYield("TextureTransformFastMixin", "iris", "oculus", "optifabric");
 		registerYield("PostChainDepthMixin", "iris", "oculus", "vulkanmod");
 
@@ -351,6 +379,21 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	@Override
 	public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
 		String simple = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
+		// This version marks a contiguous, ascending column with no mutations between marks.
+		if (("BobbyFakeChunkManagerMixin".equals(simple) || "BobbyBlockEntityMixin".equals(simple))
+				&& !FabricLoader.getInstance().getModContainer("bobby")
+				.map(mod -> mod.getMetadata().getVersion().getFriendlyString().equals("5.2.15+mc26.2"))
+				.orElse(false)) {
+			MixinHealth.recordStoodDown(simple, "unverified Bobby layout");
+			return false;
+		}
+		// Only this Iris build is known to omit the offset grayscale text program.
+		if ("IrisTextPipelineMixin".equals(simple) && !FabricLoader.getInstance().getModContainer("iris")
+				.map(mod -> mod.getMetadata().getVersion().getFriendlyString().equals("1.11.4+mc26.2"))
+				.orElse(false)) {
+			MixinHealth.recordStoodDown(simple, "unaffected Iris version");
+			return false;
+		}
 		if (LEGACY_AURORA_ADAPTERS.contains(simple) && auroraHasNativeBridge()) {
 			MixinHealth.recordStoodDown(simple, "native fast-write bridge");
 			return false;
@@ -382,6 +425,23 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		if ("CommandEncoderRenderPassFastMixin".equals(simple) && disabledViaProp.contains("RenderPassDescriptorFastMixin")) {
 			MixinHealth.recordStoodDown(simple, "RenderPassDescriptorFastMixin disabled");
 			return false;
+		}
+		if ("SkyRendererBatchMixin".equals(simple) && disabledViaProp.contains("SkyRendererAccessor")) {
+			MixinHealth.recordStoodDown(simple, "SkyRendererAccessor disabled");
+			return false;
+		}
+		if (("GlSubmitDepthMixin".equals(simple) || "GlPersistentMappingDepthMixin".equals(simple))
+			&& disabledViaProp.contains("GlCommandEncoderMixin")) {
+			MixinHealth.recordStoodDown(simple, "GlCommandEncoderMixin disabled");
+			return false;
+		}
+		if (LEGACY_DXGI_MIXINS.contains(simple)) {
+			for (String peer : LEGACY_DXGI_MIXINS) {
+				if (disabledViaProp.contains(peer)) {
+					MixinHealth.recordStoodDown(simple, peer + " disabled");
+					return false;
+				}
+			}
 		}
 		return super.shouldApplyMixin(targetClassName, mixinClassName);
 	}
@@ -430,7 +490,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				// on 26.2 the buffer-view cache must not drag in pass coalescing when dispatch caching is off.
 				cfg.backendVulkanDispatchCache || cfg.terrainVulkanMeshShaders || (!IS_MC_26_2 && cfg.backendVulkanBufferViewCache);
 			case "VulkanBackendMixin", "VulkanCommandEncoderMixin", "VulkanSubmitRetryMixin", "VulkanDevicePipelineCacheFastMixin",
-				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanTransientMemoryMixin",
+				 "VulkanGpuSurfaceMixin", "VulkanQueueMixin", "VulkanQueueSubmissionMixin", "VulkanTransientMemoryMixin",
 				 "VulkanRenderPassFormatsMixin",
 				 "CommandEncoderBackendAccessor", "RenderPassBackendAccessor" ->
 				cfg.backendVulkanModernGpu || cfg.terrainVulkanMeshShaders;
@@ -448,6 +508,7 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 				 "MultiPartChildrenAccessor", "SingleVariantPartAccessor", "WeightedVariantListAccessor",
 				 "VertexRunBufferMixin", "VertexRunGlyphMixin", "VertexRunPairMixin", "VertexRunQuadMixin",
 				 "VertexRunSpriteMixin", "ItemQuadMixin", "ItemQuadRunMixin",
+				 "SkyRendererBatchMixin", "SkyRendererAccessor",
 				 "AuroraSdfCellMixin", "AuroraSdfInstanceFastMixin", "AuroraWorldLineFastMixin" ->
 				cfg.backendGlDispatchCache || cfg.backendVulkanDispatchCache;
 
@@ -468,13 +529,16 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "DebugEntryMixin" -> cfg.engineDebugHudCache;
 			case "SoundListenerMixin" -> cfg.engineSoundListenerThrottle;
 			case "ToastIdleMixin", "TutorialIdleMixin", "DebugRendererIdleMixin", "FovIdleMixin",
-				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin",
+				 "SimpleGizmoCollectorFastMixin", "LevelRendererGizmoFastMixin", "LevelRendererOutlineFastMixin",
 				 "RenderTypesEntityCacheMixin", "CameraFluidFastMixin",
+				 "MobRendererNameTagFastMixin", "RangeSelectItemModelFastMixin",
 				 "SoundEngineTickMixin" -> cfg.engineIdleShortCircuits;
 			case "LevelLoadDelayMixin" -> cfg.loadingSkipLevelLoadDelay;
 			case "TitleFadeMixin" -> cfg.loadingSkipTitleFade;
 			case "LoadingFadeMixin", "ReloadWaitMixin" -> cfg.loadingNonBlockingReload;
-			case "StartupBeginMixin", "CrashReportPreloadMixin" -> cfg.loadingParallelStartup;
+			// Even one background class load can invert Knot's per-class lock and
+			// Mixin's transformer lock during native bootstrap. Ignore old opt-ins.
+			case "StartupBeginMixin", "CrashReportPreloadMixin" -> false;
 			case "NumericAddressMixin", "ResolvedServerAddressFastMixin", "ServerNameResolverFastMixin" -> cfg.loadingFastIpPing;
 			case "CameraCullFrustumReuseMixin", "FrustumFastMixin", "RotatingSectionStorageFastMixin", "LevelExtractorBlockEntityFastMixin",
 				 "LevelRendererTranslucentResortFastMixin",

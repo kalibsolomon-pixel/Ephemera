@@ -168,6 +168,64 @@ final class Wave9FeatureGroupListPoolTest {
 	}
 
 	@Test
+	void steadyNonEmptyIdentityMapPassAllocatesZeroBytes() throws Exception {
+		Object k1 = new Object();
+		Object k2 = new Object();
+		ArrayList<Object> l1 = new ArrayList<>();
+		ArrayList<Object> l2 = new ArrayList<>();
+		IdentityHashMap<Object, List<Object>> map = new IdentityHashMap<>();
+		map.put(k1, l1);
+		map.put(k2, l2);
+
+		// Simulate Sponge Mixin's uninitialized @Unique fields (no mixin <init> merged into target class).
+		var unsafeField = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+		unsafeField.setAccessible(true);
+		var unsafe = (sun.misc.Unsafe) unsafeField.get(null);
+		final class UninitTarget extends PreparedFrameListRecycleMixin {}
+		PreparedFrameListRecycleMixin instance = (PreparedFrameListRecycleMixin) unsafe.allocateInstance(UninitTarget.class);
+		Method fastClear = PreparedFrameListRecycleMixin.class.getDeclaredMethod(
+			"ephemera$fastClearSteadyIdentityMap", Map.class);
+		fastClear.setAccessible(true);
+
+		// Warm up JIT + verify behavior on steady non-empty pass (returns empty collection -> skips clearGroups iterator)
+		for (int i = 0; i < 200; i++) {
+			l1.add(k1);
+			l2.add(k2);
+			java.util.Collection<?> rem = (java.util.Collection<?>) fastClear.invoke(instance, map);
+			assertTrue(rem.isEmpty());
+			assertTrue(l1.isEmpty());
+			assertTrue(l2.isEmpty());
+		}
+
+		var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+		long tid = Thread.currentThread().threadId();
+		l1.add(k1);
+		l2.add(k2);
+		// Invoke directly without reflective Object[] varargs boxing by reusing a pre-allocated single-arg array.
+		Object[] args = new Object[]{map};
+		long before = bean.getThreadAllocatedBytes(tid);
+		for (int i = 0; i < 1000; i++) {
+			l1.add(k1);
+			l2.add(k2);
+			java.util.Collection<?> rem = (java.util.Collection<?>) fastClear.invoke(instance, args);
+			assertTrue(rem.isEmpty());
+		}
+		long alloc = bean.getThreadAllocatedBytes(tid) - before;
+		assertEquals(0L, alloc, "IdentityHashMap.forEach steady path must allocate zero bytes (no ValueIterator)");
+		assertEquals(2, map.size());
+
+		// When a list IS empty, fastClear falls back to returning map.values() so clearGroups removes and recycles it.
+		l1.add(k1);
+		// l2 remains empty
+		java.util.Collection<?> fallback = (java.util.Collection<?>) fastClear.invoke(instance, map);
+		assertEquals(2, fallback.size());
+		assertTrue(recycleDropped(map, vanillaClearPredicate()));
+		assertEquals(1, map.size());
+		assertSame(l1, map.get(k1));
+		assertEquals(1, pooledCount());
+	}
+
+	@Test
 	void closedGateRunsVanillaPaths() throws Exception {
 		Object key = new Object();
 		ArrayList<Object> parked = new ArrayList<>();

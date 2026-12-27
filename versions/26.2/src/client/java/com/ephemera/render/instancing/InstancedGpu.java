@@ -1,7 +1,9 @@
 package com.ephemera.render.instancing;
 
+import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.render.InstanceRecordLayout;
 import com.ephemera.core.render.ParticleSnapshotLayout;
+import com.ephemera.core.render.RenderTypeMemo;
 import com.ephemera.mixin.client.fastwrite.QuadParticleStorageAccess;
 import com.ephemera.render.backend.InternalRenderPass;
 import com.ephemera.render.culling.QuadParticleStateDirectAccess;
@@ -38,11 +40,16 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.SingleQuadParticle;
+import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
+import net.minecraft.client.renderer.rendertype.LayeringTransform;
+import net.minecraft.client.renderer.rendertype.OutputTarget;
 import net.minecraft.client.renderer.rendertype.PreparedRenderType;
 import net.minecraft.client.renderer.rendertype.RenderSetup;
 import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import net.minecraft.client.renderer.rendertype.TextureTransform;
 import net.minecraft.client.renderer.state.level.QuadParticleRenderState;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureManager;
@@ -69,6 +76,7 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class InstancedGpu {
 	private static final Identifier ENTITY_VERTEX = Identifier.withDefaultNamespace("core/entity");
+	private static final Identifier ITEM_VERTEX = Identifier.withDefaultNamespace("core/item");
 	private static final Identifier GLINT_VERTEX = Identifier.withDefaultNamespace("core/glint");
 	private static final Identifier PARTICLE_VERTEX = Identifier.withDefaultNamespace("core/particle");
 	private static final Identifier INSTANCED_ENTITY_VERTEX = Identifier.fromNamespaceAndPath("ephemera", "core/instanced_entity");
@@ -93,8 +101,9 @@ public final class InstancedGpu {
 
 	static final int MODEL_INFO_BYTES = 16;
 	private static final int PARTICLE_INFO_BYTES = 64;
-	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
-	private static final IdentityHashMap<RenderType, Opacity> OPACITY = new IdentityHashMap<>();
+	private static final RenderTypeMemo<RenderType, Integer> CLASSES = new RenderTypeMemo<>();
+	private static final RenderTypeMemo<RenderType, Opacity> OPACITY = new RenderTypeMemo<>();
+	private static final RenderTypeMemo<RenderType, Boolean> STATIC_PREPARABLE = new RenderTypeMemo<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();
@@ -160,6 +169,7 @@ public final class InstancedGpu {
 	public static void onResourceReload() {
 		CLASSES.clear();
 		OPACITY.clear();
+		STATIC_PREPARABLE.clear();
 		MODEL_PIPELINES.clear();
 		PARTICLE_PIPELINES.clear();
 		ModelInstancing.clearDispatch();
@@ -196,6 +206,42 @@ public final class InstancedGpu {
 
 	// --- pipelines ------------------------------------------------------------------------------
 
+	/** Keep first-use compilation for common vanilla layers out of world and hand preparation.
+	 * Never enumerate mod pipelines or populate render-type classifications during loading. */
+	public static void warmOpenGlPipelines() {
+		if (!RenderSystem.isOnRenderThread() || RenderSystem.tryGetDevice() == null
+				|| !"OpenGL".equals(RenderSystem.getDevice().getDeviceInfo().backendName())) return;
+		long start = System.nanoTime();
+		int warmed = 0;
+		if (MixinHealth.isApplied("FeatureRenderDispatcherInstancingMixin")
+				&& MixinHealth.isApplied("ModelFeatureRendererInstancingMixin") && InstancingPolicy.modelsEnabled()) {
+			warmed += warmModel(RenderPipelines.ENTITY_SOLID);
+			warmed += warmModel(RenderPipelines.ENTITY_CUTOUT);
+			warmed += warmModel(RenderPipelines.ENTITY_CUTOUT_CULL);
+			warmed += warmModel(RenderPipelines.ENTITY_TRANSLUCENT);
+			warmed += warmModel(RenderPipelines.ARMOR_CUTOUT_NO_CULL);
+			if (InstancingPolicy.itemShadersVanilla()) warmed += warmModel(RenderPipelines.ITEM_CUTOUT);
+			if (InstancingPolicy.glintShaderVanilla()) warmed += warmModel(RenderPipelines.GLINT);
+		}
+		if (MixinHealth.isApplied("QuadParticleFeatureRendererGpuMixin") && InstancingPolicy.particlesEnabled()) {
+			warmed += warmParticle(RenderPipelines.OPAQUE_PARTICLE);
+			warmed += warmParticle(RenderPipelines.TRANSLUCENT_PARTICLE);
+		}
+		if (warmed > 0) {
+			org.slf4j.LoggerFactory.getLogger("Ephemera/Instancing").info(
+				"Prepared {} OpenGL instancing pipelines during resource loading ({} us)", warmed, (System.nanoTime() - start) / 1000);
+		}
+	}
+
+	// Like first use, keep failed variants on the CPU path until the next reload.
+	private static int warmModel(RenderPipeline base) {
+		return !MODEL_PIPELINES.containsKey(base) && instancedModelPipeline(base) != null ? 1 : 0;
+	}
+
+	private static int warmParticle(RenderPipeline base) {
+		return !PARTICLE_PIPELINES.containsKey(base) && instancedParticlePipeline(base) != null ? 1 : 0;
+	}
+
 	/** One of the {@link ModelInstancing} classes. {@link ModelInstancing#BLENDED} also needs opaque texels. */
 	public static int classify(RenderType renderType) {
 		Integer cached = CLASSES.get(renderType);
@@ -230,6 +276,17 @@ public final class InstancedGpu {
 		if (renderType.format() != DefaultVertexFormat.ENTITY || renderType.primitiveTopology() != PrimitiveTopology.QUADS) {
 			return ModelInstancing.CPU_ONLY;
 		}
+		if (ITEM_VERTEX.equals(pipeline.getVertexShader())) {
+			DepthStencilState depth = pipeline.getDepthStencilState();
+			if (!InstancingPolicy.itemShadersVanilla()
+					|| depth == null || !depth.writeDepth()
+					|| depth.depthTest() != DepthStencilState.DEFAULT.depthTest()
+					|| depth.depthBiasConstant() != 0f || depth.depthBiasScaleFactor() != 0f
+					|| renderType.outputTarget() != OutputTarget.MAIN_TARGET) {
+				return ModelInstancing.CPU_ONLY;
+			}
+			return instancedModelPipeline(pipeline) != null ? ModelInstancing.INSTANCEABLE : ModelInstancing.CPU_ONLY;
+		}
 		return instancedModelPipeline(pipeline) != null ? ModelInstancing.INSTANCEABLE : ModelInstancing.CPU_ONLY;
 	}
 
@@ -262,6 +319,54 @@ public final class InstancedGpu {
 		}
 		return kind != ModelInstancing.ORDER_SENSITIVE && instancedModelPipeline(pipeline) != null
 			? kind : ModelInstancing.ORDER_SENSITIVE;
+	}
+
+	/**
+	 * Deduplicates {@link RenderType#prepare()} within a single {@link ModelInstancing.Cycle}
+	 * while model-view matrix and scissor state remain unchanged, strictly for render types with
+	 * static default texture/layering transforms and no dynamic sampler suppliers (excludes glint
+	 * and custom dynamic bindings). Cleared every frame in {@code Cycle.finish()}.
+	 */
+	static PreparedRenderType prepareModelRenderType(ModelInstancing.Cycle cycle, RenderType renderType) {
+		if (!isStaticPreparable(renderType) || RenderSystem.getScissorStateForRenderTypeDraws().enabled()) {
+			return renderType.prepare();
+		}
+		org.joml.Matrix4f mv = RenderSystem.getModelViewStack();
+		if (!cycle.preparedModelViewValid || !cycle.preparedModelView.equals(mv)) {
+			cycle.preparedModelView.set(mv);
+			cycle.preparedModelViewValid = true;
+			cycle.preparedTypes.clear();
+		}
+		PreparedRenderType cached = cycle.preparedTypes.get(renderType);
+		if (cached != null && !cached.scissorState().enabled()) {
+			return cached;
+		}
+		PreparedRenderType prepared = renderType.prepare();
+		if (!prepared.scissorState().enabled()) {
+			cycle.preparedTypes.put(renderType, prepared);
+		}
+		return prepared;
+	}
+
+	private static boolean isStaticPreparable(RenderType renderType) {
+		Boolean cached = STATIC_PREPARABLE.get(renderType);
+		if (cached != null) {
+			return cached;
+		}
+		RenderSetup state = renderType.state;
+		boolean ok = state != null
+			&& state.textureTransform == TextureTransform.DEFAULT_TEXTURING
+			&& state.layeringTransform == LayeringTransform.NO_LAYERING;
+		if (ok && state.textures != null) {
+			for (RenderSetup.TextureBinding binding : state.textures.values()) {
+				if (binding == null || (binding.sampler() != null && binding.sampler().get() != null)) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		STATIC_PREPARABLE.put(renderType, ok);
+		return ok;
 	}
 
 	/** Whether {@link ModelInstancing#GLINT} and {@link ModelInstancing#BLENDED} are drawn here. */
@@ -312,6 +417,10 @@ public final class InstancedGpu {
 		if (GLINT_VERTEX.equals(base.getVertexShader())) {
 			return derive(MODEL_PIPELINES, base, GLINT_VERTEX, DefaultVertexFormat.POSITION_TEX, INSTANCED_GLINT_VERTEX,
 				MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_glint");
+		}
+		if (ITEM_VERTEX.equals(base.getVertexShader())) {
+			return derive(MODEL_PIPELINES, base, ITEM_VERTEX, DefaultVertexFormat.ENTITY, INSTANCED_ENTITY_VERTEX,
+				MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_item");
 		}
 		return derive(MODEL_PIPELINES, base, ENTITY_VERTEX, DefaultVertexFormat.ENTITY, INSTANCED_ENTITY_VERTEX,
 			MODEL_GEOMETRY, MODEL_LAYOUT, "instanced_model");
@@ -789,5 +898,22 @@ public final class InstancedGpu {
 		InstanceBuffers.finish(ParticleGpuFrame.gpu, true);
 		ParticleGpuFrame.gpu = null;
 		ParticleGpuFrame.uploaded = false;
+	}
+
+	static boolean supportsItemInstancing() {
+		return !RenderSystem.getScissorStateForRenderTypeDraws().enabled();
+	}
+
+	static boolean isMainTarget(RenderType renderType) {
+		return renderType.outputTarget() == OutputTarget.MAIN_TARGET;
+	}
+
+	static boolean isItemRenderType(RenderType renderType) {
+		RenderPipeline pipeline = modelPipeline(renderType);
+		return pipeline != null && ITEM_VERTEX.equals(pipeline.getVertexShader());
+	}
+
+	static @Nullable RenderType standardItemGlintType() {
+		return RenderTypes.glint();
 	}
 }

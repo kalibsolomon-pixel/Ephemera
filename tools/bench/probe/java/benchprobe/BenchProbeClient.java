@@ -15,8 +15,11 @@ import net.minecraft.core.particles.ParticleTypes;
 import benchprobe.mixin.AttackInvoker;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.phys.EntityHitResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,9 +30,11 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Competitor-agnostic, near-zero-overhead multi-scenario benchmark probe.
@@ -88,6 +93,16 @@ public final class BenchProbeClient implements ClientModInitializer {
 		SERVER_SETUP,
 		SERVER_SETTLE,
 		SERVER_MEASURE,
+		PVP_ARENA_SETUP,
+		PVP_DUEL_SETUP,
+		PVP_DUEL_SETTLE,
+		PVP_DUEL_MEASURE,
+		PVP_CROWD24_SETUP,
+		PVP_CROWD24_SETTLE,
+		PVP_CROWD24_MEASURE,
+		PVP_CROWD48_SETUP,
+		PVP_CROWD48_SETTLE,
+		PVP_CROWD48_MEASURE,
 		ATTACH_SETTLE,
 		ATTACH_MEASURE,
 		FINISH,
@@ -98,11 +113,13 @@ public final class BenchProbeClient implements ClientModInitializer {
 	private static long phaseStartNs = 0L;
 	private static int phaseTicks = 0;
 
-	// Pre-allocated frame timing buffers (handles up to 200,000 frames without resizing)
-	private static final long[] FRAME_DELTAS = new long[200_000];
-	private static final long[] RENDER_DURATIONS = new long[200_000];
+	// Pre-allocated frame timing buffers (handles up to 1,000,000 intervals + 1,000,001 render durations)
+	private static final long[] FRAME_DELTAS = new long[1_000_000];
+	private static final long[] RENDER_DURATIONS = new long[1_000_001];
 	private static int frameCount = 0;
 	private static int renderCount = 0;
+	private static int truncatedFrames = 0;
+	private static int truncatedRenderFrames = 0;
 	private static long lastFrameNs = 0L;
 	private static long currentRenderStartNs = 0L;
 	private static boolean measuringFrames = false;
@@ -121,6 +138,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 	/** Pool, stained glass and flowing water: every translucent terrain path, for compatibility checks. */
 	private static final boolean WATER = "water".equals(SUITE);
 	private static final boolean SERVER = MATCH || WATER;
+	/** Deterministic moving armored PvP crowd suite: pvp_duel_2, pvp_crowd_24, pvp_crowd_48. */
+	private static final boolean PVP_CROWD = "pvp_crowd".equals(SUITE);
+	private static final Map<UUID, double[]> PVP_PREV_POS = new HashMap<>();
+	private static final java.util.Set<UUID> PVP_MOVED_IDS = new java.util.HashSet<>();
+	private static int pvpVisibleMax = 0;
+	private static int pvpSimTick = 0;
 	/** Joins whatever the launch arguments name and only watches: the player's own options, no commands. */
 	private static final boolean ATTACH = "attach".equals(SUITE);
 	private static final int ATTACH_SETTLE_SEC = Integer.getInteger("ephemera.bench.settleSec", 20);
@@ -219,9 +242,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
-		if (MOTION || SERVER || ATTACH) {
-			if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
-		}
+		if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
 		if (MOTION) {
 			Minecraft mc = Minecraft.getInstance();
 			CAMERA_PAN.renderStarted(currentRenderStartNs);
@@ -236,15 +257,20 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 			return;
 		}
+		GpuPassTimer.endFrame();
 		long now = System.nanoTime();
 		long gcCount = GC.count();
 		boolean gcDuringFrame = gcCount != frameLastGcCount;
 		if (MOTION) CAMERA_PAN.renderEnded(now - sceneMeasureStartNs, gcDuringFrame);
 		frameLastGcCount = gcCount;
-		if (currentRenderStartNs != 0L && renderCount < RENDER_DURATIONS.length) {
+		if (currentRenderStartNs != 0L) {
 			long renderDt = now - currentRenderStartNs;
 			if (renderDt > 0L) {
-				RENDER_DURATIONS[renderCount++] = renderDt;
+				if (renderCount < RENDER_DURATIONS.length) {
+					RENDER_DURATIONS[renderCount++] = renderDt;
+				} else {
+					truncatedRenderFrames++;
+				}
 				if (gcDuringFrame && renderDt > gcFrameRenderMaxNs) {
 					gcFrameRenderMaxNs = renderDt;
 				}
@@ -254,11 +280,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 		}
 		currentRenderStartNs = 0L;
-		if (lastFrameNs != 0L && frameCount < FRAME_DELTAS.length) {
+		if (lastFrameNs != 0L) {
 			long dt = now - lastFrameNs;
 			if (dt > 0L) {
-				FRAME_DELTAS[frameCount++] = dt;
-				if (AbSwitch.ENABLED) AbSwitch.frame(now, dt, renderCount > 0 ? RENDER_DURATIONS[renderCount - 1] : 0L, currentRenderAllocBytes());
+				if (frameCount < FRAME_DELTAS.length) {
+					FRAME_DELTAS[frameCount++] = dt;
+					if (AbSwitch.ENABLED) AbSwitch.frame(now, dt, renderCount > 0 ? RENDER_DURATIONS[renderCount - 1] : 0L, currentRenderAllocBytes());
+				} else {
+					truncatedFrames++;
+				}
 				if (gcDuringFrame && dt > gcFrameMaxNs) {
 					gcFrameMaxNs = dt;
 				}
@@ -460,7 +490,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 						send(mc, "sparkc profiler start --thread *");
 						send(mc, "spark profiler start --thread *");
 					}
-					enter(SERVER ? Phase.SERVER_SETUP
+					enter(PVP_CROWD ? Phase.PVP_ARENA_SETUP
+						: SERVER ? Phase.SERVER_SETUP
 						: "gameplay".equals(SUITE) ? Phase.G1_MOUSE_SETUP : Phase.SCENE1_SETUP, now);
 				}
 			}
@@ -855,6 +886,94 @@ public final class BenchProbeClient implements ClientModInitializer {
 					enter(Phase.FINISH, now);
 				}
 			}
+			case PVP_ARENA_SETUP -> {
+				if (phaseTicks == 1) {
+					mc.gui.setScreen(null);
+					mc.options.renderDistance().set(10);
+				} else if (phaseTicks >= 6 && arenaLoaded(mc)) {
+					setupPvpArena(mc);
+					enter(Phase.PVP_DUEL_SETUP, now);
+				}
+			}
+			case PVP_DUEL_SETUP -> {
+				if (phaseTicks == 1) {
+					spawnPvpMannequins(mc, 2);
+					enter(Phase.PVP_DUEL_SETTLE, now);
+				}
+			}
+			case PVP_DUEL_SETTLE -> {
+				tickPvpCrowd(mc, 2, false);
+				mc.player.absSnapTo(0.5, 130.0, 0.5, 0.0f, 8.0f);
+				if (phaseTicks == 195) captureScreenshot(mc, "scene_pvp_duel_2");
+				if (phaseTicks >= 200) {
+					resetPvpCounters();
+					motionMode = 6;
+					sweepStartNs = now;
+					beginMeasure("pvp_duel_2", now);
+					enter(Phase.PVP_DUEL_MEASURE, now);
+				}
+			}
+			case PVP_DUEL_MEASURE -> {
+				tickPvpCrowd(mc, 2, true);
+				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
+					motionMode = 0;
+					endMeasure("pvp_duel_2", now, pvpExtraMetrics(mc, 2));
+					enter(Phase.PVP_CROWD24_SETUP, now);
+				}
+			}
+			case PVP_CROWD24_SETUP -> {
+				if (phaseTicks == 1) {
+					spawnPvpMannequins(mc, 24);
+					enter(Phase.PVP_CROWD24_SETTLE, now);
+				}
+			}
+			case PVP_CROWD24_SETTLE -> {
+				tickPvpCrowd(mc, 24, false);
+				mc.player.absSnapTo(0.5, 130.0, 0.5, 0.0f, 8.0f);
+				if (phaseTicks == 75) captureScreenshot(mc, "scene_pvp_crowd_24");
+				if (phaseTicks >= 80) {
+					resetPvpCounters();
+					motionMode = 6;
+					sweepStartNs = now;
+					beginMeasure("pvp_crowd_24", now);
+					enter(Phase.PVP_CROWD24_MEASURE, now);
+				}
+			}
+			case PVP_CROWD24_MEASURE -> {
+				tickPvpCrowd(mc, 24, true);
+				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
+					motionMode = 0;
+					endMeasure("pvp_crowd_24", now, pvpExtraMetrics(mc, 24));
+					enter(Phase.PVP_CROWD48_SETUP, now);
+				}
+			}
+			case PVP_CROWD48_SETUP -> {
+				if (phaseTicks == 1) {
+					spawnPvpMannequins(mc, 48);
+					enter(Phase.PVP_CROWD48_SETTLE, now);
+				}
+			}
+			case PVP_CROWD48_SETTLE -> {
+				tickPvpCrowd(mc, 48, false);
+				mc.player.absSnapTo(0.5, 130.0, 0.5, 0.0f, 8.0f);
+				if (phaseTicks == 75) captureScreenshot(mc, "scene_pvp_crowd_48");
+				if (phaseTicks >= 80) {
+					resetPvpCounters();
+					motionMode = 6;
+					sweepStartNs = now;
+					beginMeasure("pvp_crowd_48", now);
+					enter(Phase.PVP_CROWD48_MEASURE, now);
+				}
+			}
+			case PVP_CROWD48_MEASURE -> {
+				tickPvpCrowd(mc, 48, true);
+				if ((now - phaseStartNs) >= DURATION_SEC * 1_000_000_000L) {
+					motionMode = 0;
+					endMeasure("pvp_crowd_48", now, pvpExtraMetrics(mc, 48));
+					captureScreenshot(mc, "scene_pvp_crowd_48_end");
+					enter(Phase.FINISH, now);
+				}
+			}
 			case ATTACH_SETTLE -> {
 				if (phaseTicks == 1 && Boolean.getBoolean("ephemera.bench.forceUnlimited")) mc.options.framerateLimit().set(260);
 				if (phaseTicks % 20 == 0) raiseBorderlessWindow();
@@ -1003,6 +1122,244 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 	}
 
+	private static void setupPvpArena(Minecraft mc) {
+		send(mc, "kill @e[type=!player]");
+		send(mc, "tp @s 0.5 130.0 0.5 0 8");
+		send(mc, "fill -18 129 -4 18 129 26 minecraft:smooth_sandstone");
+		send(mc, "fill -18 130 26 18 136 26 minecraft:sandstone");
+		send(mc, "fill -18 130 -4 -18 133 26 minecraft:sandstone");
+		send(mc, "fill 18 130 -4 18 133 26 minecraft:sandstone");
+		send(mc, "fill -18 130 -4 18 133 -4 minecraft:sandstone");
+		for (int i = 0; i < 4; i++) {
+			send(mc, String.format(java.util.Locale.ROOT,
+				"summon minecraft:text_display %.1f 135.0 18.0 {billboard:\"center\",text:{text:\"Leaderboard %d\",color:\"gold\",extra:[{text:\"\\n1. Player_0 - 4210\",color:\"yellow\"},{text:\"\\n2. Player_1 - 3987\",color:\"white\"},{text:\"\\n3. Player_2 - 3550\",color:\"gray\"}]}}",
+				-9.0 + i * 6.0, i));
+		}
+		for (String item : new String[] {"armor.head with minecraft:netherite_helmet", "armor.chest with minecraft:netherite_chestplate",
+				"armor.legs with minecraft:netherite_leggings", "armor.feet with minecraft:netherite_boots",
+				"hotbar.0 with minecraft:netherite_sword", "weapon.offhand with minecraft:shield"}) {
+			send(mc, "item replace entity @s " + item + "[minecraft:enchantments={\"minecraft:protection\":4}]");
+		}
+		send(mc, "item replace entity @s hotbar.1 with minecraft:golden_apple 16");
+		send(mc, "item replace entity @s hotbar.2 with minecraft:ender_pearl 16");
+		send(mc, "scoreboard objectives add bench dummy {text:\"PVP ARENA\",color:\"gold\",bold:true}");
+		send(mc, "scoreboard objectives setdisplay sidebar bench");
+		for (int i = 0; i < SIDEBAR.length; i++) {
+			send(mc, "team add bench" + i);
+			send(mc, "team join bench" + i + " row" + i);
+			send(mc, "scoreboard players set row" + i + " bench " + (SIDEBAR.length - i));
+			sidebarRow(mc, i, null);
+		}
+		String[] teamColors = {"red", "blue", "gold", "aqua"};
+		String[] teamTags = {"[RED] ", "[BLU] ", "[VIP] ", "[MVP] "};
+		for (int t = 0; t < teamColors.length; t++) {
+			send(mc, "team add pvp_" + t);
+			send(mc, "team modify pvp_" + t + " color " + teamColors[t]);
+			send(mc, "team modify pvp_" + t + " prefix {text:\"" + teamTags[t] + "\",color:\"" + teamColors[t] + "\"}");
+		}
+		send(mc, "gamemode survival");
+	}
+
+	private static String pvpEquipmentNbt(int idx) {
+		String ench = "components:{\"minecraft:enchantments\":{\"minecraft:protection\":4}}";
+		String sharp = "components:{\"minecraft:enchantments\":{\"minecraft:sharpness\":5}}";
+		String dyeRed = "components:{\"minecraft:dyed_color\":11546150}";
+		String dyeBlue = "components:{\"minecraft:dyed_color\":3949738}";
+		String head, chest, legs, feet;
+		switch (idx % 6) {
+			case 0 -> {
+				head = "{id:\"minecraft:netherite_helmet\"," + ench + "}";
+				chest = "{id:\"minecraft:netherite_chestplate\"," + ench + "}";
+				legs = "{id:\"minecraft:netherite_leggings\"," + ench + "}";
+				feet = "{id:\"minecraft:netherite_boots\"," + ench + "}";
+			}
+			case 1 -> {
+				head = "{id:\"minecraft:diamond_helmet\"," + ench + "}";
+				chest = "{id:\"minecraft:diamond_chestplate\"," + ench + "}";
+				legs = "{id:\"minecraft:diamond_leggings\"," + ench + "}";
+				feet = "{id:\"minecraft:diamond_boots\"," + ench + "}";
+			}
+			case 2 -> {
+				head = "{id:\"minecraft:iron_helmet\"}";
+				chest = "{id:\"minecraft:diamond_chestplate\"," + ench + "}";
+				legs = "{id:\"minecraft:diamond_leggings\"," + ench + "}";
+				feet = "{id:\"minecraft:iron_boots\"}";
+			}
+			case 3 -> {
+				head = "{id:\"minecraft:iron_helmet\"}";
+				chest = "{id:\"minecraft:iron_chestplate\"}";
+				legs = "{id:\"minecraft:iron_leggings\"}";
+				feet = "{id:\"minecraft:iron_boots\"}";
+			}
+			case 4 -> {
+				String dye = (idx & 1) == 0 ? dyeRed : dyeBlue;
+				head = "{id:\"minecraft:leather_helmet\"," + dye + "}";
+				chest = "{id:\"minecraft:leather_chestplate\"," + dye + "}";
+				legs = "{id:\"minecraft:iron_leggings\"}";
+				feet = "{id:\"minecraft:iron_boots\"}";
+			}
+			default -> {
+				head = "{id:\"minecraft:golden_helmet\"," + ench + "}";
+				chest = "{id:\"minecraft:diamond_chestplate\"," + ench + "}";
+				legs = "{id:\"minecraft:netherite_leggings\"," + ench + "}";
+				feet = "{id:\"minecraft:diamond_boots\"}";
+			}
+		}
+		String mainhand = switch (idx % 6) {
+			case 0 -> "{id:\"minecraft:netherite_sword\"," + sharp + "}";
+			case 1 -> "{id:\"minecraft:diamond_sword\"," + sharp + "}";
+			case 2 -> "{id:\"minecraft:iron_axe\"}";
+			case 3 -> "{id:\"minecraft:bow\"," + sharp + "}";
+			case 4 -> "{id:\"minecraft:golden_apple\"}";
+			default -> "{id:\"minecraft:trident\"," + sharp + "}";
+		};
+		String offhand = switch (idx % 4) {
+			case 0 -> ",offhand:{id:\"minecraft:shield\"," + ench + "}";
+			case 1 -> ",offhand:{id:\"minecraft:shield\"}";
+			case 2 -> ",offhand:{id:\"minecraft:totem_of_undying\"}";
+			default -> "";
+		};
+		return "equipment:{head:" + head + ",chest:" + chest + ",legs:" + legs + ",feet:" + feet
+			+ ",mainhand:" + mainhand + offhand + "}";
+	}
+
+	private static double[] pvpHomeAnchor(int idx, int count) {
+		if (count <= 2) {
+			return new double[]{idx == 0 ? -1.8 : 2.8, 5.8};
+		}
+		int cols = count <= 24 ? 8 : 12;
+		int col = idx % cols;
+		int row = idx / cols;
+		double xSpan = count <= 24 ? 14.0 : 18.0;
+		double x = 0.5 - xSpan * 0.5 + (col / (double) Math.max(1, cols - 1)) * xSpan;
+		double z = 5.5 + row * 3.4;
+		return new double[]{x, z};
+	}
+
+	private static void spawnPvpMannequins(Minecraft mc, int count) {
+		pvpSimTick = 0;
+		send(mc, "kill @e[type=minecraft:mannequin]");
+		String[] nameColors = {"red", "aqua", "yellow", "green"};
+		for (int i = 0; i < count; i++) {
+			double[] anchor = pvpHomeAnchor(i, count);
+			String eq = pvpEquipmentNbt(i);
+			send(mc, String.format(java.util.Locale.ROOT,
+				"summon minecraft:mannequin %.2f 130.0 %.2f {Silent:1b,Tags:[\"pvp_bench\"],Rotation:[%df,0f],CustomName:{text:\"Player_%d\",color:\"%s\"},CustomNameVisible:1b,%s}",
+				anchor[0], anchor[1], 160 + (i * 17) % 40, i, nameColors[i % nameColors.length], eq));
+			send(mc, "team join pvp_" + (i % 4) + " @e[type=minecraft:mannequin,name=Player_" + i + "]");
+		}
+	}
+
+	private static void resetPvpCounters() {
+		PVP_PREV_POS.clear();
+		PVP_MOVED_IDS.clear();
+		pvpVisibleMax = 0;
+	}
+
+	private static int parsePvpIndex(Entity entity) {
+		var name = entity.getCustomName();
+		if (name == null) return -1;
+		String s = name.getString();
+		if (!s.startsWith("Player_")) return -1;
+		try {
+			return Integer.parseInt(s.substring(7));
+		} catch (NumberFormatException ignored) {
+			return -1;
+		}
+	}
+
+	private static void tickPvpCrowd(Minecraft mc, int expectedCount, boolean recordMotion) {
+		tickServer(mc);
+		if (mc.player != null) {
+			mc.player.absSnapTo(0.5, 130.0, 0.5, mc.player.getYRot(), mc.player.getXRot());
+			mc.player.setHealth(mc.player.getMaxHealth());
+		}
+		final int tick = ++pvpSimTick;
+		var server = mc.getSingleplayerServer();
+		if (server != null && mc.level != null) {
+			var dim = mc.level.dimension();
+			server.execute(() -> {
+				ServerLevel level = server.getLevel(dim);
+				if (level == null) return;
+				for (Entity entity : level.getAllEntities()) {
+					if (!(entity instanceof LivingEntity living) || !entity.entityTags().contains("pvp_bench")) continue;
+					int idx = parsePvpIndex(entity);
+					if (idx < 0) continue;
+					double[] anchor = pvpHomeAnchor(idx, expectedCount);
+					double phase = idx * 0.73;
+					double radiusX = expectedCount <= 2 ? 1.45 : 1.05;
+					double radiusZ = expectedCount <= 2 ? 1.05 : 0.85;
+					double t = tick * 0.14 + phase;
+					double targetX = Math.max(-15.5, Math.min(15.5, anchor[0] + Math.sin(t) * radiusX));
+					double targetZ = Math.max(3.8, Math.min(23.5, anchor[1] + Math.sin(t * 2.0) * 0.5 * radiusZ));
+					double dxMove = targetX - living.getX();
+					double dzMove = targetZ - living.getZ();
+					double dist = Math.hypot(dxMove, dzMove);
+					if (dist > 0.28) {
+						double scale = 0.28 / dist;
+						dxMove *= scale;
+						dzMove *= scale;
+					}
+					living.setPos(living.getX() + dxMove, 130.0, living.getZ() + dzMove);
+					living.setDeltaMovement(dxMove, 0.0, dzMove);
+					float yaw = (float) (Math.toDegrees(Math.atan2(0.5 - living.getX(), 0.5 - living.getZ())) + Math.sin(t * 1.3) * 28.0);
+					float pitch = (float) (Math.sin(t * 0.9) * 14.0);
+					living.setYRot(-yaw);
+					living.setYHeadRot(-yaw);
+					living.setYBodyRot(-yaw);
+					living.setXRot(pitch);
+					if ((tick + idx) % 8 == 0) {
+						living.swing(InteractionHand.MAIN_HAND, true);
+					}
+					if ((tick + idx * 3) % 24 == 0) {
+						living.setHealth(living.getMaxHealth());
+						living.hurtServer(level, level.damageSources().generic(), 0.01f);
+						living.setDeltaMovement(dxMove, 0.0, dzMove);
+					}
+					if ((idx % 7) == 0) {
+						boolean crouch = ((tick + idx * 5) / 30) % 2 == 1;
+						living.setPose(crouch ? Pose.CROUCHING : Pose.STANDING);
+					}
+				}
+			});
+		}
+		if (mc.level != null && recordMotion) {
+			int visible = 0;
+			int critEmitted = 0;
+			for (Entity e : mc.level.entitiesForRendering()) {
+				int idx = parsePvpIndex(e);
+				if (idx < 0) continue;
+				visible++;
+				UUID id = e.getUUID();
+				double[] prev = PVP_PREV_POS.get(id);
+				if (prev != null && (Math.abs(e.getX() - prev[0]) > 1e-4 || Math.abs(e.getZ() - prev[1]) > 1e-4)) {
+					PVP_MOVED_IDS.add(id);
+				}
+				PVP_PREV_POS.put(id, new double[]{e.getX(), e.getZ()});
+				if (critEmitted < 12 && (tick + idx) % 6 == 0) {
+					mc.level.addParticle(ParticleTypes.CRIT, e.getX(), e.getY() + 1.1, e.getZ(),
+						Math.cos(idx + tick) * 0.16, 0.14, Math.sin(idx + tick) * 0.16);
+					critEmitted++;
+				}
+			}
+			if (visible > pvpVisibleMax) pvpVisibleMax = visible;
+		}
+	}
+
+	private static Map<String, Object> pvpExtraMetrics(Minecraft mc, int expectedCount) {
+		Map<String, Object> extra = new LinkedHashMap<>();
+		extra.put("unfocusedFrames", unfocusedFrames);
+		extra.put("dead", mc.player == null || mc.player.isDeadOrDying());
+		extra.put("expectedMannequins", expectedCount);
+		extra.put("visibleMannequins", pvpVisibleMax);
+		extra.put("movingMannequins", PVP_MOVED_IDS.size());
+		var server = mc.getSingleplayerServer();
+		if (server != null) {
+			extra.put("serverTickMeanMs", round3(server.getAverageTickTimeNanos() / 1e6));
+		}
+		return extra;
+	}
+
 	private static void tickCombat(Minecraft mc) {
 		// Retain vertical motion, collisions and tick interpolation. Never steer at targets.
 		mc.player.setSprinting(true);
@@ -1082,6 +1439,8 @@ public final class BenchProbeClient implements ClientModInitializer {
 		unfocusedFrames = 0;
 		frameCount = 0;
 		renderCount = 0;
+		truncatedFrames = 0;
+		truncatedRenderFrames = 0;
 		lastFrameNs = 0L;
 		currentRenderStartNs = 0L;
 		sceneMeasureStartNs = now;
@@ -1169,8 +1528,15 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 		Map<String, Object> row = new LinkedHashMap<>();
 		row.put("samples", n);
+		if (truncatedFrames > 0) {
+			row.put("samplesTruncated", truncatedFrames);
+		}
+		if (truncatedRenderFrames > 0) {
+			row.put("renderSamplesTruncated", truncatedRenderFrames);
+		}
 		row.put("osFocusedStart", focusedAtStart);
 		row.put("osFocusedEnd", osFocused());
+		row.put("unfocusedFrames", unfocusedFrames);
 		if (GpuPassTimer.ENABLED) row.put("gpuPassMicros", GpuPassTimer.report());
 		if (SectionProfile.ENABLED) row.put("sectionMicros", SectionProfile.report());
 		if (AbSwitch.ENABLED) {
@@ -1182,6 +1548,29 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("startRelSec", round3((sceneMeasureStartNs - PROBE_INIT_NS) / 1e9));
 		row.put("endRelSec", round3((now - PROBE_INIT_NS) / 1e9));
 		if (n > 0) {
+			int over1Ms = 0, over2Ms = 0, over4Ms = 0, over8Ms = 0, over16Ms = 0;
+			int consecOver2 = 0, maxConsecOver2 = 0;
+			for (int i = 0; i < n; i++) {
+				long dt = FRAME_DELTAS[i];
+				if (dt > 1_000_000L) {
+					over1Ms++;
+					if (dt > 2_000_000L) {
+						over2Ms++;
+						if (++consecOver2 > maxConsecOver2) maxConsecOver2 = consecOver2;
+						if (dt > 4_000_000L) {
+							over4Ms++;
+							if (dt > 8_000_000L) {
+								over8Ms++;
+								if (dt > 16_000_000L) over16Ms++;
+							}
+						}
+					} else {
+						consecOver2 = 0;
+					}
+				} else {
+					consecOver2 = 0;
+				}
+			}
 			long[] sorted = Arrays.copyOf(FRAME_DELTAS, n);
 			Arrays.sort(sorted);
 			long totalNs = 0L;
@@ -1210,6 +1599,12 @@ public final class BenchProbeClient implements ClientModInitializer {
 			row.put("maxMs", round3(maxMs));
 			row.put("onePercentLowFps", round2(onePctLow));
 			row.put("pointOnePercentLowFps", round2(pointOnePctLow));
+			row.put("framesOver1Ms", over1Ms);
+			row.put("framesOver2Ms", over2Ms);
+			row.put("framesOver4Ms", over4Ms);
+			row.put("framesOver8Ms", over8Ms);
+			row.put("framesOver16Ms", over16Ms);
+			row.put("maxConsecutiveOver2Ms", maxConsecOver2);
 			if (FPS_CAP > 0 || REFRESH_HZ > 0) {
 				row.put("targetFps", FPS_CAP > 0 ? FPS_CAP : REFRESH_HZ);
 				row.put("lateFrameCount", lateFrames);
@@ -1258,7 +1653,6 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("concurrentGcTimeMs", cycleMs);
 		row.put("usedHeapMb", round2(usedHeapMb));
 		if (MOTION) {
-			row.put("unfocusedFrames", unfocusedFrames);
 			if (COMBAT) {
 				row.put("targetPositionPackets", positionPackets);
 				row.put("targetMovingSamples", movingSamples);

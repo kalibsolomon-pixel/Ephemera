@@ -16,7 +16,8 @@ import java.util.OptionalLong;
  * their sum is an upper bound on the frame's GPU time. Not for frame-rate runs.
  */
 public final class GpuPassTimer {
-	public static final boolean ENABLED = Boolean.getBoolean("ephemera.bench.gpuPasses");
+	public static final boolean ENABLED = Boolean.getBoolean("ephemera.bench.gpuPasses") || Boolean.getBoolean("ephemera.bench.gpuFrameOnly");
+	private static final boolean FRAME_ONLY = Boolean.getBoolean("ephemera.bench.gpuFrameOnly");
 	private static final int EVERY = 16, RING = 8, MAX = 512;
 
 	private static final class Frame {
@@ -34,7 +35,18 @@ public final class GpuPassTimer {
 
 	/** Marks the end of whatever ran since the previous stamp and books it under {@code name}. */
 	public static void stamp(CommandEncoder encoder, String name) {
-		if (!ENABLED || current == null || stamping || current.names.size() >= MAX) return;
+		if (!ENABLED || FRAME_ONLY || current == null || stamping || current.names.size() >= MAX) return;
+		writeStamp(encoder, name);
+	}
+
+	/** Marks the unserialized end of frame GPU work when {@code -Dephemera.bench.gpuFrameOnly=true}. */
+	public static void endFrame() {
+		if (!FRAME_ONLY || current == null || stamping) return;
+		writeStamp(RenderSystem.getDevice().createCommandEncoder(), "frame");
+	}
+
+	private static void writeStamp(CommandEncoder encoder, String name) {
+		if (current == null || stamping || current.names.size() >= MAX) return;
 		stamping = true;
 		try {
 			encoder.writeTimestamp(current.pool, current.names.size());
@@ -59,7 +71,7 @@ public final class GpuPassTimer {
 		slot = (slot + 1) % RING;
 		next.names.clear();
 		current = next;
-		stamp(RenderSystem.getDevice().createCommandEncoder(), "start");
+		writeStamp(RenderSystem.getDevice().createCommandEncoder(), "start");
 	}
 
 	private static void read(Frame f) {

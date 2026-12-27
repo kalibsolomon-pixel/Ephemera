@@ -8,7 +8,9 @@ import com.ephemera.mixin.client.terrain.SingleVariantAccessor;
 import com.ephemera.mixin.client.terrain.TerrainFluidStateModelSetAccessor;
 import com.ephemera.mixin.client.terrain.WeightedVariantsAccessor;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderingRegistry;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.renderer.block.BlockStateModelSet;
 import net.minecraft.client.renderer.block.FluidModel;
@@ -154,13 +156,22 @@ public final class FastSectionCompiler {
 
 	private static Predicate<Fluid> defaultRendererCheck() {
 		try {
-			Class.forName("net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderingRegistry", false,
-				FastSectionCompiler.class.getClassLoader()).getMethod("getOverride", Fluid.class);
-			return fluid -> FluidRenderingRegistry.getOverride(fluid) == null;
+			Class<?> reg = Class.forName("net.fabricmc.fabric.api.client.render.fluid.v1.FluidRenderingRegistry", false,
+				FastSectionCompiler.class.getClassLoader());
+			MethodHandle getOverride = MethodHandles.publicLookup()
+				.unreflect(reg.getMethod("getOverride", Fluid.class))
+				.asType(MethodType.methodType(Object.class, Fluid.class));
+			return fluid -> {
+				try {
+					return getOverride.invokeExact(fluid) == null;
+				} catch (Throwable ignored) {
+					return false;
+				}
+			};
 		} catch (ClassNotFoundException absent) {
 			boolean vanilla = !FabricLoader.getInstance().isModLoaded("fabric-rendering-fluids-v1");
 			return fluid -> vanilla;
-		} catch (NoSuchMethodException | LinkageError incompatible) {
+		} catch (NoSuchMethodException | IllegalAccessException | LinkageError incompatible) {
 			return fluid -> false;
 		}
 	}

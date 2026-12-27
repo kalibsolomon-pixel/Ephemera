@@ -131,8 +131,8 @@ public final class PerformanceRecorder implements ProfilerFiller {
 			stop(false);
 			return false;
 		}
-		gpu.begin(now);
-		return true;
+		gpu.begin(now, playing);
+		return playing;
 	}
 
 	private String world() {
@@ -159,7 +159,16 @@ public final class PerformanceRecorder implements ProfilerFiller {
 	public void pop() {
 		if (done) return;
 		recorder.exit(System.nanoTime());
-		if (depth > 0 && --depth < open.length) gpu.sectionEnds(open[depth], depth == 0 ? null : open[depth - 1]);
+		if (depth > 0 && --depth < open.length) gpu.sectionEnds(open, depth);
+	}
+
+	/** A timed pass can contain untimed groups such as executeFrameGraph > main > solidTerrain. */
+	static String timedParent(String[] stack, int depth) {
+		while (depth > 0) {
+			String name = stack[--depth];
+			if (GpuClock.SECTIONS.contains(name)) return name;
+		}
+		return "other";
 	}
 
 	@Override public void popPush(String name) { pop(); push(name); }

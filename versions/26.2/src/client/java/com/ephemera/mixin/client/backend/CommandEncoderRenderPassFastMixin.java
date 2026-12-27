@@ -55,7 +55,19 @@ abstract class CommandEncoderRenderPassFastMixin {
 	/** First finish callback vanilla built for this encoder; every later one is equivalent. */
 	@Unique
 	private Runnable ephemera$onFinish;
+	@Unique private static volatile int ephemera$internalPassClean = -1;
 	@Unique private RenderPass ephemera$internalPass;
+
+	@Unique
+	private static boolean ephemera$isInternalPassClean() {
+		int clean = ephemera$internalPassClean;
+		if (clean < 0) {
+			clean = !ClientMixinIntrospection.hasForeignMixins(RenderPass.class)
+				&& !ClientMixinIntrospection.hasForeignMixins(CommandEncoder.class) ? 1 : 0;
+			ephemera$internalPassClean = clean;
+		}
+		return clean == 1;
+	}
 
 	/**
 	 * Vanilla builds a {@code this::...} finish callback for every pass. It only captures this
@@ -81,8 +93,7 @@ abstract class CommandEncoderRenderPassFastMixin {
 		// The private descriptor keeps its one attachment list for this encoder's lifetime.
 		boolean internal = descriptor == ephemera$reusableDescriptor
 			&& descriptor.label() instanceof InternalRenderPass.Label
-			&& !ClientMixinIntrospection.hasForeignMixins(RenderPass.class)
-			&& !ClientMixinIntrospection.hasForeignMixins(CommandEncoder.class);
+			&& ephemera$isInternalPassClean();
 		if (internal && ephemera$internalPass instanceof InternalRenderPass cached
 				&& cached.ephemera$reopen(backend, renderArea)) {
 			return ephemera$internalPass;

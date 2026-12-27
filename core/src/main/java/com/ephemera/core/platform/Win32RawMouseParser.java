@@ -43,10 +43,91 @@ public final class Win32RawMouseParser {
 		public boolean sawAbsolute;
 		private int motions;
 		private int firstX, firstY;
+		private double batchDirX, batchDirY;
+		private double replayedDirX, replayedDirY;
 		private boolean changedDirection;
 
-		boolean continuesTurn(double x, double y) {
-			return !changedDirection && x * firstX + y * firstY > 0;
+		/**
+		 * Replays this batch against the incoming turn state and stores the resulting decayed
+		 * direction in {@link #replayedDirX()} / {@link #replayedDirY()}. For batches up to
+		 * {@link #TAIL_SIZE} reports, seeded replay is authoritative and bit-for-bit identical to
+		 * receiving each report individually, including post-reversal direction seeding.
+		 */
+		boolean replayDirection(double lastX, double lastY, double refDirX, double refDirY) {
+			if (motions <= 0) {
+				replayedDirX = refDirX;
+				replayedDirY = refDirY;
+				return false;
+			}
+			if (motions <= TAIL_SIZE) {
+				double curLastX = lastX;
+				double curLastY = lastY;
+				double curDirX = refDirX;
+				double curDirY = refDirY;
+				boolean allSteady = true;
+				for (int i = 0; i < motions; i++) {
+					int rx = xs[i];
+					int ry = ys[i];
+					if (RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
+						curDirX = RawMouseResampler.decayAxis(curDirX, rx);
+						curDirY = RawMouseResampler.decayAxis(curDirY, ry);
+					} else {
+						allSteady = false;
+						curDirX = rx;
+						curDirY = ry;
+					}
+					curLastX = rx;
+					curLastY = ry;
+				}
+				replayedDirX = curDirX;
+				replayedDirY = curDirY;
+				return allSteady;
+			}
+			replayedDirX = batchDirX;
+			replayedDirY = batchDirY;
+			if (changedDirection) {
+				return false;
+			}
+			// Rare >TAIL_SIZE burst: verify batch entry and aggregate against incoming direction,
+			// then replay the retained tail (internal prefix reversals already set changedDirection).
+			if (!RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, firstX, firstY)
+				|| !RawMouseResampler.continuesDirection(lastX, lastY, refDirX, refDirY, dx, dy)) {
+				return false;
+			}
+			int start = motions - TAIL_SIZE;
+			double curDirX = RawMouseResampler.decayAxis(refDirX, firstX);
+			double curDirY = RawMouseResampler.decayAxis(refDirY, firstY);
+			double curLastX = firstX;
+			double curLastY = firstY;
+			for (int i = start; i < motions; i++) {
+				int slot = i & (TAIL_SIZE - 1);
+				int rx = xs[slot];
+				int ry = ys[slot];
+				if (!RawMouseResampler.continuesDirection(curLastX, curLastY, curDirX, curDirY, rx, ry)) {
+					return false;
+				}
+				curLastX = rx;
+				curLastY = ry;
+				curDirX = RawMouseResampler.decayAxis(curDirX, rx);
+				curDirY = RawMouseResampler.decayAxis(curDirY, ry);
+			}
+			return true;
+		}
+
+		double replayedDirX() {
+			return replayedDirX;
+		}
+
+		double replayedDirY() {
+			return replayedDirY;
+		}
+
+		double batchDirX() {
+			return batchDirX;
+		}
+
+		double batchDirY() {
+			return batchDirY;
 		}
 
 		public boolean hasMotion() {
@@ -71,6 +152,10 @@ public final class Win32RawMouseParser {
 			this.mousePackets = 0;
 			this.sawAbsolute = false;
 			this.motions = 0;
+			this.batchDirX = 0.0;
+			this.batchDirY = 0.0;
+			this.replayedDirX = 0.0;
+			this.replayedDirY = 0.0;
 			changedDirection = false;
 		}
 	}
@@ -126,12 +211,27 @@ public final class Win32RawMouseParser {
 							if (out.motions == 0) {
 								out.firstX = lLastX;
 								out.firstY = lLastY;
-							} else if ((double) out.xFromEnd(0) * lLastX + (double) out.yFromEnd(0) * lLastY <= 0) {
-								out.changedDirection = true;
+								out.batchDirX = lLastX;
+								out.batchDirY = lLastY;
+							} else {
+								if (!RawMouseResampler.continuesDirection(
+										out.xFromEnd(0), out.yFromEnd(0), out.batchDirX, out.batchDirY, lLastX, lLastY)) {
+									out.changedDirection = true;
+									out.batchDirX = lLastX;
+									out.batchDirY = lLastY;
+								} else {
+									out.batchDirX = RawMouseResampler.decayAxis(out.batchDirX, lLastX);
+									out.batchDirY = RawMouseResampler.decayAxis(out.batchDirY, lLastY);
+								}
 							}
 							int slot = out.motions & (BatchResult.TAIL_SIZE - 1);
 							out.xs[slot] = lLastX;
 							out.ys[slot] = lLastY;
+						} else {
+							out.firstX = lLastX;
+							out.firstY = lLastY;
+							out.batchDirX = lLastX;
+							out.batchDirY = lLastY;
 						}
 						out.motions++;
 					}

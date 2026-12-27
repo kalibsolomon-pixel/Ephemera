@@ -41,14 +41,29 @@ final class VulkanSubmitRetryMixinTest {
 	}
 
 	@Test
-	void stalledTimelineStillFailsAfterOneRetry() {
+	void stalledTimelineStillFailsAfterUnifiedBudgetAndSkipsRedundantFollowup() {
 		List<Long> waits = new ArrayList<>();
 		assertFalse(hook.ephemera$awaitFrame(null, 91L, 5_000_000_000L, args -> {
 			waits.add((long) args[2]);
 			return false;
 		}));
 		assertTrue(waits.stream().allMatch(ns -> ns > 0 && ns <= 16_000_000L));
-		assertEquals(6_000_000_000L, waits.stream().mapToLong(Long::longValue).sum());
+		assertEquals(15_000_000_000L, waits.stream().mapToLong(Long::longValue).sum());
+
+		// Vanilla 26.4+ immediately calls awaitSubmitCompletion(sameIndex, 1s); skip that redundant wait.
+		int[] followupCalls = {0};
+		assertFalse(hook.ephemera$awaitFrame(null, 91L, 1_000_000_000L, args -> {
+			followupCalls[0]++;
+			return true;
+		}));
+		assertEquals(0, followupCalls[0], "redundant 1s follow-up for same timed-out index must be skipped");
+
+		// Any other 1s wait (different index) passes straight through untouched.
+		assertTrue(hook.ephemera$awaitFrame(null, 92L, 1_000_000_000L, args -> {
+			followupCalls[0]++;
+			return true;
+		}));
+		assertEquals(1, followupCalls[0], "unrelated 1s waits must pass through");
 	}
 
 	@Test

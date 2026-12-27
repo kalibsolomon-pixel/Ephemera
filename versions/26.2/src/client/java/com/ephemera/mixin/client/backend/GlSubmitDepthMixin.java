@@ -2,6 +2,8 @@ package com.ephemera.mixin.client.backend;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.render.SubmitDepth;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
+import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.backend.GlRingDepth;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import org.lwjgl.opengl.GL33C;
@@ -32,7 +34,7 @@ abstract class GlSubmitDepthMixin {
 
 	@ModifyConstant(method = "<init>", constant = @Constant(intValue = 2, ordinal = 0))
 	private int ephemera$fenceSlots(int vanillaSlots) {
-		return GlRingDepth.slots();
+		return this instanceof GlEncoderBridge ? GlRingDepth.slots() : vanillaSlots;
 	}
 
 	@ModifyConstant(method = "currentSubmitSlot", constant = @Constant(longValue = 2L, ordinal = 0))
@@ -56,9 +58,12 @@ abstract class GlSubmitDepthMixin {
 			GL33C.glDeleteSync(stale);
 			ring[slot] = 0L;
 		}
-		int depth = SubmitDepth.select(EphemeraCommon.config().backendGlThroughputQueue,
-			EphemeraPacerRuntime.allowGlDeepQueue(), false);
-		ephemera$waitDepth = Math.min(depth, ring.length);
+		int desired = this instanceof GlEncoderBridge
+			? SubmitDepth.select(EphemeraCommon.config().backendGlThroughputQueue,
+				EphemeraPacerRuntime.allowGlDeepQueue(), false, GlDxgiAsyncPresenter.ownsCurrentFrame())
+			: SubmitDepth.VANILLA;
+		int ramped = SubmitDepth.ramp(ephemera$waitDepth, desired);
+		ephemera$waitDepth = Math.min(ramped, ring.length);
 		if (EPHEMERA$BENCH && !ephemera$reportedScreenDepth && EphemeraPacerRuntime.allowGlDeepQueue()) {
 			var screen = net.minecraft.client.Minecraft.getInstance().gui.screen();
 			if (screen != null) {

@@ -5,15 +5,18 @@ import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.mixin.client.culling.EntityRendererAccessor;
 import com.ephemera.mixin.client.engine.MinecraftSdlEventHandlerAccessor;
 import com.ephemera.mixin.client.engine.SdlMouseMotionInvoker;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.RenderThreadTextureBindings;
 import com.ephemera.render.backend.VulkanAsyncPresenter;
 import com.ephemera.render.backend.VulkanDescriptorPlan;
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.culling.FastShadowCache;
 import com.ephemera.render.fastwrite.FastCuboidWriter;
 import com.ephemera.render.fastwrite.FastGlyphWriter;
 import com.ephemera.render.fastwrite.FastLineWriter;
+import com.ephemera.render.fastwrite.FastQuadWriter;
 import com.ephemera.render.fastwrite.FrameSubmitMatrixPool;
 import com.ephemera.render.gui.GuiItemBakingManager;
 import com.ephemera.render.gui.TextureSetupCache;
@@ -52,6 +55,8 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.lwjgl.sdl.SDLProperties;
+import org.lwjgl.sdl.SDLVideo;
 
 /**
  * Minecraft 26.3 side of the version seam (RenderPearl GPU layer, SDL3 window, native
@@ -79,6 +84,10 @@ public final class RenderPlatform {
 	public static void onWorldUnload() {
 		TextureSetupCache.clear();
 		RenderThreadTextureBindings.INSTANCE.clear();
+		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
+			FastQuadWriter.clearItemRunCache();
+		}
 		ChunkRenderBatcher.get().release();
 		InstancedGpu.onWorldUnload();
 	}
@@ -88,11 +97,13 @@ public final class RenderPlatform {
 		TextureSetupCache.clear();
 		RenderThreadTextureBindings.INSTANCE.clear();
 		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
 			VulkanDescriptorPlan.clearRenderThreadCache();
+			FastQuadWriter.clearItemRunCache();
 		}
 		AnisotropyService.clearCache();
 		ShaderPatchService.clearTextCache();
-		VulkanMeshTerrainEngine.get().prewarm();
+		if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("sodium")) VulkanMeshTerrainEngine.get().prewarm();
 	}
 
 	public static void refreshBlockAtlasAnisotropy() {
@@ -113,6 +124,18 @@ public final class RenderPlatform {
 
 	public static boolean awaitVulkanAcquireReady() {
 		return VulkanAsyncPresenter.awaitAcquireReady();
+	}
+
+	/**
+	 * Pre-input non-fatal backpressure wait for Vulkan DXGI Flip-Model presentation.
+	 * OpenGL blits after {@code GameRenderer.render()} so waiting before input would serialize CPU
+	 * rendering against DXGI without reducing mouse-to-render staleness.
+	 */
+	public static long awaitDxgiSlotBeforeInput() {
+		if (VulkanDxgiAsyncPresenter.isActive()) {
+			return VulkanDxgiAsyncPresenter.awaitNextSlotBeforeInput();
+		}
+		return 0L;
 	}
 
 	public static boolean isVulkanAsyncPresentActive() {
@@ -163,6 +186,15 @@ public final class RenderPlatform {
 		if (mc != null && mc.windowSurface() != null) {
 			mc.invalidateSurfaceConfiguration();
 		}
+	}
+
+	/** Resolves the native Win32 HWND for an SDL3 window handle, or 0 outside Windows. */
+	public static long nativeWindowHandle(long window) {
+		if (!Win32DisplayRuntime.IS_WINDOWS || window == 0L) {
+			return 0L;
+		}
+		int props = SDLVideo.SDL_GetWindowProperties(window);
+		return props == 0 ? 0L : SDLProperties.SDL_GetPointerProperty(props, SDLVideo.SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0L);
 	}
 
 	public static boolean supportsRawMouseInput() {
@@ -306,6 +338,11 @@ public final class RenderPlatform {
 
 	/** The per-frame caches of this version's renderer. */
 	public static void onFrameHead() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive() || VulkanDxgiAsyncPresenter.hasRetiredImports()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		GuiItemBakingManager.beginFrame();
 		WorldPreparedTextCache.beginFrame();
 		FastCuboidWriter.beginFrame();
@@ -313,12 +350,68 @@ public final class RenderPlatform {
 	}
 
 	public static void onRenderFrameEnd() {
+		if (GlDxgiAsyncPresenter.isActive()) {
+			GlDxgiAsyncPresenter.pollReadyFrames();
+		} else if (VulkanDxgiAsyncPresenter.isActive() || VulkanDxgiAsyncPresenter.hasRetiredImports()) {
+			VulkanDxgiAsyncPresenter.pollReadyFrames();
+		}
 		FrameSubmitMatrixPool.resetFrame();
 	}
 
 	/** Another world, or none. */
 	public static void onLevelReset() {
+		PollingRateService.onLifecycleTransition();
+		if (RenderSystem.isOnRenderThread()) {
+			GlDxgiAsyncPresenter.invalidateSourceBinding();
+			FastQuadWriter.clearItemRunCache();
+		}
 		FastShadowCache.invalidate();
 		WorldPreparedTextCache.invalidate();
+	}
+
+	/** Displays a non-intrusive system toast notification on the client. */
+	public static void showSystemToast(
+		Minecraft mc,
+		net.minecraft.client.gui.components.toasts.SystemToast.SystemToastId id,
+		net.minecraft.network.chat.Component title,
+		net.minecraft.network.chat.Component body
+	) {
+		if (mc != null && mc.gui != null && mc.gui.toastManager() != null) {
+			net.minecraft.client.gui.components.toasts.SystemToast.add(mc.gui.toastManager(), id, title, body);
+		}
+	}
+
+	/** SDL3 handles its own event pump on 26.3+. */
+	public static boolean isBoundedWin32PollActive() {
+		return false;
+	}
+
+	/** No-op on SDL3 builds. */
+	public static boolean tryBoundedWin32Poll(com.ephemera.core.platform.BoundedPumpPolicy.PollMetrics metrics) {
+		return false;
+	}
+
+	/** No-op on SDL3 builds. */
+	public static void forceVanillaNextPoll() {}
+
+	/** No-op on SDL3 builds. */
+	public static void clearForceVanillaNextPoll() {}
+
+	/** Effective mouse resampling status on SDL3 builds (SDL resamples independently of Win32 buffered input). */
+	public static String mouseResamplingState(boolean bufferedActive) {
+		return SdlMouseInput.resamplingStateLabel();
+	}
+
+	/** Win32 off-thread GLFW raw mouse input does not apply to SDL3 builds. */
+	public static boolean ownsBufferedRawMouse(Minecraft mc, EphemeraConfig cfg) {
+		return false;
+	}
+
+	/** True when Ephemera's SDL3 mouse resampling hook is actively applied and enabled on this platform. */
+	public static boolean ownsSdlMouseResampling(EphemeraConfig cfg) {
+		return cfg != null
+			&& cfg.windowsMouseResampling
+			&& Win32BufferedRawMouse.isSupported()
+			&& com.ephemera.core.diagnostics.MixinHealth.isApplied("SdlMouseInputMixin");
 	}
 }

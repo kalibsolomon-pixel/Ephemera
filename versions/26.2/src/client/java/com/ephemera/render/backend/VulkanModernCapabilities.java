@@ -13,6 +13,7 @@ import org.lwjgl.vulkan.AMDAntiLag;
 import org.lwjgl.vulkan.EXTFullScreenExclusive;
 import org.lwjgl.vulkan.EXTMeshShader;
 import org.lwjgl.vulkan.EXTPresentModeFifoLatestReady;
+import org.lwjgl.vulkan.KHRExternalMemoryWin32;
 import org.lwjgl.vulkan.KHRPresentId;
 import org.lwjgl.vulkan.KHRPresentModeFifoLatestReady;
 import org.lwjgl.vulkan.KHRSurface;
@@ -62,11 +63,16 @@ public final class VulkanModernCapabilities {
 	/** Kill switch for the driver-native NVIDIA Reflex path ({@code -Dephemera.vulkan.nvLowLatency=false}). */
 	private static final boolean NV_LOW_LATENCY_ALLOWED =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.nvLowLatency"));
+	/** One startup snapshot for device-extension negotiation and presenter selection. */
+	static final String DXGI_MODE = System.getProperty("ephemera.vulkan.dxgiPresent");
+
 
 	private static volatile Snapshot current = Snapshot.INACTIVE;
 	private static volatile boolean checkpointsBypassed;
 	private static volatile String bypassedCheckpointExt;
 	private static volatile boolean surfaceCapabilities2Enabled;
+	private static volatile boolean externalMemoryWin32Enabled;
+	private static volatile boolean addedExternalMemoryWin32;
 	private static volatile boolean meshEngineActive;
 	private static volatile PresentMode presentMode = PresentMode.UNKNOWN;
 	private static volatile boolean canSwitchMailbox;
@@ -209,6 +215,10 @@ public final class VulkanModernCapabilities {
 		surfaceCapabilities2Enabled = true;
 	}
 
+	public static boolean externalMemoryWin32Enabled() {
+		return externalMemoryWin32Enabled;
+	}
+
 	/**
 	 * Probes optional modern GPU extensions/features on {@code physicalDevice} and adds the
 	 * supported ones to {@code extensions} and {@code features} prior to {@code vkCreateDevice}.
@@ -227,6 +237,8 @@ public final class VulkanModernCapabilities {
 		boolean taskEnabled = false;
 		boolean drawIndirectCount = false;
 		boolean fullScreenExclusive = false;
+		boolean extMemWin32 = false;
+		boolean extMemAdded = false;
 		boolean fifoLatestReady = false;
 		boolean nvLowLatency = false;
 		boolean amdAntiLag = false;
@@ -341,6 +353,16 @@ public final class VulkanModernCapabilities {
 				extensions.add(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 				fullScreenExclusive = true;
 			}
+			if (Win32DisplayRuntime.IS_WINDOWS && com.ephemera.core.pacing.DxgiOwnershipPolicy.vulkanAllowed(
+				DXGI_MODE, vendorId, props.deviceType() == org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, deviceName)
+				&& physicalDevice.hasDeviceExtension(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
+				// Avoid duplicating VK_KHR_external_memory_win32 when Minecraft 26.4+'s own DXGI path already requests it.
+				if (!extensions.contains(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
+					extensions.add(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+					extMemAdded = true;
+				}
+				extMemWin32 = true;
+			}
 
 			if (fifoLatestExt != null && fifoLatestFeats != null && fifoLatestFeats.presentModeFifoLatestReady()) {
 				extensions.add(fifoLatestExt);
@@ -389,6 +411,10 @@ public final class VulkanModernCapabilities {
 			LOGGER.warn("Failed to probe modern Vulkan GPU extensions; continuing with standard Vulkan 1.2: {}", t.toString());
 			extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 			extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+			if (extMemAdded) {
+				extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+				extMemAdded = false;
+			}
 			extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 			extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -406,26 +432,34 @@ public final class VulkanModernCapabilities {
 			taskEnabled = false;
 			drawIndirectCount = false;
 			fullScreenExclusive = false;
+			extMemWin32 = false;
 			fifoLatestReady = false;
 			taskSubgroupBallot = false;
 		}
 
+		// The 26.3 Iris compatibility mixin is registered only on that line with Iris loaded.
+		// Keep the Windows AMD queue on the original synchronous path after a watchdog reset
+		// observed with this combination. Other drivers and later Iris adapters are unaffected.
+		boolean irisAmd = Win32DisplayRuntime.IS_WINDOWS && vendorId == VENDOR_AMD
+			&& com.ephemera.core.diagnostics.MixinHealth.isApplied("IrisPipelineLibraryMixin");
 		Snapshot snap = new Snapshot(
 			true, vendorId, deviceName, apiVersion,
-			cfg.backendVulkanModernGpu, checkpointsBypassed,
+			cfg.backendVulkanModernGpu && !irisAmd, checkpointsBypassed,
 			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, amdAntiLag,
 			subgroupBallot, taskSubgroupBallot,
 			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX, maxTaskWgX, maxComputeWgX, maxDrawIndirectCount
 		);
 		current = snap;
+		externalMemoryWin32Enabled = extMemWin32;
+		addedExternalMemoryWin32 = extMemAdded;
 		meshEngineActive = false;
 		setPresentMode(PresentMode.UNKNOWN);
 
-		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, fifoLatestReady={}, nvLowLatency2={}, amdAntiLag={}, subgroups={}, taskBallot={}",
+		LOGGER.info("Modern Vulkan GPU init [{} / {}]: modernSync={}, checkpointsBypassed={}({}), meshShader={} (task={}, prefWG={}, maxV={}, maxP={}), drawIndirectCount={}, fullScreenExclusive={}, extMemWin32={}, fifoLatestReady={}, nvLowLatency2={}, amdAntiLag={}, subgroups={}, taskBallot={}",
 			snap.vendorLabel(), deviceName, snap.modernSyncEnabled(), snap.checkpointsBypassed(),
 			bypassedCheckpointExt != null ? bypassedCheckpointExt : "none",
 			meshEnabled, taskEnabled, preferredMeshWg, maxMeshVerts, maxMeshPrims,
-			drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, amdAntiLag, subgroupBallot, taskSubgroupBallot);
+			drawIndirectCount, fullScreenExclusive, extMemWin32, fifoLatestReady, nvLowLatency, amdAntiLag, subgroupBallot, taskSubgroupBallot);
 
 		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency || amdAntiLag);
 	}
@@ -434,6 +468,10 @@ public final class VulkanModernCapabilities {
 	public static void rollbackOptionalExtensions(Collection<String> extensions, Set<VulkanFeature> features) {
 		extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);
 		extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+		if (addedExternalMemoryWin32) {
+			extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+			addedExternalMemoryWin32 = false;
+		}
 		extensions.remove(KHRPresentModeFifoLatestReady.VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		extensions.remove(EXTPresentModeFifoLatestReady.VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
 		extensions.remove(KHRPresentId.VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -453,6 +491,7 @@ public final class VulkanModernCapabilities {
 			0, 0, 0, 0, 0, old.maxComputeWorkGroupCountX(), old.maxDrawIndirectCount()
 		);
 		meshEngineActive = false;
+		externalMemoryWin32Enabled = false;
 		setPresentMode(PresentMode.UNKNOWN);
 	}
 

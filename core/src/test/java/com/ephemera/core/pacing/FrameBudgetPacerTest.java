@@ -6,6 +6,53 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class FrameBudgetPacerTest {
 	@Test
+	void uploadBacklogCannotCrossACapTransition() {
+		var pacer = new FrameBudgetPacer();
+		for (int fps : new int[]{0, 60, 0}) {
+			pacer.setActiveOwner(FrameBudgetPacer.PacerOwner.EPHEMERA, fps);
+			long now = (pacer.frameSequence() + 1) * 16_666_667;
+			pacer.beginFrameWork(now);
+			assertFalse(pacer.reserveUploadSlice(false));
+			assertTrue(pacer.reserveUploadSlice(true));
+			pacer.resolveStreamingDeadlineNs(4, true, 1_000_000, now);
+			pacer.recordStreamingWork(1_000_000);
+			pacer.recordUploadBacklog();
+		}
+	}
+
+	@Test
+	void expensiveUploadBacklogReservesOnlyTheNextFramesLastQuarter() {
+		var pacer = new FrameBudgetPacer();
+		pacer.beginFrameWork(1);
+		pacer.resolveStreamingDeadlineNs(4, true, 1_000_000, 1);
+		pacer.recordStreamingWork(749_999);
+		pacer.recordUploadBacklog();
+		pacer.beginFrameWork(2_000_001);
+		assertFalse(pacer.reserveUploadSlice(false), "cheap overflow keeps the full snapshot budget");
+		assertTrue(pacer.reserveUploadSlice(true));
+		pacer.resolveStreamingDeadlineNs(4, true, 1_000_000, 2_000_001);
+		pacer.recordStreamingWork(750_000);
+		pacer.recordUploadBacklog();
+		assertFalse(pacer.reserveUploadSlice(false));
+		pacer.beginFrameWork(4_000_001);
+		boolean reserve = pacer.reserveUploadSlice(false);
+		assertTrue(reserve);
+		pacer.resolveStreamingDeadlineNs(4, true, 1_000_000, 4_000_001);
+		pacer.recordStreamingWork(750_000);
+		assertFalse(pacer.hasSnapshotStreamingHeadroom(reserve));
+		assertTrue(pacer.allowSnapshotStreamingWork(2, reserve), "near priority floor survives");
+		assertEquals(250_000, pacer.remainingStreamingHeadroomNs(4_750_001));
+		pacer.beginFrameWork(6_000_001);
+		assertFalse(pacer.reserveUploadSlice(false));
+		pacer.resolveStreamingDeadlineNs(4, true, 1_000_000, 6_000_001);
+		pacer.recordStreamingWork(1_200_000);
+		pacer.recordUploadBacklog();
+		pacer.reset();
+		pacer.beginFrameWork(8_000_001);
+		assertFalse(pacer.reserveUploadSlice(false));
+	}
+
+	@Test
 	void drainingStagingRequiresRenewedPressureEveryFrame() {
 		var pacer = new FrameBudgetPacer();
 		pacer.beginFrameWork(1);

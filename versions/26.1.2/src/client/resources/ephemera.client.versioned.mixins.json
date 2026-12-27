@@ -5,6 +5,8 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.GlCommandEncoderDxgiMixin",
+    "backend.GlDeviceDxgiSwapMixin",
     "engine.CameraFluidFastMixin",
     "engine.FeatureRenderDispatcherModelsMixin",
     "engine.LightmapMixin",

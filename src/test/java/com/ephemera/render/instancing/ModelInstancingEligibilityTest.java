@@ -58,7 +58,7 @@ final class ModelInstancingEligibilityTest {
 		org.junit.jupiter.api.Assumptions.assumeTrue(InstancedGpu.drawsBlendedModels());
 		var field = InstancedGpu.class.getDeclaredField("CLASSES");
 		field.setAccessible(true);
-		var classes = (Map<RenderType, Integer>) field.get(null);
+		var classes = (com.ephemera.core.render.RenderTypeMemo<RenderType, Integer>) field.get(null);
 		RenderType solid = RenderTypes.entitySolid(Identifier.withDefaultNamespace("test"));
 		RenderType layer = RenderTypes.entityTranslucent(Identifier.withDefaultNamespace("test"));
 		try {

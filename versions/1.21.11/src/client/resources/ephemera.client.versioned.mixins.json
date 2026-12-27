@@ -5,6 +5,8 @@
   "compatibilityLevel": "JAVA_21",
   "plugin": "com.ephemera.mixin.EphemeraClientMixinPlugin",
   "client": [
+    "backend.GlCommandEncoderDxgiMixin",
+    "backend.RenderSystemDxgiSwapMixin",
     "engine.FeatureRenderDispatcherModelsMixin",
     "engine.RecorderSwapMixin",
     "fastwrite.ItemQuadMixin",

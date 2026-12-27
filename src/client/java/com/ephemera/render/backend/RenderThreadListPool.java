@@ -5,6 +5,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.BiConsumer;
 
 /**
  * Small render-thread-only pool of empty {@link ArrayList}s for
@@ -29,6 +30,8 @@ public final class RenderThreadListPool {
 	private static int count;
 	private static volatile Thread renderThread;
 	private static int featureGroupGate = -1; // -1 = unknown, 1 = allowed, 0 = foreign mixins
+	/** Shared zero-allocation {@code Map.forEach} action for clearing non-empty feature-group lists. */
+	public static final BiConsumer<Object, List<?>> CLEAR_FOR_REUSE_ENTRY = (k, list) -> clearForReuse(list);
 
 	private RenderThreadListPool() {}
 

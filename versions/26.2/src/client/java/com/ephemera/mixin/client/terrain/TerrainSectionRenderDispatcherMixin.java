@@ -9,6 +9,7 @@ import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.core.terrain.StagingUploadBudget;
 import com.ephemera.mixin.client.backend.StagingBufferUsageAccessor;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.pacing.StagingFlushState;
 import com.ephemera.render.terrain.ChunkRenderBatcher;
 import com.ephemera.render.terrain.SectionDispatcherEpoch;
@@ -61,6 +62,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 	@Unique private int ephemera$epoch;
 	@Unique private TerrainUploadQueue ephemera$uploads;
 	@Unique private ExecutorService ephemera$dedicatedChunkPool;
+	@Unique private long ephemera$uploadStartNs;
 
 	@Unique private static final AtomicLong EPHEMERA$CHUNK_BUILD_THREAD = new AtomicLong();
 	// Reusable rotated layer order for the paced upload (<= 4 layers; render-thread confined).
@@ -97,8 +99,21 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		try {
 			int threads = ChunkBuildExecutor.threads(configured, bufferPool.getFreeBufferCount(),
 				Runtime.getRuntime().availableProcessors());
+			if (configured == 0) {
+				int autoCap = Integer.getInteger("ephemera.chunkBuildAutoCap", 0);
+				if (autoCap > 0 && threads > autoCap) {
+					threads = autoCap;
+				}
+			}
 			ChunkBuildExecutor pool = new ChunkBuildExecutor(threads, r -> {
-				Thread t = new Thread(r, "Ephemera-ChunkBuild-" + EPHEMERA$CHUNK_BUILD_THREAD.incrementAndGet());
+				Thread t = new Thread(() -> {
+					com.ephemera.platform.Win32DisplayRuntime.configureBackgroundWorkerThread();
+					try {
+						r.run();
+					} finally {
+						com.ephemera.platform.Win32DisplayRuntime.unregisterBackgroundWorkerThread();
+					}
+				}, "Ephemera-ChunkBuild-" + EPHEMERA$CHUNK_BUILD_THREAD.incrementAndGet());
 				t.setDaemon(true);
 				t.setPriority(Thread.NORM_PRIORITY - 1);
 				return t;
@@ -120,6 +135,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 
 	@Inject(method = "uploadTerrainBuffersToGpu", at = @At("HEAD"), cancellable = true)
 	private void ephemera$pacedUploadTerrainBuffers(CallbackInfo ci) {
+		long uplStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
+		ephemera$uploadStartNs = uplStart;
 		if (this.stagingBuffer instanceof SlabStagingBuffer slabs) {
 			slabs.frameTick(RenderSystem.getDevice().createCommandEncoder());
 		}
@@ -144,6 +161,7 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 		if (totalStaged == 0 && !DirectMeshletUploads.hasPending()) {
 			if (ephemera$uploads != null) ephemera$uploads.clear();
 			if (!anySkipped && !UberGpuBufferHysteresis.hasExpiredFreeHeaps(System.nanoTime())) {
+				ephemera$uploadStartNs = 0L;
 				ci.cancel();
 			}
 			return;
@@ -161,6 +179,19 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 			if (!heldLock) {
 				this.copyLock.unlock();
 			}
+			if (ci.isCancelled() && uplStart != 0L) {
+				ephemera$uploadStartNs = 0L;
+				FrameStallDiagnostics.addUploadNs(System.nanoTime() - uplStart);
+			}
+		}
+	}
+
+	@Inject(method = "uploadTerrainBuffersToGpu", at = @At("RETURN"))
+	private void ephemera$endUploadTerrainBuffersDiag(CallbackInfo ci) {
+		long start = ephemera$uploadStartNs;
+		ephemera$uploadStartNs = 0L;
+		if (start != 0L) {
+			FrameStallDiagnostics.addUploadNs(System.nanoTime() - start);
 		}
 	}
 
@@ -247,7 +278,10 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 				completed = DirectMeshletUploads.drain(overflow ? queue : null, DirectMeshletPolicy.epoch());
 				if (directStart != 0L) budget.recordStreamingWork(directStart, System.nanoTime());
 			} finally {
-				if (overflow) queue.finish(completed);
+				if (overflow) {
+					queue.finish(completed);
+					if (queue.hasBacklog()) budget.recordUploadBacklog();
+				}
 				Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
 			}
 			ci.cancel();
@@ -297,6 +331,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					continue;
 				}
 				if (!emergency && completed != 0 && budget.remainingStreamingHeadroomNs(System.nanoTime()) <= 0L) {
+					// Even a small batch can run out of time between layers.
+					if (!overflow) budget.recordUploadBacklog();
 					break;
 				}
 				boolean createdNewHeap;
@@ -319,12 +355,17 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					}
 				}
 				if (chosen) completed |= 1 << layer;
+				stagedUber -= vStaged + iStaged;
 				if (createdNewHeap && !emergency) {
+					if (!overflow && stagedUber > 0) budget.recordUploadBacklog();
 					break;
 				}
 			}
 		} finally {
-			if (overflow) queue.finish(completed);
+			if (overflow) {
+				queue.finish(completed);
+				if (queue.hasBacklog()) budget.recordUploadBacklog();
+			}
 			Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
 		}
 		ci.cancel();

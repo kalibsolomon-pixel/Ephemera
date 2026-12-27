@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.pacing.FrameBudgetPacer;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.terrain.SectionUpdateTrackerFrameCache;
 import com.ephemera.render.terrain.TerrainTopology;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
@@ -50,7 +51,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *   <li><b>O(1) steady-frame skip</b>: when no {@code SectionDirtyState} has become dirty and
  *       {@code visibleSections} is unchanged since the last clean scan, skips both
  *       {@code new RenderRegionCache()} and the 2,000+ element {@code visibleSections} walk.</li>
- *   <li><b>Unified single-deadline streaming cap</b>: shares one per-frame deadline with Vulkan
+ *   <li><b>Unified single-deadline streaming cap</b>: shares one per-frame deadline with terrain
  *       mesh uploads via {@link EphemeraPacerRuntime#currentStreamingDeadlineNs()}, prioritizing
  *       player-driven block edits (unconditional bypass) and nearby sections ({@code <= 2} sections
  *       from camera) while preventing non-player snapshot bursts from blowing the frame budget.</li>
@@ -114,7 +115,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 	@Unique private boolean ephemera$streamingBudgetActive;
 	@Unique private boolean ephemera$nonPlayerBudgetExhausted;
 	@Unique private @Nullable FrameBudgetPacer ephemera$frameBudget;
-	@Unique private boolean ephemera$reserveVulkanUploadSlice;
+	@Unique private boolean ephemera$reserveUploadSlice;
 	@Unique private int ephemera$nearPriorityFloor;
 	@Unique private int ephemera$camSectionX;
 	@Unique private int ephemera$camSectionY;
@@ -357,14 +358,14 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			FrameBudgetPacer pacer = EphemeraPacerRuntime.budget();
 			this.ephemera$frameBudget = pacer;
 			this.ephemera$streamingBudgetActive = true;
-			this.ephemera$reserveVulkanUploadSlice = VulkanMeshTerrainEngine.get().isAvailable();
+			this.ephemera$reserveUploadSlice = pacer.reserveUploadSlice(VulkanMeshTerrainEngine.get().isAvailable());
 			int cappedFps = pacer.effectiveTargetFps();
 			this.ephemera$nearPriorityFloor = pacer.sharingOptionalWork() && EphemeraPacerRuntime.frameHadGameTick()
 				? 1 : cappedFps > 0 ? EPHEMERA$NEAR_FLOOR_CAPPED : EPHEMERA$NEAR_FLOOR_UNCAPPED;
 		} else {
 			this.ephemera$frameBudget = null;
 			this.ephemera$streamingBudgetActive = false;
-			this.ephemera$reserveVulkanUploadSlice = false;
+			this.ephemera$reserveUploadSlice = false;
 			this.ephemera$nearPriorityFloor = EPHEMERA$NEAR_FLOOR_UNCAPPED;
 		}
 		// No cache allocation here: it happens lazily on the first dirty section's createRegion.
@@ -421,7 +422,9 @@ abstract class LevelExtractorSectionUpdatesMixin {
 		long t0 = System.nanoTime();
 		RenderSectionRegion region = original.call(cache, level, sectionNode);
 		FrameBudgetPacer pacer = this.ephemera$frameBudget;
-		(pacer != null ? pacer : EphemeraPacerRuntime.budget()).recordStreamingWork(t0, System.nanoTime());
+		long end = System.nanoTime();
+		(pacer != null ? pacer : EphemeraPacerRuntime.budget()).recordStreamingWork(t0, end);
+		if (FrameStallDiagnostics.isEnabled()) FrameStallDiagnostics.addRegionSnapshotNs(end - t0);
 		return region;
 	}
 
@@ -451,7 +454,7 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			pacer.recordSnapshotThrottled();
 			return false;
 		}
-		if (pacer.hasSnapshotStreamingHeadroom(this.ephemera$reserveVulkanUploadSlice)) {
+		if (pacer.hasSnapshotStreamingHeadroom(this.ephemera$reserveUploadSlice)) {
 			return true;
 		}
 		long node = section.getSectionNode();
@@ -472,8 +475,8 @@ abstract class LevelExtractorSectionUpdatesMixin {
 			}
 		}
 		int floor = nearby ? this.ephemera$nearPriorityFloor : 1;
-		boolean allowed = pacer.allowSnapshotStreamingWork(floor, this.ephemera$reserveVulkanUploadSlice);
-		if (!allowed && pacer.isSnapshotBudgetExhausted(this.ephemera$nearPriorityFloor, this.ephemera$reserveVulkanUploadSlice)) {
+		boolean allowed = pacer.allowSnapshotStreamingWork(floor, this.ephemera$reserveUploadSlice);
+		if (!allowed && pacer.isSnapshotBudgetExhausted(this.ephemera$nearPriorityFloor, this.ephemera$reserveUploadSlice)) {
 			this.ephemera$nonPlayerBudgetExhausted = true;
 		}
 		return allowed;

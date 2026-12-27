@@ -21,6 +21,7 @@ import org.lwjgl.vulkan.VkQueue;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lwjgl.vulkan.KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR;
 import static org.lwjgl.vulkan.VK10.VK_SUCCESS;
@@ -34,13 +35,33 @@ final class PresentPipelineOrderTest {
 	private final AtomicLong submitEndNs = new AtomicLong();
 	private final AtomicLong presentStartNs = new AtomicLong();
 	private volatile long submitDelayMs;
+	private volatile RuntimeException submitFailure;
+	private volatile RuntimeException waitQueueIdleFailure;
 	private volatile int presentResult = VK_SUCCESS;
 	private volatile CountDownLatch presentGate;
+	private volatile CountDownLatch presentEntered;
+	private volatile CountDownLatch submitGate;
+	private volatile CountDownLatch submitFailedLatch;
 
 	private final VulkanAsyncPresenter.Backend queue = new VulkanAsyncPresenter.Backend() {
 		@Override
 		public void submit(VulkanQueue.Submission submission) {
+			CountDownLatch gate = submitGate;
+			if (gate != null) {
+				try {
+					gate.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
 			sleep(submitDelayMs);
+			RuntimeException fail = submitFailure;
+			if (fail != null) {
+				calls.add("submit-fail");
+				CountDownLatch failed = submitFailedLatch;
+				if (failed != null) failed.countDown();
+				throw fail;
+			}
 			calls.add("submit");
 			submitEndNs.set(System.nanoTime());
 		}
@@ -49,6 +70,8 @@ final class PresentPipelineOrderTest {
 		public int present(VulkanAsyncPresenter.Jobs lane, VkQueue presentQueue, long swapchain, long semaphore,
 						   int imageIndex, long presentId) {
 			presentStartNs.set(System.nanoTime());
+			CountDownLatch entered = presentEntered;
+			if (entered != null) entered.countDown();
 			CountDownLatch gate = presentGate;
 			if (gate != null) {
 				try {
@@ -66,6 +89,15 @@ final class PresentPipelineOrderTest {
 			calls.add("acquire " + semaphore);
 			return VulkanAsyncPresenter.pack(VK_SUCCESS, nextImage.getAndIncrement());
 		}
+
+		@Override
+		public void waitQueueIdle(VkQueue q) {
+			calls.add("waitQueueIdle");
+			RuntimeException fail = waitQueueIdleFailure;
+			if (fail != null) {
+				throw fail;
+			}
+		}
 	};
 
 	@BeforeEach
@@ -81,7 +113,14 @@ final class PresentPipelineOrderTest {
 	void restore() throws Throwable {
 		CountDownLatch gate = presentGate;
 		if (gate != null) gate.countDown();
-		VulkanAsyncPresenter.awaitIdle();
+		CountDownLatch sGate = submitGate;
+		if (sGate != null) sGate.countDown();
+		waitQueueIdleFailure = null;
+		submitFailure = null;
+		try {
+			VulkanAsyncPresenter.awaitIdle();
+		} catch (Throwable ignored) {
+		}
 		VulkanAsyncPresenter.stopWorkersForTest();
 		VulkanAsyncPresenter.useTestHooks(null, null);
 		VulkanAsyncPresenter.resetForTest();
@@ -231,6 +270,203 @@ final class PresentPipelineOrderTest {
 		assertFalse(VulkanAsyncPresenter.awaitPresentDone(), "nothing left to wait for");
 		assertEquals(0, presentGate.getCount());
 		release.join(1000L);
+	}
+
+	@Test
+	void clearingDualQueueIdlesPreviousPresentationQueue() throws Exception {
+		VkQueue lane1 = allocate(VkQueue.class);
+		VulkanAsyncPresenter.setDualQueue(lane1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 8L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 1, 301L, 2, 0L);
+		VulkanAsyncPresenter.harvest();
+		calls.clear();
+		VulkanAsyncPresenter.setDualQueue(null);
+		assertEquals(List.of("waitQueueIdle"), calls);
+	}
+
+	@Test
+	void failedSubmitDoesNotAuthorizePresentOrAcquire() throws Exception {
+		VulkanAsyncPresenter.setDualQueue(allocate(VkQueue.class));
+		submitGate = new CountDownLatch(1);
+		submitFailure = new IllegalStateException("synthetic submit failure");
+		VulkanAsyncPresenter.enqueueSubmit(null, 9L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 2, 302L, 3, 0L);
+		submitGate.countDown();
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::harvest);
+		assertFalse(calls.stream().anyMatch(c -> c.startsWith("present")), calls.toString());
+		assertFalse(calls.stream().anyMatch(c -> c.startsWith("acquire")), calls.toString());
+		assertFalse(VulkanAsyncPresenter.acquired());
+		List<Integer> drained = new ArrayList<>();
+		assertEquals(0, VulkanAsyncPresenter.drainAcquires(drained::add));
+	}
+
+	@Test
+	void earlyErrorConsumptionDoesNotHangDualQueuePresentOrAdvanceWatermark() throws Exception {
+		VulkanAsyncPresenter.setDualQueue(allocate(VkQueue.class));
+		presentEntered = new CountDownLatch(1);
+		presentGate = new CountDownLatch(1);
+		// Frame 10 succeeds and blocks lane 1 inside present.
+		VulkanAsyncPresenter.enqueueSubmit(null, 10L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 0L, -1, 0L);
+		assertTrue(presentEntered.await(3, TimeUnit.SECONDS), "lane 1 did not enter present");
+
+		// Frame 11 fails on lane 0 while its present is queued behind frame 10 on lane 1.
+		submitGate = new CountDownLatch(1);
+		submitFailedLatch = new CountDownLatch(1);
+		submitFailure = new IllegalStateException("device lost during submit 11");
+		VulkanAsyncPresenter.enqueueSubmit(null, 11L);
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 101L, 1, 303L, 4, 0L);
+		submitGate.countDown();
+		assertTrue(submitFailedLatch.await(3, TimeUnit.SECONDS), "lane 0 did not run failing submit");
+
+		// Wait until lane 0 has published asyncError + submitFailed and finished the slot.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+		boolean consumed = false;
+		while (!consumed && System.nanoTime() < deadline) {
+			try {
+				VulkanAsyncPresenter.enqueueSubmit(null, 12L);
+			} catch (IllegalStateException expected) {
+				consumed = true;
+			}
+		}
+		assertTrue(consumed, "render thread did not observe submit failure");
+
+		// Even if submitFailure is cleared and another submit is attempted after asyncError was consumed,
+		// sticky submitFailed must reject the new enqueue with the retained root cause and block frame 11's
+		// present without hanging lane 1.
+		Throwable originalFailure = submitFailure;
+		submitFailure = null;
+		IllegalStateException rejected = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.enqueueSubmit(null, 13L));
+		assertEquals(originalFailure, rejected.getCause());
+		presentGate.countDown();
+
+		long idleStart = System.nanoTime();
+		VulkanAsyncPresenter.awaitIdle();
+		assertTrue(System.nanoTime() - idleStart < TimeUnit.SECONDS.toNanos(2), "awaitIdle hung after early error consumption");
+		assertFalse(calls.stream().anyMatch(c -> c.startsWith("present 1 ")), "failed submit authorized present 1: " + calls);
+		assertFalse(calls.stream().anyMatch(c -> c.startsWith("acquire 303")), "failed submit authorized acquire: " + calls);
+		// Already-published submit 10 stays submitted, while unpublished submit 11+ must never pass awaitSubmitted().
+		assertTrue(VulkanAsyncPresenter.isSubmitted(10L));
+		VulkanAsyncPresenter.awaitSubmitted(10L);
+		assertFalse(VulkanAsyncPresenter.isSubmitted(11L));
+		IllegalStateException err11 = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(11L));
+		assertEquals(originalFailure, err11.getCause());
+		assertFalse(VulkanAsyncPresenter.isSubmitted(13L));
+		IllegalStateException err13 = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(13L));
+		assertEquals(originalFailure, err13.getCause());
+	}
+
+	@Test
+	void dualQueueTeardownPropagatesWaitQueueIdleFailure() throws Exception {
+		VulkanAsyncPresenter.setDualQueue(allocate(VkQueue.class));
+		waitQueueIdleFailure = new IllegalStateException("vkQueueWaitIdle failed with VkResult -4");
+		assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.setDualQueue(null));
+		assertFalse(VulkanAsyncPresenter.isDualQueueActive());
+	}
+
+	@Test
+	void blockedWorkerHitsBoundedDeadlineInsteadOfHangingForever() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(80);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 20L);
+		long start = System.nanoTime();
+		try {
+			IllegalStateException ex = assertThrows(IllegalStateException.class, () -> VulkanAsyncPresenter.awaitSubmitted(20L));
+			long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+			assertTrue(elapsedMs < 1500L, "awaitSubmitted waited too long: " + elapsedMs + " ms");
+			assertTrue(ex.getMessage().contains("Timed out") && ex.getMessage().contains("lane0="), ex.getMessage());
+			assertFalse(VulkanAsyncPresenter.isIdle(), "worker is still blocked inside submit");
+			assertFalse(VulkanAsyncPresenter.isSubmitted(20L), "timed-out submit must not be reported submitted");
+		} finally {
+			submitGate.countDown();
+		}
+		// Once unblocked, the lane drains cleanly and still does not publish the failed index.
+		VulkanAsyncPresenter.awaitIdle();
+		assertTrue(VulkanAsyncPresenter.isIdle());
+		assertFalse(VulkanAsyncPresenter.isSubmitted(20L), "sticky submitFailed must keep empty queue unpublished");
+	}
+
+	@Test
+	void chainedTeardownAfterWorkerTimeoutFailsFast() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(30);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(120);
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(20);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 21L);
+		try {
+			// First wait hits the normal timeout and arms workerTimedOut.
+			assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+			// Three chained teardown waits must fail fast using hungTeardownTimeoutNs (~60 ms) instead of 3x normal (~360 ms).
+			long chainedStart = System.nanoTime();
+			for (int i = 0; i < 3; i++) {
+				assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+			}
+			long chainedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - chainedStart);
+			assertTrue(chainedMs < 250L, "chained teardown waits took too long (expected ~60 ms): " + chainedMs + " ms");
+			assertTrue(VulkanAsyncPresenter.isWorkerTimedOut(), "workerTimedOut must be armed after timeout");
+		} finally {
+			submitGate.countDown();
+		}
+		VulkanAsyncPresenter.awaitIdle();
+		assertTrue(VulkanAsyncPresenter.isIdle());
+		assertFalse(VulkanAsyncPresenter.isWorkerTimedOut(), "workerTimedOut must clear once lanes go idle");
+	}
+
+	@Test
+	void workerTimedOutClearsEvenOnAlreadyIdleEarlyReturn() {
+		VulkanAsyncPresenter.workerWaitWarnNs = TimeUnit.MILLISECONDS.toNanos(20);
+		VulkanAsyncPresenter.workerWaitTimeoutNs = TimeUnit.MILLISECONDS.toNanos(60);
+		VulkanAsyncPresenter.hungTeardownTimeoutNs = TimeUnit.MILLISECONDS.toNanos(20);
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 22L);
+		assertThrows(IllegalStateException.class, VulkanAsyncPresenter::awaitIdle);
+		assertTrue(VulkanAsyncPresenter.isWorkerTimedOut());
+		submitGate.countDown();
+		// Wait until worker finishes on its own so awaitIdle takes the fast early-return branch.
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+		while (!VulkanAsyncPresenter.isIdle() && System.nanoTime() < deadline) {
+			sleep(5L);
+		}
+		assertTrue(VulkanAsyncPresenter.isIdle());
+		VulkanAsyncPresenter.awaitIdle();
+		assertFalse(VulkanAsyncPresenter.isWorkerTimedOut(), "early-return awaitIdle must clear stale workerTimedOut");
+	}
+
+	@Test
+	void stickyTerminalSubmitErrorSurvivesAwaitIdleAndRejectsSubsequentEnqueuesAndAwaits() {
+		IllegalStateException rootCause = new IllegalStateException("synthetic OOM/device-lost");
+		submitFailure = rootCause;
+		VulkanAsyncPresenter.enqueueSubmit(null, 30L);
+		RuntimeException first = assertThrows(RuntimeException.class, VulkanAsyncPresenter::awaitIdle);
+		assertEquals(rootCause, first);
+		assertTrue(VulkanAsyncPresenter.isSubmitFailed());
+		assertEquals(rootCause, VulkanAsyncPresenter.terminalSubmitError());
+
+		// Subsequent enqueueSubmit must reject immediately with the retained original cause instead of silently dropping work.
+		IllegalStateException onEnqueue = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.enqueueSubmit(null, 31L));
+		assertEquals(rootCause, onEnqueue.getCause());
+
+		// Subsequent awaitSubmitted on unpublished indices must also surface the retained original cause.
+		IllegalStateException onAwait = assertThrows(IllegalStateException.class,
+			() -> VulkanAsyncPresenter.awaitSubmitted(30L));
+		assertEquals(rootCause, onAwait.getCause());
+	}
+
+	@Test
+	void isSubmitPendingForTracksLiveLane0RetriesUntilPublishedOrFailed() throws Exception {
+		submitGate = new CountDownLatch(1);
+		VulkanAsyncPresenter.enqueueSubmit(null, 40L);
+		try {
+			assertTrue(VulkanAsyncPresenter.isSubmitPendingFor(40L), "live queued Lane 0 submit must report pending");
+			assertFalse(VulkanAsyncPresenter.isSubmitPendingFor(Long.MIN_VALUE));
+		} finally {
+			submitGate.countDown();
+		}
+		VulkanAsyncPresenter.awaitSubmitted(40L);
+		assertFalse(VulkanAsyncPresenter.isSubmitPendingFor(40L), "published submit must no longer report pending");
 	}
 
 	@Test

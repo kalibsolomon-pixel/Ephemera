@@ -30,3 +30,7 @@ accessible	field	net/minecraft/client/renderer/feature/ModelFeatureRenderer$Stor
 accessible	field	com/mojang/blaze3d/opengl/GlBuffer	handle	I
 accessible	method	net/minecraft/world/entity/Display$TextDisplay	getFlags	()B
 accessible	class	com/mojang/blaze3d/framegraph/FrameGraphBuilder$Handle
+accessible	class	net/minecraft/client/multiplayer/ClientChunkCache$Storage
+accessible	method	net/minecraft/client/multiplayer/ClientChunkCache$Storage	inRange	(II)Z
+accessible	method	net/minecraft/client/multiplayer/ClientChunkCache$Storage	getIndex	(II)I
+accessible	method	net/minecraft/client/multiplayer/ClientChunkCache$Storage	getChunk	(I)Lnet/minecraft/world/level/chunk/LevelChunk;

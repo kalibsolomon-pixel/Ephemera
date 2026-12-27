@@ -1,6 +1,9 @@
 package com.ephemera.mixin.common.worldgen;
 
 import com.ephemera.engine.worldgen.ChunkDensityMapper;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseRouter;
@@ -14,26 +17,23 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
  * Caches {@link NoiseChunk}'s {@code interpolators} list as a flat array and caches the
  * {@code this::wrapNew} method reference so chunk noise fill never allocates {@code ArrayList$Itr}
- * objects or per-call {@code NoiseChunk$$Lambda} closures (~220 MB across worldgen).
+ * objects or per-call {@code NoiseChunk$$Lambda} closures (~220 MB across worldgen). Falls back
+ * transparently to vanilla iteration if companion {@link NoiseInterpolatorAccess} is absent.
  */
 @Mixin(NoiseChunk.class)
 abstract class NoiseChunkFastMixin {
 	@Shadow @Final private List<NoiseChunk.NoiseInterpolator> interpolators;
 	@Shadow @Final private Map<DensityFunction, DensityFunction> wrapped;
-	@Shadow private int cellStartBlockX;
-	@Shadow private int cellStartBlockY;
-	@Shadow private int cellStartBlockZ;
-	@Shadow private int inCellX;
-	@Shadow private int inCellY;
-	@Shadow private int inCellZ;
-	@Shadow private long interpolationCounter;
 
 	@Shadow
 	private DensityFunction wrapNew(DensityFunction function) {
@@ -41,6 +41,7 @@ abstract class NoiseChunkFastMixin {
 	}
 
 	@Unique private NoiseInterpolatorAccess[] ephemera$interps;
+	@Unique private int ephemera$interpsListSize = -1;
 	@Unique private final Function<DensityFunction, DensityFunction> ephemera$wrapFn = this::wrapNew;
 
 	@Redirect(method = "<init>", at = @At(value = "INVOKE",
@@ -66,11 +67,11 @@ abstract class NoiseChunkFastMixin {
 
 	@Unique
 	private NoiseInterpolatorAccess[] ephemera$interps() {
-		NoiseInterpolatorAccess[] arr = this.ephemera$interps;
-		if (arr == null || arr.length != this.interpolators.size()) {
-			arr = ephemera$refreshInterps();
+		int size = this.interpolators.size();
+		if (this.ephemera$interpsListSize != size) {
+			return ephemera$refreshInterps();
 		}
-		return arr;
+		return this.ephemera$interps;
 	}
 
 	@Unique
@@ -79,59 +80,90 @@ abstract class NoiseChunkFastMixin {
 		int n = list.size();
 		NoiseInterpolatorAccess[] arr = new NoiseInterpolatorAccess[n];
 		for (int i = 0; i < n; i++) {
-			arr[i] = (NoiseInterpolatorAccess) (Object) list.get(i);
+			Object elem = list.get(i);
+			if (!(elem instanceof NoiseInterpolatorAccess access)) {
+				this.ephemera$interps = null;
+				this.ephemera$interpsListSize = n;
+				return null;
+			}
+			arr[i] = access;
 		}
 		this.ephemera$interps = arr;
+		this.ephemera$interpsListSize = n;
 		return arr;
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Flat array iteration avoids per-call ArrayList iterator overhead during chunk noise fill.
-	 */
-	@Overwrite
-	public void updateForY(int y, double delta) {
-		this.inCellY = y - this.cellStartBlockY;
+	@WrapOperation(
+		method = "updateForY",
+		at = @At(value = "INVOKE", target = "Ljava/util/List;iterator()Ljava/util/Iterator;")
+	)
+	private Iterator<NoiseChunk.NoiseInterpolator> ephemera$fastUpdateForY(
+		List<NoiseChunk.NoiseInterpolator> list,
+		Operation<Iterator<NoiseChunk.NoiseInterpolator>> original,
+		@Local(argsOnly = true) double delta
+	) {
 		NoiseInterpolatorAccess[] arr = ephemera$interps();
+		if (arr == null) {
+			return original.call(list);
+		}
 		for (int i = 0, n = arr.length; i < n; i++) {
 			arr[i].ephemera$updateForY(delta);
 		}
+		return Collections.emptyIterator();
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Flat array iteration avoids per-call ArrayList iterator overhead during chunk noise fill.
-	 */
-	@Overwrite
-	public void updateForX(int x, double delta) {
-		this.inCellX = x - this.cellStartBlockX;
+	@WrapOperation(
+		method = "updateForX",
+		at = @At(value = "INVOKE", target = "Ljava/util/List;iterator()Ljava/util/Iterator;")
+	)
+	private Iterator<NoiseChunk.NoiseInterpolator> ephemera$fastUpdateForX(
+		List<NoiseChunk.NoiseInterpolator> list,
+		Operation<Iterator<NoiseChunk.NoiseInterpolator>> original,
+		@Local(argsOnly = true) double delta
+	) {
 		NoiseInterpolatorAccess[] arr = ephemera$interps();
+		if (arr == null) {
+			return original.call(list);
+		}
 		for (int i = 0, n = arr.length; i < n; i++) {
 			arr[i].ephemera$updateForX(delta);
 		}
+		return Collections.emptyIterator();
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Flat array iteration eliminates 98,304 ArrayList$Itr loops per chunk.
-	 */
-	@Overwrite
-	public void updateForZ(int z, double delta) {
-		this.inCellZ = z - this.cellStartBlockZ;
-		this.interpolationCounter++;
+	@WrapOperation(
+		method = "updateForZ",
+		at = @At(value = "INVOKE", target = "Ljava/util/List;iterator()Ljava/util/Iterator;")
+	)
+	private Iterator<NoiseChunk.NoiseInterpolator> ephemera$fastUpdateForZ(
+		List<NoiseChunk.NoiseInterpolator> list,
+		Operation<Iterator<NoiseChunk.NoiseInterpolator>> original,
+		@Local(argsOnly = true) double delta
+	) {
 		NoiseInterpolatorAccess[] arr = ephemera$interps();
+		if (arr == null) {
+			return original.call(list);
+		}
 		for (int i = 0, n = arr.length; i < n; i++) {
 			arr[i].ephemera$updateForZ(delta);
 		}
+		return Collections.emptyIterator();
 	}
 
-	/**
-	 * @author Ephemera
-	 * @reason Flat array iteration avoids Consumer lambda dispatch per slice swap.
-	 */
-	@Overwrite
-	public void swapSlices() {
+	@WrapOperation(
+		method = "swapSlices",
+		at = @At(value = "INVOKE", target = "Ljava/util/List;forEach(Ljava/util/function/Consumer;)V")
+	)
+	private void ephemera$fastSwapSlices(
+		List<NoiseChunk.NoiseInterpolator> list,
+		Consumer<? super NoiseChunk.NoiseInterpolator> action,
+		Operation<Void> original
+	) {
 		NoiseInterpolatorAccess[] arr = ephemera$interps();
+		if (arr == null) {
+			original.call(list, action);
+			return;
+		}
 		for (int i = 0, n = arr.length; i < n; i++) {
 			arr[i].ephemera$swapSlices();
 		}

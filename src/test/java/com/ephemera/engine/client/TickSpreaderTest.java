@@ -58,6 +58,37 @@ final class TickSpreaderTest {
 	}
 
 	@Test
+	void exhaustedBudgetDelaysOnlyTexturesByOneFastFrame() {
+		frames(MS);
+		textures("1");
+		tick("1");
+		frame(MS);
+		frame(MS);
+		TickSpreader.frame(now += MS, level, true);
+		assertEquals(List.of("entities1", "ambience1", "particles1"), ran);
+		TickSpreader.frame(now += MS, level, true);
+		frame(MS);
+		assertEquals(List.of("entities1", "ambience1", "particles1", "textures1"), ran);
+	}
+
+	@Test
+	void extraTextureDelayCannotCrossTickOrSlowFrame() {
+		frames(MS);
+		textures("1");
+		frame(MS);
+		frame(MS);
+		TickSpreader.frame(now += MS, level, true);
+		assertTrue(ran.isEmpty());
+		TickSpreader.beforeTick(level);
+		assertEquals(List.of("textures1"), ran);
+		textures("2");
+		frame(MS);
+		frame(MS);
+		TickSpreader.frame(now += 5 * MS, level, true);
+		assertEquals(List.of("textures1", "textures2"), ran);
+	}
+
+	@Test
 	void fastFramesShareTheWork() {
 		frames(MS);
 		textures("1");

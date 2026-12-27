@@ -4,6 +4,7 @@ import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.pacing.VulkanReflexController;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 
 /**
  * Render-thread coordinator for Vulkan low-latency queue control: driver-native NVIDIA Reflex
@@ -11,9 +12,17 @@ import com.ephemera.render.pacing.EphemeraPacerRuntime;
  * emulation and Ultra 1-frame-in-flight mode.
  */
 public final class VulkanLowLatencyRuntime {
+	private static final int DXGI_BACKLOG_ENGAGE_STREAK = 4;
+	private static final int DXGI_BACKLOG_RELEASE_STREAK = 16;
+
 	private static final VulkanReflexController CONTROLLER = new VulkanReflexController();
 	private static VulkanEncoderBridge activeEncoder;
 	private static EphemeraConfig.VulkanLowLatencyMode lastMode = EphemeraConfig.VulkanLowLatencyMode.OFF;
+	private static boolean lastDxgiOwned;
+	private static boolean dxgiReflexEngaged;
+	private static boolean dxgiLastFrameReflexWaited;
+	private static int dxgiBacklogStreak;
+	private static int dxgiIdleStreak;
 
 	private VulkanLowLatencyRuntime() {}
 
@@ -28,19 +37,159 @@ public final class VulkanLowLatencyRuntime {
 	public static void registerEncoder(VulkanEncoderBridge encoder) {
 		if (activeEncoder != encoder) {
 			activeEncoder = encoder;
-			CONTROLLER.reset();
+			reset();
+			FrameStallDiagnostics.setBackendSnapshotter(VulkanLowLatencyRuntime::populateStallSnapshot);
 		}
 	}
 
 	public static void unregisterEncoder(VulkanEncoderBridge encoder) {
 		if (activeEncoder == encoder) {
 			activeEncoder = null;
-			CONTROLLER.reset();
+			reset();
+			FrameStallDiagnostics.setBackendSnapshotter(null);
 		}
 	}
 
 	public static void reset() {
 		CONTROLLER.reset();
+		lastDxgiOwned = false;
+		dxgiReflexEngaged = false;
+		dxgiLastFrameReflexWaited = false;
+		dxgiBacklogStreak = 0;
+		dxgiIdleStreak = 0;
+	}
+
+	/** Resets stale GPU/CPU Reflex timing whenever DXGI takes over or releases presentation ownership. */
+	public static void onPresentationPathChanged() {
+		reset();
+		lastDxgiOwned = VulkanDxgiAsyncPresenter.ownsCurrentFrame();
+	}
+
+	private static void syncDxgiOwnershipState(boolean dxgiOwned) {
+		if (dxgiOwned != lastDxgiOwned) {
+			reset();
+			lastDxgiOwned = dxgiOwned;
+		}
+	}
+
+	private static void populateStallSnapshot(long[] out) {
+		VulkanEncoderBridge enc = activeEncoder;
+		if (enc != null) {
+			long cur = enc.ephemera$currentSubmitIndex();
+			out[0] = cur > 0L ? cur - 1L : 0L;
+			out[1] = enc.ephemera$pollCompletedSubmitIndex();
+		}
+		if (VulkanDxgiAsyncPresenter.isActive()) {
+			out[2] = VulkanDxgiAsyncPresenter.renderSeq();
+			out[3] = VulkanDxgiAsyncPresenter.enqueuedSeq();
+			out[4] = VulkanDxgiAsyncPresenter.presentedSeq();
+			out[5] = VulkanDxgiAsyncPresenter.cachedCompletedD3dFence();
+		}
+	}
+
+	/**
+	 * Whether hardware Vulkan GPU timestamps should be recorded on this frame for Ephemera's
+	 * emulated Reflex controller or capped-frame GPU-busy submit pacing. Separate from
+	 * {@link #driverPacesFrame()} so capped/VSync frames on Radeon Anti-Lag keep GPU-time-aware
+	 * submit pacing, and DXGI frames under sustained GPU backlog or low FPS receive real hardware
+	 * GPU timing instead of relying solely on the timer-free fallback, while keeping zero timestamp
+	 * overhead at unbacklogged high FPS.
+	 */
+	public static boolean wantsHardwareGpuTimestamps(EphemeraConfig.VulkanLowLatencyMode mode) {
+		VulkanEncoderBridge enc = activeEncoder;
+		return wantsHardwareGpuTimestamps(
+			mode,
+			VulkanNativeLowLatency.available(),
+			VulkanAntiLag.available(),
+			EphemeraPacerRuntime.isUncappedThroughputFrame(),
+			VulkanDxgiAsyncPresenter.ownsCurrentFrame(),
+			VulkanDxgiAsyncPresenter.isLowFpsMode(),
+			VulkanAsyncPresenter.isDualQueueActive(),
+			enc != null && enc.ephemera$isGpuBacklogged()
+		);
+	}
+
+	/** Package-private decision matrix for deterministic unit testing without native drivers. */
+	static boolean wantsHardwareGpuTimestamps(
+		EphemeraConfig.VulkanLowLatencyMode mode,
+		boolean nativeReflexAvailable,
+		boolean antiLagAvailable,
+		boolean uncappedThroughput,
+		boolean dxgiOwned,
+		boolean dxgiLowFps,
+		boolean dualQueueActive,
+		boolean gpuBacklogged
+	) {
+		if (mode != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			return false;
+		}
+		if (nativeReflexAvailable) {
+			return false;
+		}
+		// Capped / VSync frames are timed by Ephemera's frame pacer (even on Radeon Anti-Lag),
+		// which reads estimatedGpuBusyNs() to schedule submissions before VBlank.
+		if (!uncappedThroughput) {
+			return true;
+		}
+		if (antiLagAvailable) {
+			return false;
+		}
+		if (dxgiOwned) {
+			return dxgiReflexEngaged || dxgiLowFps || gpuBacklogged;
+		}
+		if (dualQueueActive) {
+			return gpuBacklogged;
+		}
+		return true;
+	}
+
+	/** Package-private test helper exercising DXGI ownership transitions and backlog hysteresis. */
+	static boolean updateDxgiReflexStateForTest(boolean dxgiOwned, boolean backlogged, boolean lowFps) {
+		return updateDxgiReflexStateForTest(dxgiOwned, backlogged, lowFps, dxgiLastFrameReflexWaited);
+	}
+
+	static boolean updateDxgiReflexStateForTest(boolean dxgiOwned, boolean backlogged, boolean lowFps, boolean prevFrameWaited) {
+		syncDxgiOwnershipState(dxgiOwned);
+		boolean engaged = dxgiOwned && updateDxgiBacklogHysteresis(backlogged, lowFps, prevFrameWaited);
+		if (!engaged) {
+			dxgiLastFrameReflexWaited = false;
+		}
+		return engaged;
+	}
+
+	static void onModeChangedForTest(EphemeraConfig.VulkanLowLatencyMode mode) {
+		EphemeraConfig.VulkanLowLatencyMode effective = mode != null ? mode : EphemeraConfig.VulkanLowLatencyMode.OFF;
+		if (effective != lastMode) {
+			reset();
+			lastMode = effective;
+		}
+	}
+
+	private static boolean updateDxgiBacklogHysteresis(boolean backlogged, boolean lowFps, boolean prevFrameWaited) {
+		if (lowFps) {
+			dxgiReflexEngaged = true;
+			dxgiBacklogStreak = DXGI_BACKLOG_ENGAGE_STREAK;
+			dxgiIdleStreak = 0;
+			return true;
+		}
+		if (backlogged) {
+			dxgiIdleStreak = 0;
+			if (++dxgiBacklogStreak >= DXGI_BACKLOG_ENGAGE_STREAK) {
+				dxgiReflexEngaged = true;
+			}
+		} else if (dxgiReflexEngaged && prevFrameWaited) {
+			// Reflex actively paced the previous frame and kept the GPU queue shallow: hold
+			// engagement until the GPU genuinely finishes ahead of input without a Reflex wait.
+			dxgiBacklogStreak = 0;
+			dxgiIdleStreak = 0;
+		} else {
+			dxgiBacklogStreak = 0;
+			if (dxgiReflexEngaged && ++dxgiIdleStreak >= DXGI_BACKLOG_RELEASE_STREAK) {
+				dxgiReflexEngaged = false;
+				dxgiIdleStreak = 0;
+			}
+		}
+		return dxgiReflexEngaged;
 	}
 
 	/** Which low-latency path is pacing frames, for the Diagnostics page. */
@@ -55,6 +204,14 @@ public final class VulkanLowLatencyRuntime {
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			return "Off";
 		}
+		if (mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			if (VulkanDxgiAsyncPresenter.ownsCurrentFrame()) {
+				return "DXGI Async + Ephemera Reflex (auto)";
+			}
+			if (VulkanAsyncPresenter.isDualQueueActive()) {
+				return "Dual-Queue + Ephemera Reflex (auto)";
+			}
+		}
 		return mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA ? "Ultra 1-frame (emulated)" : "Ephemera Reflex (emulated)";
 	}
 
@@ -66,7 +223,8 @@ public final class VulkanLowLatencyRuntime {
 	/** True when the driver times the current frame. Radeon Anti-Lag leaves capped frames to the frame pacer. */
 	public static boolean driverPacesFrame() {
 		return VulkanNativeLowLatency.available()
-			|| VulkanAntiLag.available() && EphemeraPacerRuntime.isUncappedThroughputFrame();
+			|| (VulkanAntiLag.available() || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.ownsCurrentFrame())
+				&& EphemeraPacerRuntime.isUncappedThroughputFrame();
 	}
 
 	/** In place of {@link #awaitPreFrame} for capped frames. */
@@ -85,22 +243,51 @@ public final class VulkanLowLatencyRuntime {
 			// Runs for OFF too, so turning Reflex off reaches the driver.
 			return VulkanNativeLowLatency.sleep(mode);
 		}
-		if (VulkanAntiLag.available()) return VulkanAntiLag.sleep();
+		if (VulkanAntiLag.available()) {
+			VulkanEncoderBridge encoder = activeEncoder;
+			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
+			return VulkanAntiLag.sleep(backlogged);
+		}
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {
-				CONTROLLER.reset();
+				reset();
 				lastMode = EphemeraConfig.VulkanLowLatencyMode.OFF;
 			}
 			return false;
 		}
 		if (mode != lastMode) {
-			CONTROLLER.reset();
+			reset();
 			lastMode = mode;
+		}
+		boolean dxgiOwned = VulkanDxgiAsyncPresenter.ownsCurrentFrame();
+		syncDxgiOwnershipState(dxgiOwned);
+		if (dxgiOwned && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			VulkanEncoderBridge encoder = activeEncoder;
+			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
+			if (!updateDxgiBacklogHysteresis(backlogged, VulkanDxgiAsyncPresenter.isLowFpsMode(), dxgiLastFrameReflexWaited)) {
+				dxgiLastFrameReflexWaited = false;
+				return false;
+			}
+			// Sustained GPU backlog or low-FPS while DXGI owns frames: engage Ephemera's
+			// hardware-timestamped emulated Reflex pre-input wait.
+		} else if (VulkanAsyncPresenter.isDualQueueActive() && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			dxgiLastFrameReflexWaited = false;
+			VulkanEncoderBridge encoder = activeEncoder;
+			if (encoder == null || !encoder.ephemera$isGpuBacklogged()) {
+				return false;
+			}
+		} else {
+			dxgiLastFrameReflexWaited = false;
 		}
 		VulkanEncoderBridge encoder = activeEncoder;
 		if (encoder == null) {
+			dxgiLastFrameReflexWaited = false;
 			return false;
 		}
-		return encoder.ephemera$awaitPreFrameLowLatency(mode, nextFrameIsTick);
+		boolean waited = encoder.ephemera$awaitPreFrameLowLatency(mode, nextFrameIsTick);
+		if (dxgiOwned && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			dxgiLastFrameReflexWaited = waited;
+		}
+		return waited;
 	}
 }

@@ -49,8 +49,10 @@ public final class EphemeraConfig {
 	/** Uncapped OpenGL frames keep three submits in flight instead of two. */
 	public boolean backendGlThroughputQueue = true;
 	/**
-	 * Experimental: present and acquire on a second Vulkan queue so they overlap the next submit.
-	 * Needs a present-capable compute queue; swapchain images are then shared concurrently.
+	 * Opt in to presenting and acquiring on a second Vulkan queue. Keep single-queue presentation
+	 * by default for steadier frame times and compatibility with Radeon Anti-Lag 2.
+	 * Uses a present-capable compute queue on uncapped IMMEDIATE/MAILBOX surfaces (skipped in Ultra
+	 * or VSync modes, and cleanly disengages Radeon Anti-Lag 2); swapchain images are shared concurrently.
 	 */
 	public boolean backendVulkanDualQueuePresent = false;
 
@@ -114,8 +116,8 @@ public final class EphemeraConfig {
 	public boolean loadingSkipTitleFade = true;
 	public boolean loadingSkipLevelLoadDelay = true;
 	public boolean loadingFastIpPing = true;
-	/** Load classes and prepare the crash reporter beside the main thread. */
-	public boolean loadingParallelStartup = true;
+	/** Legacy setting retained for config compatibility. Concurrent class preloading is unsafe. */
+	public boolean loadingParallelStartup = false;
 	public boolean engineFastLighting = true;
 	public boolean engineFastChunkLookup = true;
 	public boolean engineFastCollisions = true;
@@ -159,6 +161,8 @@ public final class EphemeraConfig {
 	public boolean windowsBufferedRawMouseInput = true;
 	/** Opt-in fractional motion timing for Windows raw input and SDL. */
 	public boolean windowsMouseResampling = false;
+	/** Non-intrusive warning when sustained high mouse polling rates (>=2.5 kHz) correlate with input stalls. */
+	public boolean highPollingRateWarning = true;
 	public CaptureOptimizationMode captureOptimizationMode = CaptureOptimizationMode.AUTO;
 	public CaptureFpsCapMode captureFpsCapMode = CaptureFpsCapMode.OFF;
 

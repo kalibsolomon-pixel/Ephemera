@@ -89,6 +89,69 @@ public final class VulkanAsyncPresenter {
 	private static final long CAPTURE_SPIN_NS = 50_000L;
 	/** Safety-net park bound; every job completion unparks the waiter explicitly. */
 	private static final long PARK_NS = 1_000_000L;
+	/** Default warning threshold when waiting on a live async Vulkan worker (5 s). */
+	private static final long DEFAULT_WORKER_WAIT_WARN_NS = 5_000_000_000L;
+	/** Default hard timeout when waiting on a live async Vulkan worker stuck in a driver call (15 s). */
+	private static final long DEFAULT_WORKER_WAIT_TIMEOUT_NS = 15_000_000_000L;
+	/** Short timeout for subsequent teardown waits once a worker has already hit a hard timeout. */
+	private static final long DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS = 100_000_000L;
+	/** Bounded vkAcquireNextImageKHR timeout (default 1 s so stalled WSI recovers via swapchain recreate instead of freezing 5 s). */
+	private static final long ACQUIRE_TIMEOUT_NS = Math.max(250L, Math.min(10_000L,
+		Long.getLong("ephemera.vulkan.acquireTimeoutMs", 1_000L))) * 1_000_000L;
+	/** Threshold above which separate present/acquire native durations are logged for stall attribution. */
+	private static final long SLOW_WSI_CALL_NS = 50_000_000L;
+	/** Rate-limit slow-WSI warnings so a locked/occluded window never spams logs. */
+	private static final long SLOW_WSI_WARN_COOLDOWN_NS = 5_000_000_000L;
+	private static final java.util.concurrent.atomic.AtomicLong LAST_SLOW_WSI_WARN_NS = new java.util.concurrent.atomic.AtomicLong();
+
+	/** Returns the configured bounded timeout (ns) for both async and synchronous swapchain acquisition. */
+	public static long acquireTimeoutNs() {
+		return ACQUIRE_TIMEOUT_NS;
+	}
+
+	/**
+	 * Converts a synchronous {@code vkAcquireNextImageKHR} result for vanilla recovery: a bounded
+	 * {@code VK_TIMEOUT} is mapped to {@code VK_ERROR_OUT_OF_DATE_KHR} so every supported Vulkan
+	 * version (26.2–26.4.1) recovers via {@code SurfaceException} instead of throwing fatal
+	 * {@code IllegalStateException}.
+	 */
+	public static int mapSyncAcquireResult(int vkResult) {
+		return vkResult == VK12.VK_TIMEOUT ? KHRSwapchain.VK_ERROR_OUT_OF_DATE_KHR : vkResult;
+	}
+
+	/**
+	 * Returns {@code true} when a DXGI-to-WSI handoff that drained stale pre-acquired images must
+	 * immediately invalidate the swapchain (throwing recoverable {@code SurfaceException}) because
+	 * draining failed ({@code < 0}) or consumed all spare swapchain images.
+	 */
+	public static boolean shouldInvalidateSwapchainAfterDrain(int drainedStale, int swapchainImageCount, int surfaceMinImages) {
+		if (drainedStale < 0) {
+			return true;
+		}
+		if (drainedStale == 0) {
+			return false;
+		}
+		int spare = swapchainImageCount - Math.max(1, surfaceMinImages);
+		return drainedStale >= Math.max(1, spare);
+	}
+
+	static boolean shouldLogSlowWsi(long nowNs) {
+		long prev = LAST_SLOW_WSI_WARN_NS.get();
+		return (prev == 0L || nowNs - prev >= SLOW_WSI_WARN_COOLDOWN_NS)
+			&& LAST_SLOW_WSI_WARN_NS.compareAndSet(prev, nowNs);
+	}
+	/** Single park step larger than 1 s is treated as OS sleep/resume, charging 100 ms (at most 2 per wait). */
+	private static final long SLEEP_JUMP_THRESHOLD_NS = 1_000_000_000L;
+	private static final long SLEEP_JUMP_CHARGE_NS = 100_000_000L;
+	private static final int MAX_SLEEP_JUMPS = 2;
+	/** Package-private for deterministic timeout tests. */
+	static volatile long workerWaitWarnNs = DEFAULT_WORKER_WAIT_WARN_NS;
+	static volatile long workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
+	static volatile long hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
+	/** Set on first hard worker timeout so chained teardown awaits fail fast instead of multiplying 15 s waits. */
+	private static volatile boolean workerTimedOut;
+	/** Set when a bounded GPU timeline/backpressure drain times out so teardown avoids unbounded vkQueueWaitIdle. */
+	private static volatile boolean gpuDrainTimedOut;
 	/**
 	 * With {@link #SMART_WAIT}: present waits this long, several frames in a row, mean the GPU or
 	 * the presentation engine is the limit, so the render thread spins briefly and parks; the
@@ -121,10 +184,20 @@ public final class VulkanAsyncPresenter {
 	private static volatile VkQueue dualQueue;
 	/** Monotonic deadline until which the workers stay warm (spinning) for an imminent Stage 2 present. */
 	private static volatile long spinHoldUntilNs;
+	/** Short pre-wake hold strictly for lane 0 in dual-queue mode so unpark overlaps harvest() + blit. */
+	private static volatile long submitWakeHoldUntilNs;
 	/** Hard upper bound on a pre-wake spin hold so a stalled render thread can never pin a core. */
 	static final long MAX_SPIN_HOLD_NS = 5_000_000L;
+	/** Submit-only lane 0 spin budget in dual-queue mode (default 8 us; configurable for screening). */
+	private static final long SUBMIT_ONLY_SPIN_NS = Math.max(0L, Long.getLong("ephemera.vulkan.submitSpinUs", 8L)) * 1_000L;
+	private static final long SUBMIT_ONLY_IDLE_SPIN_NS = Math.min(SUBMIT_ONLY_SPIN_NS, 2_000L);
+	private static final long SUBMIT_PREWAKE_HOLD_NS = 60_000L;
 
 	private static volatile long lastSubmittedIndex = Long.MIN_VALUE;
+	/** Highest submit index whose native {@code vkQueueSubmit2KHR} returned success (even late after timeout). */
+	private static volatile long lastAcceptedIndex = Long.MIN_VALUE;
+	/** Submit index currently executing (or about to execute) native {@code vkQueueSubmit2KHR} on Lane 0, or {@code Long.MIN_VALUE}. */
+	private static volatile long inFlightSubmitIndex = Long.MIN_VALUE;
 	/** Render thread: newest submit queued or issued directly, which the next present waits on. */
 	private static long lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 	/**
@@ -144,6 +217,10 @@ public final class VulkanAsyncPresenter {
 	private static final long[] workerArriveId = {-1L, -1L, -1L, -1L};
 	private static final long[] workerArriveNs = new long[4];
 	private static volatile Throwable asyncError;
+	/** Retained cause of the first terminal submit failure so callers after checkAsyncError() still see why it failed. */
+	private static volatile Throwable terminalSubmitError;
+	/** Sticky terminal failure flag so early render-thread consumption of asyncError cannot strand lane 1. */
+	private static volatile boolean submitFailed;
 	private static volatile boolean uncappedPresent;
 	private static volatile boolean surfaceReady;
 
@@ -201,6 +278,9 @@ public final class VulkanAsyncPresenter {
 
 		/** Returns {@code (result << 32) | (imageIndex & 0xFFFFFFFF)}. */
 		long acquire(Jobs lane, VkDevice device, long swapchain, long semaphore);
+
+		/** Idles a distinct presentation queue before releasing it or destroying its swapchain. */
+		default void waitQueueIdle(VkQueue queue) {}
 	}
 
 	private static final Backend NATIVE = new Backend() {
@@ -227,8 +307,19 @@ public final class VulkanAsyncPresenter {
 		public long acquire(Jobs lane, VkDevice device, long swapchain, long semaphore) {
 			long pIndex = presentBlock(lane) + ACQUIRE_INDEX_OFFSET;
 			MemoryUtil.memPutInt(pIndex, -1);
-			int result = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, 5_000_000_000L, semaphore, 0L, pIndex);
+			int result = KHRSwapchain.nvkAcquireNextImageKHR(device, swapchain, ACQUIRE_TIMEOUT_NS, semaphore, 0L, pIndex);
 			return pack(result, MemoryUtil.memGetInt(pIndex));
+		}
+
+		@Override
+		public void waitQueueIdle(VkQueue queue) {
+			if (queue != null) {
+				VulkanQueueWait.Result res = VulkanQueueWait.waitQueueBounded(
+					queue.getDevice(), queue, null, VulkanQueueWait.TEARDOWN_WAIT_NS, "Vulkan dual queue teardown");
+				if (res != VulkanQueueWait.Result.OK) {
+					throw new IllegalStateException("Bounded dual-queue wait failed (" + res + ")");
+				}
+			}
 		}
 	};
 
@@ -292,10 +383,34 @@ public final class VulkanAsyncPresenter {
 	 * with {@code null}. Drains both lanes first, so no job ever runs on the old queue afterwards.
 	 */
 	public static void setDualQueue(VkQueue queue) {
-		if (queue == dualQueue) {
+		VkQueue prev = dualQueue;
+		if (queue == prev) {
 			return;
 		}
 		awaitIdle();
+		if (prev != null) {
+			if (workerTimedOut) {
+				dualQueue = queue;
+				throw new IllegalStateException("Skipping dual-queue teardown wait after async Vulkan worker timeout");
+			}
+			// Vanilla destroySwapchain() only idles graphicsQueue(); drain any pending present
+			// semaphore waits on the distinct presentation queue via bounded fence wait before
+			// releasing it or destroying swapchain resources.
+			try {
+				backend.waitQueueIdle(prev);
+			} catch (Throwable t) {
+				LOGGER.error("Failed to idle Vulkan dual presentation queue during teardown: {}", t.toString());
+				if (asyncError == null) {
+					asyncError = t;
+				}
+				if (terminalSubmitError == null) {
+					terminalSubmitError = t;
+				}
+				submitFailed = true;
+				dualQueue = queue;
+				checkAsyncError();
+			}
+		}
 		dualQueue = queue;
 	}
 
@@ -304,7 +419,11 @@ public final class VulkanAsyncPresenter {
 	}
 
 	private static void setUpNativeWorker() {
-		Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		if ("Ephemera-VkPresent2".equals(Thread.currentThread().getName())) {
+			Win32DisplayRuntime.boostPresentLaneHighQoS();
+		} else {
+			Win32DisplayRuntime.boostCurrentThreadHighQoS();
+		}
 		if (WORKER_AFFINITY) {
 			Win32DisplayRuntime.preferCoreAwayFromRenderThread();
 		}
@@ -340,6 +459,9 @@ public final class VulkanAsyncPresenter {
 	 */
 	public static void enqueueSubmit(VulkanQueue.Submission submission, long submitIndex) {
 		checkAsyncError();
+		if (submitFailed) {
+			throw new IllegalStateException("Async Vulkan queue submission previously failed before submit index " + submitIndex, terminalSubmitError);
+		}
 		long t = tail;
 		if (t - head >= RING_CAP) {
 			awaitCondition(COND_RING_SPACE, 0L);
@@ -440,8 +562,11 @@ public final class VulkanAsyncPresenter {
 		directArriveId[s] = submitIndex;
 		directArriveNs[s] = nowNs;
 		lastEnqueuedSubmitIndex = submitIndex;
+		if (submitIndex > lastAcceptedIndex) {
+			lastAcceptedIndex = submitIndex;
+		}
 		// Direct submits run with both lanes idle, so no worker writes this concurrently.
-		if (submitIndex > lastSubmittedIndex) {
+		if (!submitFailed && submitIndex > lastSubmittedIndex) {
 			lastSubmittedIndex = submitIndex;
 		}
 	}
@@ -470,15 +595,111 @@ public final class VulkanAsyncPresenter {
 
 	/** Resets the submitted-index watermark when a {@code VulkanCommandEncoder} is destroyed. */
 	public static void resetSubmittedIndex() {
+		submitFailed = false;
+		terminalSubmitError = null;
+		workerTimedOut = false;
+		// Preserve gpuDrainTimedOut across encoder destroy so subsequent VulkanGpuSurface.close()
+		// still skips blocking GPU waits if DXGI teardown just observed a GPU drain timeout.
 		lastSubmittedIndex = Long.MIN_VALUE;
+		lastAcceptedIndex = Long.MIN_VALUE;
+		inFlightSubmitIndex = Long.MIN_VALUE;
 		lastEnqueuedSubmitIndex = Long.MIN_VALUE;
 		Arrays.fill(directArriveId, -1L);
 		Arrays.fill(workerArriveId, -1L);
 	}
 
-	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing is queued). */
+	/** True once {@code vkQueueSubmit2KHR} has been issued for {@code submitIndex} (or nothing is queued and nothing failed). */
 	public static boolean isSubmitted(long submitIndex) {
-		return lastSubmittedIndex >= submitIndex || head == tail;
+		return lastSubmittedIndex >= submitIndex || (head == tail && !submitFailed);
+	}
+
+	/** True after a render-queue submit failure poisoned subsequent submissions on this encoder. */
+	public static boolean isSubmitFailed() {
+		return submitFailed;
+	}
+
+	/** First retained cause of a terminal submit failure on this encoder, or null if none occurred. */
+	public static Throwable terminalSubmitError() {
+		return terminalSubmitError;
+	}
+
+	/** True while Lane 0 is alive, non-failed, and still has queued submissions that include {@code targetSubmitIndex}. */
+	public static boolean isSubmitPendingFor(long targetSubmitIndex) {
+		if (submitFailed || lastSubmittedIndex >= targetSubmitIndex || head == tail) {
+			return false;
+		}
+		Thread w = worker;
+		return w != null && w.isAlive();
+	}
+
+	/** Highest submit index successfully handed to {@code vkQueueSubmit2KHR} on Lane 0. */
+	public static long lastSubmittedIndex() {
+		return lastSubmittedIndex;
+	}
+
+	/** Highest submit index whose native {@code vkQueueSubmit2KHR} returned success (including late completions). */
+	public static long lastAcceptedIndex() {
+		return lastAcceptedIndex;
+	}
+
+	/**
+	 * True only when {@code submitIndex} is positively known NOT to have been accepted by native
+	 * {@code vkQueueSubmit2KHR} and is not currently inside native submission. Conservative: preserves
+	 * any in-flight or late-succeeding submit so GPU-referenced imports are never prematurely freed.
+	 */
+	public static boolean isSubmitPositivelyUnpublished(long submitIndex) {
+		if (!submitFailed) {
+			return false;
+		}
+		long inFlight = inFlightSubmitIndex;
+		if (inFlight != Long.MIN_VALUE && submitIndex == inFlight) {
+			return false;
+		}
+		return submitIndex > lastAcceptedIndex;
+	}
+
+	/** True when both async lanes have drained all queued work. */
+	public static boolean isIdle() {
+		return idle();
+	}
+
+	/** True after a worker hit a hard timeout and has not yet drained back to idle. */
+	public static boolean isWorkerTimedOut() {
+		return workerTimedOut;
+	}
+
+	/** Marks that a bounded GPU timeline/backpressure drain timed out so teardown skips unbounded queue-idle waits. */
+	public static void markGpuDrainTimedOut() {
+		gpuDrainTimedOut = true;
+	}
+
+	/** Clears the GPU drain timeout flag once subsequent timeline/queue progress is confirmed. */
+	public static void clearGpuDrainTimedOut() {
+		gpuDrainTimedOut = false;
+	}
+
+	/** True after a bounded GPU timeline/backpressure drain timed out and has not yet recovered. */
+	public static boolean isGpuDrainTimedOut() {
+		return gpuDrainTimedOut;
+	}
+
+	/** Concise snapshot of worker and queue state for stall diagnostics and timeout reports. */
+	public static String describeState() {
+		Thread w = worker;
+		Thread p = presentWorker;
+		Throwable err = asyncError;
+		return "lane0=" + head + "/" + tail
+			+ (w == null ? "(none)" : w.isAlive() ? (workerParked ? "(parked)" : "(busy)") : "(dead)")
+			+ ", dual=" + (dualQueue != null)
+			+ ", lane1=" + presentHead + "/" + presentTail
+			+ (p == null ? "(none)" : p.isAlive() ? (presentWorkerParked ? "(parked)" : "(busy)") : "(dead)")
+			+ ", lastEnq=" + lastEnqueuedSubmitIndex
+			+ ", lastSub=" + lastSubmittedIndex
+			+ ", submitFailed=" + submitFailed
+			+ ", timedOut=" + workerTimedOut
+			+ ", presRes=" + latestPresentResult
+			+ ", acqOutstanding=" + ACQUIRES.outstanding()
+			+ (err != null ? ", err=" + err.getClass().getSimpleName() + ": " + err.getMessage() : "");
 	}
 
 	/** Waits until {@code vkQueueSubmit2KHR} has been issued for {@code targetSubmitIndex}. */
@@ -487,12 +708,19 @@ public final class VulkanAsyncPresenter {
 			awaitCondition(COND_SUBMITTED, targetSubmitIndex);
 		}
 		checkAsyncError();
+		if (submitFailed && lastSubmittedIndex < targetSubmitIndex) {
+			throw new IllegalStateException(
+				"Async Vulkan queue submission failed before submit index " + targetSubmitIndex, terminalSubmitError);
+		}
 	}
 
 	/** Waits until every queued job on both lanes has finished touching its queue and the swapchain. */
 	public static void awaitIdle() {
 		if (head != tail || presentHead != presentTail) {
 			awaitCondition(COND_IDLE, 0L);
+		}
+		if (idle()) {
+			workerTimedOut = false;
 		}
 		checkAsyncError();
 	}
@@ -679,11 +907,52 @@ public final class VulkanAsyncPresenter {
 				spinBudget = SPIN_NS;
 			}
 			int spins = 0;
+			boolean warned = false;
+			int sleepJumpsForgiven = 0;
+			long accountedWaitNs = 0L;
+			long lastTickNs = start;
 			while (!conditionMet(cond, arg)) {
 				if (park) {
 					if (!workersAlive(cond, arg)) {
 						// Crash instead of freezing the render thread forever on a dead worker.
-						throw new IllegalStateException("Ephemera Vulkan submit worker is not running", asyncError);
+						IllegalStateException deadErr = new IllegalStateException(
+							"Ephemera Vulkan submit worker is not running (" + describeState() + ")",
+							asyncError != null ? asyncError : terminalSubmitError);
+						if (terminalSubmitError == null) {
+							terminalSubmitError = deadErr;
+						}
+						submitFailed = true;
+						workerTimedOut = true;
+						throw deadErr;
+					}
+					long nowNs = System.nanoTime();
+					long deltaNs = Math.max(0L, nowNs - lastTickNs);
+					lastTickNs = nowNs;
+					if (deltaNs > SLEEP_JUMP_THRESHOLD_NS && sleepJumpsForgiven < MAX_SLEEP_JUMPS) {
+						sleepJumpsForgiven++;
+						accountedWaitNs += SLEEP_JUMP_CHARGE_NS;
+					} else {
+						accountedWaitNs += deltaNs;
+					}
+					long warnThreshold = workerWaitWarnNs;
+					if (!warned && !workerTimedOut && accountedWaitNs >= warnThreshold) {
+						warned = true;
+						LOGGER.warn("Waiting {} ms for Vulkan async worker (cond={}, arg={}, {})",
+							accountedWaitNs / 1_000_000L, cond, arg, describeState());
+					}
+					long hardTimeout = workerTimedOut ? hungTeardownTimeoutNs : workerWaitTimeoutNs;
+					if (accountedWaitNs >= hardTimeout) {
+						String msg = "Timed out after " + (accountedWaitNs / 1_000_000L)
+							+ " ms waiting for Vulkan async worker (cond=" + cond + ", arg=" + arg + ", " + describeState() + ")";
+						LOGGER.error(msg);
+						IllegalStateException timeoutErr = new IllegalStateException(
+							msg, asyncError != null ? asyncError : terminalSubmitError);
+						if (terminalSubmitError == null) {
+							terminalSubmitError = timeoutErr;
+						}
+						submitFailed = true;
+						workerTimedOut = true;
+						throw timeoutErr;
 					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
@@ -694,9 +963,18 @@ public final class VulkanAsyncPresenter {
 							// after publication, before the first park can consume a permit.
 							renderWaiter = Thread.currentThread();
 						}
+						lastTickNs = System.nanoTime();
+						accountedWaitNs = Math.min(Math.max(0L, lastTickNs - start), spinBudget + SLEEP_JUMP_CHARGE_NS);
 						park = true;
 					}
 				}
+			}
+			if (idle()) {
+				workerTimedOut = false;
+			}
+			if (warned) {
+				LOGGER.warn("Vulkan async worker wait recovered after {} ms (cond={}, {})",
+					accountedWaitNs / 1_000_000L, cond, describeState());
 			}
 			if (presentWait && !LOW_CORE_CPU) {
 				long waited = System.nanoTime() - start;
@@ -738,6 +1016,25 @@ public final class VulkanAsyncPresenter {
 		Thread p = presentWorker;
 		if (p != null && dualQueue != null && presentWorkerParked) {
 			LockSupport.unpark(p);
+		}
+	}
+
+	/**
+	 * Pre-wakes lane 0 at the start of {@code blitFromTexture} in dual-queue mode so the OS thread
+	 * unpark overlaps {@code harvest()} and swapchain blit recording instead of delaying
+	 * {@code enqueueSubmit()}.
+	 */
+	public static void preWakeSubmitLane() {
+		if (LOW_CORE_CPU || dualQueue == null || !surfaceReady || !uncappedPresent) {
+			return;
+		}
+		Thread w = worker;
+		if (w == null) {
+			return;
+		}
+		submitWakeHoldUntilNs = System.nanoTime() + SUBMIT_PREWAKE_HOLD_NS;
+		if (workerParked) {
+			LockSupport.unpark(w);
 		}
 	}
 
@@ -786,23 +1083,32 @@ public final class VulkanAsyncPresenter {
 			long h = presentLane ? presentHead : head;
 			if (h == (presentLane ? presentTail : tail)) {
 				long spinStart = System.nanoTime();
-				long workerSpin = idleSpinNs(capturePrio, afterSubmit, idleMisses);
+				boolean submitOnly = !presentLane && dualQueue != null;
+				long workerSpin = submitOnly
+					? (idleMisses >= 4 ? SUBMIT_ONLY_IDLE_SPIN_NS : SUBMIT_ONLY_SPIN_NS)
+					: idleSpinNs(capturePrio, afterSubmit, idleMisses);
 				boolean parked = false;
 				int spins = 0;
 				while (h == (presentLane ? presentTail : tail) && !stopWorkers) {
 					Thread.onSpinWait();
-					if ((++spins & 31) == 0 && shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
-						setParked(presentLane, true);
-						if (h == (presentLane ? presentTail : tail)
-							&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, spinHoldUntilNs)) {
-							parked = true;
-							LockSupport.park(VulkanAsyncPresenter.class);
+					if ((++spins & 31) == 0) {
+						long hold = presentLane ? spinHoldUntilNs : Math.max(spinHoldUntilNs, submitWakeHoldUntilNs);
+						if (shouldParkWorker(System.nanoTime(), spinStart, workerSpin, hold)) {
+							setParked(presentLane, true);
+							hold = presentLane ? spinHoldUntilNs : Math.max(spinHoldUntilNs, submitWakeHoldUntilNs);
+							if (h == (presentLane ? presentTail : tail)
+								&& shouldParkWorker(System.nanoTime(), spinStart, workerSpin, hold)) {
+								parked = true;
+								LockSupport.park(VulkanAsyncPresenter.class);
+							}
+							setParked(presentLane, false);
+							break;
 						}
-						setParked(presentLane, false);
-						break;
 					}
 				}
-				if (!afterSubmit) idleMisses = parked ? Math.min(8, idleMisses + 1) : 0;
+				if (submitOnly || !afterSubmit) {
+					idleMisses = parked ? Math.min(8, idleMisses + 1) : 0;
+				}
 				continue;
 			}
 			int i = (int) (h & RING_MASK);
@@ -836,31 +1142,63 @@ public final class VulkanAsyncPresenter {
 		VulkanQueue.Submission submission = JOBS.submission[i];
 		long submitIndex = JOBS.submitIndex[i];
 		JOBS.submission[i] = null;
+		// Dekker ordering with awaitCondition timeout (submitFailed = true) and isSubmitPositivelyUnpublished():
+		// publish inFlightSubmitIndex BEFORE reading submitFailed so a concurrent timeout can never
+		// classify a submit that entered native vkQueueSubmit2KHR as positively unpublished.
+		inFlightSubmitIndex = submitIndex;
+		if (submitFailed) {
+			inFlightSubmitIndex = Long.MIN_VALUE;
+			Thread p = presentWorker;
+			if (p != null) {
+				LockSupport.unpark(p);
+			}
+			return;
+		}
 		long t0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
+		long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
+		boolean submitted = false;
 		try {
 			backend.submit(submission);
+			submitted = true;
 		} catch (Throwable t) {
 			LOGGER.error("Async vkQueueSubmit2KHR failed for submit index {}", submitIndex, t);
 			if (asyncError == null) {
 				asyncError = t;
 			}
+			if (terminalSubmitError == null) {
+				terminalSubmitError = t;
+			}
+			submitFailed = true;
+		} finally {
+			// Always publish accepted native submissions BEFORE clearing inFlightSubmitIndex,
+			// even if submitFailed was armed concurrently by a render-thread timeout.
+			if (submitted && submitIndex > lastAcceptedIndex) {
+				lastAcceptedIndex = submitIndex;
+			}
+			inFlightSubmitIndex = Long.MIN_VALUE;
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerSubmit(System.nanoTime() - t0);
+			long dt = System.nanoTime() - t0;
+			long dc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c0);
+			VulkanDiagTracker.recordWorkerSubmit(dt, dc, Win32DisplayRuntime.currentProcessorNumber());
 		}
-		// Publishing the arrival costs two fences plus a nanoTime(); skip entirely unless an
-		// emulated Reflex/Ultra consumer is anchored to these timestamps. Slots hold past
-		// submit indexes until their 4-entry cycle rewrites them, and submit indexes are
-		// monotonically increasing per encoder (reset only on encoder destroy), so a disabled
-		// gap can never serve a stale timestamp to a later submitIndex query.
-		if (recordSubmitArrivals) {
-			int s = (int) (submitIndex & 3L);
-			ARRIVAL_WORD.setVolatile(workerArriveId, s, -1L);
-			ARRIVAL_WORD.setVolatile(workerArriveNs, s, System.nanoTime());
-			ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
+		if (submitted && !submitFailed) {
+			// Publishing the arrival costs two fences plus a nanoTime(); skip entirely unless an
+			// emulated Reflex/Ultra consumer is anchored to these timestamps. Slots hold past
+			// submit indexes until their 4-entry cycle rewrites them, and submit indexes are
+			// monotonically increasing per encoder (reset only on encoder destroy), so a disabled
+			// gap can never serve a stale timestamp to a later submitIndex query.
+			if (recordSubmitArrivals) {
+				int s = (int) (submitIndex & 3L);
+				ARRIVAL_WORD.setVolatile(workerArriveId, s, -1L);
+				ARRIVAL_WORD.setVolatile(workerArriveNs, s, System.nanoTime());
+				ARRIVAL_WORD.setVolatile(workerArriveId, s, submitIndex);
+			}
+			// Only publish lastSubmittedIndex after successful submission so lane 1 never waits
+			// on an unsignaled present binary semaphore.
+			lastSubmittedIndex = submitIndex;
 		}
-		lastSubmittedIndex = submitIndex;
-		if (presentWorkerAwaitsSubmit) {
+		if (presentWorkerAwaitsSubmit || !submitted || submitFailed) {
 			Thread p = presentWorker;
 			if (p != null) {
 				LockSupport.unpark(p);
@@ -874,6 +1212,9 @@ public final class VulkanAsyncPresenter {
 	 * Returns false if lane 0 failed or died, in which case the present is skipped.
 	 */
 	private static boolean awaitSubmitIssued(long required) {
+		if (submitFailed || asyncError != null) {
+			return false;
+		}
 		if (lastSubmittedIndex >= required) {
 			return true;
 		}
@@ -881,24 +1222,27 @@ public final class VulkanAsyncPresenter {
 		int spins = 0;
 		try {
 			while (lastSubmittedIndex < required) {
-				if (asyncError != null) {
+				if (submitFailed || asyncError != null) {
 					return false;
 				}
 				if ((++spins & 31) == 0 && System.nanoTime() - start >= WORKER_SPIN_NS) {
 					presentWorkerAwaitsSubmit = true;
+					if (submitFailed || asyncError != null) {
+						return false;
+					}
 					if (lastSubmittedIndex >= required) {
 						break;
 					}
 					Thread w = worker;
 					if (w == null || !w.isAlive()) {
-						return lastSubmittedIndex >= required;
+						return !submitFailed && asyncError == null && lastSubmittedIndex >= required;
 					}
 					LockSupport.parkNanos(VulkanAsyncPresenter.class, PARK_NS);
 				} else {
 					Thread.onSpinWait();
 				}
 			}
-			return true;
+			return !submitFailed && asyncError == null;
 		} finally {
 			presentWorkerAwaitsSubmit = false;
 		}
@@ -927,29 +1271,58 @@ public final class VulkanAsyncPresenter {
 		jobs.device[i] = null;
 		jobs.queue[i] = null;
 		long acquireSem = jobs.acquireSem[i];
+		long preWaitNs = 0L;
 		long presNs = 0L;
+		long presCyc = 0L;
 		long acqNs = 0L;
+		long acqCyc = 0L;
 		try {
 			int presRes;
-			if (presentLane && !awaitSubmitIssued(jobs.requiredSubmit[i])) {
+			long preWaitStart = VulkanDiagTracker.ENABLED && presentLane ? System.nanoTime() : 0L;
+			long reqSubmit = jobs.requiredSubmit[i];
+			boolean submitReady = !submitFailed && asyncError == null
+				&& (presentLane
+					? awaitSubmitIssued(reqSubmit)
+					: (reqSubmit == Long.MIN_VALUE || lastSubmittedIndex >= reqSubmit));
+			if (preWaitStart != 0L) {
+				preWaitNs = System.nanoTime() - preWaitStart;
+			}
+			if (!submitReady) {
 				presRes = VK12.VK_ERROR_DEVICE_LOST;
 			} else {
 				long t0 = System.nanoTime();
+				long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 				presRes = backend.present(jobs, queue, jobs.swapchain[i], jobs.presentSem[i], jobs.imageIndex[i], jobs.presentId[i]);
 				presNs = System.nanoTime() - t0;
+				if (VulkanDiagTracker.ENABLED) {
+					presCyc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c0);
+				}
 			}
 			outPresentNs = presNs;
 			recordPresentStatus(presRes);
+			int acqRes = 0;
 			if (acquireSem != 0L) {
 				if (usable(presRes)) {
 					long t1 = System.nanoTime();
+					long c1 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
 					long packed = backend.acquire(jobs, device, jobs.swapchain[i], acquireSem);
 					acqNs = System.nanoTime() - t1;
-					ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+					acqRes = (int) (packed >> 32);
+					if (VulkanDiagTracker.ENABLED) {
+						acqCyc = Math.max(0L, Win32DisplayRuntime.currentThreadCycles() - c1);
+					}
+					ACQUIRES.publish(true, acqRes, (int) packed);
 				} else {
+					acqRes = presRes;
 					ACQUIRES.publish(false, presRes, -1);
 				}
 				outAcquireNs = acqNs;
+			}
+			if ((presNs >= SLOW_WSI_CALL_NS || acqNs >= SLOW_WSI_CALL_NS) && shouldLogSlowWsi(System.nanoTime())) {
+				LOGGER.warn("Slow Vulkan WSI worker op: present={} ms (res={}), acquire={} ms (res={}, sem={}, dual={}, acqOut={})",
+					String.format(java.util.Locale.ROOT, "%.1f", presNs / 1e6), presRes,
+					String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes,
+					acquireSem != 0L, presentLane, ACQUIRES.outstanding());
 			}
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter", t);
@@ -959,7 +1332,7 @@ public final class VulkanAsyncPresenter {
 			}
 		}
 		if (VulkanDiagTracker.ENABLED) {
-			VulkanDiagTracker.recordWorkerPresentAcquire(presNs, acqNs);
+			VulkanDiagTracker.recordWorkerPresentAcquire(preWaitNs, presNs, presCyc, acqNs, acqCyc, Win32DisplayRuntime.currentProcessorNumber());
 		}
 		presentDoneSeq = presentDoneSeq + 1L;
 	}
@@ -969,11 +1342,18 @@ public final class VulkanAsyncPresenter {
 		jobs.device[i] = null;
 		try {
 			int prevPres = latestPresentResult;
-			if (usable(prevPres)) {
+			if (!submitFailed && asyncError == null && usable(prevPres)) {
+				long t0 = System.nanoTime();
 				long packed = backend.acquire(jobs, device, jobs.swapchain[i], jobs.acquireSem[i]);
-				ACQUIRES.publish(true, (int) (packed >> 32), (int) packed);
+				long acqNs = System.nanoTime() - t0;
+				int acqRes = (int) (packed >> 32);
+				if (acqNs >= SLOW_WSI_CALL_NS && shouldLogSlowWsi(System.nanoTime())) {
+					LOGGER.warn("Slow Vulkan WSI pre-acquire: acquire={} ms (res={}, acqOut={})",
+						String.format(java.util.Locale.ROOT, "%.1f", acqNs / 1e6), acqRes, ACQUIRES.outstanding());
+				}
+				ACQUIRES.publish(true, acqRes, (int) packed);
 			} else {
-				ACQUIRES.publish(false, prevPres, -1);
+				ACQUIRES.publish(false, (submitFailed || asyncError != null) ? VK12.VK_ERROR_DEVICE_LOST : prevPres, -1);
 			}
 		} catch (Throwable t) {
 			LOGGER.error("Unexpected failure in VulkanAsyncPresenter pre-acquire", t);
@@ -1046,6 +1426,12 @@ public final class VulkanAsyncPresenter {
 		dualQueue = null;
 		asyncError = null;
 		longWaitStreak = 0;
+		workerWaitWarnNs = DEFAULT_WORKER_WAIT_WARN_NS;
+		workerWaitTimeoutNs = DEFAULT_WORKER_WAIT_TIMEOUT_NS;
+		hungTeardownTimeoutNs = DEFAULT_HUNG_TEARDOWN_TIMEOUT_NS;
+		workerTimedOut = false;
+		gpuDrainTimedOut = false;
+		LAST_SLOW_WSI_WARN_NS.set(0L);
 		resetSubmittedIndex();
 	}
 }

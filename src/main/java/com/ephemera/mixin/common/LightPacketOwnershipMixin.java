@@ -50,9 +50,9 @@ abstract class LightPacketOwnershipMixin implements LightPacketOwnership {
 	}
 
 	@Override
-	public boolean ephemera$claimByteOwnership(boolean allowLocalServerPacket) {
+	public boolean ephemera$claimByteOwnership(boolean allowNetworkDecoded, boolean allowLocalServerPacket) {
 		int cur = this.ephemera$ownership;
-		if (cur == 0) {
+		if (cur == 0 && allowNetworkDecoded) {
 			return EPHEMERA$OWNERSHIP.compareAndSet(this, 0, 2);
 		}
 		if (cur == 1 && allowLocalServerPacket) {

@@ -1,5 +1,6 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.render.backend.DynamicGpuDataTransformFast;
 import com.ephemera.render.backend.VulkanPersistentWriteAccess;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
@@ -43,8 +44,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(DynamicGpuDataStorageMapped.class)
 abstract class DynamicGpuDataStorageMappedFastMixin<T extends DynamicGpuDataStorage.DynamicGpuData>
 		implements DynamicGpuDataTransformFast {
-	// MappableRingBufferDepthMixin can give the uniform ring a fourth buffer.
-	@Unique private static final int EPHEMERA$RING_SLOTS = 4;
+	// MappableRingBufferDepthMixin expands the uniform ring to SubmitDepth.MAX + 1 buffers.
+	@Unique private static final int EPHEMERA$RING_SLOTS = SubmitDepth.MAX + 1;
 	@Unique private static final int EPHEMERA$MAX_CACHED_BLOCKS = 1024;
 	@Unique private static final int EPHEMERA$TRANSFORM_BYTES = 156;
 

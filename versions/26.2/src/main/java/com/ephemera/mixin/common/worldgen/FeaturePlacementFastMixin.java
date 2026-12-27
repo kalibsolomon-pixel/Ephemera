@@ -79,32 +79,32 @@ public abstract class FeaturePlacementFastMixin {
 			this.ephemera$placeStep(placement, index + 1, ctx, random, new BlockPos(x, pos.getY(), z), placed);
 			return;
 		}
-		if (cls == HeightRangePlacement.class) {
-			int y = ((HeightRangePlacementAccessor) modifier).ephemera$height().sample(random, ctx);
+		if (cls == HeightRangePlacement.class && modifier instanceof HeightRangePlacementAccessor hrp) {
+			int y = hrp.ephemera$height().sample(random, ctx);
 			this.ephemera$placeStep(placement, index + 1, ctx, random, pos.atY(y), placed);
 			return;
 		}
-		if (cls == RandomOffsetPlacement.class) {
+		if (cls == RandomOffsetPlacement.class && modifier instanceof RandomOffsetPlacementAccessor rop) {
 			// Exact replication of RandomOffsetPlacement.getPositions: x, then y, then z.
-			RandomOffsetPlacementAccessor rop = (RandomOffsetPlacementAccessor) modifier;
 			int x = pos.getX() + rop.ephemera$xzSpread().sample(random);
 			int y = pos.getY() + rop.ephemera$ySpread().sample(random);
 			int z = pos.getZ() + rop.ephemera$xzSpread().sample(random);
 			this.ephemera$placeStep(placement, index + 1, ctx, random, new BlockPos(x, y, z), placed);
 			return;
 		}
-		if (cls == CountPlacement.class
+		if ((cls == CountPlacement.class
 			|| cls == NoiseBasedCountPlacement.class
-			|| cls == NoiseThresholdCountPlacement.class) {
+			|| cls == NoiseThresholdCountPlacement.class)
+			&& modifier instanceof RepeatingPlacementInvoker rpi) {
 			// Exact replication of RepeatingPlacement.getPositions: one eager count(), then n emits of pos.
-			int count = ((RepeatingPlacementInvoker) modifier).ephemera$count(random, pos);
+			int count = rpi.ephemera$count(random, pos);
 			for (int i = 0; i < count; i++) {
 				this.ephemera$placeStep(placement, index + 1, ctx, random, pos, placed);
 			}
 			return;
 		}
-		if (modifier instanceof PlacementFilter filter) {
-			if (((PlacementFilterShouldPlaceAccessor) (Object) filter).ephemera$shouldPlace(ctx, random, pos)) {
+		if (modifier instanceof PlacementFilter filter && (Object) filter instanceof PlacementFilterShouldPlaceAccessor acc) {
+			if (acc.ephemera$shouldPlace(ctx, random, pos)) {
 				this.ephemera$placeStep(placement, index + 1, ctx, random, pos, placed);
 			}
 			return;
