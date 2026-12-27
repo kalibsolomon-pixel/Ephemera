@@ -17,9 +17,10 @@ import org.lwjgl.opengl.GL33C;
  * notes hold the card up a little.
  */
 final class GpuClock {
-	private static final int SLOTS = 6, NOTES = 24, EVERY = 4;
+	private static final int SLOTS = 6, EVERY = 4;
+	static final int NOTES = 48;
 	/** Sections that draw. Anything else counts as "other". */
-	static final Set<String> SECTIONS = Set.of("prepareFeatures", "executeFrameGraph", "solidTerrain", "renderSolidFeatures",
+	static final Set<String> SECTIONS = Set.of("prepareFeatures", "executeFrameGraph", "clear", "sky", "solidTerrain", "renderSolidFeatures",
 		"renderTranslucentFeatures", "translucentTerrain", "uploadTerrainBuffers", "hand", "screenEffects", "gui", "present", "swapchainBlit");
 	/** Marked right before the frame is given to the driver. */
 	static final Set<String> HANDED_OVER = Set.of("swapBuffers", "submit");
@@ -27,7 +28,7 @@ final class GpuClock {
 	private final GpuQueryPool[] queries = new GpuQueryPool[SLOTS];
 	private final String[][] labels = new String[SLOTS][NOTES];
 	private final int[] notes = new int[SLOTS];
-	private final long[] submitted = new long[SLOTS];
+	private final FrameRecorder.GpuSample[] samples = new FrameRecorder.GpuSample[SLOTS];
 	private final Map<String, long[]> times = new LinkedHashMap<>();
 	private final FrameRecorder recorder;
 	private final double tickNs;
@@ -41,17 +42,18 @@ final class GpuClock {
 
 	GpuClock(FrameRecorder recorder) {
 		this.recorder = recorder;
+		for (int i = 0; i < SLOTS; i++) samples[i] = new FrameRecorder.GpuSample();
 		GpuDevice device = RenderSystem.getDevice();
 		openGl = !device.getDeviceInfo().backendName().equals("Vulkan");
 		tickNs = device.getDeviceInfo().timestampPeriod();
 		if (tickNs > 0) for (int i = 0; i < SLOTS; i++) queries[i] = device.createTimestampQueryPool(NOTES);
 	}
 
-	void begin(long now) {
+	void begin(long now, boolean playing) {
 		open = false;
 		if (tickNs <= 0) return;
 		while (oldest != next && collect(oldest)) oldest = (oldest + 1) % SLOTS;
-		if (frame++ % EVERY != 0 || (next + 1) % SLOTS == oldest) return;
+		if (!playing || frame++ % EVERY != 0 || (next + 1) % SLOTS == oldest) return;
 		if (openGl && (offsetAt == 0L || now - offsetAt > 20_000_000_000L)) {
 			offset = GL33C.glGetInteger64(GL33C.GL_TIMESTAMP) - System.nanoTime();
 			offsetAt = now;
@@ -63,12 +65,26 @@ final class GpuClock {
 	}
 
 	void section(String name) {
-		if (open && SECTIONS.contains(name)) note(name);
+		if (!open || !SECTIONS.contains(name)) return;
+		// A Vulkan timestamp forces deferred clears out of the next render pass. Keep the
+		// interval open through setup and the sky draw when it follows the clear.
+		if (!openGl && "clear".equals(name)) {
+			note("clear + setup");
+			return;
+		}
+		if (!openGl && "sky".equals(name) && mergeSky(labels[next], notes[next])) return;
+		note(name);
 	}
 
-	/** A timed section is over and {@code outer}, or null, is what it was in. */
-	void sectionEnds(String name, String outer) {
-		if (open && SECTIONS.contains(name)) note(outer != null && SECTIONS.contains(outer) ? outer : "other");
+	static boolean mergeSky(String[] labels, int count) {
+		if (count == 0 || !"clear + setup".equals(labels[count - 1])) return false;
+		labels[count - 1] = "clear + sky";
+		return true;
+	}
+
+	void sectionEnds(String[] stack, int depth) {
+		if (!openGl && "clear".equals(stack[depth])) return;
+		if (open && SECTIONS.contains(stack[depth])) note(PerformanceRecorder.timedParent(stack, depth));
 	}
 
 	/** Everything for this frame has been handed to the card. */
@@ -78,13 +94,17 @@ final class GpuClock {
 		int count = Math.min(notes[next], NOTES - 1);
 		notes[next] = count + 1;
 		encoder.writeTimestamp(queries[next], count);
-		submitted[next] = System.nanoTime();
+		recorder.submitGpu(samples[next], System.nanoTime());
 		next = (next + 1) % SLOTS;
 	}
 
 	private void note(String label) {
 		int count = notes[next];
-		if (count >= NOTES - 1) return;
+		if (count >= NOTES - 1) {
+			// Keep the end timestamp, but don't bill the rest of the frame to the last section.
+			labels[next][NOTES - 2] = "unclassified tail";
+			return;
+		}
 		encoder.writeTimestamp(queries[next], count);
 		labels[next][count] = label;
 		notes[next] = count + 1;
@@ -93,6 +113,7 @@ final class GpuClock {
 	private boolean collect(int slot) {
 		int last = notes[slot] - 1;
 		if (queries[slot].getValue(last).isEmpty()) return false;
+		if (!samples[slot].counted()) return true;
 		OptionalLong[] values = queries[slot].getValues(0, last + 1);
 		for (OptionalLong value : values) if (value.isEmpty()) return false;
 		for (int i = 0; i < last; i++) {
@@ -101,7 +122,7 @@ final class GpuClock {
 		long end = values[last].getAsLong(), busy = ns(end - values[0].getAsLong());
 		if (busy > 0L) {
 			sampled++;
-			recorder.gpu(busy, openGl ? Math.max(0L, end - offset - submitted[slot]) : -1L);
+			recorder.gpu(samples[slot], busy, openGl ? Math.max(0L, end - offset - samples[slot].submitted()) : -1L);
 		}
 		return true;
 	}

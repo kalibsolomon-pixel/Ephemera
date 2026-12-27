@@ -3,61 +3,85 @@ package com.ephemera.render.terrain;
 import com.ephemera.EphemeraCommon;
 import com.mojang.blaze3d.vertex.TlsfAllocator;
 import java.util.IdentityHashMap;
-import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 /**
  * Render-thread hysteresis tracker for {@code UberGpuBuffer} heap closures.
  *
- * <p>Retains newly emptied multi-megabyte GPU heaps for a short cooldown ({@value #HEAP_RETENTION_NS}
- * ns) so flight churn doesn't thrash driver allocations, while removing expired allocators once
- * closed and letting {@code SectionRenderDispatcher.uploadTerrainBuffersToGpu} know when an
- * expired heap is waiting to be reclaimed even during quiet frames with zero staged uploads.
+ * <p>Keep the last cutout and eligible translucent heaps across short gaps in flight.
+ * No speculative allocations. Other layers and excess heaps keep the short timeout.
  */
 public final class UberGpuBufferHysteresis {
 	public static final long HEAP_RETENTION_NS = 2_000_000_000L;
+	static final long CUTOUT_RETENTION_NS = 12_000_000_000L;
 
-	private static final IdentityHashMap<TlsfAllocator, Long> FREE_SINCE_NS = new IdentityHashMap<>();
+	static final long TRANSLUCENT_RETENTION_NS = 45_000_000_000L;
+
+	private record IdleHeap(long since, long deadline, boolean lastTranslucent) {}
+
+	private static final IdentityHashMap<TlsfAllocator, IdleHeap> deadlines = new IdentityHashMap<>();
+	private static long nextExpiryNs;
 
 	private UberGpuBufferHysteresis() {}
 
-	/** Decides whether vanilla may close a heap whose {@code isCompletelyFree()} returned {@code completelyFree}. */
-	public static boolean shouldCloseHeap(TlsfAllocator allocator, boolean completelyFree) {
-		if (!EphemeraCommon.config().framePacerAdaptiveUploadBudget) {
-			FREE_SINCE_NS.remove(allocator);
+	/** UberGpuBuffer prefixes the layer label when constructing its internal name. */
+	static boolean isLastCutout(String bufferName, int heapCount) {
+		return heapCount == 1 && "UberBuffer cutout".equals(bufferName);
+	}
+
+	public static boolean shouldCloseHeap(TlsfAllocator allocator, boolean completelyFree, String name, int heapCount) {
+		if (!completelyFree || !EphemeraCommon.config().framePacerAdaptiveUploadBudget) {
+			forget(allocator);
 			return completelyFree;
 		}
-		if (!completelyFree) {
-			FREE_SINCE_NS.remove(allocator);
-			return false;
+		return expired(allocator, name, heapCount, System.nanoTime(), TranslucentHeapBudget::available);
+	}
+
+	static boolean expired(TlsfAllocator allocator, String name, int heapCount, long now, BooleanSupplier room) {
+		IdleHeap idle = deadlines.get(allocator);
+		long since = idle == null ? now : idle.since();
+		boolean lastTranslucent = heapCount == 1 && "UberBuffer translucent".equals(name);
+		long due;
+		if (lastTranslucent) {
+			// Query the driver only on entry into the single-idle-heap state. Never
+			// reserve new memory or stretch the deadline on subsequent upload passes.
+			due = idle != null && idle.lastTranslucent() ? idle.deadline()
+				: since + (room.getAsBoolean() ? TRANSLUCENT_RETENTION_NS : HEAP_RETENTION_NS);
+		} else {
+			due = since + (isLastCutout(name, heapCount) ? CUTOUT_RETENTION_NS : HEAP_RETENTION_NS);
 		}
-		long now = System.nanoTime();
-		Long freeSince = FREE_SINCE_NS.get(allocator);
-		if (freeSince == null) {
-			FREE_SINCE_NS.put(allocator, now);
-			return false;
-		}
-		if (now - freeSince >= HEAP_RETENTION_NS) {
-			FREE_SINCE_NS.remove(allocator);
+		if (now - due >= 0L) {
+			forget(allocator);
 			return true;
+		}
+		// Vanilla closes at most one heap per pass. The survivor may now be the
+		// last heap. Preserve its original idle start when changing its deadline.
+		if (idle == null || idle.deadline() != due || idle.lastTranslucent() != lastTranslucent) {
+			if (idle != null) forget(allocator);
+			if (deadlines.isEmpty() || due - nextExpiryNs < 0L) nextExpiryNs = due;
+			deadlines.put(allocator, new IdleHeap(since, due, lastTranslucent));
 		}
 		return false;
 	}
 
-	/** True when at least one retained empty heap has exceeded its retention cooldown and awaits closure. */
+	private static void forget(TlsfAllocator allocator) {
+		IdleHeap removed = deadlines.remove(allocator);
+		if (removed == null || removed.deadline() != nextExpiryNs || deadlines.isEmpty()) return;
+		// Recompute only on removal of the earliest deadline, never on quiet frames.
+		boolean first = true;
+		for (IdleHeap idle : deadlines.values()) {
+			long due = idle.deadline();
+			if (first || due - nextExpiryNs < 0L) nextExpiryNs = due;
+			first = false;
+		}
+	}
+
 	public static boolean hasExpiredFreeHeaps(long nowNs) {
-		if (FREE_SINCE_NS.isEmpty()) {
-			return false;
-		}
-		for (Map.Entry<TlsfAllocator, Long> e : FREE_SINCE_NS.entrySet()) {
-			if (nowNs - e.getValue() >= HEAP_RETENTION_NS) {
-				return true;
-			}
-		}
-		return false;
+		return !deadlines.isEmpty() && nowNs - nextExpiryNs >= 0L;
 	}
 
 	/** Drops all retained allocator references on dispatcher disposal / world unload. */
 	public static void clear() {
-		FREE_SINCE_NS.clear();
+		deadlines.clear();
 	}
 }

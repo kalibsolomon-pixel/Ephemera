@@ -108,35 +108,34 @@ public final class Win32DisplayRuntime {
 				return active;
 			}
 			lock.writeLock().lock();
+			long h = 0L;
+			LongBuffer buf = null;
 			try {
 				if (shuttingDown || active) {
 					return active;
 				}
-				long h = ops.createHandle();
+				h = ops.createHandle();
 				if (h == 0L) {
 					return false;
 				}
-				LongBuffer buf = ops.allocDueTimeBuffer();
-				if (buf == null) {
-					ops.closeHandle(h);
-					return false;
-				}
+				buf = ops.allocDueTimeBuffer();
+				if (buf == null) return false;
 				long addr = ops.bufferAddress(buf);
-				if (addr == 0L) {
-					ops.freeDueTimeBuffer(buf);
-					ops.closeHandle(h);
-					return false;
-				}
+				if (addr == 0L) return false;
 				this.handle = h;
 				this.dueTimeBuf = buf;
 				this.dueTimeAddr = addr;
 				this.owner = ownerThread;
+				h = 0L;
+				buf = null;
 				this.active = true;
 				return true;
 			} catch (Throwable t) {
 				LOGGER.debug("CREATE_WAITABLE_TIMER_HIGH_RESOLUTION unavailable: {}", t.toString());
 				return false;
 			} finally {
+				if (buf != null) try { ops.freeDueTimeBuffer(buf); } catch (Throwable ignored) {}
+				if (h != 0L) try { ops.closeHandle(h); } catch (Throwable ignored) {}
 				lock.writeLock().unlock();
 			}
 		}
@@ -164,7 +163,8 @@ public final class Win32DisplayRuntime {
 			active = false;
 			boolean acquired = false;
 			try {
-				acquired = lock.writeLock().tryLock(maxWaitMs, TimeUnit.MILLISECONDS);
+				acquired = maxWaitMs == 0L ? lock.writeLock().tryLock()
+					: lock.writeLock().tryLock(maxWaitMs, TimeUnit.MILLISECONDS);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
 			}
@@ -265,7 +265,7 @@ public final class Win32DisplayRuntime {
 	private static volatile boolean exactBorderlessActive;
 	private static volatile boolean shutdownHookRegistered;
 
-	private static final WaitableTimerGuard WAIT_TIMER = new WaitableTimerGuard(new NativeTimerOps() {
+	private static final NativeTimerOps TIMER_OPS = new NativeTimerOps() {
 		@Override
 		public long createHandle() {
 			if (pCreateWaitableTimerExW == 0L || pSetWaitableTimer == 0L || pWaitForSingleObject == 0L) {
@@ -334,7 +334,27 @@ public final class Win32DisplayRuntime {
 		public void freeDueTimeBuffer(LongBuffer buf) {
 			MemoryUtil.memFree(buf);
 		}
-	});
+	};
+	private static final WaitableTimerGuard WAIT_TIMER = new WaitableTimerGuard(TIMER_OPS);
+
+	/** Exclusive to a single presentation worker. Never arm the render thread's waitable timer. */
+	public static final class PresentRetryTimer implements AutoCloseable {
+		private final WaitableTimerGuard timer = new WaitableTimerGuard(TIMER_OPS);
+
+		public PresentRetryTimer() {
+			if (runtimeEnabled && !"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiPreciseRetry"))) {
+				timer.init(Thread.currentThread());
+			}
+		}
+
+		public boolean waitForRetry() {
+			return timer.tryParkNanos(500_000L, Thread.currentThread());
+		}
+
+		@Override public void close() {
+			timer.shutdown(0L);
+		}
+	}
 
 	private Win32DisplayRuntime() {}
 
@@ -429,6 +449,12 @@ public final class Win32DisplayRuntime {
 			pollEventsGateArmed = armed;
 			lastFullPollEventsNs = 0L;
 		}
+	}
+
+	/** Render-thread signal for buffered, uncapped, focused gameplay outside capture. */
+	public static boolean isPollEventsGateArmed() {
+		return POLL_EVENTS_GATE && POLL_QUEUE_CHECK_INTERVAL_NS > 0L && pollEventsGateArmed
+			&& Thread.currentThread() == renderThread;
 	}
 
 	/** Forces the next {@code RenderSystem.pollEvents()} call to run {@code glfwPollEvents()}. */

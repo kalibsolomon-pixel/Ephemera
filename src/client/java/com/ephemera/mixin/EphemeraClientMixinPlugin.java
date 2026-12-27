@@ -152,7 +152,13 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 		registerYield("PreparedGroupSliceMixin", "vulkanmod");
 		registerYield("BufferBuilderResetAccess", "vulkanmod");
 		registerYield("TransientBlockAllocatorMixin", "vulkanmod");
-		registerYield("GlFallbackTransientMemoryMixin", "vulkanmod");
+		registerYield("GlFallbackMappingMixin", "vulkanmod");
+		// Only newer Sodium versions redirect the same allocation retirement call.
+		if (EphemeraClientMixinPlugin.class.getResource("/net/caffeinemc/mods/sodium/mixin/core/GlFallbackAllocatorMixin.class") != null) {
+			registerYield("GlFallbackTransientMemoryMixin", "sodium", "vulkanmod");
+		} else {
+			registerYield("GlFallbackTransientMemoryMixin", "vulkanmod");
+		}
 		registerYield("GlIntelGen7BufferStorageMixin", "vulkanmod");
 		registerYield("GlSamplerCacheMixin", "sodium", "vulkanmod");
 		registerYield("GlStateManagerCacheMixin", "sodium", "vulkanmod");
@@ -203,6 +209,11 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			registerYield(m, "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
 		}
 		registerYield("BakedSheetGlyphFastWriteMixin", "sodium", "iris", "oculus", "vulkanmod", "immediatelyfast");
+		registerRequires("IrisPipelineLibraryMixin", "iris");
+		for (String adapter : new String[]{"BobbyFakeChunkManagerMixin", "BobbyBlockEntityMixin"}) {
+			registerRequires(adapter, "bobby");
+			registerYield(adapter, "sodium", "iris", "vulkanmod", "nvidium", "distanthorizons");
+		}
 		registerRequires("AuroraMemoryCaptureMixin", "aurora");
 		registerRequires("AuroraMemoryRecorderMixin", "aurora");
 		for (String adapter : LEGACY_AURORA_ADAPTERS) {
@@ -368,6 +379,21 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 	@Override
 	public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
 		String simple = mixinClassName.substring(mixinClassName.lastIndexOf('.') + 1);
+		// This version marks a contiguous, ascending column with no mutations between marks.
+		if (("BobbyFakeChunkManagerMixin".equals(simple) || "BobbyBlockEntityMixin".equals(simple))
+				&& !FabricLoader.getInstance().getModContainer("bobby")
+				.map(mod -> mod.getMetadata().getVersion().getFriendlyString().equals("5.2.15+mc26.2"))
+				.orElse(false)) {
+			MixinHealth.recordStoodDown(simple, "unverified Bobby layout");
+			return false;
+		}
+		// Only this Iris build is known to omit the offset grayscale text program.
+		if ("IrisTextPipelineMixin".equals(simple) && !FabricLoader.getInstance().getModContainer("iris")
+				.map(mod -> mod.getMetadata().getVersion().getFriendlyString().equals("1.11.4+mc26.2"))
+				.orElse(false)) {
+			MixinHealth.recordStoodDown(simple, "unaffected Iris version");
+			return false;
+		}
 		if (LEGACY_AURORA_ADAPTERS.contains(simple) && auroraHasNativeBridge()) {
 			MixinHealth.recordStoodDown(simple, "native fast-write bridge");
 			return false;
@@ -510,7 +536,9 @@ public final class EphemeraClientMixinPlugin extends EphemeraCommonMixinPlugin {
 			case "LevelLoadDelayMixin" -> cfg.loadingSkipLevelLoadDelay;
 			case "TitleFadeMixin" -> cfg.loadingSkipTitleFade;
 			case "LoadingFadeMixin", "ReloadWaitMixin" -> cfg.loadingNonBlockingReload;
-			case "StartupBeginMixin", "CrashReportPreloadMixin" -> cfg.loadingParallelStartup;
+			// Even one background class load can invert Knot's per-class lock and
+			// Mixin's transformer lock during native bootstrap. Ignore old opt-ins.
+			case "StartupBeginMixin", "CrashReportPreloadMixin" -> false;
 			case "NumericAddressMixin", "ResolvedServerAddressFastMixin", "ServerNameResolverFastMixin" -> cfg.loadingFastIpPing;
 			case "CameraCullFrustumReuseMixin", "FrustumFastMixin", "RotatingSectionStorageFastMixin", "LevelExtractorBlockEntityFastMixin",
 				 "LevelRendererTranslucentResortFastMixin",

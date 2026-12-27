@@ -74,7 +74,11 @@ public final class EphemeraClient implements ClientModInitializer, EphemeraApi.S
 	@Override public EphemeraVisibilityProvider visibility() { return visibility; }
 
 	@Override public EphemeraShaderHooks shaders() { return this; }
-	@Override public boolean isExternalShaderPackActive() { return shaderHooks.isExternalShaderPackActive(); }
+	@Override public boolean isExternalShaderPackActive() {
+		EphemeraShaderHooks current = shaderHooks;
+		return current instanceof IrisCompatService iris
+			? iris.isExternalShaderPackActiveLive() : current.isExternalShaderPackActive();
+	}
 	@Override public boolean ownsSmoothFog() { return false; }
 	@Override public boolean ownsGradientDithering() { return false; }
 	@Override public boolean ownsDynamicLighting() { return false; }

@@ -25,7 +25,7 @@ public final class SetupRules {
 	/** Faster with the same picture. Newly added ones are picked up by their name. */
 	private static final List<String> OPTIMIZATIONS = List.of("terrain", "backend", "entity", "blockEntity", "blockState", "signText",
 		"itemFrame", "painting", "weather", "cloudFace", "gui", "particle", "memory", "engine", "network", "framePacer",
-		"loadingParallelStartup", "loadingNonBlockingReload");
+		"loadingNonBlockingReload");
 	/** A matter of taste in spite of the name: whether frames may tear. */
 	private static final Set<String> TASTE = Set.of("backendVulkanMailboxUncapped");
 	private static final List<String> VISUALS = List.of("visualSmoothFog", "visualGradientDithering", "visualEnhancedAmbientOcclusion",

@@ -1,6 +1,8 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.core.pacing.DxgiOwnershipPolicy;
 import com.ephemera.platform.BorderlessFlipWindow;
+import com.ephemera.platform.Win32BufferedRawMouse;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlEncoderBridge;
@@ -34,10 +36,16 @@ abstract class GlSurfaceMixin {
 
 	@Unique private boolean ephemera$uncappedMode;
 	@Unique private boolean ephemera$dxgiPresentedThisFrame;
+	@Unique private DxgiOwnershipPolicy.GlTrial ephemera$trial;
+	@Unique private boolean ephemera$sampleNative;
+	@Unique private long ephemera$swapStart;
 
 	@Inject(method = "configure", at = @At("RETURN"))
 	private void ephemera$noteConfigure(GpuSurface.Configuration config, CallbackInfo ci) {
 		EphemeraPacerRuntime.onSurfaceConfigured();
+		if (!GlDxgiAsyncPresenter.ownsCurrentFrame()) GlDxgiAsyncPresenter.resetAutoTrial();
+		if (ephemera$trial != null) ephemera$trial.reset();
+		ephemera$sampleNative = false;
 		boolean uncapped = config != null && config.presentMode() != GpuSurface.PresentMode.FIFO;
 		this.ephemera$uncappedMode = uncapped;
 		if (!uncapped) {
@@ -48,6 +56,26 @@ abstract class GlSurfaceMixin {
 	@Inject(method = "blitFromTexture", at = @At("HEAD"), cancellable = true)
 	private void ephemera$asyncDxgiBlit(CommandEncoderBackend encoder, GpuTextureView textureView, CallbackInfo ci) {
 		this.ephemera$dxgiPresentedThisFrame = false;
+		ephemera$sampleNative = false;
+		if (GlDxgiAsyncPresenter.isAutoTrial() && !GlDxgiAsyncPresenter.ownsCurrentFrame()) {
+			// A native frame wait helper is created only for AMD on Windows.
+			boolean eligible = ephemera$uncappedMode && encoder instanceof GlEncoderBridge bridge
+				&& bridge.ephemera$nativeFrameWait() != null && Win32DisplayRuntime.isBorderlessActive()
+				&& Win32BufferedRawMouse.isActive() && EphemeraPacerRuntime.allowGlFrameProbe()
+				&& !EphemeraPacerRuntime.isTransientDxgiState(Minecraft.getInstance());
+			if (!eligible) {
+				GlDxgiAsyncPresenter.resetAutoTrial();
+				if (ephemera$trial != null) ephemera$trial.reset();
+				if (GlDxgiAsyncPresenter.needsDrainForNative()) GlDxgiAsyncPresenter.hideAndDrain();
+				else GlDxgiAsyncPresenter.noteNativeFrame();
+				return;
+			}
+			if (!GlDxgiAsyncPresenter.isEnabled()) {
+				if (ephemera$trial == null) ephemera$trial = new DxgiOwnershipPolicy.GlTrial();
+				ephemera$sampleNative = true;
+				return;
+			}
+		}
 		if (!GlDxgiAsyncPresenter.isEnabled()) {
 			return;
 		}
@@ -114,6 +142,8 @@ abstract class GlSurfaceMixin {
 
 	@Inject(method = "present", at = @At("HEAD"), cancellable = true)
 	private void ephemera$asyncDxgiPresent(CallbackInfo ci) {
+		ephemera$swapStart = ephemera$sampleNative ? System.nanoTime() : 0L;
+		ephemera$sampleNative = false;
 		if (this.ephemera$dxgiPresentedThisFrame) {
 			this.ephemera$dxgiPresentedThisFrame = false;
 			ci.cancel();
@@ -122,6 +152,14 @@ abstract class GlSurfaceMixin {
 
 	@Inject(method = "present", at = @At("TAIL"))
 	private void ephemera$hideDxgiAfterWglSwap(CallbackInfo ci) {
+		if (ephemera$swapStart != 0L) {
+			long now = System.nanoTime();
+			if (ephemera$trial.observe(now, now - ephemera$swapStart)) {
+				ephemera$trial.reset();
+				GlDxgiAsyncPresenter.qualifyAutoTrial();
+			}
+			ephemera$swapStart = 0L;
+		}
 		// Stock WGL SwapBuffers just updated the parent window; now drain and hide DXGI child cleanly (zero flash).
 		if (GlDxgiAsyncPresenter.needsDrainForNative()) {
 			GlDxgiAsyncPresenter.hideAndDrain();

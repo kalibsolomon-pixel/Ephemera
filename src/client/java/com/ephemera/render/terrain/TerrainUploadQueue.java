@@ -125,6 +125,11 @@ public final class TerrainUploadQueue {
 		layers.clear();
 	}
 
+	/** After finish(), only unselected or partially uploaded meshes remain here. */
+	public boolean hasBacklog() {
+		return !waiting.isEmpty();
+	}
+
 	public void clear() {
 		waiting.clear();
 		partial.clear();

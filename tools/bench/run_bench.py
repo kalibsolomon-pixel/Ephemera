@@ -425,6 +425,11 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
         for cr in sorted(cr_dir.glob("*.txt")):
             shutil.copy2(cr, out_dir / f"crash-{label}-{backend.lower()}-{cr.name}")
 
+    if latest_log.exists():
+        failure = presentation_failure(latest_log.read_text(encoding="utf-8", errors="replace"), suite)
+        if failure:
+            # Keep the raw result and crash reports, including when shutdown failed after measurement.
+            raise PresentationFailure(f"{failure}. See {copied_log}")
     if result_file.exists():
         data = json.loads(result_file.read_text(encoding="utf-8"))
         if disable_flip:
@@ -469,6 +474,41 @@ def run_one(target: str, backend: str, out_dir: Path, duration_sec: int, jfr: bo
     else:
         print(f"  FAILED: no {result_file.name} produced (exit {proc.returncode}). Check {gradle_log}", flush=True)
         return None
+
+
+class PresentationFailure(RuntimeError):
+    """Continuing the sweep after this run would risk another device failure."""
+
+
+def presentation_failure(log_text: str, suite: str) -> str | None:
+    """Identify a failed presenter even when the probe wrote a complete, focused result."""
+    for failure in ("VK_ERROR_DEVICE_LOST", "DXGI_ERROR_DEVICE_REMOVED", "DXGI_ERROR_DEVICE_HUNG",
+                    "DXGI_ERROR_DEVICE_RESET", "Render thread backpressure wait exceeded 1s",
+                    "ID3D11Fence::GetCompletedValue returned UINT64_MAX", "Device removed during quiesceAndDrain"):
+        if failure in log_text:
+            return failure
+    # Win32DxgiFlipCore logs failed Present/Signal HRESULTs numerically.
+    removed = re.search(r"\bhr=0x887a000[567]\b", log_text, re.IGNORECASE)
+    if removed:
+        return removed[0]
+    if suite != "pvp_crowd":
+        return None
+
+    # During a driver interruption the window can stay focused while the bounded
+    # pump repeatedly loses eligibility and the DXGI worker blocks in Present.
+    # Keep isolated stalls in the measurements, including genuine slow frames.
+    stalls = handoffs = 0
+    for line in log_text.splitlines():
+        if "Ephemera/StallDiag" not in line or "Frame stall " not in line:
+            continue
+        if "handoff=lost_elig" in line:
+            handoffs += 1
+        match = re.search(r"wStall=PRESENT\(([0-9]+(?:\.[0-9]+)?)ms", line)
+        if match and float(match[1]) > 8:
+            stalls += 1
+    if stalls >= 3 and handoffs >= 3:
+        return f"{stalls} DXGI PRESENT stalls over 8 ms and {handoffs} input pump handoffs"
+    return None
 
 
 def validation_errors(run: dict, require_display: bool) -> list[str]:
@@ -587,13 +627,18 @@ def main() -> None:
             for target in targets:
                 suffix = "" if minecraft == default_minecraft() else f"-mc{minecraft}"
                 key = f"{target}{suffix}_{backend.lower()}"
-                res = run_one(
-                    target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
-                    args.render_distance, args.suite, args.spark, minecraft,
-                    fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
-                    clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
-                    overrides=overrides, gc=args.gc,
-                )
+                try:
+                    res = run_one(
+                        target, backend, out_dir, args.duration, not args.no_jfr, args.extra_jvm,
+                        args.render_distance, args.suite, args.spark, minecraft,
+                        fps_cap=args.fps_cap, vsync=args.vsync, borderless=args.borderless, presentmon=args.presentmon,
+                        clock_offset_ms=args.clock_offset_ms, disable_flip=args.no_borderless_flip,
+                        overrides=overrides, gc=args.gc,
+                    )
+                except PresentationFailure as exc:
+                    summary[key] = {"validationErrors": [str(exc)]}
+                    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                    sys.exit(f"Stopped after {key}. {exc}")
                 if res:
                     errors = validation_errors(res, args.require_display_timing)
                     if errors:

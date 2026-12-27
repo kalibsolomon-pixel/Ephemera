@@ -1,11 +1,13 @@
 package com.ephemera.engine.client;
 
 import com.ephemera.EphemeraCommon;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Moves the cosmetic end of a client tick (ambient effects, particles, animated textures) out of the
- * frame that ran the tick, into the next one or two frames. The total stays the same; the longest
+ * frame that ran the tick, normally into the next one or two frames. The longest
  * frame, felt as a hitch twenty times a second, gets shorter. Input, players, entities, block
  * entities and sounds always stay in the tick itself.
  *
@@ -39,6 +41,7 @@ public final class TickSpreader {
 
 	/** At the start of every tick. */
 	public static void beforeTick(@Nullable Object level) {
+		if (textures != null && framesSinceTextures == 2) runTextures();
 		finish(level);
 		// Particles that waited until this tick run in its frame after all.
 		particlesSpread = false;
@@ -91,6 +94,11 @@ public final class TickSpreader {
 
 	/** Once per frame, after its ticks and before it is drawn. */
 	public static void frame(long nowNs, @Nullable Object level) {
+		frame(nowNs, level, textures != null && framesSinceTextures == 1
+			&& EphemeraPacerRuntime.budget().remainingOptionalNs() == 0L);
+	}
+
+	static void frame(long nowNs, @Nullable Object level, boolean budgetSpent) {
 		boolean tickFrame = ticked;
 		ticked = false;
 		// A tick makes its own frame long; the one before it tells how long the next will be. With a
@@ -100,12 +108,18 @@ public final class TickSpreader {
 		}
 		lastFrameTicked = tickFrame;
 		lastFrameNs = nowNs;
+		boolean measure = (ambience != null || particles != null || textures != null) && FrameStallDiagnostics.isEnabled();
+		long start = measure ? System.nanoTime() : 0L;
 		if (!tickFrame || level != owner) {
 			finish(level);
 		}
-		if (textures != null && ++framesSinceTextures == 2) {
-			runTextures();
+		if (textures != null && ++framesSinceTextures >= 2) {
+			// At most one extra short frame. Never postpone a tick or its particle updates.
+			boolean defer = framesSinceTextures == 2 && budgetSpent && !tickFrame
+				&& level != null && level == owner && frameNs > 0L && frameNs <= MAX_PARTICLE_FRAME_NS;
+			if (!defer) runTextures();
 		}
+		if (measure) FrameStallDiagnostics.addSpreadNs(System.nanoTime() - start);
 	}
 
 	/** The frame position to draw particles at. */

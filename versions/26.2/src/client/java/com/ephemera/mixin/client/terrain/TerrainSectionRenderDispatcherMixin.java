@@ -278,7 +278,10 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 				completed = DirectMeshletUploads.drain(overflow ? queue : null, DirectMeshletPolicy.epoch());
 				if (directStart != 0L) budget.recordStreamingWork(directStart, System.nanoTime());
 			} finally {
-				if (overflow) queue.finish(completed);
+				if (overflow) {
+					queue.finish(completed);
+					if (queue.hasBacklog()) budget.recordUploadBacklog();
+				}
 				Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
 			}
 			ci.cancel();
@@ -328,6 +331,8 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					continue;
 				}
 				if (!emergency && completed != 0 && budget.remainingStreamingHeadroomNs(System.nanoTime()) <= 0L) {
+					// Even a small batch can run out of time between layers.
+					if (!overflow) budget.recordUploadBacklog();
 					break;
 				}
 				boolean createdNewHeap;
@@ -350,12 +355,17 @@ public abstract class TerrainSectionRenderDispatcherMixin implements SectionDisp
 					}
 				}
 				if (chosen) completed |= 1 << layer;
+				stagedUber -= vStaged + iStaged;
 				if (createdNewHeap && !emergency) {
+					if (!overflow && stagedUber > 0) budget.recordUploadBacklog();
 					break;
 				}
 			}
 		} finally {
-			if (overflow) queue.finish(completed);
+			if (overflow) {
+				queue.finish(completed);
+				if (queue.hasBacklog()) budget.recordUploadBacklog();
+			}
 			Arrays.fill(EPHEMERA$ROTATED_LAYERS, 0, n, null);
 		}
 		ci.cancel();

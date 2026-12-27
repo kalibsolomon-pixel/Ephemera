@@ -7,6 +7,8 @@ import com.ephemera.render.pacing.PacketProcessorBudgetAccess;
 import java.util.Queue;
 import java.util.function.BooleanSupplier;
 import net.minecraft.network.PacketProcessor;
+import net.minecraft.network.protocol.BundlePacket;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -45,6 +47,24 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 	}
 
 	@Unique
+	private static void ephemera$handleTracked(PacketProcessorEntryAccess access) {
+		var packet = access.ephemera$packet();
+		boolean bundle = packet instanceof BundlePacket<?>;
+		if (bundle) FrameStallDiagnostics.beginBundle();
+		try {
+			long startNs = System.nanoTime();
+			access.ephemera$handle();
+			long elapsed = System.nanoTime() - startNs;
+			if (packet instanceof ClientboundForgetLevelChunkPacket) {
+				FrameStallDiagnostics.addChunkUnloadNs(elapsed);
+			}
+			if (elapsed >= 2_000_000L) FrameStallDiagnostics.recordSlowPacket(elapsed, packet);
+		} finally {
+			if (bundle) FrameStallDiagnostics.endBundle();
+		}
+	}
+
+	@Unique
 	private void ephemera$drainUnboundedTracked(boolean trackSlowPkt) {
 		if (!trackSlowPkt) {
 			this.processQueuedPackets();
@@ -66,13 +86,7 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 			if (entry == null) {
 				return;
 			}
-			PacketProcessorEntryAccess access = (PacketProcessorEntryAccess) entry;
-			long startNs = System.nanoTime();
-			access.ephemera$handle();
-			long elapsed = System.nanoTime() - startNs;
-			if (elapsed >= 2_000_000L) {
-				FrameStallDiagnostics.recordSlowPacket(elapsed, access.ephemera$packet());
-			}
+			ephemera$handleTracked((PacketProcessorEntryAccess) entry);
 		}
 	}
 
@@ -103,13 +117,10 @@ abstract class PacketProcessorBudgetMixin implements PacketProcessorBudgetAccess
 				return false;
 			}
 			PacketProcessorEntryAccess access = (PacketProcessorEntryAccess) entry;
-			long handleStartNs = trackSlowPkt ? System.nanoTime() : 0L;
-			access.ephemera$handle();
 			if (trackSlowPkt) {
-				long pktElapsed = System.nanoTime() - handleStartNs;
-				if (pktElapsed >= 2_000_000L) {
-					FrameStallDiagnostics.recordSlowPacket(pktElapsed, access.ephemera$packet());
-				}
+				ephemera$handleTracked(access);
+			} else {
+				access.ephemera$handle();
 			}
 			if (this.closed || this.packetsToBeHandled.isEmpty()) {
 				return false;

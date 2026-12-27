@@ -1,6 +1,8 @@
 package com.ephemera.render.pacing;
 
 import com.ephemera.core.platform.BoundedPumpPolicy;
+import com.ephemera.core.pacing.VulkanFlipPresent.SlowPresent;
+import com.ephemera.platform.Win32DisplayRuntime;
 import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,25 +95,64 @@ public final class FrameStallDiagnostics {
 	private static int frameVanillaPolls;
 	private static long frameBoundedPollNs;
 	private static long frameVanillaPollNs;
+	private static long longestVanillaNs;
+	private static String vanillaPath;
 	private static int framePollBudgetExits;
+	private static int framePollMessages, framePollSlowMessage;
 	private static long framePollMaxPeekNs;
 	private static long framePollMaxDispatchNs;
 	private static long pktNs;
 	private static long slowestPktNs;
 	private static String slowestPktName;
+	// Only the render thread's scheduled packet drain opens this scope. Keep two
+	// scratch records so subsequent bundles can't overwrite the slowest one.
+	private static BundleSample currentBundle = new BundleSample();
+	private static BundleSample slowestBundle = new BundleSample();
+	private static boolean timingBundle;
+	private static int teamWarnings;
+
+	private static final class BundleSample {
+		int saves, loads;
+		long saveNs, loadNs;
+		long createNs, addNs, peakSpawnNs;
+		Class<?> peakSpawnType;
+		int count, chunks;
+		long childNs, chunkNs, maxNs;
+		Class<?> slowest;
+
+		void reset() {
+			saves = loads = 0;
+			saveNs = loadNs = 0;
+			createNs = addNs = peakSpawnNs = 0;
+			peakSpawnType = null;
+			count = chunks = 0;
+			childNs = chunkNs = maxNs = 0L;
+			slowest = null;
+		}
+	}
 	private static long taskNs;
 	private static long tickNs;
 	private static int tickDepth;
 	private static long tickNestedNs;
 	private static long sndNs;
 	private static long extNs;
+	private static long blockEntityExtractNs, regionSnapshotNs, chunkUnloadNs;
+	private static int regionSnapshots, chunkUnloads;
 	private static long uplNs;
 	private static long renNs;
+	private static long worldNs, renderCycles, longestPassNs;
+	private static long worldStart, stageStart, longestStageNs;
+	private static String worldStage, longestStage;
+	private static String longestPass;
+	private static int glDepth, glLimit, glLatency, glTarget, glPending;
 	private static long guiNs;
 	private static long acqNs;
 	private static String workerStallPhase;
+	private static SlowPresent slowPresent;
+	private static long tickStartCycles, tickCycles, hudExtractNs, spreadNs;
 	private static long workerStallNs;
 	private static long workerStallSeq;
+	private static long pairedSignals;
 	private static long pipeNs;
 	private static int pipeCount;
 	private static long slowestPipeNs;
@@ -121,6 +162,8 @@ public final class FrameStallDiagnostics {
 	private static long slowestBufNs;
 	private static String slowestBufLabel;
 	private static long fenceNs;
+	private static long slowGlWaitNs, slowGlDepth, slowGlProbeNs;
+	private static boolean slowGlDeferred, slowGlDxgi;
 	private static int fenceCount;
 	private static long submitNs;
 	private static int submitCount;
@@ -193,25 +236,41 @@ public final class FrameStallDiagnostics {
 		frameVanillaPolls = 0;
 		frameBoundedPollNs = 0L;
 		frameVanillaPollNs = 0L;
+		longestVanillaNs = 0L;
+		vanillaPath = null;
 		framePollBudgetExits = 0;
+		framePollMessages = 0;
+		framePollSlowMessage = -1;
 		framePollMaxPeekNs = 0L;
 		framePollMaxDispatchNs = 0L;
 		pktNs = 0L;
 		slowestPktNs = 0L;
 		slowestPktName = null;
+		timingBundle = false;
+		slowestBundle.reset();
 		taskNs = 0L;
 		tickNs = 0L;
 		tickDepth = 0;
 		tickNestedNs = 0L;
 		sndNs = 0L;
 		extNs = 0L;
+		blockEntityExtractNs = regionSnapshotNs = chunkUnloadNs = 0L;
+		regionSnapshots = chunkUnloads = 0;
 		uplNs = 0L;
 		renNs = 0L;
+		worldNs = renderCycles = longestPassNs = 0L;
+		longestPass = null;
+		worldStart = stageStart = longestStageNs = 0L;
+		worldStage = longestStage = null;
+		glLimit = 0;
 		guiNs = 0L;
 		acqNs = 0L;
 		workerStallPhase = null;
+		slowPresent = null;
+		tickStartCycles = tickCycles = hudExtractNs = spreadNs = 0L;
 		workerStallNs = 0L;
 		workerStallSeq = 0L;
+		pairedSignals = 0L;
 		pipeNs = 0L;
 		pipeCount = 0;
 		slowestPipeNs = 0L;
@@ -221,6 +280,7 @@ public final class FrameStallDiagnostics {
 		slowestBufNs = 0L;
 		slowestBufLabel = null;
 		fenceNs = 0L;
+		slowGlWaitNs = 0L;
 		fenceCount = 0;
 		submitNs = 0L;
 		submitCount = 0;
@@ -353,6 +413,10 @@ public final class FrameStallDiagnostics {
 			if (metrics != null) {
 				if (metrics.budgetExhausted) {
 					framePollBudgetExits++;
+				}
+				framePollMessages += metrics.messagesDispatched;
+				if (Math.max(metrics.maxPeekNs, metrics.maxDispatchNs) > Math.max(framePollMaxPeekNs, framePollMaxDispatchNs)) {
+					framePollSlowMessage = metrics.slowestMessage;
 				}
 				if (metrics.maxPeekNs > framePollMaxPeekNs) {
 					framePollMaxPeekNs = metrics.maxPeekNs;
@@ -530,13 +594,105 @@ public final class FrameStallDiagnostics {
 		}
 	}
 
+	public static void recordVanillaPath(String path, long elapsedNs) {
+		if (frameStartNs != 0L && elapsedNs > longestVanillaNs) {
+			longestVanillaNs = elapsedNs;
+			vanillaPath = path;
+		}
+	}
+
+	public static void beginBundle() {
+		teamWarnings = 0;
+		currentBundle.reset();
+		timingBundle = frameStartNs != 0L && thresholdNs > 0L;
+	}
+
+	public static boolean timingBundle() {
+		return timingBundle;
+	}
+
+	/** Keep the first vanilla warning per client bundle. No throttling outside tracked bundles. */
+	public static boolean repeatedTeamWarning() {
+		return timingBundle && ++teamWarnings > 1;
+	}
+
+	public static void recordSpawn(Class<?> type, boolean create, long ns) {
+		if (!timingBundle) return;
+		BundleSample sample = currentBundle;
+		if (create) sample.createNs += ns;
+		else sample.addNs += ns;
+		if (ns > sample.peakSpawnNs) {
+			sample.peakSpawnType = type;
+			sample.peakSpawnNs = ns;
+		}
+	}
+
+	public static void recordBobbyWork(boolean save, long elapsedNs) {
+		if (!timingBundle) return;
+		if (save) {
+			currentBundle.saves++;
+			currentBundle.saveNs += elapsedNs;
+		} else {
+			currentBundle.loads++;
+			currentBundle.loadNs += elapsedNs;
+		}
+	}
+
+	public static void recordBundleChild(Class<?> type, long elapsedNs, boolean chunk) {
+		if (!timingBundle) return;
+		BundleSample sample = currentBundle;
+		sample.count++;
+		sample.childNs += elapsedNs;
+		if (chunk) {
+			sample.chunks++;
+			sample.chunkNs += elapsedNs;
+		}
+		if (sample.slowest == null || elapsedNs > sample.maxNs) {
+			sample.maxNs = elapsedNs;
+			sample.slowest = type;
+		}
+	}
+
+	public static void endBundle() {
+		timingBundle = false;
+		currentBundle.reset();
+		if (teamWarnings > 1) LOGGER.warn("Received {} duplicate team creation requests in one bundle", teamWarnings);
+		teamWarnings = 0;
+	}
+
 	/** Records the slowest individual packet (&ge; 2 ms) handled during this frame for stall attribution. */
 	public static void recordSlowPacket(long elapsedNs, Object packet) {
 		if (frameStartNs != 0L && elapsedNs >= 2_000_000L && elapsedNs >= slowestPktNs && packet != null) {
 			slowestPktNs = elapsedNs;
+			if (timingBundle) {
+				BundleSample old = slowestBundle;
+				slowestBundle = currentBundle;
+				currentBundle = old;
+			} else {
+				slowestBundle.reset();
+			}
 			String fullName = packet.getClass().getName();
 			int dot = fullName.lastIndexOf('.');
 			slowestPktName = dot >= 0 && dot + 1 < fullName.length() ? fullName.substring(dot + 1) : fullName;
+		}
+	}
+
+	// Inclusive subdivisions of extract/packet time. Never subtract these from otherNs.
+	public static void addBlockEntityExtractNs(long ns) {
+		if (frameStartNs != 0L) blockEntityExtractNs += ns;
+	}
+
+	public static void addRegionSnapshotNs(long ns) {
+		if (frameStartNs != 0L) {
+			regionSnapshotNs += ns;
+			regionSnapshots++;
+		}
+	}
+
+	public static void addChunkUnloadNs(long ns) {
+		if (frameStartNs != 0L) {
+			chunkUnloadNs += ns;
+			chunkUnloads++;
 		}
 	}
 
@@ -548,16 +704,27 @@ public final class FrameStallDiagnostics {
 
 	/** Records the longest DXGI worker phase observed during a >= 2 ms pre-input or acquire wait in this frame. */
 	public static void recordDxgiWorkerStall(String phase, long elapsedNs, long seq) {
+		recordDxgiWorkerStall(phase, elapsedNs, seq, 0L);
+	}
+
+	public static void recordDxgiWorkerStall(String phase, long elapsedNs, long seq, long pairs) {
+		recordDxgiWorkerStall(phase, elapsedNs, seq, pairs, null);
+	}
+
+	public static void recordDxgiWorkerStall(String phase, long elapsedNs, long seq, long pairs, SlowPresent sample) {
 		if (frameStartNs != 0L && phase != null && (workerStallPhase == null || elapsedNs >= workerStallNs)) {
+			slowPresent = sample != null && sample.seq() == seq && "PRESENT".equals(phase) ? sample : null;
 			workerStallPhase = phase;
 			workerStallNs = Math.max(0L, elapsedNs);
 			workerStallSeq = seq;
+			pairedSignals = pairs;
 		}
 	}
 
 	public static void beginTick() {
 		if (frameStartNs != 0L) {
 			if (tickDepth++ == 0) {
+				tickStartCycles = Win32DisplayRuntime.renderThreadCyclesFast();
 				tickNestedNs = 0L;
 			}
 		}
@@ -566,6 +733,7 @@ public final class FrameStallDiagnostics {
 	public static void endTick(long elapsedNs) {
 		if (frameStartNs != 0L && tickDepth > 0) {
 			if (--tickDepth == 0 && elapsedNs > 0L) {
+				if (tickStartCycles > 0L) tickCycles += Math.max(0L, Win32DisplayRuntime.renderThreadCyclesFast() - tickStartCycles);
 				long net = elapsedNs - tickNestedNs;
 				if (net > 0L) {
 					tickNs += net;
@@ -573,6 +741,14 @@ public final class FrameStallDiagnostics {
 				tickNestedNs = 0L;
 			}
 		}
+	}
+
+	public static void addHudExtractNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) hudExtractNs += ns;
+	}
+
+	public static void addSpreadNs(long ns) {
+		if (frameStartNs != 0L && ns > 0L) spreadNs += ns;
 	}
 
 	public static void addTickNs(long ns) {
@@ -605,6 +781,59 @@ public final class FrameStallDiagnostics {
 	}
 
 	/** Inclusive wall time of {@code GameRenderer.render()}. */
+	public static void recordGlQueue(int depth, int limit, int applied, int target, int pending) {
+		if (frameStartNs == 0L) return;
+		glDepth = depth;
+		glLimit = limit;
+		glLatency = applied;
+		glTarget = target;
+		glPending = pending;
+	}
+
+	/** Subdivide world time without charging nested stages to the frame twice. */
+	public static void beginWorld(long now) {
+		if (frameStartNs == 0L) return;
+		worldStart = stageStart = now;
+		worldStage = "setup";
+	}
+
+	public static void worldStage(String next) {
+		if (worldStart != 0L) worldStage(next, System.nanoTime());
+	}
+
+	static void worldStage(String next, long now) {
+		if (worldStart == 0L) return;
+		long elapsed = now - stageStart;
+		if (elapsed > longestStageNs && (next != null || stageStart != worldStart)) {
+			longestStageNs = elapsed;
+			longestStage = worldStage;
+		}
+		stageStart = now;
+		worldStage = next;
+	}
+
+	public static void endWorld(long now) {
+		if (worldStart == 0L) return;
+		worldStage(null, now);
+		recordWorldRender(now - worldStart);
+		worldStart = 0L;
+	}
+
+	public static void recordWorldRender(long ns) {
+		if (frameStartNs != 0L && ns > 0L) worldNs += ns;
+	}
+
+	public static void recordRenderCycles(long cycles) {
+		if (frameStartNs != 0L && cycles > 0L) renderCycles += cycles;
+	}
+
+	public static void recordGraphPass(String name, long ns) {
+		if (frameStartNs != 0L && ns > longestPassNs) {
+			longestPass = name;
+			longestPassNs = ns;
+		}
+	}
+
 	public static void addRenderNs(long ns) {
 		if (frameStartNs != 0L && ns > 0L) {
 			renNs += ns;
@@ -658,6 +887,16 @@ public final class FrameStallDiagnostics {
 				tickNestedNs += ns;
 			}
 		}
+	}
+
+	/** Detail for the longest GL wait only. Its duration is already included in fenceNs. */
+	public static void recordGlWait(long ns, long depth, boolean deferred, boolean dxgi, long probeNs) {
+		if (frameStartNs == 0L || ns <= slowGlWaitNs) return;
+		slowGlWaitNs = ns;
+		slowGlDepth = depth;
+		slowGlDeferred = deferred;
+		slowGlDxgi = dxgi;
+		slowGlProbeNs = probeNs;
 	}
 
 	public static void addFenceWaitNs(long ns) {
@@ -879,6 +1118,21 @@ public final class FrameStallDiagnostics {
 		String pktDetail = slowestPktName != null
 			? String.format(Locale.ROOT, "(%s:%.2fms)", slowestPktName, slowestPktNs / 1e6)
 			: "";
+		if (slowestBundle.slowest != null) {
+			// Inclusive breakdown only. Time outside child dispatch can include recorder hooks.
+			pktDetail += String.format(Locale.ROOT, " bundle(children=%d/%.2fms chunks=%d/%.2fms max=%s/%.2fms)",
+				slowestBundle.count, slowestBundle.childNs / 1e6, slowestBundle.chunks, slowestBundle.chunkNs / 1e6,
+				slowestBundle.slowest.getSimpleName(), slowestBundle.maxNs / 1e6);
+			if (slowestBundle.saves + slowestBundle.loads > 0) {
+				pktDetail += String.format(Locale.ROOT, " bobby(save=%d/%.2fms load=%d/%.2fms)",
+					slowestBundle.saves, slowestBundle.saveNs / 1e6, slowestBundle.loads, slowestBundle.loadNs / 1e6);
+			}
+			if (slowestBundle.peakSpawnType != null) {
+				pktDetail += String.format(Locale.ROOT, " spawn(create=%.2fms add=%.2fms peak=%s/%.2fms)",
+					slowestBundle.createNs / 1e6, slowestBundle.addNs / 1e6,
+					slowestBundle.peakSpawnType.getSimpleName(), slowestBundle.peakSpawnNs / 1e6);
+			}
+		}
 		String taskSegment = taskNs > 0L ? String.format(Locale.ROOT, " task=%.2fms", taskNs / 1e6) : "";
 		String sndSegment = sndNs > 0L ? String.format(Locale.ROOT, " snd=%.2fms", sndNs / 1e6) : "";
 		String pipeDetail = slowestPipeName != null ? pipeCount + ":" + slowestPipeName : Integer.toString(pipeCount);
@@ -900,6 +1154,15 @@ public final class FrameStallDiagnostics {
 			submitNs / 1e6, submitCount,
 			commitNs / 1e6,
 			otherNs / 1e6));
+		if (slowGlWaitNs > 0L) {
+			sb.append(" glWait(").append(slowGlDeferred ? "deferred" : "other")
+				.append(" depth=").append(slowGlDepth).append(" dxgi=").append(slowGlDxgi);
+			if (slowGlProbeNs >= 0L) {
+				long probe = slowGlProbeNs == 0L ? slowGlWaitNs : slowGlProbeNs;
+				sb.append(String.format(Locale.ROOT, " probe=%.2fms block=%.2fms", probe / 1e6, (slowGlWaitNs - probe) / 1e6));
+			}
+			sb.append(')');
+		}
 		if (extNs > 0L || uplNs > 0L || renNs > 0L || guiNs > 0L) {
 			sb.append(" [");
 			boolean sep = false;
@@ -909,6 +1172,21 @@ public final class FrameStallDiagnostics {
 			if (guiNs > 0L) { if (sep) sb.append(' '); sb.append(String.format(Locale.ROOT, "gui=%.2fms", guiNs / 1e6)); }
 			sb.append(']');
 		}
+		if (renNs >= 2_000_000L && (worldNs != 0L || renderCycles != 0L || longestPass != null)) {
+			sb.append(String.format(Locale.ROOT, " renderDet(world=%.2fms", worldNs / 1e6));
+			if (renderCycles != 0L) sb.append(String.format(Locale.ROOT, " cpu=%.1fMcyc", renderCycles / 1e6));
+			if (longestStage != null) {
+				sb.append(String.format(Locale.ROOT, " stage=%s/%.2fms", longestStage, longestStageNs / 1e6));
+			}
+			if (longestPass != null) {
+				sb.append(" pass=").append(longestPass, 0, Math.min(longestPass.length(), 64));
+				sb.append(String.format(Locale.ROOT, "/%.2fms", longestPassNs / 1e6));
+			}
+			sb.append(')');
+		}
+		if (blockEntityExtractNs > 0L) sb.append(String.format(Locale.ROOT, " blockEntities=%.2fms", blockEntityExtractNs / 1e6));
+		if (regionSnapshots > 0) sb.append(String.format(Locale.ROOT, " snapshots=%.2fms(%d)", regionSnapshotNs / 1e6, regionSnapshots));
+		if (chunkUnloads > 0) sb.append(String.format(Locale.ROOT, " unload=%.2fms(%d)", chunkUnloadNs / 1e6, chunkUnloads));
 		if ((frameBoundedAttempts > 0 || frameBoundedPolls > 0 || frameVanillaPolls > 0)
 			&& (pollNs >= 1_000_000L || framePollBudgetExits > 0 || frameHandoffReason > BoundedPumpPolicy.HANDOFF_NONE)) {
 			String boundedCount = frameBoundedAttempts > frameBoundedPolls
@@ -920,12 +1198,28 @@ public final class FrameStallDiagnostics {
 				frameVanillaPolls, frameVanillaPollNs / 1e6,
 				framePollMaxPeekNs / 1e6, framePollMaxDispatchNs / 1e6,
 				framePollBudgetExits));
+			if (vanillaPath != null) sb.append(" glfw=").append(vanillaPath);
+			if (frameBoundedAttempts > 0) {
+				sb.append(" msgs=").append(framePollMessages);
+				if (framePollSlowMessage >= 0) sb.append(" slowMsg=0x").append(Integer.toHexString(framePollSlowMessage));
+			}
 		}
 		if (frameHandoffReason > BoundedPumpPolicy.HANDOFF_NONE) {
 			sb.append(" handoff=").append(BoundedPumpPolicy.handoffReasonName(frameHandoffReason));
 		}
+		if (tickNs >= 1_000_000L && tickCycles > 0L) sb.append(String.format(Locale.ROOT, " tickInclusive=%.1fMcyc", tickCycles / 1e6));
+		if (extNs >= 1_000_000L) sb.append(String.format(Locale.ROOT, " hudExtract=%.2fms", hudExtractNs / 1e6));
+		if (spreadNs >= 100_000L) sb.append(String.format(Locale.ROOT, " spread=%.2fms", spreadNs / 1e6));
 		if (workerStallPhase != null) {
 			sb.append(String.format(Locale.ROOT, " wStall=%s(%.2fms,#%d)", workerStallPhase, workerStallNs / 1e6, workerStallSeq));
+			if (pairedSignals > 0) sb.append(" vkPairsTotal=").append(pairedSignals);
+			if (slowPresent != null) sb.append(String.format(Locale.ROOT,
+				" present(first=%.2fms flush=%.2fms retries=%d maxCall=%.2fms total=%.2fms)",
+				slowPresent.firstNs() / 1e6, slowPresent.flushNs() / 1e6, slowPresent.retries(),
+				slowPresent.longestCallNs() / 1e6, slowPresent.totalNs() / 1e6));
+			if (glLimit > 0) sb.append(" queue=").append(glDepth).append('/').append(glLimit)
+				.append(" latency=").append(glLatency).append('/').append(glTarget)
+				.append(" pendingGlAfter=").append(glPending);
 		}
 		if (sub2To4MsCount > 0L || sub4To8MsCount > 0L) {
 			sb.append(" sub(2-4ms=").append(sub2To4MsCount).append(",4-8ms=").append(sub4To8MsCount).append(')');

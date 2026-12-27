@@ -3,7 +3,7 @@ package com.ephemera.core.culling;
 import java.util.Arrays;
 
 /**
- * 256-slot exact section keys + lazy per-word opacity bitsets persisted across frames while the
+ * 256 two-way sets of exact section keys and lazy opacity bitsets persisted across frames while the
  * stamp is unchanged. MC-free; the world reads live behind {@link Loader} (mirrors
  * {@link ParticleCellOcclusion}'s solidity seam) so the bookkeeping is unit-testable.
  *
@@ -12,7 +12,7 @@ import java.util.Arrays;
  * each word clears both word arrays before validating the probed bit — stale bits from a
  * recycled section can never read as known/opaque. The word check lives inside the
  * section-match branch: probing a second word of the same section costs one word clear, never
- * a slot wipe, so a slot holds up to all four words of its section at once.
+ * a slot wipe, so a slot holds all 64 words of its section at once.
  */
 public final class SectionOpacityCache<C, S> {
 	/** World seam: load one section and evaluate cell opacity against it. */
@@ -27,8 +27,13 @@ public final class SectionOpacityCache<C, S> {
 		boolean isOpaque(C context, S section, int x, int y, int z);
 	}
 
-	private static final int SLOTS = 256;
-	private static final int MASK = SLOTS - 1;
+	private static final int SETS = 256;
+	private static final int SLOTS = SETS * 2;
+	private static final int MASK = SETS - 1;
+	private final boolean[] evictSecond = new boolean[SETS];
+	// Reject unrelated chunk unloads without scanning the slots. Hash collisions only
+	// cause extra scans. Exact coordinates still decide which entries are invalidated.
+	private final int[] columnCounts = new int[1024];
 
 	private final Loader<C, S> loader;
 	private final S[] sections = (S[]) new Object[SLOTS];
@@ -61,40 +66,71 @@ public final class SectionOpacityCache<C, S> {
 		Arrays.fill(sections, null);
 		Arrays.fill(sectionFrames, 0L);
 		Arrays.fill(stamps, 0L);
+		Arrays.fill(columnCounts, 0);
+	}
+
+	private static int column(int sx, int sz) {
+		return (sx * 31 + sz) & 1023;
+	}
+
+	private boolean matches(int i, int sx, int sy, int sz) {
+		return stamps[i] != 0L && xs[i] == sx && ys[i] == sy && zs[i] == sz;
+	}
+
+	private void invalidate(int i) {
+		columnCounts[column(xs[i], zs[i])]--;
+		stamps[i] = 0L;
+		sectionFrames[i] = 0L;
+		sections[i] = null;
+		knownWordMasks[i] = 0L;
 	}
 
 	/** Targeted invalidation of one 16x16x16 section after a block opacity change. */
 	public void invalidateSection(int sx, int sy, int sz) {
 		int h = sx * 0x9E3779B1 ^ sy * 0x85EBCA77 ^ sz * 0xC2B2AE3D;
 		int slot = (h ^ (h >>> 16)) & MASK;
-		if (stamps[slot] != 0L && xs[slot] == sx && ys[slot] == sy && zs[slot] == sz) {
-			stamps[slot] = 0L;
-			sectionFrames[slot] = 0L;
-			sections[slot] = null;
-			knownWordMasks[slot] = 0L;
-		}
+		if (matches(slot, sx, sy, sz)) invalidate(slot);
+		else if (matches(slot + SETS, sx, sy, sz)) invalidate(slot + SETS);
 	}
 
 	/** Targeted invalidation of one chunk column after chunk load or unload. */
 	public void invalidateColumn(int sx, int sz) {
+		if (columnCounts[column(sx, sz)] == 0) return;
 		for (int i = 0; i < SLOTS; i++) {
 			if (stamps[i] != 0L && xs[i] == sx && zs[i] == sz) {
-				stamps[i] = 0L;
-				sectionFrames[i] = 0L;
-				sections[i] = null;
-				knownWordMasks[i] = 0L;
+				invalidate(i);
 			}
 		}
 	}
 
 	public boolean isOpaque(C context, long stamp, long frame, int x, int y, int z) {
 		int sx = x >> 4, sy = y >> 4, sz = z >> 4;
+		if (stamp == 0L) {
+			S section = loader.load(context, sx, sy, sz, x, y, z);
+			return !loader.missingOrAir(context, section) && loader.isOpaque(context, section, x, y, z);
+		}
 		int h = sx * 0x9E3779B1 ^ sy * 0x85EBCA77 ^ sz * 0xC2B2AE3D;
 		int slot = (h ^ (h >>> 16)) & MASK;
 		int cell = (y & 15) << 8 | (z & 15) << 4 | (x & 15);
 		int word = cell >>> 6;
 		long bit = 1L << cell;
-		if (stamps[slot] != stamp || xs[slot] != sx || ys[slot] != sy || zs[slot] != sz) {
+		if (!matches(slot, sx, sy, sz)) {
+			int second = slot + SETS;
+			if (matches(second, sx, sy, sz)) {
+				slot = second;
+			} else if (stamps[slot] != 0L) {
+				if (stamps[second] == 0L) {
+					slot = second;
+				} else {
+					int set = slot;
+					if (evictSecond[set]) slot = second;
+					evictSecond[set] = !evictSecond[set];
+					invalidate(slot);
+				}
+			}
+		}
+		if (stamps[slot] != stamp) {
+			if (stamps[slot] == 0L) columnCounts[column(sx, sz)]++;
 			xs[slot] = sx;
 			ys[slot] = sy;
 			zs[slot] = sz;

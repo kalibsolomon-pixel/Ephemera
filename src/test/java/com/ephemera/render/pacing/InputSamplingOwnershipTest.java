@@ -74,6 +74,55 @@ class InputSamplingOwnershipTest {
 			false, false, true, true, false, false, false, true, false));
 	}
 
+	@Test
+	void externalMotionDoesNotSkipAnEligibleTickPacingStep() throws ReflectiveOperationException {
+		var runtime = EphemeraPacerRuntime.class;
+		var tick = runtime.getDeclaredField("frameHadGameTick");
+		var wait = runtime.getDeclaredField("inputWaitNs");
+		var reflex = runtime.getDeclaredField("nativeReflexPacedFrame");
+		tick.setAccessible(true);
+		wait.setAccessible(true);
+		reflex.setAccessible(true);
+		boolean oldTick = tick.getBoolean(null);
+		long oldWait = wait.getLong(null);
+		boolean oldReflex = reflex.getBoolean(null);
+		try {
+			EphemeraPacerRuntime.onGameTickRan();
+			EphemeraPacerRuntime.onExternalInputConsumed();
+			// The unarmed pacer returns zero without sleeping. Only a call to paceBufferedTick
+			// replaces the sentinel, so a skipped pacing step cannot pass as a zero-length wait.
+			wait.setLong(null, -1L);
+			reflex.setBoolean(null, true);
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(true, true));
+			assertEquals(-1L, wait.getLong(null));
+			reflex.setBoolean(null, false);
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(false, true));
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(true, false));
+			assertEquals(-1L, wait.getLong(null));
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(true, true));
+			assertEquals(0L, wait.getLong(null));
+			assertTrue(EphemeraPacerRuntime.isExternalInputConsumedThisFrame());
+		} finally {
+			tick.setBoolean(null, oldTick);
+			wait.setLong(null, oldWait);
+			reflex.setBoolean(null, oldReflex);
+		}
+	}
+
+	@Test
+	void lateMouseYieldsForExactlyTheFrameWhoseMotionWasConsumed() {
+		for (boolean pacedInput : new boolean[] {false, true}) {
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(false, pacedInput));
+			assertTrue(EphemeraPacerRuntime.prepareLateMouse(true, pacedInput));
+			EphemeraPacerRuntime.onExternalInputConsumed();
+			assertFalse(EphemeraPacerRuntime.prepareLateMouse(true, pacedInput));
+			assertTrue(EphemeraPacerRuntime.isExternalInputConsumedThisFrame());
+			EphemeraPacerRuntime.beforeMouseMovement(null);
+			assertFalse(EphemeraPacerRuntime.isExternalInputConsumedThisFrame());
+			assertTrue(EphemeraPacerRuntime.prepareLateMouse(true, pacedInput));
+		}
+	}
+
 	/**
 	 * Models the complete frame sequence including pre-frame OS poll, Aurora's {@code runTick} HEAD
 	 * decoupled-input drain + {@link EphemeraPacerRuntime#onExternalInputConsumed()}, Ephemera's

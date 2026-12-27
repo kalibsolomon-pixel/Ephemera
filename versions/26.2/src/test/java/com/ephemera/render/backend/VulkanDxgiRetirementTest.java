@@ -30,6 +30,191 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class VulkanDxgiRetirementTest {
+	@Test
+	void defaultMarkerClearsOnlyAfterCleanShutdown(@org.junit.jupiter.api.io.TempDir java.nio.file.Path config)
+			throws Exception {
+		String mode = System.getProperty("ephemera.vulkan.dxgiPresent");
+		org.junit.jupiter.api.Assumptions.assumeTrue(mode == null || "auto".equalsIgnoreCase(mode));
+		var field = VulkanDxgiAsyncPresenter.class.getDeclaredField("TRIAL");
+		field.setAccessible(true);
+		var guard = (com.ephemera.core.pacing.VulkanTrialGuard) field.get(null);
+		var shutdown = VulkanDxgiAsyncPresenter.class.getDeclaredMethod("destroyInternal", boolean.class, boolean.class);
+		shutdown.setAccessible(true);
+		var fatal = VulkanDxgiAsyncPresenter.class.getDeclaredField("workerVkFatalError");
+		fatal.setAccessible(true);
+		try {
+			assertTrue(guard.arm(config, 1, 2));
+			VulkanDxgiAsyncPresenter.destroy();
+			assertTrue(guard.arm(config, 1, 2));
+			shutdown.invoke(null, true, true);
+			VulkanDxgiAsyncPresenter.destroy();
+			assertFalse(guard.arm(config, 1, 2));
+			VulkanDxgiAsyncPresenter.resetForTest();
+			assertTrue(guard.arm(config, 1, 3));
+			((AtomicBoolean) fatal.get(null)).set(true);
+			VulkanDxgiAsyncPresenter.destroy();
+			assertFalse(guard.arm(config, 1, 3));
+		} finally {
+			guard.finish(false);
+		}
+	}
+
+	@Test
+	void autoTeardownRequiresBothApprovedRecoveryAndTimeoutOnlyFailure() throws Exception {
+		boolean auto = "auto".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiPresent", "auto"));
+		// No HWND, device or worker. Exercise the actual post-join classification.
+		var presenter = VulkanDxgiAsyncPresenter.class;
+		var owner = presenter.getDeclaredField("core");
+		var destroy = presenter.getDeclaredMethod("destroyInternal", boolean.class, boolean.class, boolean.class);
+		var failed = Win32DxgiFlipCore.class.getDeclaredField("workerFailed");
+		var kind = Win32DxgiFlipCore.class.getDeclaredField("failureKind");
+		for (var member : new java.lang.reflect.AccessibleObject[]{owner, destroy, failed, kind}) {
+			member.setAccessible(true);
+		}
+		for (String reason : new String[]{"FAIL_BEFORE_COPY", "FAIL_QUIESCE_TIMEOUT", "FAIL_FATAL"}) {
+			var code = Win32DxgiFlipCore.class.getDeclaredField(reason);
+			code.setAccessible(true);
+			for (boolean approved : new boolean[]{true, false}) {
+				VulkanDxgiAsyncPresenter.resetForTest();
+				var core = allocate(Win32DxgiFlipCore.class);
+				failed.set(core, new AtomicBoolean(true));
+				kind.set(core, new AtomicInteger(code.getInt(null)));
+				owner.set(null, core);
+				try {
+					destroy.invoke(null, false, true, approved);
+					assertEquals(auto && (!approved || reason.equals("FAIL_FATAL")),
+						VulkanDxgiAsyncPresenter.isPermanentFallbackForTest(), reason + " approved=" + approved);
+				} finally {
+					owner.set(null, null);
+				}
+			}
+		}
+	}
+
+	@Test
+	void pairedCopyRequiresCompletedFenceAndPollFollowsLiveOwnership() throws Exception {
+		// No native device. Exercise the same fast path as the beginning of input sampling.
+		var core = allocate(Win32DxgiFlipCore.class);
+		var failed = new AtomicBoolean();
+		var completed = Win32DxgiFlipCore.class.getDeclaredField("cachedCompletedFence");
+		completed.setAccessible(true);
+		var workerFailure = Win32DxgiFlipCore.class.getDeclaredField("workerFailed");
+		workerFailure.setAccessible(true);
+		workerFailure.set(core, failed);
+		var presented = Win32DxgiFlipCore.class.getDeclaredField("presentedSeq");
+		presented.setAccessible(true);
+		presented.set(core, new AtomicLong(8));
+		completed.setLong(core, 0);
+		assertFalse(core.isSlotImmediatelyReady(9, 1, 2));
+		completed.setLong(core, 2);
+		assertTrue(core.isSlotImmediatelyReady(9, 1, 2));
+		assertFalse(core.isSlotImmediatelyReady(11, 3, 2));
+
+		var poll = RenderPlatform.class.getDeclaredMethod("dxgiOwnsPoll");
+		poll.setAccessible(true);
+		for (Class<?> presenter : new Class<?>[]{VulkanDxgiAsyncPresenter.class, GlDxgiAsyncPresenter.class}) {
+			var current = presenter.getDeclaredField("core");
+			var owns = presenter.getDeclaredField("owningCurrentFrame");
+			current.setAccessible(true);
+			owns.setAccessible(true);
+			var previous = current.get(null);
+			boolean wasOwned = owns.getBoolean(null);
+			try {
+				failed.set(false);
+				current.set(null, core);
+				owns.setBoolean(null, false);
+				assertEquals(false, poll.invoke(null));
+				owns.setBoolean(null, true);
+				assertEquals(true, poll.invoke(null));
+				failed.set(true);
+				assertEquals(false, poll.invoke(null));
+			} finally {
+				current.set(null, previous);
+				owns.setBoolean(null, wasOwned);
+			}
+		}
+	}
+
+	@Test
+	void stalledPresentRequiresEveryVulkanTimelineAndKeepsImports() {
+		var value = new AtomicLong(8);
+		var ops = new VulkanDxgiAsyncPresenter.RetiredOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long[] out) {
+				out[0] = sem == 1 ? 10 : value.get();
+				return VK10.VK_SUCCESS;
+			}
+			@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { throw new AssertionError(); }
+		};
+		long[] sems = {1, 2}, vals = {9, 9};
+		assertFalse(VulkanDxgiAsyncPresenter.retainedTimelinesComplete(null, sems, vals, 2, ops));
+		value.set(9);
+		assertTrue(VulkanDxgiAsyncPresenter.retainedTimelinesComplete(null, sems, vals, 2, ops));
+	}
+
+	@Test
+	void directWorkerWaitStillChecksReadinessAndFlushesOnTimeout() {
+		var polls = new AtomicInteger();
+		var waits = new AtomicInteger();
+		var flushes = new AtomicInteger();
+		var ops = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long addr, long[] out) {
+				assertEquals(12L, sem);
+				polls.incrementAndGet();
+				out[0] = 7L;
+				return VK10.VK_SUCCESS;
+			}
+			@Override public int waitSemaphore(VkDevice dev, long sem, long target, long sa, long va, long wa, long slice) {
+				assertEquals(12L, sem);
+				assertEquals(8L, target);
+				assertEquals(5_000_000L, slice);
+				return waits.incrementAndGet() == 1 ? VK10.VK_TIMEOUT : VK10.VK_SUCCESS;
+			}
+		};
+		var hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(null, 0, new long[]{12L}, ops,
+			0L, 5_000_000L, 1_500_000_000L, false);
+		var stop = new AtomicBoolean();
+		assertTrue(hook.awaitReady(0, 1, 7, stop, flushes::incrementAndGet));
+		assertEquals(0, waits.get());
+		assertTrue(hook.awaitReady(0, 2, 8, stop, flushes::incrementAndGet));
+		assertEquals(2, polls.get());
+		assertEquals(2, waits.get());
+		assertEquals(1, flushes.get());
+		assertFalse(hook.isWaitingInVulkan());
+		assertTrue(hook.closeVulkanAccess(0L));
+		assertFalse(hook.awaitReady(0, 3, 9, stop));
+		assertEquals(2, polls.get());
+	}
+
+	@Test
+	void lossInTimelineWaitSurvivesJoinAndCannotFallThroughToNative() {
+		var ops = new VulkanDxgiAsyncPresenter.WorkerTimelineOps() {
+			@Override public int getCounter(VkDevice dev, long sem, long addr, long[] out) {
+				out[0] = 0L;
+				return VK10.VK_SUCCESS;
+			}
+			@Override public int waitSemaphore(VkDevice dev, long sem, long target, long sa, long va, long wa, long slice) {
+				return VK10.VK_ERROR_DEVICE_LOST;
+			}
+		};
+		var hook = new VulkanDxgiAsyncPresenter.WorkerTimelineHook(null, 0, new long[]{12L}, ops, 0L, 1L, 100L, false);
+		assertFalse(hook.awaitReady(0, 1, 7, new AtomicBoolean()));
+		VulkanDxgiAsyncPresenter.destroy();
+		assertThrows(com.mojang.blaze3d.GpuDeviceLossException.class,
+			() -> VulkanDxgiAsyncPresenter.checkDevice(null));
+	}
+
+	@Test
+	void lossReapingRetiredImportsIsTerminalEvenAfterFallback() {
+		VulkanDxgiAsyncPresenter.seedRetiredForTest(null, new long[]{1}, new long[]{2}, new long[]{3}, new long[]{4},
+			true, new VulkanDxgiAsyncPresenter.RetiredOps() {
+				@Override public int getCounter(VkDevice dev, long sem, long[] out) { return VK10.VK_ERROR_DEVICE_LOST; }
+				@Override public void destroyImports(VkDevice dev, long[] imgs, long[] mems) { throw new AssertionError(); }
+			});
+		VulkanDxgiAsyncPresenter.pollReadyFrames();
+		assertThrows(com.mojang.blaze3d.GpuDeviceLossException.class,
+			() -> VulkanDxgiAsyncPresenter.checkDevice(null));
+	}
+
 	@BeforeEach
 	void setUp() throws Throwable {
 		var cfg = new EphemeraConfig();
@@ -311,6 +496,8 @@ final class VulkanDxgiRetirementTest {
 		assertFalse(fatalHook.awaitReady(0, 1L, 10L, new AtomicBoolean(false)));
 		assertFalse(VulkanDxgiAsyncPresenter.workerVkTimedOutForTest());
 		assertTrue(VulkanDxgiAsyncPresenter.workerVkFatalErrorForTest());
+		assertThrows(com.mojang.blaze3d.GpuDeviceLossException.class,
+			() -> VulkanDxgiAsyncPresenter.checkDevice(null));
 
 		// 3. Recovery policy matrix checks.
 		assertTrue(VulkanDxgiAsyncPresenter.canRecoverWorkerTimelineTimeout(1, false, true, false, true, true, false, 1));
@@ -479,6 +666,9 @@ final class VulkanDxgiRetirementTest {
 		assertEquals(VulkanQueueWait.Result.ERROR,
 			VulkanQueueWait.waitQueueBounded(fakeDev, fakeQueue, null, 100_000_000L, "test-devlost"));
 		assertEquals(2, destroyed.get(), "errored fence must NOT be destroyed");
+		assertThrows(com.mojang.blaze3d.GpuDeviceLossException.class,
+			() -> VulkanDxgiAsyncPresenter.checkDevice(fakeDev));
+		VulkanDxgiAsyncPresenter.checkDevice(allocate(VkDevice.class));
 		assertTrue(VulkanQueueWait.hasPendingFences());
 		assertFalse(VulkanQueueWait.awaitPendingFences(100_000_000L));
 	}

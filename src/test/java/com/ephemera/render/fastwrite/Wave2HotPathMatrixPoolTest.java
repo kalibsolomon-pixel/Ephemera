@@ -205,6 +205,23 @@ final class Wave2HotPathMatrixPoolTest {
     }
 
     @Test
+    void elapsedTimeAloneCannotTrimAndBusyFramesRestartTheQuietTime() throws Exception {
+        Matrix4f matrix = new Matrix4f();
+        for (int i = 0; i < 300; i++) FrameSubmitMatrixPool.copyMatrix4f(matrix);
+        FrameSubmitMatrixPool.resetFrame(1L);
+        FrameSubmitMatrixPool.resetFrame(2L);
+        FrameSubmitMatrixPool.resetFrame(12_000_000_000L);
+        assertEquals(512, ((Matrix4f[]) arrayField("matrices").get(null)).length);
+        for (int i = 0; i < 300; i++) FrameSubmitMatrixPool.copyMatrix4f(matrix);
+        FrameSubmitMatrixPool.resetFrame(13_000_000_000L);
+        for (int i = 0; i < 600; i++) FrameSubmitMatrixPool.resetFrame(14_000_000_000L + i);
+        assertEquals(512, ((Matrix4f[]) arrayField("matrices").get(null)).length);
+        for (int i = 0; i < 600; i++) FrameSubmitMatrixPool.resetFrame(25_000_000_000L + i);
+        assertEquals(128, ((Matrix4f[]) arrayField("matrices").get(null)).length);
+        for (int i = 0; i < 300; i++) assertNotNull(FrameSubmitMatrixPool.copyMatrix4f(matrix));
+    }
+
+    @Test
     void idleFramesTrimBackingArraysToBaseline() throws Exception {
         PoseStack stack = new PoseStack();
         PoseStack.Pose src = stack.last();
@@ -219,15 +236,27 @@ final class Wave2HotPathMatrixPoolTest {
         assertTrue(((PoseStack.Pose[]) arrayField("poses").get(null)).length >= 900);
 
         int idleFramesNeeded = (int) intField("IDLE_FRAMES_BEFORE_TRIM").get(null);
-        intField("idleFrames").set(null, idleFramesNeeded - 1);
-        // One quiet frame (usage under the trim baselines) completes the idle streak and trims.
+        var firstPose = FrameSubmitMatrixPool.copyPose(src);
+        var firstMatrix = FrameSubmitMatrixPool.copyMatrix4f(msrc);
+        for (int i = 0; i < idleFramesNeeded; i++) FrameSubmitMatrixPool.resetFrame();
+        assertTrue(((PoseStack.Pose[]) arrayField("poses").get(null)).length >= 900,
+            "600 uncapped rewinds are not ten seconds of inactivity");
+        for (int i = 0; i < 900; i++) FrameSubmitMatrixPool.copyPose(src);
         FrameSubmitMatrixPool.resetFrame();
+        assertEquals(0, intField("idleFrames").get(null));
+        FrameSubmitMatrixPool.resetFrame(1_000L);
+        for (int i = 1; i < idleFramesNeeded - 1; i++) FrameSubmitMatrixPool.resetFrame(1_001L);
+        assertTrue(((PoseStack.Pose[]) arrayField("poses").get(null)).length >= 900);
+        FrameSubmitMatrixPool.resetFrame(10_000_001_000L);
         assertEquals(256, ((PoseStack.Pose[]) arrayField("poses").get(null)).length,
             "quiet frames must shrink the pose arena back to the trim baseline");
         assertEquals(128, ((Matrix4f[]) arrayField("matrices").get(null)).length,
             "quiet frames must shrink the matrix arena back to the trim baseline");
-        assertEquals(0, intField("poseAllocated").get(null));
-        assertEquals(0, intField("matrixAllocated").get(null));
+        assertEquals(256, intField("poseAllocated").get(null));
+        assertEquals(128, intField("matrixAllocated").get(null));
+        assertSame(firstPose, FrameSubmitMatrixPool.copyPose(src));
+        assertSame(firstMatrix, FrameSubmitMatrixPool.copyMatrix4f(msrc));
+        FrameSubmitMatrixPool.resetFrame();
 
         // Busy usage resets the idle streak: a spike frame must not trim behind itself.
         for (int i = 0; i < 900; i++) {

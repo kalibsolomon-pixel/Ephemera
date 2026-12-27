@@ -59,6 +59,12 @@ import org.lwjgl.system.MemoryStack;
  * {@code RenderPlatform} with the same static signatures.
  */
 public final class RenderPlatform {
+	// Limit automatic recovery to the 26.2 GLFW playtest until the legacy input paths are validated.
+	static final boolean DXGI_POLL_RECOVERY = true;
+	// Sample ownership at poll time. A startup request alone cannot distinguish WSI fallback.
+	static boolean dxgiOwnsPoll() {
+		return GlDxgiAsyncPresenter.ownsCurrentFrame() || VulkanDxgiAsyncPresenter.ownsCurrentFrame();
+	}
 	private static final java.util.function.Supplier<String> CLEAR_ITEM_ROW_LABEL = () -> "Clear GUI item row";
 	private static final Optional<org.joml.Vector4fc> CLEAR_COLOR_OPT = Optional.of(GuiRenderer.CLEAR_COLOR);
 	private static final OptionalDouble CLEAR_DEPTH_ZERO = OptionalDouble.of(0.0);
@@ -99,7 +105,7 @@ public final class RenderPlatform {
 			FastQuadWriter.clearItemRunCache();
 		}
 		AnisotropyService.clearCache();
-		VulkanMeshTerrainEngine.get().prewarm();
+		if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("sodium")) VulkanMeshTerrainEngine.get().prewarm();
 	}
 
 	public static void refreshBlockAtlasAnisotropy() {

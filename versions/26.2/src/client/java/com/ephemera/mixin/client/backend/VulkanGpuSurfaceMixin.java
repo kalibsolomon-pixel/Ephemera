@@ -161,6 +161,8 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private boolean ephemera$blitDiagRecorded;
 	// Windows Vulkan -> DXGI Flip-Model async presentation state + off-heap external-release scratch.
 	@Unique private boolean ephemera$dxgiActiveThisFrame;
+	// Prepare/commit can retire the core before we consume earlier WSI acquires.
+	@Unique private boolean ephemera$dxgiHandoffPending;
 	@Unique private boolean ephemera$dxgiBlitRecorded;
 	@Unique private boolean ephemera$forceNativeAcquire;
 	@Unique private int ephemera$dxgiMismatchStreak;
@@ -283,7 +285,7 @@ abstract class VulkanGpuSurfaceMixin {
 			free = pool.nextFree(ephemera$completedSubmit(true));
 		}
 		if (free < 0) {
-			if (VulkanAsyncPresenter.isWorkerTimedOut() || !drainBuf.canIdlePool()) {
+			if (VulkanAsyncPresenter.isWorkerTimedOut() || VulkanAsyncPresenter.isGpuDrainTimedOut() || !drainBuf.canIdlePool()) {
 				ephemera$deferredAcquire = false;
 				return -1;
 			}
@@ -635,17 +637,21 @@ abstract class VulkanGpuSurfaceMixin {
 	 */
 	@Unique
 	private void ephemera$handoffDxgiToNativeBeforeWsi(String reason) {
-		if (!VulkanDxgiAsyncPresenter.needsDrainForNative()) {
+		if (!ephemera$dxgiHandoffPending && !VulkanDxgiAsyncPresenter.needsDrainForNative()) {
+			VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
 			VulkanDxgiAsyncPresenter.noteNativeFrame();
 			return;
 		}
 		long t0 = System.nanoTime();
 		VulkanDxgiAsyncPresenter.hideAndDrain();
+		VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
+		ephemera$dxgiHandoffPending = false;
 		long drainNs = System.nanoTime() - t0;
 		int drainedStale = 0;
 		if (VulkanAsyncPresenter.hasPendingAcquire()
 			&& !VulkanAsyncPresenter.isWorkerTimedOut()) {
 			drainedStale = ephemera$drainAcquire(VulkanQueueWait.LIVE_DRAIN_WAIT_NS);
+			VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
 			if (drainedStale < 0) {
 				swapchainSuboptimal = true;
 				swapchainOutOfDate = true;
@@ -918,6 +924,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "acquireNextTexture", at = @At("HEAD"), cancellable = true)
 	private void ephemera$deferAcquireWhenAsyncPresentActive(CallbackInfo ci) {
+		VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
 		long startNs = System.nanoTime();
 		ephemera$acquireStartNs = startNs;
 		if (VulkanDiagTracker.ENABLED) ephemera$t0 = startNs;
@@ -955,6 +962,7 @@ abstract class VulkanGpuSurfaceMixin {
 			if (slot >= 0) {
 				ephemera$dxgiSlot = slot;
 				ephemera$dxgiActiveThisFrame = true;
+				ephemera$dxgiHandoffPending = true;
 				VulkanAsyncPresenter.setDeepPipeline(true);
 				long elapsed = System.nanoTime() - startNs;
 				if (FrameStallDiagnostics.isEnabled()) {
@@ -1360,6 +1368,7 @@ abstract class VulkanGpuSurfaceMixin {
 			ci.cancel();
 			return;
 		}
+		VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
 		if (ephemera$skipPresent) {
 			VulkanAsyncPresenter.setDeepPipeline(false);
 			ephemera$skipPresent = false;

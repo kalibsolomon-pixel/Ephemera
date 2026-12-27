@@ -8,3 +8,5 @@ ItemPipelineWarmupTest
 RenderTypeScissorFastMixin
 GlStateManagerBindTrackingMixin
 VulkanDescriptorPlan
+# Iris 1.12.5 handles its Windows AMD pipeline library exclusion directly.
+IrisPipelineLibraryMixin

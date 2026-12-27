@@ -1,6 +1,7 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.core.pacing.VulkanTrialGuard;
 import com.ephemera.platform.Win32DisplayRuntime;
 import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
@@ -56,10 +57,11 @@ import org.slf4j.LoggerFactory;
  */
 public final class VulkanDxgiAsyncPresenter {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/VkDxgi");
-	private static final int VENDOR_ID_AMD = 0x1002;
-	private static final String PROP = System.getProperty("ephemera.vulkan.dxgiPresent");
-	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS && !"false".equalsIgnoreCase(PROP);
-	private static final boolean FORCE_ALL_VENDORS = "force".equalsIgnoreCase(PROP);
+	private static final String PROP = VulkanModernCapabilities.DXGI_MODE;
+	private static final boolean AUTO = com.ephemera.core.pacing.DxgiOwnershipPolicy.vulkanAutomatic(PROP);
+	private static final VulkanTrialGuard TRIAL = new VulkanTrialGuard();
+	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS
+		&& (AUTO || com.ephemera.core.pacing.DxgiOwnershipPolicy.isRequested(PROP));
 	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 2);
 	private static final boolean WORKER_TIMELINE =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiWorkerTimeline", "true"));
@@ -76,7 +78,8 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final int CATCHUP_SMOOTH_RATIO_16 = Math.max(8, Math.min(15,
 		Integer.getInteger("ephemera.vulkan.dxgiCatchupRatio16", 15)));
 	private static final boolean B1_EXPERIMENT_ACTIVE = CATCHUP_SMOOTH_NS > 0L;
-	private static final long WORKER_VK_SPIN_NS = 150_000L;
+	private static final long WORKER_VK_SPIN_NS = Math.clamp(
+		Long.getLong("ephemera.vulkan.dxgiWorkerSpinUs", 150L), 0L, 150L) * 1_000L;
 	private static final long WORKER_VK_WAIT_SLICE_NS = 5_000_000L;
 	private static final long PROMPT_DISPLAY_DRAIN_MAX_NS = 6_000_000L;
 	private static final long VK_DRAIN_DEADLINE_NS = 1_500_000_000L;
@@ -167,6 +170,23 @@ public final class VulkanDxgiAsyncPresenter {
 	private static long diagVkWaitNs;
 
 	private VulkanDxgiAsyncPresenter() {}
+
+	// A lost device stays lost even after the present worker's per-generation flags reset.
+	private record DeviceLoss(VkDevice device, String operation) {}
+	private static volatile DeviceLoss deviceLoss;
+
+	static int observeResult(VkDevice device, int result, String operation) {
+		if (result == VK10.VK_ERROR_DEVICE_LOST) deviceLoss = new DeviceLoss(device, operation);
+		return result;
+	}
+
+	public static void checkDevice(VkDevice device) {
+		DeviceLoss loss = deviceLoss;
+		if (loss != null && loss.device == device) {
+			if (core != null && vkDevice == device) core.reportFailure("Vulkan device lost during " + loss.operation);
+			throw new com.mojang.blaze3d.GpuDeviceLossException("VK_ERROR_DEVICE_LOST during Vulkan " + loss.operation);
+		}
+	}
 
 	public static boolean isEnabled() {
 		return ENABLED && !permanentFallback
@@ -264,7 +284,7 @@ public final class VulkanDxgiAsyncPresenter {
 				int stallPhase = c.lastWaitStallPhase();
 				if (stallPhase >= 0) {
 					FrameStallDiagnostics.recordDxgiWorkerStall(
-						Win32DxgiFlipCore.workerPhaseName(stallPhase), c.lastWaitStallNs(), c.lastWaitStallSeq());
+						Win32DxgiFlipCore.workerPhaseName(stallPhase), c.lastWaitStallNs(), c.lastWaitStallSeq(), c.pairedSignals(), c.slowPresent());
 				}
 			}
 		}
@@ -476,7 +496,7 @@ public final class VulkanDxgiAsyncPresenter {
 			ready = c.awaitSlotReady(nextSeq, prevSeq, maxQueued, null);
 			if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
 				FrameStallDiagnostics.recordDxgiWorkerStall(
-					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq(), c.pairedSignals(), c.slowPresent());
 			}
 			if (!ready) {
 				if (workerVkTimedOut.get() || workerVkCompletedSeq.get() < renderSeq) {
@@ -511,7 +531,7 @@ public final class VulkanDxgiAsyncPresenter {
 			spinCore = null;
 			if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
 				FrameStallDiagnostics.recordDxgiWorkerStall(
-					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+					Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq(), c.pairedSignals(), c.slowPresent());
 			}
 			if (!ready || !spinOk) {
 				if (nextToDxgi <= renderSeq) {
@@ -602,14 +622,15 @@ public final class VulkanDxgiAsyncPresenter {
 				long f = diagFrames;
 				long[] dx = c.consumeDiagTotals();
 				long df = dx[0];
-				LOGGER.info("VkDxgiDiag: fps={} vkWait={}us dxTot={}us [vkSem={}us copy={}us pres={}us] (rendered={} presented={} fence={})",
+				LOGGER.info("VkDxgiDiag: fps={} vkWait={}us dxTot={}us [vkSem={}us copy={}us pres={}us] (rendered={} presented={} fence={}) busyFrames={}/{} retries={} {} busyUs={} gap4={}",
 					String.format("%.1f", f * 1e9 / elapsed),
 					f > 0 ? diagVkWaitNs / f / 1000L : 0L,
 					df > 0 ? dx[1] / df / 1000L : 0L,
 					df > 0 ? dx[2] / df / 1000L : 0L,
 					df > 0 ? dx[3] / df / 1000L : 0L,
 					df > 0 ? dx[4] / df / 1000L : 0L,
-					renderSeq, c.presentedSeq(), c.completedD3dFence());
+					renderSeq, c.presentedSeq(), c.completedD3dFence(), dx[5], df, dx[6],
+					workerHook == null ? "" : workerHook.sampleWaits(), dx[7] / 1000L, dx[8]);
 				diagLastReportNs = now;
 				diagFrames = 0L;
 				diagVkWaitNs = 0L;
@@ -712,7 +733,7 @@ public final class VulkanDxgiAsyncPresenter {
 				recoverableTransient = enqueuedDone <= 0L || c.quiesceAndDrain(enqueuedDone);
 			}
 			if (recoverableTransient) {
-				destroyInternal(false, true);
+				destroyInternal(false, true, true);
 				if (!permanentFallback) {
 					cooldownUntilNs = System.nanoTime() + TRANSIENT_COOLDOWN_NS;
 					LOGGER.warn("Vulkan->DXGI transient drain timeout; cooling down for {} ms ({}/{}, deferred={})",
@@ -758,7 +779,7 @@ public final class VulkanDxgiAsyncPresenter {
 				return false;
 			}
 			if (sem != queriedSem) {
-				int r = VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr);
+				int r = observeResult(dev, VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr), "timeline poll");
 				if (r != VK10.VK_SUCCESS) {
 					return false;
 				}
@@ -792,7 +813,7 @@ public final class VulkanDxgiAsyncPresenter {
 			if (sem == 0L || val <= 0L) {
 				return DRAIN_FATAL;
 			}
-			int r0 = VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr);
+			int r0 = observeResult(dev, VK12.nvkGetSemaphoreCounterValue(dev, sem, renderCounterAddr), "drain poll");
 			if (r0 != VK10.VK_SUCCESS) {
 				return DRAIN_FATAL;
 			}
@@ -806,7 +827,7 @@ public final class VulkanDxgiAsyncPresenter {
 					}
 					long slice = Math.min(remaining, 50_000_000L);
 					long t0 = System.nanoTime();
-					int r = VK12.nvkWaitSemaphores(dev, renderWaitInfoAddr, slice);
+					int r = observeResult(dev, VK12.nvkWaitSemaphores(dev, renderWaitInfoAddr, slice), "drain wait");
 					long step = Math.max(0L, System.nanoTime() - t0);
 					if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
 						clockJumps++;
@@ -910,9 +931,11 @@ public final class VulkanDxgiAsyncPresenter {
 				// retired imports a bounded timeline wait so child handles are released cleanly.
 				awaitAndReapRetiredImports();
 			}
-			// Never destroy handles still proven in flight on shutdown; drop reference safely.
-			retiredImports = null;
 		}
+		if (AUTO) TRIAL.finish(!skipQueueWait && !permanentFallback && deviceLoss == null && retiredImports == null
+			&& !VulkanAsyncPresenter.isWorkerTimedOut() && !VulkanAsyncPresenter.isGpuDrainTimedOut());
+		// Never destroy handles still proven in flight on shutdown; drop reference safely.
+		retiredImports = null;
 	}
 
 	private static boolean initForWindow(long windowHandle, VulkanDevice device, int width, int height) {
@@ -942,9 +965,10 @@ public final class VulkanDxgiAsyncPresenter {
 					.pNext(idProps.address());
 				VK11.vkGetPhysicalDeviceProperties2(phys, props2);
 				int vendorId = props2.properties().vendorID();
-				if (!FORCE_ALL_VENDORS && vendorId != VENDOR_ID_AMD) {
-					LOGGER.info("Vulkan DXGI presenter deferred on non-AMD vendor 0x{} (pass -Dephemera.vulkan.dxgiPresent=force to test)",
-						Integer.toHexString(vendorId));
+				if (!com.ephemera.core.pacing.DxgiOwnershipPolicy.vulkanAllowed(PROP, vendorId,
+						props2.properties().deviceType() == VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+						props2.properties().deviceNameString())) {
+					LOGGER.info("Vulkan DXGI selection declined {}. Using native WSI.", props2.properties().deviceNameString());
 					permanentFallback = true;
 					return false;
 				}
@@ -995,6 +1019,13 @@ public final class VulkanDxgiAsyncPresenter {
 					permanentFallback = true;
 					return false;
 				}
+				if (AUTO && !TRIAL.arm(net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir(),
+						props2.properties().deviceID(), props2.properties().driverVersion())) {
+					LOGGER.warn("Vulkan DXGI marker {} pending or unavailable. Using native WSI.",
+						VulkanTrialGuard.markerName(props2.properties().deviceID(), props2.properties().driverVersion()));
+					permanentFallback = true;
+					return false;
+				}
 			}
 
 			allocRenderScratch();
@@ -1025,13 +1056,14 @@ public final class VulkanDxgiAsyncPresenter {
 			nextToDxgi = 1L;
 
 			importSharedTextures(newCore, dev, phys, width, height);
+			if (AUTO) LOGGER.info("Vulkan DXGI auto selected a discrete Radeon RX and verified same-adapter imports");
 
-			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, catchupUs={}, catchupRatio={}/16, gpuPrio={}, LUID=0x{})",
+			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, catchupUs={}, catchupRatio={}/16, gpuPrio={}, LUID=0x{}, workerSpinUs={})",
 				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
 				newCore.configuredMaxFrameLatency(), newCore.signalInterval(), newCore.signalBeforePresent(),
 				WORKER_TIMELINE, CATCHUP_SMOOTH_NS / 1_000L, CATCHUP_SMOOTH_RATIO_16,
 				newCore.gpuPriorityVerified() ? newCore.appliedGpuPriority() : "default",
-				Long.toHexString(vkLuid));
+				Long.toHexString(vkLuid), WORKER_TIMELINE ? WORKER_VK_SPIN_NS / 1000L : 0L);
 			return true;
 		} catch (Throwable t) {
 			LOGGER.warn("Vulkan->DXGI async presenter init failed ({}); using native WSI", t.toString());
@@ -1219,7 +1251,7 @@ public final class VulkanDxgiAsyncPresenter {
 		long[] counterOut = new long[1];
 		try {
 			for (int i = 0; i < ret.syncCount; i++) {
-				int res = ops.getCounter(ret.dev, ret.sems[i], counterOut);
+				int res = observeResult(ret.dev, ops.getCounter(ret.dev, ret.sems[i], counterOut), "retirement poll");
 				if (res != VK10.VK_SUCCESS) {
 					LOGGER.warn("Deferred Vulkan->DXGI import check failed (VkResult {}); retaining safely until exit", res);
 					retiredImports = null;
@@ -1268,7 +1300,7 @@ public final class VulkanDxgiAsyncPresenter {
 					}
 					long slice = Math.min(remaining, 50_000_000L);
 					long t0 = System.nanoTime();
-					int r = VK12.vkWaitSemaphores(ret.dev, waitInfo, slice);
+					int r = observeResult(ret.dev, VK12.vkWaitSemaphores(ret.dev, waitInfo, slice), "retirement wait");
 					long step = Math.max(0L, System.nanoTime() - t0);
 					if (step > CLOCK_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMP_FORGIVENESS) {
 						clockJumps++;
@@ -1358,11 +1390,30 @@ public final class VulkanDxgiAsyncPresenter {
 		return new RetiredImports(dev, vkImages, vkMemories, sems, vals, count);
 	}
 
+	/** The D3D worker may still be inside Present. Check progress without releasing its imports. */
+	static boolean retainedTimelinesComplete(VkDevice dev, long[] sems, long[] vals, int count, RetiredOps ops) {
+		long[] counter = new long[1];
+		try {
+			for (int i = 0; i < count; i++) {
+				int res = observeResult(dev, ops.getCounter(dev, sems[i], counter), "retained timeline poll");
+				if (res != VK10.VK_SUCCESS || counter[0] < vals[i]) return false;
+			}
+		} catch (RuntimeException failure) {
+			LOGGER.warn("Retained Vulkan timeline unavailable", failure);
+			return false;
+		}
+		return true;
+	}
+
 	private static void destroyInternal(boolean permanent) {
 		destroyInternal(permanent, false);
 	}
 
 	private static void destroyInternal(boolean permanent, boolean skipQueueWait) {
+		destroyInternal(permanent, skipQueueWait, false);
+	}
+
+	private static void destroyInternal(boolean permanent, boolean skipQueueWait, boolean recoveredTimeout) {
 		if (permanent) {
 			permanentFallback = true;
 		}
@@ -1390,7 +1441,10 @@ public final class VulkanDxgiAsyncPresenter {
 		boolean workerExited = true;
 		if (c != null) {
 			workerExited = c.destroy();
-			if (!workerExited) {
+			// Preserve only the timeout classified as recoverable by hideAndDrain.
+			// A late D3D failure or fatal Vulkan result still ends the trial.
+			if (!workerExited || (AUTO && c.hasFailed()
+					&& !(recoveredTimeout && c.failedOnlyFromBeforeCopyOrQuiesceTimeout()))) {
 				permanentFallback = true;
 			}
 		}
@@ -1403,7 +1457,8 @@ public final class VulkanDxgiAsyncPresenter {
 		}
 		// Recheck fatal Vulkan status AFTER joining the worker (and before resetting flags below) so a
 		// late VK_ERROR_DEVICE_LOST / fatal VkResult observed during teardown is never misclassified as transient.
-		boolean workerFatal = workerVkFatalError.get();
+		DeviceLoss loss = deviceLoss;
+		boolean workerFatal = workerVkFatalError.get() || (loss != null && loss.device == vkDevice);
 		if (workerFatal) {
 			permanentFallback = true;
 		}
@@ -1413,7 +1468,7 @@ public final class VulkanDxgiAsyncPresenter {
 			boolean queueIdle = false;
 			// Use a bounded, result-checked fence wait on the graphics queue, and skip it whenever
 			// an earlier timeline/worker/backpressure drain already timed out.
-			if (asyncIdle && !effectiveSkipQueueWait && !workerFatal) {
+			if (workerExited && asyncIdle && !effectiveSkipQueueWait && !workerFatal) {
 				try {
 					VulkanQueueWait.Result waitRes = VulkanQueueWait.waitQueueBounded(
 						dev, od.graphicsQueue().vkQueue(), null,
@@ -1429,7 +1484,16 @@ public final class VulkanDxgiAsyncPresenter {
 			// Never destroy Vulkan handles while a hung worker, fatal device error, or un-idled graphics queue
 			// may still reference them. Separate permanent presentation disablement from deferred resource
 			// retirement so non-fatal fallbacks release imported VkImage/VkDeviceMemory as soon as GPU finishes.
-			if (workerExited && asyncIdle && queueIdle && !workerFatal) {
+			if (!workerExited && asyncIdle && !workerFatal && hook != null && hook.closeVulkanAccess(0L)
+					&& LINGERING_VULKAN_HOOKS.isEmpty() && !VulkanAsyncPresenter.isWorkerTimedOut() && retiredImports == null) {
+				// Permanent fallback already owns this branch. A stalled D3D worker is not
+				// evidence of an unfinished Vulkan submit. Never free the retained generation.
+				RetiredImports pending = captureRetiredImports(dev, ringMask);
+				if (pending != null && retainedTimelinesComplete(dev, pending.sems, pending.vals, pending.syncCount, retiredOps)) {
+					VulkanAsyncPresenter.clearGpuDrainTimedOut();
+					LOGGER.warn("Vulkan timeline completed despite DXGI worker timeout, retaining shared imports");
+				}
+			} else if (workerExited && asyncIdle && queueIdle && !workerFatal) {
 				releaseVulkanImports(dev);
 				VulkanAsyncPresenter.clearGpuDrainTimedOut();
 			} else if (workerExited && asyncIdle && !workerFatal && retiredImports == null) {
@@ -1439,6 +1503,13 @@ public final class VulkanDxgiAsyncPresenter {
 					VulkanAsyncPresenter.clearGpuDrainTimedOut();
 				} else if (pending != null) {
 					retiredImports = pending;
+					// A worker stuck in Present cannot observe newer Vulkan completions.
+					// Poll the actual timeline once before falling back to the native surface.
+					if (c != null && c.hasFailed()) {
+						boolean drained = tryReapRetiredImports(dev);
+						LOGGER.warn("Vulkan DXGI teardown: rendered={}, workerConfirmed={}, timelineDrained={}, deviceLost={}",
+							renderSeq, workerVkCompletedSeq.get(), drained, deviceLoss != null && deviceLoss.device == dev);
+					}
 				} else {
 					permanentFallback = true;
 				}
@@ -1562,6 +1633,25 @@ public final class VulkanDxgiAsyncPresenter {
 		private final AtomicInteger vkState = new AtomicInteger(STATE_IDLE);
 		private final Object vkCloseMonitor = new Object();
 		private volatile boolean waitingInVulkan;
+
+		// Single writer. Only the diagnostics reader tracks interval boundaries.
+		private volatile long readyFrames, spinFrames, waitFrames, spinTime, waitTime, pollCount;
+		private long lastReady, lastSpin, lastWait, lastSpinTime, lastWaitTime, lastPollCount;
+
+		private String sampleWaits() {
+			long ready = readyFrames, spun = spinFrames, waited = waitFrames;
+			long spin = spinTime, wait = waitTime, polls = pollCount;
+			String result = "timeline(ready=" + (ready - lastReady) + " spin=" + (spun - lastSpin)
+				+ " wait=" + (waited - lastWait) + " polls=" + (polls - lastPollCount)
+				+ " spinUs=" + (spin - lastSpinTime) / 1000 + " waitUs=" + (wait - lastWaitTime) / 1000 + ")";
+			lastReady = ready;
+			lastSpin = spun;
+			lastWait = waited;
+			lastPollCount = polls;
+			lastSpinTime = spin;
+			lastWaitTime = wait;
+			return result;
+		}
 
 		WorkerTimelineHook(VkDevice dev, int ringMask, long[] sems) {
 			this(dev, ringMask, sems, NATIVE_WORKER_TIMELINE_OPS, WORKER_VK_SPIN_NS, WORKER_VK_WAIT_SLICE_NS,
@@ -1695,7 +1785,7 @@ public final class VulkanDxgiAsyncPresenter {
 				return VK_GUARD_STOPPED;
 			}
 			try {
-				return ops.getCounter(dev, sem, counterAddr, workerCounterOut);
+				return observeResult(dev, ops.getCounter(dev, sem, counterAddr, workerCounterOut), "worker timeline poll");
 			} finally {
 				exitVulkan();
 			}
@@ -1706,7 +1796,7 @@ public final class VulkanDxgiAsyncPresenter {
 				return VK_GUARD_STOPPED;
 			}
 			try {
-				return ops.waitSemaphore(dev, sem, targetVal, semAddr, valAddr, waitInfoAddr, sliceNs);
+				return observeResult(dev, ops.waitSemaphore(dev, sem, targetVal, semAddr, valAddr, waitInfoAddr, sliceNs), "worker timeline wait");
 			} finally {
 				exitVulkan();
 			}
@@ -1746,6 +1836,7 @@ public final class VulkanDxgiAsyncPresenter {
 				return false;
 			}
 			if (workerCounterOut[0] >= targetVal) {
+				if (DIAG) readyFrames++;
 				workerVkCompletedSeq.set(seq);
 				return true;
 			}
@@ -1769,6 +1860,11 @@ public final class VulkanDxgiAsyncPresenter {
 						return false;
 					}
 					if (workerCounterOut[0] >= targetVal) {
+						if (DIAG) {
+							spinFrames++;
+							spinTime += System.nanoTime() - spinStart;
+							pollCount += spins >>> 3;
+						}
 						workerVkCompletedSeq.set(seq);
 						return true;
 					}
@@ -1776,6 +1872,10 @@ public final class VulkanDxgiAsyncPresenter {
 						break;
 					}
 				}
+			}
+			if (DIAG) {
+				spinTime += System.nanoTime() - spinStart;
+				pollCount += spins >>> 3;
 			}
 			long accountedNs = 0L;
 			long submitPendingNs = 0L;
@@ -1796,6 +1896,10 @@ public final class VulkanDxgiAsyncPresenter {
 					long t0 = System.nanoTime();
 					int r = waitSemaphoreGuarded(sem, targetVal, slice, stopFlag);
 					long step = Math.max(0L, System.nanoTime() - t0);
+					if (DIAG) {
+						waitTime += step;
+						if (r == VK10.VK_SUCCESS) waitFrames++;
+					}
 					if (r == VK_GUARD_STOPPED) {
 						return false;
 					}
@@ -1990,6 +2094,7 @@ public final class VulkanDxgiAsyncPresenter {
 
 	/** Tests only: restores static presenter state between test cases. */
 	static void resetForTest() {
+		deviceLoss = null;
 		retiredOps = NATIVE_RETIRED_OPS;
 		retiredImports = null;
 		permanentFallback = false;

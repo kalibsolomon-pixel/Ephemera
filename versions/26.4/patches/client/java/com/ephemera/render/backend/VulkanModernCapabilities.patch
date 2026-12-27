@@ -34,7 +34,7 @@
  			extensions.remove(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
  			if (extMemAdded) {
  				extensions.remove(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
-@@ -462,6 +466,7 @@
+@@ -467,6 +471,7 @@
  	/** Called if vkCreateDevice fails and we retry without optional modern extensions. */
  	public static void rollbackOptionalExtensions(Collection<String> extensions, Set<VulkanFeature> features) {
  		extensions.remove(EXTMeshShader.VK_EXT_MESH_SHADER_EXTENSION_NAME);

@@ -72,8 +72,8 @@ final class BoundedPumpPolicyTest {
 			while (it.hasNext()) {
 				Msg m = it.next();
 				long uId = Integer.toUnsignedLong(m.id);
-				// Mirror Win32 PeekMessageW: WM_QUIT is always retrieved regardless of filter.
-				if (m.id == BoundedPumpPolicy.WM_QUIT || (uId >= uMin && uId <= uMax)) {
+				// A zero pair selects all messages. WM_QUIT ignores even a nonzero filter.
+				if ((filterMin == 0 && filterMax == 0) || m.id == BoundedPumpPolicy.WM_QUIT || (uId >= uMin && uId <= uMax)) {
 					it.remove();
 					last = m;
 					threadMessageTimeMs = m.timeMs;
@@ -131,6 +131,93 @@ final class BoundedPumpPolicyTest {
 			}
 			return BoundedPumpPolicy.DISCARD_NONE;
 		}
+	}
+
+	@Test
+	void firstFloodIsBoundedAndNoClickOrKeyIsDropped() {
+		var p = new BoundedPumpPolicy();
+		var ops = new FakeOps();
+		var m = new BoundedPumpPolicy.PollMetrics();
+		var expected = new ArrayList<Integer>();
+		for (int i = 0; i < 200; i++) {
+			int msg = i % 10 == 0 ? 0x101 : i % 3 == 0 ? 0x201 : 0x200;
+			ops.post(msg);
+			expected.add(msg);
+		}
+		assertTrue(p.pollOrdered(ops, m));
+		assertEquals(64, m.messagesDispatched);
+		assertTrue(m.budgetExhausted);
+		assertEquals(136, ops.queue.size());
+		for (int i = 0; i < 3; i++) assertTrue(p.pollOrdered(ops, m));
+		assertEquals(expected, ops.dispatched);
+		assertFalse(m.budgetExhausted);
+	}
+
+	@Test
+	void orderedPollPreservesMovesAltGrAndClicksAcrossBudgetExits() {
+		var p = new BoundedPumpPolicy(500_000L, 2, 1L);
+		var ops = new FakeOps();
+		var m = new BoundedPumpPolicy.PollMetrics();
+		ops.post(0x200);
+		ops.postAtTime(0x100, 0x11, 120, () -> {
+			assertEquals(120, ops.threadMessageTimeMs);
+			assertEquals(0x104, ops.queue.getFirst().id);
+		});
+		ops.postAtTime(0x104, 0x12, 120, null);
+		ops.post(0x201);
+		ops.post(0x101);
+		assertTrue(p.pollOrdered(ops, m));
+		assertTrue(m.budgetExhausted);
+		assertEquals(List.of(0x200, 0x100), ops.dispatched);
+		ops.nowNs += 300_000_000L;
+		assertTrue(p.pollOrdered(ops, m));
+		assertTrue(m.budgetExhausted);
+		assertTrue(p.pollOrdered(ops, m));
+		assertFalse(m.budgetExhausted);
+		assertEquals(List.of(0x200, 0x100, 0x104, 0x201, 0x101), ops.dispatched);
+	}
+
+	@Test
+	void orderedPollCannotSwallowQuitRawInputOrFocusChanges() {
+		var p = new BoundedPumpPolicy();
+		var m = new BoundedPumpPolicy.PollMetrics();
+		for (int id : new int[] { 0x12, 0xFF, 0x08, 0x100 }) {
+			var ops = new FakeOps();
+			ops.post(id, 42L, () -> ops.eligible = false);
+			ops.post(0x201);
+			assertFalse(p.pollOrdered(ops, m));
+			assertTrue(m.handoffVanilla);
+			assertEquals(1, ops.queue.size());
+			if (id == 0x12) {
+				assertEquals(List.of(42L), ops.repostedQuits);
+				assertTrue(ops.dispatched.isEmpty());
+			} else assertEquals(List.of(id), ops.dispatched);
+		}
+		var ops = new FakeOps();
+		ops.onEmptyPeek = () -> ops.eligible = false;
+		assertFalse(p.pollOrdered(ops, m));
+		ops.post(0x201);
+		assertFalse(p.pollOrdered(ops, m));
+		ops.eligible = true;
+		ops.stuckModifier = true;
+		assertFalse(p.pollOrdered(ops, m));
+		assertTrue(ops.dispatched.isEmpty());
+	}
+
+	@Test
+	void slowPeekStillDeliversRemovedMessageAndLeavesTailQueued() {
+		var p = new BoundedPumpPolicy();
+		var ops = new FakeOps();
+		var m = new BoundedPumpPolicy.PollMetrics();
+		ops.post(0x200);
+		ops.post(0x101);
+		ops.peekCostNs = 10_000_000L;
+		assertTrue(p.pollOrdered(ops, m));
+		assertEquals(10_000_000L, m.maxPeekNs);
+		assertEquals(0x200, m.slowestMessage);
+		assertEquals(1, m.messagesDispatched);
+		assertTrue(m.budgetExhausted);
+		assertEquals(1, ops.queue.size());
 	}
 
 	@Test

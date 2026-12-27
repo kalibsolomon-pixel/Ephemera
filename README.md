@@ -23,6 +23,8 @@
 
 Open **Options → Video Settings → Auto Setup** to choose **Maximum FPS**, **Balanced** or **Best Quality**. Choose **Review** beside a goal to see every proposed change. Disabled terrain and driver options stay off unless you explicitly restore them. **Undo** reverses a setup in one step. **Done** saves your changes.
 
+**Iris shaders** work alongside Ephemera with matching Fabric versions of Iris and Sodium. Use **OpenGL** on Minecraft 26.2. Open **Visuals** in Ephemera's settings and select **Iris Shader Packs**, or use Iris's own shortcut. While a pack is active, Iris controls world lighting and fog. Camera culling stays out of shadow passes, and Ephemera skips preparing vanilla ground shadows only when Iris explicitly suppresses them. If you turn shaders off with a hotkey, use **Reload Shaders** in Ephemera if it appears.
+
 **General** and **Quality** keep their familiar layout. Press **Ctrl+F** to search all pages, including collapsed sections. Open **More** to see what you edited this visit or which changes need a restart or shader reload.
 
 On **Minecraft 1.21.11 and 26.1.2**, Ephemera keeps Minecraft's OpenGL renderer. The available controls reflect the features supported by your version. Older PCs get extra help on every version. With graphics built into the processor, such as Intel HD Graphics 4000 or Radeon Vega, Ephemera also skips block faces that look away from you. On Intel's built-in graphics, terrain textures take less work to read when Anisotropic Filtering is off. On graphics drivers older than OpenGL 4.5, new chunks are sent in a way that avoids waiting for the graphics chip. Textures out of sight stand still, and moving item icons are redrawn less often.
@@ -110,6 +112,12 @@ Tested against a live dedicated server (`compression=256`) with 120 TextDisplays
 </details>
 
 ---
+
+## Windows presentation
+
+On Windows, OpenGL and Vulkan use DXGI by default for uncapped windowed or borderless gameplay on recognized discrete Radeon RX 6000, 7000 and 9000 series GPUs. Ephemera checks driver support and adapter identity before switching. VSync, a gameplay FPS cap, exclusive fullscreen or active capture keeps presentation native. Other GPUs use native presentation by default.
+
+To return to native presentation, add `-Dephemera.gl.dxgiPresent=false` for OpenGL or `-Dephemera.vulkan.dxgiPresent=false` for Vulkan to the launcher JVM arguments and restart. Remove the override to restore hardware detection. If a Vulkan DXGI session fails or closes unexpectedly, Ephemera uses native presentation on the next launch with the same GPU and driver. The log names the pending marker in the instance's config folder.
 
 ## How Ephemera Works
 

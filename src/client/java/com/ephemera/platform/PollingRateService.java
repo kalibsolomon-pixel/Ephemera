@@ -26,6 +26,8 @@ public final class PollingRateService {
 
 	private static String lastLoggedMode = "";
 	private static String lastLoggedResampling = "";
+	private static String activeMode = "uninitialized";
+	private static String pendingMode = "";
 
 	private PollingRateService() {}
 
@@ -45,6 +47,7 @@ public final class PollingRateService {
 
 	/** Render thread: called on world join/unload, server transfer, or settings change. */
 	public static void onLifecycleTransition() {
+		pendingMode = "";
 		if (Win32DisplayRuntime.IS_WINDOWS) {
 			MONITOR.onLifecycleTransition(System.nanoTime());
 		}
@@ -78,13 +81,20 @@ public final class PollingRateService {
 		if (foregroundGameplay && grabbed) {
 			String mode = describeMode(bufferedActive, boundedPollActive, vanillaRaw);
 			String resamplingState = RenderPlatform.mouseResamplingState(bufferedActive);
-			if (!mode.equals(lastLoggedMode) || !resamplingState.equals(lastLoggedResampling)) {
+			activeMode = mode;
+			// A single vanilla poll on a grab/screen handoff is required. Avoid two
+			// synchronous launcher log writes for the trip out of ordered polling and back.
+			if ((lastLoggedMode.isEmpty() || mode.equals(pendingMode) || !resamplingState.equals(lastLoggedResampling))
+					&& (!mode.equals(lastLoggedMode) || !resamplingState.equals(lastLoggedResampling))) {
 				lastLoggedMode = mode;
 				lastLoggedResampling = resamplingState;
 				var cfg = EphemeraCommon.config();
 				LOGGER.info("Active mouse input mode: {} (bufferedConfig={}, rawInput={}, resampling={})",
 					mode, cfg.windowsBufferedRawMouseInput, vanillaRaw, resamplingState);
 			}
+			pendingMode = mode;
+		} else {
+			pendingMode = "";
 		}
 
 		// Deliver the one-time warning toast ONLY on non-combat menu screens (never mid-fight,
@@ -102,7 +112,7 @@ public final class PollingRateService {
 			if (hz > 0) {
 				String formattedHz = String.format(Locale.ROOT, "%,d", hz);
 				LOGGER.info("High mouse polling rate warning triggered (~{} Hz during repeated >=3 ms input-poll stalls; mode={})",
-					formattedHz, lastLoggedMode.isEmpty() ? "unknown" : lastLoggedMode);
+					formattedHz, activeMode);
 				Component title = Component.translatableWithFallback(
 					"ephemera.toast.highPollingRate.title",
 					"High mouse polling rate"
@@ -136,7 +146,7 @@ public final class PollingRateService {
 
 	/** Human-readable current active input mode label for diagnostics. */
 	public static String activeModeLabel() {
-		return lastLoggedMode.isEmpty() ? "uninitialized" : lastLoggedMode;
+		return activeMode;
 	}
 
 	public static String describeMode(boolean bufferedActive, boolean boundedPollActive, boolean vanillaRaw) {

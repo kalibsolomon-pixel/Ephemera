@@ -561,6 +561,13 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			watching = true;
 			VisualsDiagnostics.acquire();
 		}
+		if (returningFromIris) {
+			returningFromIris = false;
+			VisualsRuntime.refreshShaderPack();
+			tabRows.clear();
+			tabChanges.clear();
+			rebuildRows();
+		}
 		if (vanillaBeforeVisit != null) {
 			// Back from vanilla Video Settings, which saved its changes itself.
 			vanilla.adoptChangesSince(vanillaBeforeVisit);
@@ -704,7 +711,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 		EphemeraCommon.saveConfig();
 		RenderPlatform.refreshBlockAtlasAnisotropy();
 		vanilla.apply();
-		boolean shouldReload = shouldReloadOnClose(
+		boolean shouldReload = VisualsRuntime.needsShaderRestore() || shouldReloadOnClose(
 			appliedShaders, ShaderSettings.from(cfg), meshShadersActive(),
 			VisualsRuntime.externalShadersActive(), VisualsRuntime.heldWorldLightBlocker() != null);
 		minecraft.gui.setScreen(parent);
@@ -936,7 +943,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			? Component.translatable(override + ".notice").getString() : null;
 		cachedMeshShadersActive = meshShadersActive();
 		cachedCurrentShaders = ShaderSettings.from(cfg);
-		shadersDirty = ShaderSettings.needsReload(appliedShaders, cachedCurrentShaders, cachedMeshShadersActive);
+		shadersDirty = VisualsRuntime.needsShaderRestore() || ShaderSettings.needsReload(appliedShaders, cachedCurrentShaders, cachedMeshShadersActive);
 		pendingRestartFields.clear();
 		boolean hudBlocked = isHudCacheBlockedByMod();
 		String hudStandDown = MixinHealth.stoodDown().get("GuiRendererRetainedFrameMixin");
@@ -965,13 +972,14 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 	}
 
 	private boolean shaderReloadPending() {
-		return ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
+		return VisualsRuntime.needsShaderRestore() || ShaderSettings.needsReload(appliedShaders, ShaderSettings.from(cfg), meshShadersActive());
 	}
 
 	@Override
 	public void reloadShaders() {
 		ShaderSettings requested = ShaderSettings.from(cfg);
 		minecraft.reloadResourcePacks().thenRunAsync(() -> {
+			VisualsRuntime.shaderReloadComplete();
 			appliedShaders = requested;
 			refreshCachedGates();
 			cachedToolbarButtons = null;
@@ -1031,6 +1039,16 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			if (rebuild) {
 				RenderPlatform.invalidateSurfaceConfiguration(minecraft);
 			}
+		}
+	}
+
+	private boolean returningFromIris;
+
+	void openShaderPacks() {
+		Object screen = com.ephemera.visuals.IrisCompatService.INSTANCE.shaderMenu(this);
+		if (screen instanceof Screen picker) {
+			returningFromIris = true;
+			minecraft.gui.setScreen(picker);
 		}
 	}
 
@@ -2346,7 +2364,7 @@ public final class EphemeraSettingsScreen extends Screen implements SettingRow.H
 			"engineFastChunkLookup", "engineFastLighting", "engineFastCollisions",
 			"engineFastPalettedStorage", "engineFastWorldgenNoise", "engineFastBiomeLookup",
 			"engineLightmapCaching", "engineDebugHudCache", "engineSoundListenerThrottle",
-			"engineIdleShortCircuits", "guiHudRefreshPacing", "loadingParallelStartup",
+			"engineIdleShortCircuits", "guiHudRefreshPacing",
 			"engineParallelChunkLoading", "engineSkipUnchangedChunkSaves",
 			"engineWorkerPriorityIsolation", "networkFlushConsolidation", "networkFastVarInt",
 			"modStandDownEnabled");

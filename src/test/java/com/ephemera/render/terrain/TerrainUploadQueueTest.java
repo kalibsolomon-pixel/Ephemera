@@ -22,6 +22,7 @@ class TerrainUploadQueueTest {
 		assertTrue(queue.admitted("resort"));
 		assertFalse(queue.admitted("cancelled"));
 		queue.finish(3);
+		assertFalse(queue.hasBacklog());
 		assertFalse(queue.admitted("mesh"));
 	}
 
@@ -39,10 +40,14 @@ class TerrainUploadQueueTest {
 		assertTrue(queue.admitted(first));
 		assertFalse(queue.admitted(other));
 		queue.finish(6);
+		assertTrue(queue.hasBacklog());
 		queue.collect(1, Set.of("new", other), Set.of());
 		assertEquals(1, pick(1, 200_000_001));
 		assertTrue(queue.admitted(other));
 		queue.finish(1);
+		assertTrue(queue.hasBacklog());
+		queue.clear();
+		assertFalse(queue.hasBacklog());
 	}
 
 	@Test

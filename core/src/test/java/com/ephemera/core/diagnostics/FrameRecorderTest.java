@@ -61,6 +61,62 @@ class FrameRecorderTest {
 	}
 
 	@Test
+	void readbackAfterASecondBoundaryUpdatesTheOriginalRow() {
+		FrameRecorder r = new FrameRecorder();
+		var sample = new FrameRecorder.GpuSample();
+		r.frame(time, true, 0);
+		r.submitGpu(sample, time);
+		assertTrue(r.frame(time += 1000 * MS, true, 0));
+		r.second("first");
+		r.gpu(sample, 7 * MS, 3 * MS);
+		assertTrue(r.frame(time += 1000 * MS, true, 0));
+		r.second("next");
+		StringBuilder text = new StringBuilder();
+		r.report(text, "", false);
+		String[] first = text.toString().lines().filter(line -> line.endsWith("first")).findFirst().orElseThrow().trim().split("\\s+");
+		String[] next = text.toString().lines().filter(line -> line.endsWith("next")).findFirst().orElseThrow().trim().split("\\s+");
+		assertEquals("7.0", first[4]);
+		assertEquals("3.0", first[5]);
+		assertEquals("-1.0", next[4]);
+	}
+
+	@Test
+	void gpuSlotsFollowTheirOwnGameplayFrameEvenAfterDelayedReadback() {
+		FrameRecorder r = new FrameRecorder();
+		var good = new FrameRecorder.GpuSample();
+		var dropped = new FrameRecorder.GpuSample();
+		r.frame(time, true, 0);
+		r.submitGpu(good, time);
+		r.frame(time += 10 * MS, true, 0);
+		r.submitGpu(dropped, time);
+		r.frame(time += 10 * MS, false, 0);
+		r.frame(time += 10 * MS, true, 0);
+		r.frame(time += 10 * MS, true, 0);
+		assertTrue(good.counted());
+		assertEquals(MS, good.submitted());
+		assertFalse(dropped.counted());
+		r.submitGpu(good, time);
+		r.frame(time += 6000 * MS, true, 0);
+		assertFalse(good.counted(), "a reused slot must not inherit its last result");
+	}
+
+	@Test
+	void discardedFramesDoNotInflateGameplayCallCounts() {
+		FrameRecorder r = new FrameRecorder();
+		r.frame(time, true, 0);
+		frame(r, 1, 1, 1, "swapBuffers");
+		r.frame(time, false, 0);
+		frame(r, 1, 1, 1, "swapBuffers");
+		r.frame(time, true, 0);
+		frame(r, 1, 1, 1, "swapBuffers");
+		r.frame(time, true, 0);
+		StringBuilder text = new StringBuilder();
+		r.report(text, "", false);
+		String tick = text.toString().lines().filter(line -> line.endsWith("  tick")).findFirst().orElseThrow();
+		assertEquals("1.0", tick.trim().split("\\s+")[3], tick);
+	}
+
+	@Test
 	void namesWhatHoldsTheFrameRateBack() {
 		assertEquals("the FPS limit", play(100, "frameLimiter", 9).limit(true));
 		FrameRecorder graphics = play(100, "swapBuffers", 9);

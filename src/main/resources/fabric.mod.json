@@ -38,6 +38,7 @@
   "accessWidener": "ephemera.accesswidener",
   "custom": {
     "ephemera:engine_ownership": true,
+    "ephemera:gui_layering": "${gui_layering}",
     "ephemera:world_visual_ownership": "${world_visual_ownership}"
   },
   "depends": {

@@ -16,6 +16,24 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 
 ## 2. Presentation, Swapchains, & DXGI Flip-Model
 
+### 26.2 release decision
+
+Leave both presentation overrides unset in launcher profiles. The OpenGL presenter checks the active Windows GL vendor and renderer. Recognized Radeon RX 6000, 7000 and 9000 series GPUs default to DXGI on eligible frames. Integrated, older, unknown and non-AMD renderers retain native presentation. Use `-Dephemera.gl.dxgiPresent=false` or `-Dephemera.vulkan.dxgiPresent=false` and restart to force native presentation for that backend.
+
+- **OpenGL** uses the existing uncapped gameplay, window mode, capture, driver capability and adapter LUID checks. A separate present worker can overlap a blocking swap with CPU work. Earlier Windows AMD mouse-flick runs benefited with comparable chunk counts. Streaming runs differed in chunk progress, and the extra copy and worker can compete for bandwidth and CPU time on integrated graphics.
+- **Vulkan** defaults to the guarded automatic path. A prior 1440p borderless session on the RX 9070 XT logged a present stall, a backpressure timeout and then `VK_ERROR_DEVICE_LOST`. The sequence does not establish the cause. Preserve the persistent fallback and keep release validation separate from the playtest decision. Do not deliberately reproduce a watchdog reset on a player's desktop.
+- **Reconsider each backend separately** after matched, order-balanced native and DXGI runs at 720p and 1440p. Require equivalent chunk loading, repeatable frame-time and input benefits, and clean resize, focus, cap, capture and shutdown tests on the proposed hardware. A faster submission loop alone is insufficient.
+
+#### 26.2 Windows OpenGL playtest
+
+The 26.2 test profile uses `-Dephemera.gl.dxgiPresent=true` to try DXGI immediately on eligible AMD frames. Remove it when verifying the hardware default. Ordered input polling still requires buffered raw input. Other vendors require the explicit `force` override.
+
+The optional 26.2 setting `-Dephemera.gl.dxgiPresent=auto` starts on native WGL. After two seconds of eligible gameplay, three isolated native swaps of at least 8 ms within five seconds qualify the next eligible frame. Each needs 32 preceding frames under 2 ms. An eligibility gap, a real handoff to native or a new surface configuration restarts sampling. Long-distance native pacing stays enabled. If it resolves the stalls first, auto stays on WGL. The existing live blockers and transient ownership rules still apply. Vulkan does not use this trial.
+
+On OpenGL a slow-frame streak still tightens the render queue immediately. The worker may defer lowering the D3D latency limit for up to 32 presents while older copies are outstanding. `queue` and `latency` describe the first stall sample. `pendingGlAfter` counts GL frames still awaiting publication after the wait. The D3D fence only confirms copy completion. Compare with `-Dephemera.gl.dxgiPresent=false` on the same scene. Include a run with PresentMon and Radeon overlays closed.
+
+On the DXGI path, a deferred AMD frame retirement checks the submit fence once without flushing. Only a timeout requires a single flushing driver wait. Never rotate transient memory until completion. A slow frame's `glWait` reports submit depth and whether the wait was deferred. On the new path, `probe` measures the initial check and `block` includes the driver's flush and wait. A long block alone cannot distinguish driver overhead from a late GPU.
+
 ### 2.1 Mid-frame DXGI ↔ WSI handoffs (Alt-Tab / Unpause / Server-Transfer Freezes)
 - **Pitfall:** Returning window focus or unpausing during Stage 1 frame-head sleep/poll can flip `isTransientDxgiState(mc)` to `false` mid-frame while `frameUncappedThroughput` was sampled earlier as capped. Without latching, the presenter drops DXGI ownership for a single frame, hands back to native Vulkan WSI, and triggers a 0.5–1.8 s acquire/present stall.
 - **Guardrail:** Latch `frameStartedTransient` at `onFrameHead` *before* Stage 1 sleep/poll (`EphemeraPacerRuntime`). Keep DXGI sticky across transient transitions (pause, loading, disconnect, `ServerReconfigScreen`, unfocused), while always letting **live blockers** (`VSync`, active user FPS cap, window minimize, capture tools, native NVIDIA Reflex) override immediately. Never allow the latch to trigger a *fresh* DXGI entry when paused or capped.
@@ -31,6 +49,12 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 ### 2.4 Tune Vulkan and OpenGL DXGI queues separately
 - **Pitfall:** Assuming both graphics APIs want identical DXGI queue/latency parameters. In controlled 26.2 testing, Vulkan DXGI paced dramatically smoother with tight settings (`maxQ=2, maxLat=2, sigInt=1, signalBeforePresent=true, workerTimeline=true`), whereas applying those same tight settings to OpenGL *hurt* OpenGL 1% lows (`1,143 -> 986 FPS`) because OpenGL blits after render and benefits from deeper batching (`maxQ=5, maxLat=6, sigInt=2, signalBeforePresent=false`).
 - **Guardrail:** Keep backend defaults independent in `Win32DxgiFlipCore` and validate every tuning change on both backends separately.
+
+#### Experimental Vulkan fence recovery
+
+Playtest 13 keeps per-frame pre-Present signals in steady state. On the Vulkan worker timeline path with at least eight slots, two Signal calls lasting at least 5 ms within 5 seconds open a two-second recovery window. An odd copy can share the next even fence only if that frame is already queued. Every frame still waits for Vulkan, copies and presents. The render thread must see a completed fence value at least as large as the previous occupant's sequence before slot reuse. An idle tail, quiesce or stalled Vulkan wait must still flush pending signals. A failed flush stops the worker.
+
+Use `-Dephemera.vulkan.dxgiSignalRecovery=false` to isolate this change. Explicit signal interval or ordering overrides also disable recovery. `vkPairsTotal` counts deferred odd signals over the presenter's lifetime. Evaluate total time across SIGNAL, PRESENT and queue waits together. The driver may move the same stall to the next operation.
 
 ### 2.5 Stranded Vulkan swapchain images and legacy OpenGL unbounded queues
 - **Pitfall (Vulkan):** Draining pre-acquired WSI semaphores without tracking/retiring their image indices leaks swapchain images back to the driver until `vkAcquireNextImageKHR` blocks for its 5 s timeout and crashes.
@@ -51,6 +75,30 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 ---
 
 ## 3. Vulkan Synchronization, Failure Recovery, & Shutdown Lifetimes
+
+### Vulkan DXGI backpressure and device loss
+
+Unset and `-Dephemera.vulkan.dxgiPresent=auto` use identical selection for discrete AMD Radeon RX 6000, 7000 and 9000 adapters. The presenter checks the actual Vulkan adapter, LUID and import support before attempting DXGI. It creates `config/ephemera-vk-auto-v1-<device>-<driver>.pending` before opening shared resources. Clean teardown removes the owned marker. A failed or interrupted trial keeps that device and driver on WSI on subsequent automatic launches. Check the prior session log before retrying. A marker alone does not establish device loss.
+
+On a busy Present after the first 2 ms, the worker uses its own high-resolution timer to request a 0.5 ms wait. Use `-Dephemera.vulkan.dxgiPreciseRetry=false` to restore the 2 ms park. The `present(...)` breakdown is only available for completed slow presents matching the sampled sequence. First-call and maximum call time include scheduling gaps. Both are included in total time.
+
+For Vulkan DXGI experiments, `-Dephemera.vulkan.dxgiAdaptiveRetry=true` spaces retries on the same back buffer after at least eight retries and 64 µs of backpressure. It requests 8 µs between attempts until 256 µs, then 16 µs until the existing 2 ms timer threshold. The first flush, stop checks and 100 ms deadline still apply. With `-Dephemera.diag.vulkan=true`, each `VkDxgiDiag` interval reports the number of completed frames that needed a retry, the total completed frames and the total retry count. Counters are sampled independently across threads. Compare several intervals and check the total frame time, Vulkan wait and presentation time together.
+
+Keep adaptive retries and `-Dephemera.vulkan.dxgiAsyncSubmit=true` opt-in. On the RX 9070 XT, spacing reduced rejected calls without a repeatable throughput gain. The combined experiment also weakened camera-pan 0.1% lows at 1440p and 1% lows at 1080×720. Recheck both resolutions separately before changing defaults.
+
+#### Vulkan completion before the DXGI copy
+
+The worker checks the frame's timeline once, polls for up to 150 µs on a miss, then waits in bounded Vulkan semaphore slices. To isolate the polling cost, set `-Dephemera.vulkan.dxgiWorkerSpinUs=0` and restart. The range is 0–150 µs. The initial check, copy ordering, timeout recovery and shutdown interlock apply at every setting. This is separate from the idle worker's parking policy.
+
+With `-Dephemera.diag.vulkan=true`, each `VkDxgiDiag` interval splits successful timeline completions into initial checks (`ready`), later polls (`spin`) and semaphore waits (`wait`). `polls` counts extra counter queries. `spinUs`, `waitUs` and `busyUs` are **interval totals**. The last includes all presentation time on frames that needed retries. `gap4` counts busy frames exactly four sequences after the preceding busy frame. Average across several intervals because the counters are sampled independently. A blocking wait includes outstanding GPU work and worker wake-up time. Use `-Dephemera.diag.vkTimestamps=true` separately to examine GPU work.
+
+On the RX 9070 XT, direct waits removed nearly 97 additional queries per frame in the 1440p diagnostic pan. The order-balanced runs with diagnostics off showed essentially unchanged 1440p throughput and worse 1080×720 frame pacing. Keep the 150 µs default. Never bypass the semaphore wait on an incomplete frame.
+
+For multiplayer hitches, inspect the timing of Bobby snapshots, entity creation and registration, and the reason for a vanilla input poll separately from GPU waits. Keep live block entities on the client thread and preserve packet order, full cache contents and the vanilla input handoff.
+
+On the experimental Vulkan path the worker requests `DXGI_PRESENT_DO_NOT_WAIT`. A busy response flushes the pending copy once and retries only presentation of that same back buffer. After 100 ms the presenter stands down for the session. This budget includes the first attempt. It cannot interrupt a native driver call already in progress. Keep the worker close interlock and bounded render-thread backstop.
+
+On fallback, retain the surface's obligation to drain stale WSI acquires even if the failed DXGI core was already destroyed. Check the actual Vulkan timeline before attributing worker lag to a stalled GPU. A confirmed `VK_ERROR_DEVICE_LOST` stays terminal for that device across teardown. Inspect the worker phase, presented sequence, D3D fence and removal HRESULT alongside Vulkan progress. A timeout alone does not prove device loss.
 
 ### 3.1 Never issue unbounded `vkQueueWaitIdle()`
 - **Pitfall:** Vanilla `VulkanQueue.waitIdle()` discards its `VkResult` and blocks indefinitely on a hung GPU or driver TDR. Treating a returned `waitIdle()` as proof of GPU idle can destroy in-flight Vulkan imports.
@@ -97,7 +145,8 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 
 ### 4.3 Unbounded `glfwPollEvents()` under 4–8 kHz mouse floods
 - **Pitfall:** Each legacy `WM_MOUSEMOVE` message costs ~90 µs on Windows; during fast flicks and PvP duels at 4–8 kHz, GLFW's unbounded `PeekMessage` loop causes 8–74 ms render-thread hitches even while off-thread raw mouse owns camera movement.
-- **Guardrail:** On GLFW Windows builds (`1.21.11`, `26.1.2`, `26.2`), use the bounded non-`WM_MOUSEMOVE` message pump (`BoundedPumpPolicy` / `Win32BoundedPump`) during grabbed foreground gameplay with buffered raw mouse active:
+- **26.2 OpenGL and Vulkan DXGI polling** uses Windows delivery order from the first eligible poll during uncapped, grabbed foreground gameplay with buffered raw input. Check live ownership at each poll. Grab and screen transitions still force vanilla GLFW. Check the 300 µs or 64-message budget between dispatches. A budget exit forces another poll at the next opportunity. No queued clicks or releases are discarded. A single slow OS call or callback can still exceed the budget. Check `pollDet`, `msgs` and `slowMsg` to distinguish retrieval time from dispatch time.
+- **Guardrail:** Native GLFW uses vanilla polling by default. On GLFW Windows builds (`1.21.11`, `26.1.2`, `26.2`), `-Dephemera.win32.boundedPoll=true` selects the older filtered pump and `false` disables both ordered and filtered polling. Restrict both pumps to grabbed foreground gameplay with buffered raw mouse active. The filtered pump can itself cause periodic handoffs to vanilla, even without mouse reports.
   - **Never swallow `WM_QUIT`:** `PeekMessageW` *always* retrieves `WM_QUIT` regardless of min/max message filters, including during mouse-move cleanup. Always inspect the returned message ID and preserve/repost `WM_QUIT`.
   - **Preserve AltGr `GetMessageTime()`:** GLFW detects AltGr on international keyboard layouts by comparing `VK_CONTROL`'s message timestamp (`GetMessageTime()`) against the paired `VK_MENU` (Right Alt). Removing a stale `WM_MOUSEMOVE` *after* removing `VK_CONTROL` overwrites `GetMessageTime()` and leaves Left Ctrl stuck. Peek `RANGE_LOW` with `PM_NOREMOVE` and drain stale `WM_MOUSEMOVE`s *before* removing `VK_CONTROL`.
   - **Never gate `glfwPollEvents()` when buffered raw mouse is OFF:** Leaving a 250 µs poll gate armed when GLFW owns mouse motion starves camera aim across frames.
@@ -143,6 +192,8 @@ Average FPS alone is an unreliable proxy for how Minecraft feels in live gamepla
 - **Guardrail:** Classify only the outer `BundlePacket` in `PacketBudgetClassifier`: inspect `subPackets()` *only* when `subPackets instanceof Collection<?>`, short-circuit `col.size() >= 64` in O(1), count every element against the cap even if `size()` lies, and conservatively classify non-`Collection` iterables, `null`s, malformed entries, and nested bundles as `PKT_HEAVY` without consuming them.
 - **Also classify chunk-cache shifts:** Treat `ClientboundSetChunkCacheCenterPacket` and `ClientboundSetChunkCacheRadiusPacket` as heavy while keeping `ClientboundChunkBatchFinishedPacket` exempt so server chunk-batch timing is never artificially inflated.
 - **Bound tick packet budgets cumulatively between packets:** Do not let backlog-age scaling plus a gameplay tail add up to 10–16+ ms across multiple packets (`6 ms` escalated slice + `4 ms` tail = `10 ms`). Enforce a single cumulative `hardDeadlineNs` (`startNs + 6 ms`) across both the slice and gameplay tail (with `TICK_GAMEPLAY_TAIL_EXTRA_NS = 2 ms` so base `4 ms + 2 ms = 6 ms`, and escalated `5–6 ms` slices shrink their tail to stay within `6 ms`). Note that individual packets still execute atomically once started, and exempt packets or 120 ms anti-starvation drains are intentionally unbounded — log the slowest individual `>= 2 ms` packet class in `FrameStallDiagnostics` so single-packet spikes can be targeted directly.
+
+On 26.2 the vanilla chunk center update writes two coordinates. Bobby 5.2.15 also saves outgoing chunks and loads replacements. Its ascending dirty-section loop has two overlapping planes per step. Only this verified version can skip the repeats. Preserve first-touch order and every save, light update and replacement callback. The slowest bundle's `bobby(save=… load=…)` times are inclusive and must not be added to packet time.
 
 ### 6.2 All-or-nothing gates for chunk-save & shared-state optimizations
 - **Pitfall 1:** Clearing a chunk's unsaved flag (`ChunkResaveMixin`) when any companion mutation-tracking mixin failed to apply can silently lose player world edits. Gate on *every* companion mixin applying cleanly, and fail safe.

@@ -7,6 +7,9 @@ package com.ephemera.render.backend;
 public interface GlEncoderBridge {
 	boolean ephemera$awaitSubmit(long submitIndex, long timeoutNs);
 
+	/** Only the Windows AMD encoder with native swap timing opts in. */
+	default GlFrameWait ephemera$nativeFrameWait() { return null; }
+
 	/**
 	 * Arms swap-before-wait for the upcoming final {@code submit()} of {@code Minecraft.renderFrame}:
 	 * the mandatory completion fence wait and {@code transientMemory.rotate()} are deferred together

@@ -13,7 +13,8 @@ import org.lwjgl.opengl.GL33C;
  * of a few sections and the end. One frame in four is timed, because the notes hold the card up a little.
  */
 final class GpuClock {
-	private static final int SLOTS = 6, NOTES = 24, EVERY = 4;
+	private static final int SLOTS = 6, EVERY = 4;
+	static final int NOTES = 48;
 	/** Sections of the 1.21.11 and 26.1.2 renderer that draw. Anything else counts as "other". */
 	static final java.util.Set<String> SECTIONS = java.util.Set.of("sky", "terrain", "renderFeatures", "renderSolidFeatures", "renderTranslucentFeatures", "submitEntities", "submitBlockEntities",
 		"translucent", "string", "clouds", "weather", "particles", "hand", "screenEffects", "blur", "guiRendering", "gui", "blit", "present");
@@ -24,7 +25,7 @@ final class GpuClock {
 	private final int[][] queries = new int[SLOTS][NOTES];
 	private final String[][] labels = new String[SLOTS][NOTES];
 	private final int[] notes = new int[SLOTS];
-	private final long[] submitted = new long[SLOTS];
+	private final FrameRecorder.GpuSample[] samples = new FrameRecorder.GpuSample[SLOTS];
 	private final Map<String, long[]> times = new LinkedHashMap<>();
 	private final FrameRecorder recorder;
 	private final boolean works = GL.getCapabilities().OpenGL33 || GL.getCapabilities().GL_ARB_timer_query;
@@ -35,14 +36,15 @@ final class GpuClock {
 
 	GpuClock(FrameRecorder recorder) {
 		this.recorder = recorder;
+		for (int i = 0; i < SLOTS; i++) samples[i] = new FrameRecorder.GpuSample();
 		if (works) for (int[] slot : queries) GL15C.glGenQueries(slot);
 	}
 
-	void begin(long now) {
+	void begin(long now, boolean playing) {
 		open = false;
 		if (!works) return;
 		while (oldest != next && collect(oldest)) oldest = (oldest + 1) % SLOTS;
-		if (frame++ % EVERY != 0 || (next + 1) % SLOTS == oldest) return;
+		if (!playing || frame++ % EVERY != 0 || (next + 1) % SLOTS == oldest) return;
 		if (offsetAt == 0L || now - offsetAt > 20_000_000_000L) {
 			offset = GL33C.glGetInteger64(GL33C.GL_TIMESTAMP) - System.nanoTime();
 			offsetAt = now;
@@ -56,9 +58,8 @@ final class GpuClock {
 		if (open && SECTIONS.contains(name)) note(name);
 	}
 
-	/** A timed section is over and {@code outer}, or null, is what it was in. */
-	void sectionEnds(String name, String outer) {
-		if (open && SECTIONS.contains(name)) note(outer != null && SECTIONS.contains(outer) ? outer : "other");
+	void sectionEnds(String[] stack, int depth) {
+		if (open && SECTIONS.contains(stack[depth])) note(PerformanceRecorder.timedParent(stack, depth));
 	}
 
 	/** Everything for this frame has been handed to the card. */
@@ -68,13 +69,17 @@ final class GpuClock {
 		int count = Math.min(notes[next], NOTES - 1);
 		notes[next] = count + 1;
 		GL33C.glQueryCounter(queries[next][count], GL33C.GL_TIMESTAMP);
-		submitted[next] = System.nanoTime();
+		recorder.submitGpu(samples[next], System.nanoTime());
 		next = (next + 1) % SLOTS;
 	}
 
 	private void note(String label) {
 		int count = notes[next];
-		if (count >= NOTES - 1) return;
+		if (count >= NOTES - 1) {
+			// Keep the end timestamp, but don't bill the rest of the frame to the last section.
+			labels[next][NOTES - 2] = "unclassified tail";
+			return;
+		}
 		GL33C.glQueryCounter(queries[next][count], GL33C.GL_TIMESTAMP);
 		labels[next][count] = label;
 		notes[next] = count + 1;
@@ -83,6 +88,7 @@ final class GpuClock {
 	private boolean collect(int slot) {
 		int last = notes[slot] - 1;
 		if (GL15C.glGetQueryObjecti(queries[slot][last], GL15C.GL_QUERY_RESULT_AVAILABLE) == GL11C.GL_FALSE) return false;
+		if (!samples[slot].counted()) return true;
 		long first = 0L, before = 0L;
 		for (int i = 0; i <= last; i++) {
 			long at = GL33C.glGetQueryObjecti64(queries[slot][i], GL15C.GL_QUERY_RESULT);
@@ -92,7 +98,7 @@ final class GpuClock {
 		}
 		if (before > first) {
 			sampled++;
-			recorder.gpu(before - first, Math.max(0L, before - offset - submitted[slot]));
+			recorder.gpu(samples[slot], before - first, Math.max(0L, before - offset - samples[slot].submitted()));
 		}
 		return true;
 	}

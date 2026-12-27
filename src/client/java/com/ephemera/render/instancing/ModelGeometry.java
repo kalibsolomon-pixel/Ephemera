@@ -312,6 +312,9 @@ public final class ModelGeometry {
 			if (map != childMaps[i] || map.size() != expected.length) {
 				return false;
 			}
+			// Leaf parts are common on armor and held models. Identity and size already
+			// prove that the empty child sequence is unchanged.
+			if (expected.length == 0) continue;
 			int c = 0;
 			for (Object child : map.values()) {
 				if (child != expected[c++]) {

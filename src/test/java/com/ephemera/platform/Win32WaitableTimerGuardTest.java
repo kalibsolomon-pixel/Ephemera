@@ -16,6 +16,36 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class Win32WaitableTimerGuardTest {
 	@Test
+	void interruptedWorkerReleasesPrivateTimerAndFailedInitClosesHandle() {
+		AtomicInteger handles = new AtomicInteger();
+		AtomicInteger buffers = new AtomicInteger();
+		var ops = new Win32DisplayRuntime.NativeTimerOps() {
+			public long createHandle() { return 1L; }
+			public LongBuffer allocDueTimeBuffer() {
+				if (handles.get() != 0) throw new IllegalStateException("allocation failed");
+				return LongBuffer.allocate(1);
+			}
+			public long bufferAddress(LongBuffer buf) { return 2L; }
+			public boolean waitNanos(long handle, long addr, long ns) { return true; }
+			public void closeHandle(long handle) { handles.incrementAndGet(); }
+			public void freeDueTimeBuffer(LongBuffer buf) { buffers.incrementAndGet(); }
+		};
+		var timer = new Win32DisplayRuntime.WaitableTimerGuard(ops);
+		assertTrue(timer.init(Thread.currentThread()));
+		try {
+			Thread.currentThread().interrupt();
+			timer.shutdown(0);
+			assertTrue(Thread.currentThread().isInterrupted());
+		} finally {
+			Thread.interrupted();
+		}
+		assertEquals(1, handles.get());
+		assertFalse(new Win32DisplayRuntime.WaitableTimerGuard(ops).init(Thread.currentThread()));
+		assertEquals(2, handles.get());
+		assertEquals(1, buffers.get());
+	}
+
+	@Test
 	void shutdownWaitsForInFlightNativeWaitBeforeClosingAndRejectsNewWaits() throws Exception {
 		CountDownLatch waitEntered = new CountDownLatch(1);
 		CountDownLatch releaseWait = new CountDownLatch(1);

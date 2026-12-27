@@ -634,6 +634,8 @@
   "ephemera.ui.noHistory": "Enable recent stutters and play first.",
   "ephemera.action.jumpLimit": "Max Framerate and VSync in General",
   "ephemera.action.jumpEntity": "Entity Distance in Quality",
+  "ephemera.action.irisShaders": "Iris Shader Packs",
+  "ephemera.tooltip.irisShaders": "Choose a shader pack or adjust its settings. While a pack is active, Iris controls lighting and fog.",
   "ephemera.action.jumpQuality": "Open Quality settings",
   "ephemera.action.jumpFade": "Minecraft fade time in Quality",
   "ephemera.action.jumpHealth": "Check feature status",

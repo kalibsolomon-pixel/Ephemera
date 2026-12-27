@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.culling;
 
 import com.ephemera.engine.common.LightPacketOwnership;
 import com.ephemera.render.culling.EntityOcclusionManager;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
@@ -11,6 +12,9 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.Connection;
+import net.minecraft.network.PacketListener;
+import net.minecraft.network.protocol.BundlePacket;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacketData;
@@ -36,6 +40,22 @@ public abstract class ClientPacketCullingMixin {
 
 	@Unique
 	private boolean ephemera$canTakeLightBytes;
+
+	// Measure only the vanilla dispatch. Never enumerate a bundle a second time,
+	// split it across frames, or count a nested bundle as well as its children.
+	@WrapOperation(method = "handleBundlePacket", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/network/protocol/Packet;handle(Lnet/minecraft/network/PacketListener;)V"), require = 0)
+	private void ephemera$timeBundleChild(Packet<?> packet, PacketListener listener, Operation<Void> original) {
+		if (!FrameStallDiagnostics.timingBundle() || packet instanceof BundlePacket<?>) {
+			original.call(packet, listener);
+			return;
+		}
+		long start = System.nanoTime();
+		original.call(packet, listener);
+		long elapsed = System.nanoTime() - start;
+		FrameStallDiagnostics.recordBundleChild(packet.getClass(), elapsed, packet instanceof ClientboundLevelChunkWithLightPacket);
+		if (packet instanceof ClientboundForgetLevelChunkPacket) FrameStallDiagnostics.addChunkUnloadNs(elapsed);
+	}
 
 	@WrapMethod(method = "applyLightData")
 	private void ephemera$scopeLightPacketBytes(

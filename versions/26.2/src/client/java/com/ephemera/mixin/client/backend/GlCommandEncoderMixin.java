@@ -4,6 +4,7 @@ import com.ephemera.core.render.GlVendor;
 import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.render.backend.DispatchSettings;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
 import com.ephemera.render.backend.GlEncoderBridge;
 import com.ephemera.render.backend.GlFrameWait;
 import com.ephemera.render.backend.GlRenderPassBridge;
@@ -13,6 +14,7 @@ import com.ephemera.render.backend.GlStateCache;
 import com.ephemera.render.backend.GlTextureMipState;
 import com.ephemera.render.backend.GlProgramBindings;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.visuals.VisualsRuntime;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -105,6 +107,7 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	@Unique private boolean ephemera$deferRetirementArmed;
 	@Unique private boolean ephemera$hasDeferredRetirement;
 	@Unique private long ephemera$deferredWaitIndex;
+	@Unique private boolean ephemera$retiringFrame;
 	@Unique private long ephemera$externallyCompletedSubmit = -1L;
 	@Unique private int[] ephemera$glTsQueries;
 	@Unique private final long[] ephemera$glTsSubmit = {-1L, -1L, -1L, -1L};
@@ -158,6 +161,10 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$deletePendingFencesOnClose(CallbackInfo ci) {
+		if (ephemera$frameWait != null && (EPHEMERA$DIAG_GL || System.getProperty("ephemera.bench.runId") != null)) {
+			org.slf4j.LoggerFactory.getLogger("Ephemera/GlDiag").info("Native swap backoffs={}, early retirement frames={}",
+				ephemera$frameWait.backoffs(), ephemera$frameWait.earlyFrames());
+		}
 		ephemera$deferRetirementArmed = false;
 		ephemera$hasDeferredRetirement = false;
 		ephemera$externallyCompletedSubmit = -1L;
@@ -189,6 +196,11 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 	}
 
 	@Override
+	public GlFrameWait ephemera$nativeFrameWait() {
+		return ephemera$frameWait;
+	}
+
+	@Override
 	public void ephemera$armDeferredRetirement() {
 		if (EPHEMERA$DEFER_RETIREMENT && RenderSystem.isOnRenderThread()) {
 			ephemera$deferRetirementArmed = true;
@@ -209,8 +221,13 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 		ephemera$hasDeferredRetirement = false;
 		long waitIdx = ephemera$deferredWaitIndex;
 		long t0 = EPHEMERA$DIAG_GL ? System.nanoTime() : 0L;
-		if (!awaitSubmit(waitIdx, Long.MAX_VALUE)) {
-			throw new IllegalStateException("Failed to wait for frame completion");
+		ephemera$retiringFrame = true;
+		try {
+			if (!awaitSubmit(waitIdx, Long.MAX_VALUE)) {
+				throw new IllegalStateException("Failed to wait for frame completion");
+			}
+		} finally {
+			ephemera$retiringFrame = false;
 		}
 		transientMemory.rotate();
 		if (EPHEMERA$DIAG_GL) {
@@ -823,10 +840,23 @@ abstract class GlCommandEncoderMixin implements GlEncoderBridge, GlRenderPassBri
 				return false;
 			}
 		}
-		int status = timeoutNs == Long.MAX_VALUE && ephemera$frameWait != null
-				&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe())
-			? ephemera$frameWait.await(fence)
-			: GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+		long waitStart = timeoutNs != 0L && FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
+		boolean probe = timeoutNs == Long.MAX_VALUE && ephemera$frameWait != null
+			&& GlFrameWait.eligible(currentSubmitIndex, submitIndex, timeoutNs, EphemeraPacerRuntime.allowGlFrameProbe());
+		boolean dxgiProbe = probe && ephemera$retiringFrame && GlDxgiAsyncPresenter.ownsCurrentFrame();
+		int status;
+		if (dxgiProbe) status = ephemera$frameWait.awaitDxgi(fence, waitStart);
+		else if (probe) status = ephemera$frameWait.await(fence);
+		else status = GlStateManager._glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeoutNs);
+		if (waitStart != 0L) {
+			long elapsed = System.nanoTime() - waitStart;
+			FrameStallDiagnostics.addFenceWaitNs(elapsed);
+			if (elapsed >= 2_000_000L) {
+				FrameStallDiagnostics.recordGlWait(elapsed, currentSubmitIndex - submitIndex,
+					ephemera$retiringFrame, GlDxgiAsyncPresenter.ownsCurrentFrame(),
+					dxgiProbe ? ephemera$frameWait.probeBeforeBlockNs() : -1L);
+			}
+		}
 		if (status == GL_TIMEOUT_EXPIRED) {
 			if (coalesceZero) {
 				ephemera$zeroPollChecked[slot] = currentSubmitIndex;

@@ -1,5 +1,7 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.core.pacing.VulkanFlipPresent;
+import com.ephemera.core.pacing.VulkanSignalPolicy;
 import com.ephemera.platform.Win32DisplayRuntime;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
@@ -43,6 +45,11 @@ public final class Win32DxgiFlipCore {
 		"normal".equalsIgnoreCase(System.getProperty("ephemera.dxgi.workerPriority"));
 	private static final String SIGNAL_BEFORE_PRESENT_PROP = System.getProperty("ephemera.dxgi.signalBeforePresent");
 	private static final int SIGNAL_INTERVAL_PROP = Integer.getInteger("ephemera.dxgi.signalInterval", 0);
+	private static final boolean FORCE_SIGNAL_SETTINGS = SIGNAL_BEFORE_PRESENT_PROP != null
+		|| System.getProperty("ephemera.dxgi.signalInterval") != null
+		|| System.getProperty("ephemera.vulkan.dxgiSignalInterval") != null
+		|| System.getProperty("ephemera.vulkan.dxgiSignalBeforePresent") != null
+		|| !Boolean.parseBoolean(System.getProperty("ephemera.vulkan.dxgiSignalRecovery", "true"));
 	private static final int GPU_PRIORITY_PROP = Math.max(-7, Math.min(7,
 		Integer.getInteger("ephemera.dxgi.gpuPriority", 0)));
 	private static final boolean PRE_INPUT_WAIT =
@@ -236,7 +243,8 @@ public final class Win32DxgiFlipCore {
 	private long pFenceGetCompletedValue;
 	private long pSetMaxFrameLatency;
 	private final AtomicInteger desiredMaxLatency = new AtomicInteger(0);
-	private int appliedMaxLatency;
+	private volatile int appliedMaxLatency;
+	private int stalledDepth, stalledLimit, stalledLatency, stalledTarget;
 	private int appliedGpuPriority;
 	private boolean gpuPriorityVerified;
 
@@ -252,6 +260,7 @@ public final class Win32DxgiFlipCore {
 	// Worker-thread-only D3D11 fence tracking for flushing pending signals during long beforeCopyHook waits.
 	private long workerPresentedSeq;
 	private long workerLastSignaled;
+	private volatile long pairedSignals;
 	private boolean workerSignalNeedsFlush;
 	private static final int FAIL_NONE = 0;
 	private static final int FAIL_FATAL = 1;
@@ -262,12 +271,13 @@ public final class Win32DxgiFlipCore {
 	private final AtomicBoolean workerFailed = new AtomicBoolean(false);
 	private final AtomicInteger failureKind = new AtomicInteger(FAIL_NONE);
 	private volatile String failureReason;
+	private boolean reportedFailure;
 	private Thread workerThread;
 	private long lastPrepareNs;
 	private long cachedCompletedFence;
 	private int lowFpsStreak;
 	private int highFpsStreak;
-	private boolean lowFpsMode;
+	private volatile boolean lowFpsMode;
 	private boolean bmpDumped;
 
 	// Worker live-phase telemetry (written only by Ephemera-DxgiPresent; sampled by render thread ONLY during >= 2 ms waits)
@@ -278,6 +288,8 @@ public final class Win32DxgiFlipCore {
 	private int lastWaitStallPhase = -1;
 	private long lastWaitStallNs;
 	private long lastWaitStallSeq;
+	private volatile VulkanFlipPresent.SlowPresent slowPresent;
+	public VulkanFlipPresent.SlowPresent slowPresent() { return slowPresent; }
 
 	// Diagnostics
 	private final AtomicLong diagDxTotNs = new AtomicLong(0L);
@@ -285,6 +297,10 @@ public final class Win32DxgiFlipCore {
 	private final AtomicLong diagDxCopyNs = new AtomicLong(0L);
 	private final AtomicLong diagDxPresNs = new AtomicLong(0L);
 	private final AtomicLong diagDxFrames = new AtomicLong(0L);
+	private final AtomicLong diagBusyFrames = new AtomicLong();
+	private final AtomicLong diagBusyRetries = new AtomicLong();
+	private final AtomicLong diagBusyPresentNs = new AtomicLong();
+	private final AtomicLong diagBusyGapFour = new AtomicLong();
 
 	public Win32DxgiFlipCore(String backendTag, long parentHwnd, long expectedLuid,
 			int width, int height, boolean diag, BeforeCopyHook beforeCopyHook) {
@@ -539,6 +555,7 @@ public final class Win32DxgiFlipCore {
 	public int ringSize() { return ringSize; }
 	public int ringMask() { return ringMask; }
 	public int signalInterval() { return signalInterval; }
+	public long pairedSignals() { return pairedSignals; }
 	public int configuredMaxFrameLatency() { return configuredMaxFrameLatency; }
 	public boolean signalBeforePresent() { return signalBeforePresent; }
 	public int appliedGpuPriority() { return appliedGpuPriority; }
@@ -551,18 +568,34 @@ public final class Win32DxgiFlipCore {
 		return workerFailed.get() && (k == FAIL_BEFORE_COPY || k == FAIL_QUIESCE_TIMEOUT);
 	}
 	public String failureReason() { return failureReason; }
+
+	/** Render thread only, before releasing COM handles. Never use the immediate context here. */
+	void reportFailure(String source) {
+		if (reportedFailure || d3dDevice == 0L) return;
+		reportedFailure = true;
+		int reason = JNI.callPI(d3dDevice, vtbl(d3dDevice, 39)); // ID3D11Device::GetDeviceRemovedReason
+		LOGGER.warn("DXGI {} {} ({}), removal HRESULT=0x{}, phase={}, workerSeq={}, enqueued={}, presented={}, fence={}",
+			backendTag, source, failureReason, Integer.toHexString(reason), workerPhaseName(workerPhase),
+			workerActiveSeq, enqueuedSeq.get(), presentedSeq.get(), completedD3dFence());
+	}
 	public long presentedSeq() { return presentedSeq.get(); }
 	/** Highest sequence whose {@code d3dDxDoneFence} signal has been submitted/flushed to WDDM. */
 	public long flushedSignaledSeq() { return flushedSignaledSeq.get(); }
 	public long enqueuedSeq() { return enqueuedSeq.get(); }
 	public long cachedCompletedFence() { return cachedCompletedFence; }
+	public int stalledDepth() { return stalledDepth; }
+	public int stalledLimit() { return stalledLimit; }
+	public int stalledLatency() { return stalledLatency; }
+	public int stalledTarget() { return stalledTarget; }
 	public int lastWaitStallPhase() { return lastWaitStallPhase; }
 	public long lastWaitStallNs() { return lastWaitStallNs; }
 	public long lastWaitStallSeq() { return lastWaitStallSeq; }
 	public boolean isChildVisible() { return childVisible; }
 	public boolean isLowFpsMode() { return lowFpsMode; }
 
-	/** Returns the covering periodic D3D11 fence value for a previous sequence occupying a ring slot. */
+	/** Minimum completed D3D11 fence value for slot reuse. An odd Vulkan copy paired with
+	 * its successor cannot pass this threshold until that later signal (or a drain) completes.
+	 * No code waits for equality, and the mask stays fixed for the entire generation. */
 	public long coveringFenceFor(long prevSeq) {
 		if (prevSeq <= 0L) return 0L;
 		return (prevSeq + signalMask) & ~((long) signalMask);
@@ -885,10 +918,19 @@ public final class Win32DxgiFlipCore {
 					accountedNs += step;
 				}
 				if (accountedNs > BACKPRESSURE_DEADLINE_NS) {
-					markFailed("Render thread backpressure wait exceeded 1s (seq=" + seq + " pres=" + pres + " needed=" + neededFence + ")");
+					markFailed("Render thread backpressure wait exceeded 1s (seq=" + seq + " pres=" + pres
+						+ " needed=" + neededFence + " completed=" + completedD3dFence()
+						+ " phase=" + workerPhaseName(workerPhase) + " workerSeq=" + workerActiveSeq
+						+ " latency=" + appliedMaxLatency + " maxQ=" + effMaxQ + ")");
 					return false;
 				}
 				if (accountedNs > 2_000_000L) {
+					if (lastWaitStallPhase < 0) {
+						stalledDepth = (int) (seq - pres);
+						stalledLimit = effMaxQ;
+						stalledLatency = appliedMaxLatency;
+						stalledTarget = desiredMaxLatency.get();
+					}
 					sampleWorkerPhaseDuringStall(nowCheck);
 					Win32DisplayRuntime.parkNanos(250_000L);
 				}
@@ -1023,9 +1065,11 @@ public final class Win32DxgiFlipCore {
 			} else {
 				LOGGER.warn("Ephemera-DxgiPresent ({}) did not exit within 1.5s; leaking generation safely to avoid native UAF",
 					backendTag);
+				reportFailure("worker join timed out");
 				return false;
 			}
 		}
+		if (workerFailed.get()) reportFailure("worker stopped");
 		releaseSizedTextures();
 		comRelease(d3dDxDoneFence); d3dDxDoneFence = 0L;
 		comRelease(dxgiSwapChain); dxgiSwapChain = 0L;
@@ -1049,7 +1093,11 @@ public final class Win32DxgiFlipCore {
 			diagDxTotNs.getAndSet(0L),
 			diagDxWaitNs.getAndSet(0L),
 			diagDxCopyNs.getAndSet(0L),
-			diagDxPresNs.getAndSet(0L)
+			diagDxPresNs.getAndSet(0L),
+			diagBusyFrames.getAndSet(0L),
+			diagBusyRetries.getAndSet(0L),
+			diagBusyPresentNs.getAndSet(0L),
+			diagBusyGapFour.getAndSet(0L)
 		};
 	}
 
@@ -1060,6 +1108,8 @@ public final class Win32DxgiFlipCore {
 	private void markFailed(int kind, String reason) {
 		if (failureReason == null) {
 			failureReason = reason;
+		} else if (!failureReason.equals(reason)) {
+			LOGGER.warn("DXGI {} additional failure after {}: {}", backendTag, failureReason, reason);
 		}
 		if (kind == FAIL_FATAL) {
 			failureKind.set(FAIL_FATAL);
@@ -1099,7 +1149,8 @@ public final class Win32DxgiFlipCore {
 	}
 
 	private void workerLoop() {
-		try {
+		boolean glWorker = "OpenGL".equals(backendTag);
+		try (var retryTimer = glWorker ? null : new Win32DisplayRuntime.PresentRetryTimer()) {
 			if (WORKER_NORMAL_PRIO) {
 				Win32DisplayRuntime.boostCurrentThreadNormalPrioHighQoS();
 			} else {
@@ -1107,10 +1158,28 @@ public final class Win32DxgiFlipCore {
 			}
 			setWorkerPhase(PHASE_IDLE, 0L);
 			long cur = 0L;
+			int deferredReductions = 0;
+			var timing = new VulkanFlipPresent.Timing();
+			long lastBusySeq = 0L;
+			final boolean adaptiveRetry = !glWorker && Boolean.getBoolean("ephemera.vulkan.dxgiAdaptiveRetry");
+			final VulkanSignalPolicy recovery = !glWorker && beforeCopyHook != null && ringSize >= 8
+				&& signalInterval == 1 && signalBeforePresent && !FORCE_SIGNAL_SETTINGS
+				? new VulkanSignalPolicy() : null;
+			final java.util.function.IntUnaryOperator present = flags -> JNI.callPI(dxgiSwapChain, 0, flags, pSwapPresent);
+			final Runnable flushCopy = () -> JNI.callPV(d3dContext4, pCtxFlush);
+			final Runnable backoff = () -> {
+				if (System.nanoTime() - workerPhaseStartNs < VulkanFlipPresent.SPIN_NS) {
+					for (int i = 0; i < 32; i++) Thread.onSpinWait();
+				} else if (retryTimer == null || !retryTimer.waitForRetry()) {
+					LockSupport.parkNanos(this, 2_000_000L);
+				}
+			};
 			workerPresentedSeq = 0L;
 			workerLastSignaled = 0L;
 			workerSignalNeedsFlush = false;
-			final Runnable flushHookSignal = () -> flushPendingD3dSignalOnWorker("BeforeCopy stall");
+			final Runnable flushHookSignal = () -> {
+				if (!flushPendingD3dSignalOnWorker("BeforeCopy stall")) workerStop.set(true);
+			};
 			while (true) {
 				if (workerStop.get()) {
 					break;
@@ -1172,20 +1241,27 @@ public final class Win32DxgiFlipCore {
 					if (!beforeCopyHook.awaitReady(slot, seq, token, workerStop, flushHookSignal)) {
 						// Ensure any prior presented odd/post-Present frame has a flushed D3D11 fence
 						// before marking the worker failed so transient Vulkan recovery sees true D3D11 progress.
-						flushPendingD3dSignalOnWorker("BeforeCopy exit");
+						if (!workerFailed.get()) flushPendingD3dSignalOnWorker("BeforeCopy exit");
 						if (!workerStop.get()) {
 							markFailed(FAIL_BEFORE_COPY, "beforeCopyHook failed on seq=" + seq);
 						}
 						break;
 					}
 				}
-				if (workerStop.get()) {
+				if (workerStop.get() || workerFailed.get()) {
 					break;
 				}
 				long tCopy0 = diag ? System.nanoTime() : 0L;
 				setWorkerPhase(PHASE_COPY, seq);
 				JNI.callPPPV(d3dContext4, back, tex, pCtxCopyRes);
 				boolean shouldSignal = (seq & signalMask) == 0L;
+				// Only combine already queued copies. Keep every copy, Present and Vulkan wait.
+				// Quiesce and a stalled/failed timeline hook still flush the last odd copy.
+				if (recovery != null && !lowFpsMode && (seq & 1L) != 0
+						&& recovery.pair(seq, enqueuedSeq.get(), workerPhaseStartNs)) {
+					shouldSignal = false;
+					pairedSignals++;
+				}
 				if (signalBeforePresent && shouldSignal) {
 					setWorkerPhase(PHASE_SIGNAL, seq);
 					int hr = JNI.callPPJI(d3dContext4, d3dDxDoneFence, seq, pCtxSignal);
@@ -1194,13 +1270,33 @@ public final class Win32DxgiFlipCore {
 						break;
 					}
 					workerLastSignaled = seq;
+					if (recovery != null && !lowFpsMode) {
+						long now = System.nanoTime();
+						if (recovery.record(now, now - workerPhaseStartNs)) {
+							LOGGER.debug("Vulkan DXGI pairing queued fence signals for 2s at seq={}", seq);
+						}
+					}
 				}
 				if (DUMP_BMP_PATH != null && !bmpDumped && seq == DUMP_BMP_FRAME) {
 					bmpDumped = true;
 					dumpBackbufferBmp(back, width, height, DUMP_BMP_PATH);
 				}
 				int wantLatency = desiredMaxLatency.get();
-				if (wantLatency > 0 && wantLatency != appliedMaxLatency && dxgiDevice1 != 0L && pSetMaxFrameLatency != 0L) {
+				// Lowering the limit under a backlog can block the next Present. Let already
+				// submitted copies retire first. No waits and no writes to the render-thread cache.
+				boolean defer = false;
+				if (glWorker && wantLatency > 0 && wantLatency < appliedMaxLatency
+						&& pFenceGetCompletedValue != 0L && d3dDxDoneFence != 0L) {
+					long completed = JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
+					if (completed == -1L) {
+						markFailed("Device removed while checking GL presentation backlog");
+						break;
+					}
+					defer = com.ephemera.core.pacing.DxgiOwnershipPolicy.deferGlLatencyReduction(
+						appliedMaxLatency, wantLatency, seq - 1L, completed, deferredReductions);
+				}
+				deferredReductions = defer ? deferredReductions + 1 : 0;
+				if (!defer && wantLatency > 0 && wantLatency != appliedMaxLatency && dxgiDevice1 != 0L && pSetMaxFrameLatency != 0L) {
 					setWorkerPhase(PHASE_LATENCY, seq);
 					int latHr = JNI.callPI(dxgiDevice1, wantLatency, pSetMaxFrameLatency);
 					if (latHr >= 0) {
@@ -1210,11 +1306,19 @@ public final class Win32DxgiFlipCore {
 					}
 				}
 				long tPres0 = diag ? System.nanoTime() : 0L;
+				if (workerStop.get() || workerFailed.get()) break;
 				setWorkerPhase(PHASE_PRESENT, seq);
-				int hr = JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent);
+				long presentStart = workerPhaseStartNs;
+				int hr = glWorker ? JNI.callPI(dxgiSwapChain, 0, DXGI_PRESENT_ALLOW_TEARING, pSwapPresent)
+					: VulkanFlipPresent.present(DXGI_PRESENT_ALLOW_TEARING, present, flushCopy, workerStop,
+						System::nanoTime, backoff, timing, presentStart, adaptiveRetry);
+				long presentNs = glWorker ? 0L : System.nanoTime() - presentStart;
+				if (presentNs >= 2_000_000L) slowPresent = timing.snapshot(seq, presentNs);
 				workerSignalNeedsFlush = false;
 				if (hr < 0) {
-					markFailed("Present hr=0x" + Integer.toHexString(hr));
+					if (hr == VulkanFlipPresent.STILL_DRAWING && workerStop.get()) break;
+					markFailed("Present hr=0x" + Integer.toHexString(hr) + " seq=" + seq
+						+ " elapsedUs=" + (System.nanoTime() - workerPhaseStartNs) / 1000L);
 					break;
 				}
 				// Present() flushes any earlier Signal(after) AND any Signal(before) queued on this frame.
@@ -1234,8 +1338,21 @@ public final class Win32DxgiFlipCore {
 				long tEnd = diag ? System.nanoTime() : 0L;
 				workerPresentedSeq = seq;
 				presentedSeq.set(seq);
+				// A driver may block inside Present despite DO_NOT_WAIT. Publish a successful
+				// frame once, then stop before the next copy if presentation has wedged.
+				if (!glWorker && System.nanoTime() - presentStart >= VulkanFlipPresent.BUDGET_NS) {
+					markFailed("Vulkan Present exceeded the 100 ms budget on seq=" + seq);
+					break;
+				}
 				setWorkerPhase(PHASE_IDLE, seq);
 				if (diag) {
+					if (!glWorker && timing.retries() != 0) {
+						diagBusyFrames.incrementAndGet();
+						diagBusyRetries.addAndGet(timing.retries());
+						diagBusyPresentNs.addAndGet(presentNs);
+						if (lastBusySeq != 0L && seq - lastBusySeq == 4L) diagBusyGapFour.incrementAndGet();
+						lastBusySeq = seq;
+					}
 					diagDxTotNs.addAndGet(tEnd - t0);
 					diagDxWaitNs.addAndGet(tCopy0 - t0);
 					diagDxCopyNs.addAndGet(tPres0 - tCopy0);

@@ -57,6 +57,32 @@ class SectionOpacityCacheTest {
 	private static final long STAMP = 42L;
 	private static final long FRAME = 7L;
 
+	@Test void alternatingCollisionsLoadOnceAndInvalidateIndependently() {
+		int[] p = findCollisionPartner(0, 0, 0);
+		int x = p[0] * 16, y = p[1] * 16;
+		FakeSection a = new FakeSection().opaque(0, 0, 0);
+		FakeSection b = new FakeSection().opaque(1, 0, 0);
+		world.put("0,0,0", a);
+		world.put(p[0] + "," + p[1] + ",0", b);
+		for (int i = 0; i < 128; ++i) {
+			assertTrue(cache.isOpaque(null, STAMP, FRAME, 0, 0, 0));
+			assertFalse(cache.isOpaque(null, STAMP, FRAME, x, y, 0));
+		}
+		assertEquals(2, loaderCalls);
+		cache.releaseSections();
+		assertTrue(cache.isOpaque(null, STAMP, FRAME + 1, x + 1, y, 0));
+		assertEquals(3, loaderCalls);
+		b.opaque(0, 0, 0);
+		cache.invalidateSection(p[0], p[1], 0);
+		assertTrue(cache.isOpaque(null, STAMP, FRAME + 1, x, y, 0));
+		assertTrue(cache.isOpaque(null, STAMP, FRAME + 1, 0, 0, 0));
+		assertEquals(4, loaderCalls);
+		b.opaque[0] = false;
+		cache.invalidateColumn(p[0], 0);
+		assertFalse(cache.isOpaque(null, STAMP, FRAME + 1, x, y, 0));
+		assertEquals(5, loaderCalls);
+	}
+
 	@Test void slotCollisionHelperFindsRecyclePartner() {
 		// Sanity: the test's replicated hash must produce a usable collision partner for (0,0,0).
 		int base = slot(0, 0, 0);
@@ -78,6 +104,28 @@ class SectionOpacityCacheTest {
 		throw new AssertionError("no collision partner found");
 	}
 
+	private void fillSecondWay() {
+		int x = 1;
+		while (slot(x, 0, 0) != 0 || x == findCollisionPartner(0, 0, 0)[0]) x++;
+		assertFalse(cache.isOpaque(null, STAMP, FRAME, x * 16, 0, 0));
+	}
+
+	@Test void columnAliasesAndStampChangesNeverHideInvalidations() {
+		FakeSection a = new FakeSection().opaque(0, 0, 0);
+		FakeSection b = new FakeSection().opaque(0, 0, 0);
+		world.put("0,0,0", a);
+		world.put("1,0,-31", b);
+		assertTrue(cache.isOpaque(null, STAMP, FRAME, 0, 0, 0));
+		assertTrue(cache.isOpaque(null, STAMP, FRAME, 16, 0, -496));
+		assertTrue(cache.isOpaque(null, STAMP + 1, FRAME, 16, 0, -496));
+		cache.invalidateColumn(0, 0);
+		assertTrue(cache.isOpaque(null, STAMP + 1, FRAME, 16, 0, -496));
+		assertEquals(3, loaderCalls);
+		b.opaque[0] = false;
+		cache.invalidateColumn(1, -31);
+		assertFalse(cache.isOpaque(null, STAMP + 1, FRAME, 16, 0, -496));
+	}
+
 	@Test void recycledSlotNeverResurrectsStaleOpaqueBitsAirPath() {
 		// Section A: all 64 cells of word 0 opaque. Probe two so the word is valid + opaque.
 		world.put("0,0,0", new FakeSection()
@@ -88,6 +136,7 @@ class SectionOpacityCacheTest {
 
 		// Recycle the same slot with an all-air section: the first touch must clear the whole
 		// word, so no cell of the word can answer from A's stale known/opaque bits.
+		fillSecondWay();
 		int[] p = findCollisionPartner(0, 0, 0);
 		world.put(p[0] + "," + p[1] + "," + p[2], new FakeSection().allAir());
 		int baseCalls = loaderCalls;
@@ -105,6 +154,7 @@ class SectionOpacityCacheTest {
 		assertTrue(cache.isOpaque(null, STAMP, FRAME, 0, 0, 0));
 
 		// Recycle with a mixed section whose cell 0 is NOT opaque.
+		fillSecondWay();
 		int[] p = findCollisionPartner(0, 0, 0);
 		FakeSection mixed = new FakeSection().opaque(2, 0, 0);
 		world.put(p[0] + "," + p[1] + "," + p[2], mixed);

@@ -1,6 +1,8 @@
 package com.ephemera.mixin.client.backend;
 
 import com.ephemera.render.backend.FrameGraphPool;
+import com.ephemera.render.backend.GlDxgiAsyncPresenter;
+import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.mojang.blaze3d.framegraph.FrameGraphBuilder;
@@ -15,6 +17,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
@@ -29,6 +32,28 @@ abstract class FrameGraphResourcesMixin {
 	@Shadow @Final @Mutable private List<?> passes;
 
 	@Unique private boolean ephemera$graphPooled;
+	@Unique private long ephemera$passStart;
+
+	// Keep the timer on the builder so a nested graph cannot overwrite its parent's start.
+	@ModifyArg(method = "execute(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder$Inspector;)V",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder$Inspector;beforeExecutePass(Ljava/lang/String;)V"),
+		index = 0, require = 0)
+	private String ephemera$startPass(String name) {
+		ephemera$passStart = ephemera$graphPooled && FrameStallDiagnostics.isEnabled()
+			&& GlDxgiAsyncPresenter.ownsCurrentFrame() ? System.nanoTime() : 0L;
+		return name;
+	}
+
+	@ModifyArg(method = "execute(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder$Inspector;)V",
+		at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder$Inspector;afterExecutePass(Ljava/lang/String;)V"),
+		index = 0, require = 0)
+	private String ephemera$endPass(String name) {
+		if (ephemera$passStart != 0L) {
+			FrameStallDiagnostics.recordGraphPass(name, System.nanoTime() - ephemera$passStart);
+			ephemera$passStart = 0L;
+		}
+		return name;
+	}
 
 	@Redirect(method = "<init>", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
 	private ArrayList<?> ephemera$borrowGraphList() {

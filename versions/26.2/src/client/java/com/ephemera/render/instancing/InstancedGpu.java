@@ -1,7 +1,9 @@
 package com.ephemera.render.instancing;
 
+import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.render.InstanceRecordLayout;
 import com.ephemera.core.render.ParticleSnapshotLayout;
+import com.ephemera.core.render.RenderTypeMemo;
 import com.ephemera.mixin.client.fastwrite.QuadParticleStorageAccess;
 import com.ephemera.render.backend.InternalRenderPass;
 import com.ephemera.render.culling.QuadParticleStateDirectAccess;
@@ -38,6 +40,7 @@ import java.util.Optional;
 import java.util.OptionalDouble;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.particle.SingleQuadParticle;
+import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.renderer.StagedVertexBuffer;
 import net.minecraft.client.renderer.feature.QuadParticleFeatureRenderer;
 import net.minecraft.client.renderer.rendertype.LayeringTransform;
@@ -98,9 +101,9 @@ public final class InstancedGpu {
 
 	static final int MODEL_INFO_BYTES = 16;
 	private static final int PARTICLE_INFO_BYTES = 64;
-	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
-	private static final IdentityHashMap<RenderType, Opacity> OPACITY = new IdentityHashMap<>();
-	private static final IdentityHashMap<RenderType, Boolean> STATIC_PREPARABLE = new IdentityHashMap<>();
+	private static final RenderTypeMemo<RenderType, Integer> CLASSES = new RenderTypeMemo<>();
+	private static final RenderTypeMemo<RenderType, Opacity> OPACITY = new RenderTypeMemo<>();
+	private static final RenderTypeMemo<RenderType, Boolean> STATIC_PREPARABLE = new RenderTypeMemo<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();
@@ -202,6 +205,42 @@ public final class InstancedGpu {
 	}
 
 	// --- pipelines ------------------------------------------------------------------------------
+
+	/** Keep first-use compilation for common vanilla layers out of world and hand preparation.
+	 * Never enumerate mod pipelines or populate render-type classifications during loading. */
+	public static void warmOpenGlPipelines() {
+		if (!RenderSystem.isOnRenderThread() || RenderSystem.tryGetDevice() == null
+				|| !"OpenGL".equals(RenderSystem.getDevice().getDeviceInfo().backendName())) return;
+		long start = System.nanoTime();
+		int warmed = 0;
+		if (MixinHealth.isApplied("FeatureRenderDispatcherInstancingMixin")
+				&& MixinHealth.isApplied("ModelFeatureRendererInstancingMixin") && InstancingPolicy.modelsEnabled()) {
+			warmed += warmModel(RenderPipelines.ENTITY_SOLID);
+			warmed += warmModel(RenderPipelines.ENTITY_CUTOUT);
+			warmed += warmModel(RenderPipelines.ENTITY_CUTOUT_CULL);
+			warmed += warmModel(RenderPipelines.ENTITY_TRANSLUCENT);
+			warmed += warmModel(RenderPipelines.ARMOR_CUTOUT_NO_CULL);
+			if (InstancingPolicy.itemShadersVanilla()) warmed += warmModel(RenderPipelines.ITEM_CUTOUT);
+			if (InstancingPolicy.glintShaderVanilla()) warmed += warmModel(RenderPipelines.GLINT);
+		}
+		if (MixinHealth.isApplied("QuadParticleFeatureRendererGpuMixin") && InstancingPolicy.particlesEnabled()) {
+			warmed += warmParticle(RenderPipelines.OPAQUE_PARTICLE);
+			warmed += warmParticle(RenderPipelines.TRANSLUCENT_PARTICLE);
+		}
+		if (warmed > 0) {
+			org.slf4j.LoggerFactory.getLogger("Ephemera/Instancing").info(
+				"Prepared {} OpenGL instancing pipelines during resource loading ({} us)", warmed, (System.nanoTime() - start) / 1000);
+		}
+	}
+
+	// Like first use, keep failed variants on the CPU path until the next reload.
+	private static int warmModel(RenderPipeline base) {
+		return !MODEL_PIPELINES.containsKey(base) && instancedModelPipeline(base) != null ? 1 : 0;
+	}
+
+	private static int warmParticle(RenderPipeline base) {
+		return !PARTICLE_PIPELINES.containsKey(base) && instancedParticlePipeline(base) != null ? 1 : 0;
+	}
 
 	/** One of the {@link ModelInstancing} classes. {@link ModelInstancing#BLENDED} also needs opaque texels. */
 	public static int classify(RenderType renderType) {

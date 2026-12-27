@@ -29,14 +29,19 @@ import org.slf4j.LoggerFactory;
  * {@code DXGI_SWAP_EFFECT_FLIP_DISCARD} ({@code DXGI_PRESENT_ALLOW_TEARING}) presentation on a
  * {@code WS_DISABLED} child HWND.
  *
- * <p>Enabled by default on verified AMD Windows OpenGL drivers (opt-in on other vendors via
+ * <p>Defaults on for modern discrete Windows Radeon RX drivers. Other AMD GPUs can opt in via
+ * {@code -Dephemera.gl.dxgiPresent=true} (other vendors via
  * {@code -Dephemera.gl.dxgiPresent=force}) with automatic low-FPS latency tightening, explicit
  * quiesce drains on resize/fallback, and instant live fallback to stock WGL {@code glfwSwapBuffers}.
  */
 public final class GlDxgiAsyncPresenter {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/GlDxgi");
 	private static final String PROP = System.getProperty("ephemera.gl.dxgiPresent");
-	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS && !"false".equalsIgnoreCase(PROP);
+	private static final boolean HARDWARE_DEFAULT = Platform.get() == Platform.WINDOWS && PROP == null;
+	private static int defaultEligible;
+	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS && com.ephemera.core.pacing.DxgiOwnershipPolicy.isRequested(PROP);
+	private static final boolean AUTO = Platform.get() == Platform.WINDOWS && "auto".equalsIgnoreCase(PROP);
+	private static boolean qualified;
 	private static final boolean FORCE_ALL_VENDORS = "force".equalsIgnoreCase(PROP);
 	private static final boolean FLUSH_EVERY_FRAME = "fence-flush".equalsIgnoreCase(System.getProperty("ephemera.gl.dxgiSyncMode"));
 	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.gl.dxgiMaxQueued", 5);
@@ -83,8 +88,32 @@ public final class GlDxgiAsyncPresenter {
 
 	private GlDxgiAsyncPresenter() {}
 
+	public static boolean isRequested() {
+		// The input pump can initialize before the GL context. Polling still requires actual ownership.
+		return HARDWARE_DEFAULT || ENABLED || AUTO;
+	}
+
+	public static boolean isAutoTrial() {
+		return AUTO && !permanentFallback;
+	}
+
+	public static void qualifyAutoTrial() {
+		if (isAutoTrial() && !qualified) {
+			qualified = true;
+			LOGGER.info("OpenGL DXGI auto trial qualified after repeated slow native swaps");
+		}
+	}
+
 	public static boolean isEnabled() {
-		return ENABLED && !permanentFallback;
+		if (permanentFallback) return false;
+		if (!HARDWARE_DEFAULT) return ENABLED || (AUTO && qualified);
+		// Called only from the GL presentation path, with its context current.
+		if (defaultEligible == 0) {
+			String vendor = GL11.glGetString(GL11.GL_VENDOR);
+			String renderer = GL11.glGetString(GL11.GL_RENDERER);
+			defaultEligible = com.ephemera.core.pacing.DxgiOwnershipPolicy.glDefault(PROP, vendor, renderer) ? 1 : -1;
+		}
+		return defaultEligible > 0;
 	}
 
 	public static boolean isActive() {
@@ -102,8 +131,13 @@ public final class GlDxgiAsyncPresenter {
 		return completedPriorSubmitIdx;
 	}
 
+	/** Require fresh native swap evidence before the next automatic takeover. */
+	public static void resetAutoTrial() {
+		qualified = false;
+	}
 	/** Marks the current frame as taking the native WGL path and disarms any pending DXGI show. */
 	public static void noteNativeFrame() {
+		if (owningCurrentFrame) resetAutoTrial();
 		owningCurrentFrame = false;
 		Win32DxgiFlipCore c = core;
 		if (c != null) {
@@ -177,7 +211,7 @@ public final class GlDxgiAsyncPresenter {
 	public static boolean tryBlitAndQueue(long windowHandle, Object srcTexOwner, int glColorTexId,
 			int texW, int texH, int swapW, int swapH, boolean uncapped, boolean exclusiveFullscreen,
 			long priorSubmitIdx, boolean promptDisplay) {
-		if (!ENABLED || permanentFallback) {
+		if (!isEnabled()) {
 			owningCurrentFrame = false;
 			return false;
 		}
@@ -234,6 +268,8 @@ public final class GlDxgiAsyncPresenter {
 		if (FrameStallDiagnostics.isEnabled() && c.lastWaitStallPhase() >= 0) {
 			FrameStallDiagnostics.recordDxgiWorkerStall(
 				Win32DxgiFlipCore.workerPhaseName(c.lastWaitStallPhase()), c.lastWaitStallNs(), c.lastWaitStallSeq());
+			FrameStallDiagnostics.recordGlQueue(c.stalledDepth(), c.stalledLimit(), c.stalledLatency(),
+				c.stalledTarget(), (int) (renderSeq - nextToDxgi + 1L));
 		}
 		if (!ready || !spinOk) {
 			LOGGER.warn("OpenGL->DXGI backpressure failed ({}); falling back to stock WGL", c.failureReason());
@@ -360,6 +396,7 @@ public final class GlDxgiAsyncPresenter {
 
 	/** Hides the DXGI child window immediately, then drains queued frames so stock WGL/SDL swap runs uncovered. */
 	public static void hideAndDrain() {
+		resetAutoTrial();
 		owningCurrentFrame = false;
 		Win32DxgiFlipCore c = core;
 		if (c == null) {
@@ -394,6 +431,7 @@ public final class GlDxgiAsyncPresenter {
 
 	/** Full shutdown cleanup (safe to call from {@code GlSurface.close()} or window destroy). */
 	public static void destroy() {
+		qualified = false;
 		destroyInternal(false);
 	}
 

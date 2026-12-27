@@ -154,7 +154,7 @@
 +		toggles(r, c, "particleCulling", "particleOcclusionCulling", "particleLightmapCache");
  		r.add(choice(c, "maxParticlesPerSheet", PARTICLE_CAPS, v -> String.format(Locale.ROOT, "%,d", v)));
  	}
-@@ -430,61 +341,4 @@
+@@ -436,61 +347,4 @@
  		r.add(cameraToggle(c, "visualSmoothEyeHeight", "CameraSmoothEyeHeightMixin"));
  		r.add(cameraToggle(c, "visualSmoothThirdPersonCamera", "CameraSmoothZoomMixin"));
 -
@@ -216,14 +216,14 @@
 -			.dependsOn("visualSmoothChunkFade", () -> c.visualSmoothChunkFade));
  	}
  
-@@ -595,6 +449,4 @@
+@@ -601,6 +455,4 @@
  		r.add(new SettingRow.Stat("ephemera.stat.backend", VisualsDiagnostics::backendName, () -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.pacer", EphemeraPacerRuntime::statusLine, () -> colors.text));
 -		r.add(new SettingRow.Stat("ephemera.stat.lowLatency", () -> RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
 -			() -> colors.text));
  		r.add(new SettingRow.Stat("ephemera.stat.capture", CaptureOptimizationService::statusLabel,
  			() -> CaptureOptimizationService.isCaptureActive() ? UiTheme.GOOD : colors.secondary));
-@@ -629,10 +481,4 @@
+@@ -635,10 +487,4 @@
  			() -> text(VisualsRuntime.externalShadersActive() ? "ephemera.status.shaderPackActive" : "ephemera.status.none"),
  			() -> VisualsRuntime.externalShadersActive() ? UiTheme.WARN : colors.secondary));
 -		r.add(new SettingRow.Stat("ephemera.stat.dynamicLights", SettingsTab::dynamicLightsStatus,
@@ -234,7 +234,7 @@
 -				: (VisualsRuntime.heldWorldLight() ? UiTheme.GOOD : colors.secondary)));
  		r.add(new SettingRow.Action("healthDetails", h -> {
  			List<SettingRow> report = new ArrayList<>();
-@@ -836,8 +682,8 @@
+@@ -842,8 +688,8 @@
  			ft.fps(), ft.median(), ft.onePercentLow(), ft.pointOnePercentLow(), ft.p99(),
  			EphemeraPacerRuntime.statusLine(),
 -			RenderPlatform.vulkanLowLatencyLabel(c.backendVulkanLowLatency),
@@ -245,7 +245,7 @@
 +			text("ephemera.ui.off"), text("ephemera.ui.off")
  		) + String.format(Locale.ROOT, "\nGameplay window %.1f s (%d frames)",
  			snapshot.samples() * snapshot.meanMs() / 1000, snapshot.samples())
-@@ -938,33 +784,4 @@
+@@ -944,33 +790,4 @@
  	}
  
 -	private static Component standDownComponent(StandDownPolicy.Reason reason) {

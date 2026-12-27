@@ -18,6 +18,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -90,6 +91,7 @@ public final class InstancedModels {
 
 	private static final class Type {
 		final RenderSetup setup;
+		int lastBatch = -1;
 		int kind;
 		@Nullable RenderPipeline pipeline;
 		private long stamp = -1L;
@@ -119,6 +121,8 @@ public final class InstancedModels {
 	private static final class Batch {
 		Type type;
 		ModelGeometry geometry;
+		int previousOfType;
+		GpuBufferSlice transform;
 		Map<String, RenderSetup.TextureAndSampler> textures;
 		int instances;
 		long offset;
@@ -137,7 +141,7 @@ public final class InstancedModels {
 	private static final Long2IntOpenHashMap POSED = new Long2IntOpenHashMap();
 	private static final ArrayList<SubmitNodeStorage.ModelSubmit<?>> POSED_SUBMITS = new ArrayList<>();
 	private static final ArrayList<Batch> POSED_BATCHES = new ArrayList<>();
-	private static final ArrayList<Integer> POSED_INDEX = new ArrayList<>();
+	private static final IntArrayList POSED_INDEX = new IntArrayList();
 	private static final ClassValue<Boolean> VANILLA_MODEL = new ClassValue<>() {
 		@Override
 		protected Boolean computeValue(Class<?> type) {
@@ -178,10 +182,14 @@ public final class InstancedModels {
 		ModelGeometryCache.applyPendingClear();
 		if (!enabled()) return;
 		int submits = 0;
-		for (SubmitNodeCollection order : orders) {
+		counting: for (SubmitNodeCollection order : orders) {
 			ModelFeatureRenderer.Storage storage = order.getModelSubmits();
-			for (List<?> list : PipelineAccess.solid(storage).values()) submits += list.size();
 			submits += storage.translucentModelSubmits.size();
+			if (submits >= MIN_SUBMITS) break;
+			for (List<?> list : PipelineAccess.solid(storage).values()) {
+				submits += list.size();
+				if (submits >= MIN_SUBMITS) break counting;
+			}
 		}
 		if (submits < MIN_SUBMITS) return;
 		frame++;
@@ -203,8 +211,10 @@ public final class InstancedModels {
 		} finally {
 			for (int i = 0; i < used; i++) {
 				Batch batch = POOL.get(i);
+				batch.type.lastBatch = -1;
 				batch.type = null;
 				batch.geometry = null;
+				batch.transform = null;
 				batch.textures = null;
 				batch.instances = 0;
 				batch.data.reset();
@@ -398,9 +408,18 @@ public final class InstancedModels {
 	}
 
 	private static <T> void removeTaken(List<T> list) {
-		int kept = 0, size = list.size();
-		for (int i = 0; i < size; i++, seen++) {
-			if (!TAKEN.get(seen)) list.set(kept++, list.get(i));
+		int start = seen, size = list.size();
+		seen += size;
+		if (size == 0) return;
+		int first = TAKEN.nextSetBit(start);
+		if (first < 0 || first >= seen) return;
+		int kept = first - start;
+		if (kept == 0 && TAKEN.nextClearBit(start) >= seen) {
+			list.clear();
+			return;
+		}
+		for (int i = kept + 1; i < size; i++) {
+			if (!TAKEN.get(start + i)) list.set(kept++, list.get(i));
 		}
 		list.subList(kept, size).clear();
 	}
@@ -425,7 +444,7 @@ public final class InstancedModels {
 		int posed = POSED.get(key);
 		SubmitNodeStorage.ModelSubmit<?> base = posed < 0 ? null : POSED_SUBMITS.get(posed);
 		if (base != null && base.model() == model && base.state() == submit.state() && base.pose().pose().equals(submit.pose().pose())) {
-			MemoryUtil.memCopy(POSED_BATCHES.get(posed).data.address() + (long) POSED_INDEX.get(posed) * bytes, address, bytes);
+			MemoryUtil.memCopy(POSED_BATCHES.get(posed).data.address() + (long) POSED_INDEX.getInt(posed) * bytes, address, bytes);
 			ModelPoseCapture.writeHeader(address, submit.tintedColor(), submit.lightCoords(), submit.overlayCoords(), UV);
 		} else {
 			model.setupAnim(submit.state());
@@ -440,12 +459,16 @@ public final class InstancedModels {
 	}
 
 	private static Batch batch(Type type, ModelGeometry geometry) {
-		for (int i = used - 1; i >= orderStart; i--) {
+		// Skins often have distinct render types. Search only this type's geometry,
+		// without merging across submit orders or changing the first-seen draw order.
+		for (int i = type.lastBatch; i >= orderStart; i = POOL.get(i).previousOfType) {
 			Batch batch = POOL.get(i);
-			if (batch.type == type && batch.geometry == geometry) return batch;
+			if (batch.geometry == geometry) return batch;
 		}
 		if (used == POOL.size()) POOL.add(new Batch());
-		Batch batch = POOL.get(used++);
+		Batch batch = POOL.get(used);
+		batch.previousOfType = type.lastBatch;
+		type.lastBatch = used++;
 		batch.type = type;
 		batch.geometry = geometry;
 		return batch;
@@ -474,7 +497,7 @@ public final class InstancedModels {
 			// The first use of a texture uploads it, which cannot happen inside a render pass.
 			Batch batch = POOL.get(i);
 			batch.textures = batch.type.setup.getTextures();
-			transform(batch.type.setup);
+			batch.transform = transform(batch.type.setup);
 		}
 		RenderSystem.AutoStorageIndexBuffer sequence = RenderSystem.getSequentialBuffer(VertexFormat.Mode.QUADS);
 		GpuBuffer indices = sequence.getBuffer(quads * 6);
@@ -482,14 +505,25 @@ public final class InstancedModels {
 		int count = 0;
 		try (RenderPass pass = device.createCommandEncoder().createRenderPass(() -> "Ephemera instanced models",
 				target.getColorTextureView(), OptionalInt.empty(), target.useDepth ? target.getDepthTextureView() : null, OptionalDouble.empty())) {
+			RenderPipeline pipeline = null;
+			GpuBufferSlice transform = null;
 			for (int i = 0; i < used; i++) {
 				Batch batch = POOL.get(i);
-				pass.setPipeline(batch.type.pipeline);
-				if (i == 0) RenderSystem.bindDefaultUniforms(pass);
-				pass.setUniform("DynamicTransforms", transform(batch.type.setup));
+				if (pipeline != batch.type.pipeline) {
+					pipeline = batch.type.pipeline;
+					pass.setPipeline(pipeline);
+					transform = null;
+				}
+				if (i == 0) {
+					RenderSystem.bindDefaultUniforms(pass);
+					pass.setVertexBuffer(0, arena);
+					pass.setIndexBuffer(indices, sequence.type());
+				}
+				if (transform != batch.transform) {
+					transform = batch.transform;
+					pass.setUniform("DynamicTransforms", transform);
+				}
 				batch.textures.forEach((name, texture) -> pass.bindTexture(name, texture.textureView(), texture.sampler()));
-				pass.setVertexBuffer(0, arena);
-				pass.setIndexBuffer(indices, sequence.type());
 				int stride = batch.geometry.instanceTexels() * TEXEL;
 				long offset = batch.offset;
 				for (int left = batch.instances; left > 0; left -= perDraw(batch)) {

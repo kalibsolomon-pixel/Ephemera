@@ -24,14 +24,18 @@ import org.slf4j.LoggerFactory;
  * {@code WM_QUIT}, sticky-keys, stuck Shift/Win, or sustained budget-starvation condition
  * immediately hands off to vanilla {@code GLFW.glfwPollEvents()}.
  *
- * <p>Kill-switch: {@code -Dephemera.win32.boundedPoll=false}.
+ * <p>Opt in with {@code -Dephemera.win32.boundedPoll=true}. Filtered polling can cause
+ * periodic multi-millisecond handoffs to GLFW even when no mouse reports arrive.
+ * With the override absent, use the ordered, unfiltered budget from the first eligible
+ * 26.2 DXGI poll on either backend. The initial handoff on grab/focus changes always uses GLFW.
  */
 public final class Win32BoundedPump {
 	private static final Logger LOGGER = LoggerFactory.getLogger("Ephemera/Win32Pump");
-	private static final boolean CONFIGURED_ENABLED =
-		!"false".equalsIgnoreCase(System.getProperty("ephemera.win32.boundedPoll", "true"));
+	private static final boolean CONFIGURED_ENABLED = Boolean.getBoolean("ephemera.win32.boundedPoll");
+	private static final boolean AUTO = RenderPlatform.DXGI_POLL_RECOVERY
+		&& System.getProperty("ephemera.win32.boundedPoll") == null;
 	private static final boolean SUPPORTED =
-		Win32DisplayRuntime.IS_WINDOWS && Pointer.POINTER_SIZE == 8 && CONFIGURED_ENABLED;
+		Win32DisplayRuntime.IS_WINDOWS && Pointer.POINTER_SIZE == 8 && (CONFIGURED_ENABLED || AUTO);
 
 	private static final int VK_LSHIFT = 0xA0;
 	private static final int VK_RSHIFT = 0xA1;
@@ -123,12 +127,27 @@ public final class Win32BoundedPump {
 	private Win32BoundedPump() {}
 
 	public static boolean isEnabled() {
-		return SUPPORTED && !sessionDisabled;
+		return SUPPORTED && !sessionDisabled && (CONFIGURED_ENABLED || recoveryEligible());
+	}
+
+	private static boolean recoveryEligible() {
+		return Win32DisplayRuntime.isPollEventsGateArmed() && Win32BufferedRawMouse.isActive()
+			&& !forceVanillaNext && RenderPlatform.dxgiOwnsPoll();
+	}
+
+	private static String vanillaReason(boolean attempted) {
+		if (forceVanillaNext) return "transition";
+		if (sessionDisabled || !SUPPORTED) return "disabled";
+		if (attempted) return "handoff";
+		if (!Win32BufferedRawMouse.isActive()) return "unbuffered";
+		if (!Win32DisplayRuntime.isPollEventsGateArmed()) return "gate";
+		return "native";
 	}
 
 	/** Forces the next poll to run vanilla {@code glfwPollEvents()} (e.g. after WM_INPUT reclaim or transition). */
 	public static void forceVanillaNextPoll() {
 		forceVanillaNext = true;
+		if (AUTO) POLICY.reset();
 	}
 
 	/** Clears the one-shot vanilla handoff flag once vanilla {@code glfwPollEvents()} has completed. */
@@ -145,7 +164,7 @@ public final class Win32BoundedPump {
 	 */
 	public static boolean tryPoll(BoundedPumpPolicy.PollMetrics metrics) {
 		metrics.reset();
-		if (!SUPPORTED || sessionDisabled || inPoll || !RenderSystem.isOnRenderThread()) {
+		if (!isEnabled() || inPoll || !RenderSystem.isOnRenderThread()) {
 			return false;
 		}
 		if (!ensureInitialized()) {
@@ -153,7 +172,7 @@ public final class Win32BoundedPump {
 		}
 		inPoll = true;
 		try {
-			return POLICY.poll(OPS, metrics);
+			return AUTO ? POLICY.pollOrdered(OPS, metrics) : POLICY.poll(OPS, metrics);
 		} catch (Throwable t) {
 			sessionDisabled = true;
 			metrics.reset();
@@ -197,7 +216,8 @@ public final class Win32BoundedPump {
 	}
 
 	private static boolean checkEligible() {
-		if (!SUPPORTED || sessionDisabled || forceVanillaNext || !Win32BufferedRawMouse.isActive()) {
+		if (!SUPPORTED || sessionDisabled || forceVanillaNext || !Win32BufferedRawMouse.isActive()
+			|| (AUTO && !recoveryEligible())) {
 			cachedWindowHandle = 0L;
 			return false;
 		}
@@ -275,6 +295,7 @@ public final class Win32BoundedPump {
 		boolean ranBounded = false;
 		boolean ranVanilla = false;
 		long boundedEndNs = 0L;
+		String vanillaPath = null;
 		INSTRUMENTED_METRICS.reset();
 		try {
 			if (RenderPlatform.isBoundedWin32PollActive()) {
@@ -286,6 +307,7 @@ public final class Win32BoundedPump {
 					Win32DisplayRuntime.forceNextPollEvents();
 				}
 			} else {
+				if (FrameStallDiagnostics.isEnabled()) vanillaPath = vanillaReason(attemptedBounded);
 				boundedEndNs = System.nanoTime();
 				ranVanilla = true;
 				try {
@@ -299,6 +321,7 @@ public final class Win32BoundedPump {
 			long wallNs = Math.max(0L, endNs - startNs);
 			long boundedNs = ranBounded ? wallNs : (attemptedBounded && boundedEndNs > startNs ? boundedEndNs - startNs : 0L);
 			long vanillaNs = ranVanilla && boundedEndNs > 0L ? Math.max(0L, endNs - boundedEndNs) : 0L;
+			if (vanillaNs >= 1_000_000L) FrameStallDiagnostics.recordVanillaPath(vanillaPath, vanillaNs);
 			long cycles = 0L;
 			if (startCycles != 0L) {
 				long endCycles = Win32DisplayRuntime.renderThreadCyclesFast();

@@ -2,6 +2,7 @@ package com.ephemera.mixin.client.culling;
 
 import com.ephemera.EphemeraCommon;
 import com.ephemera.render.culling.FastShadowCache;
+import com.ephemera.visuals.IrisCompatService;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
@@ -36,7 +37,8 @@ public abstract class ShadowGroundCacheMixin<S extends EntityRenderState> {
     @Overwrite
     private void extractShadow(S state, Minecraft minecraft, Level level) {
         state.shadowPieces.clear();
-        if (minecraft.options.entityShadows().get() && !state.isInvisible) {
+        if (minecraft.options.entityShadows().get() && !state.isInvisible
+                && !IrisCompatService.INSTANCE.suppressesVanillaEntityShadows()) {
             float shadowRadius = Math.min(this.getShadowRadius(state), 32.0f);
             state.shadowRadius = shadowRadius;
             if (shadowRadius > 0.0f) {

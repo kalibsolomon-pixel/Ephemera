@@ -18,6 +18,9 @@ import org.lwjgl.system.MemoryStack;
 
 /** What the shared classes need from 1.21.11 and 26.1.2: OpenGL only, windows and mice from GLFW. */
 public final class RenderPlatform {
+	// Limit automatic recovery to the 26.2 GLFW playtest until the legacy input paths are validated.
+	static final boolean DXGI_POLL_RECOVERY = false;
+	static boolean dxgiOwnsPoll() { return false; }
 	private RenderPlatform() {}
 
 	// These two versions have no Vulkan.

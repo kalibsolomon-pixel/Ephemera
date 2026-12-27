@@ -128,6 +128,7 @@ public final class BoundedPumpPolicy {
 	/** Zero-allocation reusable per-poll metrics container. */
 	public static final class PollMetrics {
 		public int messagesDispatched;
+		public int slowestMessage;
 		public int staleMovesRemoved;
 		public long maxPeekNs;
 		public long maxDispatchNs;
@@ -137,6 +138,7 @@ public final class BoundedPumpPolicy {
 
 		public void reset() {
 			messagesDispatched = 0;
+			slowestMessage = -1;
 			staleMovesRemoved = 0;
 			maxPeekNs = 0L;
 			maxDispatchNs = 0L;
@@ -178,6 +180,63 @@ public final class BoundedPumpPolicy {
 		lastStaleMoveCleanupNs = 0L;
 		nextStartRange = 0;
 		starvationStartNs = 0L;
+	}
+
+	/**
+	 * Bound GLFW drains from the first eligible poll using the same unfiltered message order. Always finish
+	 * dispatching a removed message, even if its peek alone used the budget. No filtered
+	 * ranges can starve here, so a budget exit only schedules the next poll.
+	 */
+	public boolean pollOrdered(Ops ops, PollMetrics out) {
+		out.reset();
+		if (!ops.isEligible()) {
+			out.handoff(HANDOFF_INELIGIBLE);
+			return false;
+		}
+		if (ops.hasStuckModifierKey()) {
+			out.handoff(HANDOFF_STUCK_MODIFIER);
+			return false;
+		}
+		long start = ops.nanoTime();
+		long before = start;
+		while (true) {
+			boolean got = ops.peekRemove(0, 0);
+			long peekEnd = ops.nanoTime();
+			int msg = got ? ops.lastMessage() : -1;
+			long peekNs = peekEnd - before;
+			if (peekNs > Math.max(out.maxPeekNs, out.maxDispatchNs)) out.slowestMessage = msg;
+			out.maxPeekNs = Math.max(out.maxPeekNs, peekNs);
+			if (!got) {
+				// A synchronous sent message can change focus even on an empty peek.
+				if (ops.isEligible()) return true;
+				out.handoff(HANDOFF_LOST_ELIGIBILITY);
+				return false;
+			}
+			if (msg == WM_QUIT) {
+				ops.repostQuit(ops.lastWParam());
+				out.handoff(HANDOFF_WM_QUIT);
+				return false;
+			}
+			// No intervening PeekMessage before dispatch. GLFW needs GetMessageTime for AltGr.
+			ops.dispatchLast();
+			long dispatchNs = ops.nanoTime() - peekEnd;
+			if (dispatchNs > Math.max(out.maxPeekNs, out.maxDispatchNs)) out.slowestMessage = msg;
+			out.maxDispatchNs = Math.max(out.maxDispatchNs, dispatchNs);
+			out.messagesDispatched++;
+			if (msg == WM_INPUT || isLifecycleHandoffMessage(msg)) {
+				out.handoff(msg == WM_INPUT ? HANDOFF_WM_INPUT : HANDOFF_LIFECYCLE);
+				return false;
+			}
+			if (!ops.isEligible()) {
+				out.handoff(HANDOFF_LOST_ELIGIBILITY);
+				return false;
+			}
+			before = ops.nanoTime();
+			if (out.messagesDispatched >= maxMessages || before - start >= maxBudgetNs) {
+				out.budgetExhausted = true;
+				return true;
+			}
+		}
 	}
 
 	/**

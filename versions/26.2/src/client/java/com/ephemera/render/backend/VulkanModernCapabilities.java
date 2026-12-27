@@ -63,9 +63,9 @@ public final class VulkanModernCapabilities {
 	/** Kill switch for the driver-native NVIDIA Reflex path ({@code -Dephemera.vulkan.nvLowLatency=false}). */
 	private static final boolean NV_LOW_LATENCY_ALLOWED =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.nvLowLatency"));
-	/** Kill switch for Windows DXGI Flip-Model external memory ({@code -Dephemera.vulkan.dxgiPresent=false}). */
-	private static final boolean EXTERNAL_MEMORY_WIN32_ALLOWED =
-		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiPresent"));
+	/** One startup snapshot for device-extension negotiation and presenter selection. */
+	static final String DXGI_MODE = System.getProperty("ephemera.vulkan.dxgiPresent");
+
 
 	private static volatile Snapshot current = Snapshot.INACTIVE;
 	private static volatile boolean checkpointsBypassed;
@@ -353,8 +353,8 @@ public final class VulkanModernCapabilities {
 				extensions.add(EXTFullScreenExclusive.VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 				fullScreenExclusive = true;
 			}
-
-			if (Win32DisplayRuntime.IS_WINDOWS && EXTERNAL_MEMORY_WIN32_ALLOWED
+			if (Win32DisplayRuntime.IS_WINDOWS && com.ephemera.core.pacing.DxgiOwnershipPolicy.vulkanAllowed(
+				DXGI_MODE, vendorId, props.deviceType() == org.lwjgl.vulkan.VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, deviceName)
 				&& physicalDevice.hasDeviceExtension(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
 				// Avoid duplicating VK_KHR_external_memory_win32 when Minecraft 26.4+'s own DXGI path already requests it.
 				if (!extensions.contains(KHRExternalMemoryWin32.VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
@@ -437,9 +437,14 @@ public final class VulkanModernCapabilities {
 			taskSubgroupBallot = false;
 		}
 
+		// The 26.3 Iris compatibility mixin is registered only on that line with Iris loaded.
+		// Keep the Windows AMD queue on the original synchronous path after a watchdog reset
+		// observed with this combination. Other drivers and later Iris adapters are unaffected.
+		boolean irisAmd = Win32DisplayRuntime.IS_WINDOWS && vendorId == VENDOR_AMD
+			&& com.ephemera.core.diagnostics.MixinHealth.isApplied("IrisPipelineLibraryMixin");
 		Snapshot snap = new Snapshot(
 			true, vendorId, deviceName, apiVersion,
-			cfg.backendVulkanModernGpu, checkpointsBypassed,
+			cfg.backendVulkanModernGpu && !irisAmd, checkpointsBypassed,
 			meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency, amdAntiLag,
 			subgroupBallot, taskSubgroupBallot,
 			preferredMeshWg, maxMeshVerts, maxMeshPrims, maxMeshWgX, maxTaskWgX, maxComputeWgX, maxDrawIndirectCount

@@ -679,10 +679,17 @@ public final class EphemeraPacerRuntime {
 			return false;
 		}
 		EphemeraConfig cfg = EphemeraCommon.config();
-		boolean defer = cfg.framePacerEnabled && cfg.framePacerLowLatency
+		boolean eligible = cfg.framePacerEnabled && cfg.framePacerLowLatency
 			&& RenderPlatform.canDeferMouse(mc, cfg) && canSampleInGame(mc);
+		return prepareLateMouse(eligible, pacedInput);
+	}
+
+	static boolean prepareLateMouse(boolean eligible, boolean pacedInput) {
+		// A companion can consume the motion before a pacing transition. Keep the tick
+		// deadline and its work estimate, but never schedule a second input refresh.
+		boolean defer = eligible && !isExternalInputConsumedThisFrame();
 		if (defer && Win32BufferedRawMouse.isActive()) Win32BufferedRawMouse.markDeferred();
-		if (defer && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
+		if (eligible && frameHadGameTick && pacedInput && !nativeReflexPacedFrame) {
 			PerformanceRecorder.enter(FrameRecorder.LIMITER);
 			inputWaitNs = PACER.paceBufferedTick(frameWorkStartNs, prePresentSpinTailMicros);
 			PerformanceRecorder.exit();

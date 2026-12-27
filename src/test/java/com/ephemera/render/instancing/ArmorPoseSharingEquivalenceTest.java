@@ -161,8 +161,20 @@ class ArmorPoseSharingEquivalenceTest {
 				PoseStack.Pose submitPose = randomSubmitPose(rng);
 				boolean trusted = ModelPoseCapture.isPoseTrusted(submitPose);
 
-				for (ModelPart p : playerParts.values()) {
-					randomizePart(rng, p, true);
+				for (Map.Entry<String, ModelPart> pe : playerParts.entrySet()) {
+					String name = pe.getKey();
+					ModelPart p = pe.getValue();
+					if (("hat".equals(name) || "jacket".equals(name) || name.endsWith("_sleeve") || name.endsWith("_pants"))
+							&& rng.nextBoolean()) {
+						// Zero-offset identity overlay child (realistic PlayerModel skin layer)
+						p.x = 0.0f; p.y = 0.0f; p.z = 0.0f;
+						p.xRot = 0.0f; p.yRot = 0.0f; p.zRot = 0.0f;
+						p.xScale = 1.0f; p.yScale = 1.0f; p.zScale = 1.0f;
+						p.visible = rng.nextInt(5) != 0;
+						p.skipDraw = rng.nextInt(7) == 0;
+					} else {
+						randomizePart(rng, p, true);
+					}
 				}
 				for (String name : sharedNames) {
 					copyTransform(playerParts.get(name), armorParts.get(name));
@@ -171,6 +183,7 @@ class ArmorPoseSharingEquivalenceTest {
 				// Deliberately vary armor visibility, skipDraw, and occasional mismatched pivots (baby/custom)
 				int slotCase = iter & 3;
 				armorParts.get("head").visible = (slotCase == 0);
+				armorParts.get("head").skipDraw = (slotCase == 0) && rng.nextInt(6) == 0;
 				armorParts.get("hat").visible = (slotCase == 0) && rng.nextBoolean();
 				armorParts.get("hat").skipDraw = rng.nextInt(5) == 0;
 				armorParts.get("body").visible = (slotCase == 1 || slotCase == 2);
@@ -254,6 +267,11 @@ class ArmorPoseSharingEquivalenceTest {
 
 	@Test
 	void threeModelHatSharingRejectsMismatchedParentHeadAndSharesMatchingParentHead() {
+		checkThreeModelHatSharing(false);
+		checkThreeModelHatSharing(true);
+	}
+
+	private static void checkThreeModelHatSharing(boolean identityOverlay) {
 		Map<String, ModelPart> partsA = new LinkedHashMap<>();
 		Map<String, ModelPart> partsB = new LinkedHashMap<>();
 		Map<String, ModelPart> partsC = new LinkedHashMap<>();
@@ -291,14 +309,20 @@ class ArmorPoseSharingEquivalenceTest {
 			partsB.get("head").xRot = -0.95f;
 			partsB.get("head").yRot = 1.15f;
 			partsB.get("hat").visible = true;
-			partsB.get("hat").x = 1.5f;
-			partsB.get("hat").yRot = 0.2f;
+			ModelPart hat = partsB.get("hat");
+			if (identityOverlay) {
+				// Verify head and hat transforms even when no donor hat exists yet.
+				hat.x = hat.y = hat.z = 0.0f;
+				hat.xRot = hat.yRot = hat.zRot = 0.0f;
+			} else {
+				hat.x = 1.5f;
+				hat.yRot = 0.2f;
+			}
 			// C: head H1 (matches A!) visible, hat visible with same local transform T_hat as B.
 			partsC.get("head").xRot = 0.25f;
 			partsC.get("head").yRot = -0.35f;
 			partsC.get("hat").visible = true;
-			partsC.get("hat").x = 1.5f;
-			partsC.get("hat").yRot = 0.2f;
+			copyTransform(hat, partsC.get("hat"));
 
 			HumanoidPoseShare.Entry entry = sharePool.lookupOrAllocate(new Object(), submitPose, trusted);
 			assertNotNull(entry);

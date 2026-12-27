@@ -103,7 +103,7 @@ public final class RenderPlatform {
 		}
 		AnisotropyService.clearCache();
 		ShaderPatchService.clearTextCache();
-		VulkanMeshTerrainEngine.get().prewarm();
+		if (!net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("sodium")) VulkanMeshTerrainEngine.get().prewarm();
 	}
 
 	public static void refreshBlockAtlasAnisotropy() {

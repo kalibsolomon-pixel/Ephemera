@@ -18,7 +18,7 @@ def shared = [
 		'engine/common/PacketUtf8', 'engine/common/LightPacketOwnership', 'engine/common/GizmosTemporaryCollectionPool',
 		'engine/network/VarIntFastWriter',
 		'engine/worldgen/DensityScratchStack'],
-	client: ['mixin/*', 'startup/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
+	client: ['mixin/*', 'visuals/PerformanceRecorder', 'visuals/PcMonitor', 'visuals/TerrainFilterPreview', 'visuals/VisualsRuntime', 'visuals/VisualsDiagnostics',
 		'platform/*', 'render/pacing/EphemeraPacerRuntime', 'render/pacing/FrameStallDiagnostics', 'render/pacing/CaptureOptimizationService', 'render/pacing/PacketProcessorBudgetAccess', 'render/pacing/PacketBudgetClassifier',
 		'render/pacing/SubMsDeltaTrackerBridge', 'render/gui/GuiFeatures', 'render/gui/UnfocusedFpsController', 'render/gui/GuiRetainedFrameInvalidator',
 		'engine/client/TickSpreader', 'engine/client/ReleasableSprite', 'engine/client/ModelInterning', 'engine/client/LightmapInputs',
@@ -31,7 +31,7 @@ def shared = [
 		'render/culling/ShadowPieceList',
 		'ui/SettingsTab', 'ui/FullscreenModeBinding', 'ui/DiagnosticsHud', 'ui/Binding', 'ui/EphemeraSettingsScreen',
 		'ui/VanillaVideoOptions', 'ui/Video*', 'ui/RailIcons', 'ui/SettingRow', 'ui/UiTheme', 'ui/OptionHelp', 'ui/JavaSettingsHint', 'ui/SetupTool',
-		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'render/terrain/ReusableVisGraph', 'render/terrain/VertexStream',
+		'ui/*Chart', 'ui/*Preview', 'ui/FrameRateLimitBinding', 'visuals/IrisCompatService', 'visuals/IrisShadowPolicy', 'render/terrain/ReusableVisGraph', 'render/terrain/VertexStream',
 		'engine/client/ClientChunkStorageFastLookup', 'render/engine/ReusableListIterators',
 		'engine/client/ClientChunkCacheFastAccess', 'engine/client/PlayerCornerChecks',
 		'render/culling/RendererTypeCache', 'render/gui/GuiPatchSnapshot', 'render/gui/GuiBoundsCache',
@@ -39,8 +39,8 @@ def shared = [
 		'render/terrain/FrustumFastCube', 'render/terrain/SectionCopyFastAccess', 'render/terrain/SectionRegionAccess',
 		'render/instancing/ModelGeometry', 'render/instancing/ModelGeometryCache', 'render/instancing/ModelPoseCapture',
 		'render/instancing/HumanoidPoseShare', 'render/instancing/InstanceStaging'],
-	test: ['ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'render/pacing/FrameStallDiagnosticsTest', 'render/pacing/InputSamplingOwnershipTest', 'render/pacing/PacketBudgetClassifierTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
-		'mixin/client/engine/TransferReadOnlyTest', 'mixin/common/WaveLCommonParityTest',
+	test: ['visuals/IrisShadowPolicyTest', 'ui/SetupToolTest', 'ui/VideoInputTest', 'ui/VideoLayoutTest', 'ui/VideoPaletteTest', 'render/pacing/FrameStallDiagnosticsTest', 'render/pacing/InputSamplingOwnershipTest', 'render/pacing/PacketBudgetClassifierTest', 'engine/text/*', 'engine/chunk/SkyLightColumnTest', 'engine/chunk/ChunkLoadingTest', 'engine/worldgen/YieldingQueueTest', 'network/Wave3CommonVarCodecTest',
+		'mixin/StartupMixinCompatibilityTest', 'mixin/client/engine/TransferReadOnlyTest', 'mixin/common/WaveLCommonParityTest',
 		'mixin/common/worldgen/Wave7B*Test', 'engine/common/Wave3CommonCowLongIntTest']
 ]
 // 1.21.11 has neither the split light map nor the material record these helpers are for.
@@ -215,8 +215,6 @@ processClientResources {
 	from('src/client/resources') {
 		include 'assets/ephemera/lang/*.json', 'assets/ephemera/font/*'
 		exclude 'assets/ephemera/lang/en_us.json'
-		// 1.21.11 has other class names while it runs.
-		if (!remapped) include 'ephemera-startup-classes.txt'
 	}
 }
 

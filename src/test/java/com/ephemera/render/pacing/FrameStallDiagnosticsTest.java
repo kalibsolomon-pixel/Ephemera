@@ -8,6 +8,117 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FrameStallDiagnosticsTest {
+	@Test
+	void setupOnlyCountsWhenWorldStageHooksRan() {
+		List<String> log = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000, log::add);
+		for (int frame = 0; frame < 2; frame++) {
+			long start = 1_000_000_000L + frame * 20_000_000L;
+			FrameStallDiagnostics.beginFrame(start);
+			FrameStallDiagnostics.beginWorld(start);
+			if (frame == 0) FrameStallDiagnostics.worldStage("submit", start + 9_000_000L);
+			FrameStallDiagnostics.endWorld(start + 10_000_000L);
+			FrameStallDiagnostics.addRenderNs(10_000_000L);
+			assertTrue(FrameStallDiagnostics.finishFrame(start + 11_000_000L, true));
+		}
+		assertTrue(log.getFirst().contains("stage=setup/9.00ms"));
+		assertFalse(log.getLast().contains("stage="));
+	}
+
+	@Test
+	void worldStagesAreInclusiveAndNeverLeakAcrossFrames() {
+		List<String> log = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000, log::add);
+		long start = 1_000_000_000L;
+		FrameStallDiagnostics.beginFrame(start);
+		FrameStallDiagnostics.beginWorld(start);
+		FrameStallDiagnostics.worldStage("prepare", start + 250_000L);
+		FrameStallDiagnostics.worldStage("graph", start + 11_250_000L);
+		FrameStallDiagnostics.endWorld(start + 12_000_000L);
+		FrameStallDiagnostics.addRenderNs(12_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 13_000_000L, true));
+		assertTrue(log.getFirst().contains("stage=prepare/11.00ms"));
+		assertTrue(log.getFirst().contains("world=12.00ms"));
+		assertTrue(log.getFirst().contains("other=13.00ms"));
+		FrameStallDiagnostics.beginFrame(start + 15_000_000L);
+		FrameStallDiagnostics.beginWorld(start + 15_000_000L);
+		FrameStallDiagnostics.worldStage("hand", start + 16_000_000L);
+		FrameStallDiagnostics.endWorld(start + 25_000_000L);
+		FrameStallDiagnostics.addRenderNs(10_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 26_000_000L, true));
+		assertTrue(log.getLast().contains("stage=hand/9.00ms"));
+		assertFalse(log.getLast().contains("prepare"));
+	}
+
+	@Test
+	void renderAndQueueDetailsDoNotDoubleCountTimeOrLeakIntoTheNextFrame() {
+		List<String> log = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000, log::add);
+		long start = 1_000_000_000L;
+		FrameStallDiagnostics.beginFrame(start);
+		FrameStallDiagnostics.addRenderNs(12_000_000L);
+		FrameStallDiagnostics.recordWorldRender(10_000_000L);
+		FrameStallDiagnostics.recordGraphPass("main", 9_000_000L);
+		FrameStallDiagnostics.recordGraphPass("clouds", 3_000_000L);
+		FrameStallDiagnostics.recordDxgiWorkerStall("PRESENT", 4_000_000L, 12L);
+		FrameStallDiagnostics.recordGlQueue(6, 5, 6, 2, 2);
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 16_000_000L, true));
+		assertTrue(log.getFirst().contains("world=10.00ms"));
+		assertTrue(log.getFirst().contains("pass=main/9.00ms"));
+		assertTrue(log.getFirst().contains("queue=6/5"));
+		assertTrue(log.getFirst().contains("other=16.00ms"));
+		FrameStallDiagnostics.beginFrame(start + 25_000_000L);
+		FrameStallDiagnostics.addRenderNs(9_000_000L);
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 34_000_000L, true));
+		assertFalse(log.getLast().contains("pass=main"));
+		assertFalse(log.getLast().contains("queue="));
+	}
+
+	@Test
+	void childTimingsFollowTheSlowestOuterPacketWithoutChargingTwice() {
+		List<String> log = new ArrayList<>();
+		FrameStallDiagnostics.configureForTest(8_000_000, log::add);
+		long start = 1_000_000_000L;
+		FrameStallDiagnostics.beginFrame(start);
+		FrameStallDiagnostics.beginBundle();
+		assertTrue(FrameStallDiagnostics.timingBundle());
+		assertFalse(FrameStallDiagnostics.repeatedTeamWarning());
+		assertTrue(FrameStallDiagnostics.repeatedTeamWarning());
+		FrameStallDiagnostics.recordSpawn(String.class, true, 2_500_000);
+		FrameStallDiagnostics.recordSpawn(String.class, false, 500_000);
+		FrameStallDiagnostics.recordBundleChild(Integer.class, 3_000_000, true);
+		FrameStallDiagnostics.recordBobbyWork(true, 1_000_000);
+		FrameStallDiagnostics.recordBobbyWork(false, 2_000_000);
+		FrameStallDiagnostics.recordBundleChild(String.class, 4_000_000, false);
+		FrameStallDiagnostics.recordSlowPacket(8_000_000, new Object());
+		FrameStallDiagnostics.endBundle();
+		FrameStallDiagnostics.beginBundle();
+		assertFalse(FrameStallDiagnostics.repeatedTeamWarning());
+		FrameStallDiagnostics.recordBundleChild(Long.class, 5_000_000, false);
+		FrameStallDiagnostics.recordBobbyWork(true, 4_000_000);
+		FrameStallDiagnostics.recordSlowPacket(5_000_000, new Object());
+		FrameStallDiagnostics.endBundle();
+		assertFalse(FrameStallDiagnostics.timingBundle());
+		assertFalse(FrameStallDiagnostics.repeatedTeamWarning());
+		FrameStallDiagnostics.addPacketNs(13_000_000);
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 14_000_000, true));
+		assertTrue(log.getFirst().contains("bundle(children=2/7.00ms chunks=1/3.00ms max=String/4.00ms)"));
+		assertTrue(log.getFirst().contains("bobby(save=1/1.00ms load=1/2.00ms)"));
+		assertTrue(log.getFirst().contains("spawn(create=2.50ms add=0.50ms peak=String/2.50ms)"));
+		assertTrue(log.getFirst().contains("other=1.00ms"));
+
+		FrameStallDiagnostics.beginFrame(start + 20_000_000);
+		FrameStallDiagnostics.beginBundle();
+		FrameStallDiagnostics.recordBundleChild(Long.class, 3_000_000, false);
+		FrameStallDiagnostics.recordSlowPacket(3_000_000, new Object());
+		FrameStallDiagnostics.endBundle();
+		FrameStallDiagnostics.recordSlowPacket(9_000_000, "later packet");
+		assertTrue(FrameStallDiagnostics.finishFrame(start + 34_000_000, true));
+		assertFalse(log.getLast().contains("bundle("));
+		assertFalse(log.getLast().contains("bobby("));
+		assertFalse(log.getLast().contains("spawn("));
+	}
+
 	@AfterEach
 	void cleanup() {
 		FrameStallDiagnostics.setBackendSnapshotter(null);
@@ -232,7 +343,7 @@ class FrameStallDiagnosticsTest {
 		FrameStallDiagnostics.addTaskNs(4_000_000L);
 		// Longer worker phase must overwrite shorter earlier sample.
 		FrameStallDiagnostics.recordDxgiWorkerStall("VK_WAIT", 3_000_000L, 100L);
-		FrameStallDiagnostics.recordDxgiWorkerStall("PRESENT", 11_500_000L, 101L);
+		FrameStallDiagnostics.recordDxgiWorkerStall("PRESENT", 11_500_000L, 101L, 47L);
 		FrameStallDiagnostics.recordDxgiWorkerStall("COPY", 2_000_000L, 102L);
 		FrameStallDiagnostics.recordPreInputWait(12_000_000L, FrameStallDiagnostics.PREIN_QUEUE_LIMIT);
 
@@ -243,6 +354,7 @@ class FrameStallDiagnosticsTest {
 		assertTrue(line.contains("task=4.00ms"), line);
 		assertTrue(line.contains("other=1.00ms"), line);
 		assertTrue(line.contains("wStall=PRESENT(11.50ms,#101)"), line);
+		assertTrue(line.contains("vkPairsTotal=47"), line);
 	}
 
 	@Test
@@ -272,6 +384,10 @@ class FrameStallDiagnosticsTest {
 		FrameStallDiagnostics.addBufferCreateNs(300_000L, "SmallStaging");
 		// Inclusive sub-phases appear in brackets without subtracting from otherNs.
 		FrameStallDiagnostics.addExtractNs(1_200_000L);
+		FrameStallDiagnostics.addBlockEntityExtractNs(200_000L);
+		FrameStallDiagnostics.addRegionSnapshotNs(100_000L);
+		FrameStallDiagnostics.addRegionSnapshotNs(300_000L);
+		FrameStallDiagnostics.addChunkUnloadNs(800_000L);
 		FrameStallDiagnostics.addUploadNs(800_000L);
 		FrameStallDiagnostics.addRenderNs(2_400_000L);
 		FrameStallDiagnostics.addGuiNs(400_000L);
@@ -280,6 +396,7 @@ class FrameStallDiagnosticsTest {
 		assertTrue(FrameStallDiagnostics.finishFrame(t0 + 6_000_000L, true));
 		assertEquals(1, logged.size());
 		String stall = logged.get(0);
+		assertTrue(stall.contains("blockEntities=0.20ms snapshots=0.40ms(2) unload=0.80ms(1)"), stall);
 		assertTrue(stall.contains("tick=1.00ms"), stall);
 		assertTrue(stall.contains("snd=1.50ms"), stall);
 		assertTrue(stall.contains("buf=2.30ms(2:TerrainVertex)"), stall);
@@ -349,6 +466,7 @@ class FrameStallDiagnosticsTest {
 		assertTrue(FrameStallDiagnostics.finishFrame(t3 + 14_000_000L, true));
 		assertEquals(3, logged.size());
 		String line3 = logged.get(2);
+		assertFalse(line3.contains("blockEntities=") || line3.contains(" snapshots=") || line3.contains(" unload="), line3);
 		assertTrue(line3.contains("pkt=7.50ms(FrameStallDiagnosticsTest$NestedPacketStub$Pos:6.20ms)"), line3);
 		assertTrue(line3.contains("pipe=5.00ms(2:minecraft:pipeline/gui_textured)"), line3);
 		assertTrue(line3.contains("pollDet(b=0(2att)/0.31ms v=2/1.29ms pk=0.42ms dp=0.18ms ex=1)"), line3);

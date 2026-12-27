@@ -85,8 +85,8 @@ public final class InstancedGpu {
 
 	static final int MODEL_INFO_BYTES = 16;
 	private static final int PARTICLE_INFO_BYTES = 64;
-	private static final IdentityHashMap<RenderType, Integer> CLASSES = new IdentityHashMap<>();
-	private static final IdentityHashMap<RenderType, Boolean> STATIC_PREPARABLE = new IdentityHashMap<>();
+	private static final com.ephemera.core.render.RenderTypeMemo<RenderType, Integer> CLASSES = new com.ephemera.core.render.RenderTypeMemo<>();
+	private static final com.ephemera.core.render.RenderTypeMemo<RenderType, Boolean> STATIC_PREPARABLE = new com.ephemera.core.render.RenderTypeMemo<>();
 	private static final IdentityHashMap<RenderPipeline, Object> MODEL_PIPELINES = new IdentityHashMap<>();
 	private static final IdentityHashMap<RenderPipeline, Object> PARTICLE_PIPELINES = new IdentityHashMap<>();
 	private static final Object FAILED = new Object();

@@ -156,6 +156,7 @@ public final class VulkanQueueWait {
 				VkFenceCreateInfo info = VkFenceCreateInfo.calloc(stack).sType$Default();
 				LongBuffer pFence = stack.mallocLong(1);
 				int res = VK10.vkCreateFence(dev, info, null, pFence);
+				if (res == VK10.VK_ERROR_DEVICE_LOST) VulkanDxgiAsyncPresenter.observeResult(dev, res, "fence creation");
 				return res == VK10.VK_SUCCESS ? pFence.get(0) : 0L;
 			}
 		}
@@ -272,6 +273,7 @@ public final class VulkanQueueWait {
 		}
 		int subRes = activeOps.submit(queue, submitOrNull, fence);
 		if (subRes != VK10.VK_SUCCESS) {
+			VulkanDxgiAsyncPresenter.observeResult(effectiveDev, subRes, label);
 			activeOps.destroyFence(effectiveDev, fence);
 			EphemeraCommon.LOGGER.warn("Failed to submit {} (VkResult {})", label, subRes);
 			return Result.SUBMIT_FAILED;
@@ -290,6 +292,7 @@ public final class VulkanQueueWait {
 			long slice = Math.min(remaining, SLICE_NS);
 			long t0 = activeOps.nanoTime();
 			int waitRes = activeOps.waitFence(effectiveDev, fence, slice);
+			if (waitRes == VK10.VK_ERROR_DEVICE_LOST) VulkanDxgiAsyncPresenter.observeResult(effectiveDev, waitRes, label);
 			long step = Math.max(0L, activeOps.nanoTime() - t0);
 			if (step > SLEEP_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMPS) {
 				clockJumps++;
@@ -349,6 +352,7 @@ public final class VulkanQueueWait {
 				long slice = Math.min(remaining, SLICE_NS);
 				long t0 = activeOps.nanoTime();
 				int waitRes = activeOps.waitFence(pf.dev(), pf.fence(), slice);
+				if (waitRes == VK10.VK_ERROR_DEVICE_LOST) VulkanDxgiAsyncPresenter.observeResult(pf.dev(), waitRes, "pending fence wait");
 				long step = Math.max(0L, activeOps.nanoTime() - t0);
 				if (step > SLEEP_JUMP_THRESHOLD_NS && clockJumps < MAX_CLOCK_JUMPS) {
 					clockJumps++;
@@ -387,6 +391,7 @@ public final class VulkanQueueWait {
 			for (int i = PENDING_FENCES.size() - 1; i >= 0; i--) {
 				PendingFence pf = PENDING_FENCES.get(i);
 				int status = activeOps.getFenceStatus(pf.dev(), pf.fence());
+				if (status == VK10.VK_ERROR_DEVICE_LOST) VulkanDxgiAsyncPresenter.observeResult(pf.dev(), status, "pending fence poll");
 				if (status == VK10.VK_SUCCESS) {
 					PENDING_FENCES.remove(i);
 					activeOps.destroyFence(pf.dev(), pf.fence());

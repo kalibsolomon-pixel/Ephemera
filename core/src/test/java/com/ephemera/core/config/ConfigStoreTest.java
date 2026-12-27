@@ -14,6 +14,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 final class ConfigStoreTest {
 	@Test
+	void dualQueuePresentationRequiresOptInAndKeepsExistingChoices(@TempDir Path dir) throws Exception {
+		Path path = dir.resolve("ephemera.json");
+		ConfigStore store = new ConfigStore(path);
+		assertFalse(store.load().backendVulkanDualQueuePresent);
+		Files.writeString(path, "{}");
+		EphemeraConfig config = store.load();
+		assertFalse(config.backendVulkanDualQueuePresent);
+		assertTrue(config.windowsBufferedRawMouseInput);
+		config.backendVulkanDualQueuePresent = true;
+		store.save(config);
+		assertTrue(store.load().backendVulkanDualQueuePresent);
+	}
+
+	@Test
 	void removedOptionsAreIgnoredAndDroppedOnSave(@TempDir Path dir) throws Exception {
 		Path path = dir.resolve("ephemera.json");
 		Files.writeString(path, """

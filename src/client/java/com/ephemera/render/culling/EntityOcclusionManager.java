@@ -1,5 +1,6 @@
 package com.ephemera.render.culling;
 
+import com.ephemera.visuals.IrisCompatService;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.engine.common.GameNames;
 import com.ephemera.core.culling.DirectMappedSweepCache;
@@ -313,6 +314,7 @@ public final class EntityOcclusionManager {
     }
 
     public static boolean cullEntity(Entity entity, EntityRenderer<?, ?> renderer, AABB currentBounds) {
+        if (IrisCompatService.INSTANCE.renderingShadowPass()) return false;
         if (!EphemeraCommon.config().entityOcclusionCulling || !ready() || entity.level() != level) return false;
         boolean isDisplay = entity instanceof Display;
         if (!isDisplay && !(entity instanceof Mob || entity instanceof ArmorStand
@@ -411,6 +413,7 @@ public final class EntityOcclusionManager {
         return hidden;
     }
     public static boolean cullBlockEntity(BlockEntity entity, boolean global, BlockEntityRenderer<?, ?> renderer) {
+        if (IrisCompatService.INSTANCE.renderingShadowPass()) return false;
         if (!EphemeraCommon.config().blockEntityOcclusionCulling || global || !ready()
                 || entity.getLevel() != level || entity instanceof BeaconBlockEntity
                 || (hasGlobalBlockEntities && level.getGloballyRenderedBlockEntities().contains(entity))

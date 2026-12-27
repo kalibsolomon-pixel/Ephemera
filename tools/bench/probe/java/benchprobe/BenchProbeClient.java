@@ -242,9 +242,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			return;
 		}
 		currentRenderStartNs = System.nanoTime();
-		if (MOTION || SERVER || PVP_CROWD || ATTACH) {
-			if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
-		}
+		if (!Minecraft.getInstance().isWindowActive()) unfocusedFrames++;
 		if (MOTION) {
 			Minecraft mc = Minecraft.getInstance();
 			CAMERA_PAN.renderStarted(currentRenderStartNs);
@@ -1538,6 +1536,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 		}
 		row.put("osFocusedStart", focusedAtStart);
 		row.put("osFocusedEnd", osFocused());
+		row.put("unfocusedFrames", unfocusedFrames);
 		if (GpuPassTimer.ENABLED) row.put("gpuPassMicros", GpuPassTimer.report());
 		if (SectionProfile.ENABLED) row.put("sectionMicros", SectionProfile.report());
 		if (AbSwitch.ENABLED) {
@@ -1654,7 +1653,6 @@ public final class BenchProbeClient implements ClientModInitializer {
 		row.put("concurrentGcTimeMs", cycleMs);
 		row.put("usedHeapMb", round2(usedHeapMb));
 		if (MOTION) {
-			row.put("unfocusedFrames", unfocusedFrames);
 			if (COMBAT) {
 				row.put("targetPositionPackets", positionPackets);
 				row.put("targetMovingSamples", movingSamples);
