@@ -50,8 +50,7 @@ public final class ParticleCullingManager {
     private static final long[] LIGHT_KEYS = new long[4096], LIGHT_EPOCHS = new long[4096];
     private static final int[] LIGHT_VALUES = new int[4096];
     private static final int[] LIGHT_XS = new int[4096], LIGHT_YS = new int[4096], LIGHT_ZS = new int[4096];
-    private static final SingleQuadParticle.Layer[] SHEETS = new SingleQuadParticle.Layer[64];
-    private static final int[] SHEET_COUNTS = new int[64];
+    private static final SheetCaps SHEET_CAPS = new SheetCaps();
     private static final BlockPos.MutableBlockPos LIGHT_POS = new BlockPos.MutableBlockPos();
     private static final BlockPos.MutableBlockPos DIRECT_LIGHT_POS = new BlockPos.MutableBlockPos();
     private static final Quaternionf RENDER_ROTATION = new Quaternionf();
@@ -96,8 +95,6 @@ public final class ParticleCullingManager {
     private static short lastQuadFlags0, lastQuadFlags1;
     /** Single-reference positive-only rotation reuse cache (atomic reference read, zero off-thread tearing). */
     private static Class<?> lastSafeRotClass;
-    private static SingleQuadParticle.Layer lastSheetLayer;
-    private static int lastSheetIdx;
     // Per-group hoisted context (render-thread only, non-reentrant via groupDepth guard).
     private static double grpCamX, grpCamY, grpCamZ;
     private static float grpCamQx, grpCamQy, grpCamQz, grpCamQw;
@@ -398,14 +395,12 @@ public final class ParticleCullingManager {
         ParticleGpuFrame.beginFrame();
         groupDepth = 0;
         lastExtractedParticle = null;
-        Arrays.fill(SHEET_COUNTS, 0);
-        lastSheetLayer = null;
-        lastSheetIdx = -1;
         var cfg = EphemeraCommon.config();
         frameCulling = cfg.particleCulling;
         frameOcclusion = cfg.particleOcclusionCulling;
         frameLightmapCache = cfg.particleLightmapCache;
         frameMaxPerSheet = cfg.maxParticlesPerSheet;
+        SHEET_CAPS.beginFrame(frameMaxPerSheet);
         ClientLevel lvl = Minecraft.getInstance().level;
         frameMaxDistanceSq = DrawDistanceLimits.particleDistanceSq();
         if (frameMaxDistanceSq != Double.POSITIVE_INFINITY && lvl != null) DrawDistanceLimits.holdParticleCamera(lvl.getGameTime());
@@ -447,7 +442,7 @@ public final class ParticleCullingManager {
         grpFastCube = null;
         grpCachedLevel = null;
         frameOcclusionReady = false;
-        Arrays.fill(SHEETS, null);
+        SHEET_CAPS.clear();
     }
     public static void reset() {
         endFrame();
@@ -456,14 +451,11 @@ public final class ParticleCullingManager {
         lastLightMruEpoch = 0L;
         lastLightLevel = null;
         lastLightEpochNs = 0L;
-        Arrays.fill(SHEET_COUNTS, 0);
         lastQuadClass0 = null;
         lastQuadClass1 = null;
         lastQuadFlags0 = 0;
         lastQuadFlags1 = 0;
         lastSafeRotClass = null;
-        lastSheetLayer = null;
-        lastSheetIdx = -1;
     }
     /** Drops the previous-level reference; the next level seen starts a new light epoch as before. */
     public static void releaseLevel() {
@@ -527,19 +519,6 @@ public final class ParticleCullingManager {
             return lastExtractedQuadSize;
         }
         return Float.NaN;
-    }
-    private static int resolveSheetIndex(SingleQuadParticle.Layer layer) {
-        for (int i = 0; i < SHEETS.length; i++) {
-            SingleQuadParticle.Layer slot = SHEETS[i];
-            if (slot == null) {
-                SHEETS[i] = layer;
-                return i;
-            }
-            if (slot == layer) {
-                return i;
-            }
-        }
-        return -1; // Unknown sheets beyond the fixed table retain vanilla behavior.
     }
 
     /**
@@ -907,11 +886,7 @@ public final class ParticleCullingManager {
         final boolean occReady = grpOccReady;
         final boolean inlineExtract = grpInlineExtract;
         final QuadParticleStateDirectAccess directState = (inlineExtract && state instanceof QuadParticleStateDirectAccess ds) ? ds : null;
-        final int maxPerSheet = frameMaxPerSheet;
         final boolean limited = frameMaxDistanceSq != Double.POSITIVE_INFINITY;
-        final int[] sheetCounts = SHEET_COUNTS;
-        SingleQuadParticle.Layer lastLayer = lastSheetLayer;
-        int lastIdx = lastSheetIdx;
         SingleQuadParticle.Layer emitLayer0 = null, emitLayer1 = null;
         QuadParticleStorageAccess emitStorage0 = null, emitStorage1 = null;
         int emitAdded = 0;
@@ -958,6 +933,8 @@ public final class ParticleCullingManager {
                     if (limited && tooFar(p)) {
                         continue;
                     }
+                    if (SHEET_CAPS.hasFullSheet() && inlineExtract && (flags & FLAG_CONST_LAYER) != 0
+                            && SHEET_CAPS.full(gpuLayer(particle, cache, flags))) continue;
                     double depthForOcc = Double.NaN;
                     if (depthCheck) {
                         double depth = (x - camX) * fwdX + (y - camY) * fwdY + (z - camZ) * fwdZ;
@@ -980,22 +957,7 @@ public final class ParticleCullingManager {
                     if (layer == null) {
                         layer = resolveLayer(sqp, cache, flags, inlineExtract);
                     }
-                    if (maxPerSheet > 0) {
-                        if (layer == lastLayer && lastIdx >= 0) {
-                            if (sheetCounts[lastIdx]++ >= maxPerSheet) {
-                                continue;
-                            }
-                        } else {
-                            int idx = resolveSheetIndex(layer);
-                            if (idx >= 0) {
-                                lastLayer = layer;
-                                lastIdx = idx;
-                                if (sheetCounts[idx]++ >= maxPerSheet) {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+                    if (!SHEET_CAPS.admit(layer)) continue;
                     if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {
                         if (directState != null) {
                             QuadParticleStorageAccess storage;
@@ -1041,8 +1003,6 @@ public final class ParticleCullingManager {
             if (emitAdded != 0) {
                 directState.ephemera$addParticleCount(emitAdded);
             }
-            lastSheetLayer = lastLayer;
-            lastSheetIdx = lastIdx;
         }
     }
 
@@ -1578,11 +1538,11 @@ public final class ParticleCullingManager {
                 }
                 snap.addCpu(particle);
             }
+            snap.finishBuild();
         } catch (Throwable t) {
             snap.abandonBuild();
             throw t;
         }
-        snap.finishBuild();
         snap.dynamicLightEpoch = grpDynamicLightEpoch;
         snap.maxDistanceSq = frameMaxDistanceSq;
         snap.state.built(ParticleGpuSnapshot.revision(), ParticleGpuSnapshot.generation(), EntityOcclusionManager.frameTimeNs());
@@ -1630,20 +1590,11 @@ public final class ParticleCullingManager {
         }
         snap.beginFrameLists();
         int[] order = snap.order;
-        SingleQuadParticle.Layer lastLayer = null;
-        int lastIdx = -1;
         for (int k = 0, n = snap.orderCount; k < n; k++) {
             int entry = order[k];
             if (entry >= 0) {
-                if (!gpuVisible(snap, entry, tick, frustum)) {
-                    continue;
-                }
                 SingleQuadParticle.Layer layer = snap.layers[snap.recordLayer[entry]];
-                if (layer != lastLayer) {
-                    lastLayer = layer;
-                    lastIdx = resolveSheetIndex(layer);
-                }
-                if (SheetCaps.admit(SHEET_COUNTS, lastIdx, frameMaxPerSheet)) {
+                if (!SHEET_CAPS.full(layer) && gpuVisible(snap, entry, tick, frustum) && SHEET_CAPS.admit(layer)) {
                     markGpuVisible(snap, state, entry);
                 }
                 continue;
@@ -1806,6 +1757,8 @@ public final class ParticleCullingManager {
             if (tooFar(p)) {
                 return;
             }
+            if (SHEET_CAPS.hasFullSheet() && inlineExtract && (flags & FLAG_CONST_LAYER) != 0
+                    && SHEET_CAPS.full(gpuLayer(particle, cache, flags))) return;
             double depthForOcc = Double.NaN;
             if (grpDepthCheck) {
                 double depth = (x - grpCamX) * grpFwdX + (y - grpCamY) * grpFwdY + (z - grpCamZ) * grpFwdZ;
@@ -1828,7 +1781,7 @@ public final class ParticleCullingManager {
             if (layer == null) {
                 layer = resolveLayer(sqp, cache, flags, inlineExtract);
             }
-            if (frameMaxPerSheet > 0 && !SheetCaps.admit(SHEET_COUNTS, resolveSheetIndex(layer), frameMaxPerSheet)) {
+            if (!SHEET_CAPS.admit(layer)) {
                 return;
             }
             if (inlineExtract && (flags & FLAG_INLINE_CLASS_CLEAN) != 0) {

@@ -240,6 +240,16 @@ On 26.2 and later, when paired with [Aurora Client](https://github.com/kalibsolo
 2. Download the matching `ephemera-<version>-mc<minecraft>.jar` from [GitHub Releases](https://github.com/kalibsolomon-pixel/Ephemera/releases/latest) and place it in your `mods/` folder.
 3. *(26.2 and later)* Switch between **Vulkan** and **OpenGL** under **Video Settings &rarr; General &rarr; Graphics API**.
 
+### Older PCs and integrated graphics
+
+Open **Video Settings → Auto Setup → Low-end PC**. Choose **Review** to see the changes first. **Undo** restores the previous settings in one step while the screen is open.
+
+This setup caps render distance at 8 chunks and simulation distance at 5. It turns off clouds, entity shadows and biome blending, reduces weather detail, and limits visible particles to 1,024 per texture sheet. It keeps your FPS cap, VSync, graphics API and chunk worker settings.
+
+**Limit Draw Distances** also becomes active. Check **Visibility** if you need to see players, mobs, name tags or items farther away. In single-player, a shorter simulation distance can pause distant farms.
+
+If gameplay is still below target, return to **Low-end PC** after playing for a while. Ephemera can offer a second step with up to 5 chunks of render distance, shorter detail distances and 512 particles per sheet. You review that step before it takes effect.
+
 ### Building from Source
 
 Use JDK 25 to build all versions. The 1.21.11 jar targets Java 21.

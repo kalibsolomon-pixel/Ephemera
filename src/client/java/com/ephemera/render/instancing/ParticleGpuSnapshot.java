@@ -114,7 +114,7 @@ public final class ParticleGpuSnapshot {
 	}
 
 	public int sourceIndex(int gpuRecord) {
-		return sourceIndex[gpuRecord];
+		return gpuLayerCount <= 1 ? gpuRecord : sourceIndex[gpuRecord];
 	}
 
 	public long recordAddress() {
@@ -132,11 +132,12 @@ public final class ParticleGpuSnapshot {
 		anchorZ = ParticleSnapshotLayout.anchor(cameraZ);
 		this.queueSize = queueSize;
 		records.reset();
+		// A short burst can leave large backing arrays. Only the previous live prefix holds references.
+		Arrays.fill(cpu, 0, cpuCount, null);
+		Arrays.fill(owner, 0, recordCount, null);
 		recordCount = 0;
 		orderCount = 0;
 		cpuCount = 0;
-		Arrays.fill(cpu, null);
-		Arrays.fill(owner, null);
 		for (int i = 0; i < layerCount; i++) {
 			layers[i] = null;
 		}
@@ -148,6 +149,18 @@ public final class ParticleGpuSnapshot {
 	}
 
 	public void finishBuild() {
+		// With one GPU layer the upload is already in queue order, even with CPU entries
+		// in between. Its slot may have a stale nonzero offset from a mixed build.
+		if (gpuLayerCount <= 1) {
+			if (gpuLayerCount == 1) layerStart[firstGpuLayer[0]] = 0;
+			version++;
+			return;
+		}
+		if (gpuIndex.length < recordCount) {
+			int capacity = Math.max(recordCount, Math.max(64, gpuIndex.length * 2));
+			sourceIndex = new int[capacity];
+			gpuIndex = new int[capacity];
+		}
 		int start = 0;
 		for (int slot = 0; slot < layerCount; slot++) {
 			layerStart[slot] = start;
@@ -179,6 +192,7 @@ public final class ParticleGpuSnapshot {
 	/** Abandons the current build, so the next frame builds again. */
 	public void abandonBuild() {
 		state.invalidate();
+		Arrays.fill(owner, 0, recordCount, null);
 		recordCount = 0;
 		orderCount = 0;
 		Arrays.fill(cpu, 0, cpuCount, null);
@@ -220,9 +234,8 @@ public final class ParticleGpuSnapshot {
 		if (cpuCount == cpu.length) {
 			cpu = Arrays.copyOf(cpu, Math.max(64, cpuCount * 2));
 		}
-		cpu[cpuCount] = particle;
 		order[orderCount++] = -1 - cpuCount;
-		cpuCount++;
+		cpu[cpuCount++] = particle;
 	}
 
 	/**
@@ -247,8 +260,6 @@ public final class ParticleGpuSnapshot {
 			this.age = Arrays.copyOf(this.age, n);
 			this.lifetime = Arrays.copyOf(this.lifetime, n);
 			this.recordLayer = Arrays.copyOf(this.recordLayer, n);
-			this.gpuIndex = Arrays.copyOf(this.gpuIndex, n);
-			this.sourceIndex = Arrays.copyOf(this.sourceIndex, n);
 			this.owner = Arrays.copyOf(this.owner, n);
 		}
 		this.xo[r] = xo;
@@ -266,7 +277,6 @@ public final class ParticleGpuSnapshot {
 			firstGpuLayer[gpuLayerCount] = layerSlot;
 			cpuBeforeLayer[gpuLayerCount++] = cpuCount;
 		}
-		this.owner[r] = particle;
 		long a = records.reserve(ParticleSnapshotLayout.RECORD_BYTES);
 		MemoryUtil.memPutFloat(a, ParticleSnapshotLayout.relative(xo, anchorX));
 		MemoryUtil.memPutFloat(a + 4, ParticleSnapshotLayout.relative(yo, anchorY));
@@ -284,6 +294,7 @@ public final class ParticleGpuSnapshot {
 		MemoryUtil.memPutInt(a + 52, light);
 		MemoryUtil.memPutFloat(a + 56, quadSize);
 		MemoryUtil.memPutInt(a + 60, kind == 0 ? 0 : ParticleSnapshotLayout.packTerms(kind, age, lifetime));
+		this.owner[r] = particle;
 		recordCount = r + 1;
 		order[orderCount++] = r;
 		return r;
@@ -304,7 +315,7 @@ public final class ParticleGpuSnapshot {
 			list = list == null ? new int[256] : Arrays.copyOf(list, n * 2);
 			layerVisible[slot] = list;
 		}
-		list[n] = gpuIndex[record];
+		list[n] = gpuLayerCount <= 1 ? record : gpuIndex[record];
 		layerVisibleCount[slot] = n + 1;
 	}
 }

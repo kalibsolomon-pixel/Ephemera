@@ -5,6 +5,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class SheetCapsTest {
@@ -26,15 +27,18 @@ final class SheetCapsTest {
 	}
 
 	private static List<Integer> admitted(int[][] queue, int max, boolean split) {
-		int[] counts = new int[2];
+		SheetCaps caps = new SheetCaps();
+		caps.beginFrame(max);
+		Object[] layers = {new Object(), new Object()};
 		List<Integer> gpu = new ArrayList<>();
 		List<Integer> cpu = new ArrayList<>();
 		for (int i = 0; i < queue.length; i++) {
 			int[] p = queue[i];
-			if (p[2] == 0) {
+			Object layer = layers[p[0]];
+			if ((split && caps.full(layer)) || p[2] == 0) {
 				continue;
 			}
-			if (SheetCaps.admit(counts, p[0], max)) {
+			if (caps.admit(layer)) {
 				(split && p[1] == 1 ? gpu : cpu).add(i);
 			}
 		}
@@ -45,11 +49,41 @@ final class SheetCapsTest {
 	}
 
 	@Test
+	void fullOnlyAfterVisibleParticlesAndResetsEachFrame() {
+		SheetCaps caps = new SheetCaps();
+		Object a = new String("same"), b = new String("same");
+		caps.beginFrame(2);
+		for (int i = 0; i < 100; i++) assertFalse(caps.full(new Object()));
+		assertTrue(caps.admit(a));
+		assertFalse(caps.hasFullSheet());
+		assertTrue(caps.admit(a));
+		assertTrue(caps.full(a));
+		assertFalse(caps.full(b), "layers use identity");
+		assertFalse(caps.admit(a));
+		assertTrue(caps.admit(b));
+		caps.beginFrame(1);
+		assertFalse(caps.hasFullSheet());
+		assertTrue(caps.admit(a));
+		assertTrue(caps.full(a));
+		caps.clear();
+		assertFalse(caps.full(a));
+	}
+
+	@Test
 	void unknownSheetsAndDisabledCapsAlwaysAdmit() {
-		int[] counts = new int[1];
-		for (int i = 0; i < 10; i++) {
-			assertTrue(SheetCaps.admit(counts, -1, 1));
-			assertTrue(SheetCaps.admit(counts, 0, 0));
+		SheetCaps caps = new SheetCaps();
+		caps.beginFrame(1);
+		for (int i = 0; i < 64; i++) {
+			Object layer = new Object();
+			assertTrue(caps.admit(layer));
+			assertTrue(caps.full(layer));
+			assertFalse(caps.admit(layer));
 		}
+		Object extra = new Object();
+		for (int i = 0; i < 100; i++) assertTrue(caps.admit(extra));
+		assertFalse(caps.full(extra));
+		caps.beginFrame(0);
+		for (int i = 0; i < 100; i++) assertTrue(caps.admit(extra));
+		assertFalse(caps.hasFullSheet());
 	}
 }

@@ -55,6 +55,30 @@ class SetupToolTest {
 	}
 
 	@Test
+	void lowEndReviewAppliesDependentDistancesTogetherAndRespectsOtherMods() {
+		var config = new EphemeraConfig();
+		var distance = new SettingRow.Choice<>(new Binding.Config<Integer>(config, "drawDistanceParticles", String::valueOf),
+			List.of(12, 20, 24)).dependsOn("drawDistanceLimits", () -> config.drawDistanceLimits);
+		var lights = toggle(config, "visualDynamicLights");
+		lights.disable(Component.literal("Managed by another mod"));
+		var tool = new SetupTool(config, () -> List.of(toggle(config, "drawDistanceLimits"), distance, lights), PC, 15, 60);
+		var rows = new ArrayList<SettingRow>();
+		tool.addRows(rows);
+		var host = new Host();
+		var actions = rows.stream().filter(SettingRow.Action.class::isInstance).map(SettingRow.Action.class::cast).toList();
+		assertTrue(actions.get(Goal.LOW_END.ordinal()).review(host));
+		assertEquals(0, host.edits);
+		assertFalse(config.drawDistanceLimits);
+		host.details.getLast().activate(host);
+		assertEquals(1, host.edits);
+		assertTrue(config.drawDistanceLimits);
+		assertEquals(20, config.drawDistanceParticles);
+		assertTrue(config.visualDynamicLights);
+		assertEquals("LOW_END", config.setupGoal);
+		assertTrue(tool.plan(Goal.LOW_END).changes().isEmpty());
+	}
+
+	@Test
 	void goesLighterOncePerMeasurement() {
 		EphemeraConfig config = new EphemeraConfig();
 		config.visualAnisotropicLevel = 4;

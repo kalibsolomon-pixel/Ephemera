@@ -70,6 +70,46 @@ class SetupRulesTest {
 	}
 
 	@Test
+	void lowEndOnlyLowersRenderingCostsEvenOnAManyCorePc() {
+		var values = settings();
+		values.putAll(Map.of("drawDistanceLimits", false, "drawDistancePlayers", 100,
+			"drawDistanceDetails", 24, "drawDistanceBlockEntities", 32, "drawDistanceSignText", 8,
+			"drawDistanceParticles", 24, "maxParticlesPerSheet", 16384, "particleCulling", false));
+		values.putAll(Map.of("options.weatherRadius", 10, "options.biomeBlendRadius", 4,
+			"options.entityShadows", true, "backendVulkanMailboxUncapped", false, "extendedFpsLimit", 90,
+			"terrainMultiDraw", false, "visualDynamicLights", true, "engineParallelChunkLoading", true));
+		for (PcProfile pc : new PcProfile[] {LAPTOP, DESKTOP}) {
+			var v = apply(Goal.LOW_END, pc, values, false);
+			assertEquals(8, v.get("options.renderDistance"));
+			assertEquals(5, v.get("options.simulationDistance"));
+			assertEquals(3, v.get("options.weatherRadius"));
+			assertEquals(0, v.get("options.biomeBlendRadius"));
+			assertEquals(Particles.MINIMAL, v.get("options.particles"));
+			assertEquals(Clouds.OFF, v.get("options.renderClouds"));
+			assertEquals(false, v.get("options.entityShadows"));
+			assertEquals(false, v.get("visualDynamicLights"));
+			assertEquals(true, v.get("drawDistanceLimits"));
+			assertEquals(20, v.get("drawDistanceDetails"));
+			assertEquals(24, v.get("drawDistanceBlockEntities"));
+			assertEquals(20, v.get("drawDistanceParticles"));
+			assertEquals(true, v.get("particleCulling"));
+			assertEquals(1024, v.get("maxParticlesPerSheet"));
+			var lighter = SetupRules.plan(Goal.LOW_END, pc, v, 0, true);
+			assertEquals(1, lighter.lighter());
+			v.putAll(lighter.changes());
+			assertEquals(5, v.get("options.renderDistance"));
+			assertEquals(512, v.get("maxParticlesPerSheet"));
+			assertEquals(12, v.get("drawDistanceParticles"));
+			assertTrue(SetupRules.plan(Goal.LOW_END, pc, v, 1, true).changes().isEmpty());
+			for (String key : new String[] {"drawDistanceSignText", "drawDistancePlayers", "options.entityDistanceScaling",
+					"options.vsync", "options.framerateLimit", "extendedFpsLimit", "backendVulkanMailboxUncapped",
+					"terrainMultiDraw", "engineParallelChunkLoading", "chunkBuilderThreads"}) {
+				assertEquals(values.get(key), v.get(key), key);
+			}
+		}
+	}
+
+	@Test
 	void repairTouchesNoTasteOnAFastPc() {
 		assertEquals(Map.of("engineFastLighting", true), SetupRules.plan(Goal.REPAIR, DESKTOP, settings(), 0, true).changes());
 		var laptop = SetupRules.plan(Goal.REPAIR, LAPTOP, settings(), 0, true).changes();

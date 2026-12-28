@@ -2,6 +2,7 @@ package com.ephemera.core.render;
 
 import java.util.ArrayList;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /**
  * Pool of GPU-backed slots that are reused only after the GPU finished reading them.
@@ -38,14 +39,28 @@ public final class RetiringPool<T> {
 	 * is destroyed when the pool is full, so the caller can create a bigger one.
 	 */
 	public T acquire(Predicate<T> fits) {
+		return acquire(fits, null);
+	}
+
+	/**
+	 * Prefer the least wasted capacity among retired slots. Non-positive cost is an exact fit,
+	 * and ties keep the most recently recycled slot. A null cost preserves first-fit selection.
+	 */
+	public T acquire(Predicate<T> fits, ToLongFunction<T> waste) {
 		poll();
+		int best = -1;
+		long least = Long.MAX_VALUE;
 		for (int i = free.size() - 1; i >= 0; i--) {
 			T slot = free.get(i);
-			if (fits.test(slot)) {
-				free.remove(i);
-				return slot;
+			if (!fits.test(slot)) continue;
+			long cost = waste == null ? 0L : waste.applyAsLong(slot);
+			if (cost <= 0L) return free.remove(i);
+			if (best < 0 || cost < least) {
+				best = i;
+				least = cost;
 			}
 		}
+		if (best >= 0) return free.remove(best);
 		if (live >= maxSlots && !free.isEmpty()) {
 			T dropped = free.remove(free.size() - 1);
 			live--;

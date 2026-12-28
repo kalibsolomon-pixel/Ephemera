@@ -1,5 +1,7 @@
 package com.ephemera.render.instancing;
 
+import com.ephemera.core.render.RetiringPool;
+import com.ephemera.render.instancing.InstanceBuffers.Slot;
 import com.ephemera.render.backend.GlWriteLease;
 import com.ephemera.render.backend.VulkanPersistentWriteAccess;
 import com.mojang.blaze3d.buffers.GpuBuffer;
@@ -10,6 +12,36 @@ import org.lwjgl.system.MemoryUtil;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class InstanceBuffersTest {
+	@Test
+	void smallUploadLeavesTheOnlyLargePairForTheNextDraw() {
+		for (boolean largeInfo : new boolean[]{false, true}) {
+			var pool = new RetiringPool<Slot>(new RetiringPool.Retirement<>() {
+				@Override public boolean done(Slot slot) { return slot.fence == null; }
+				@Override public void destroy(Slot slot) { fail("Both upload pairs fit this frame"); }
+			}, 32);
+			Slot small = new Slot();
+			small.texelBytes = 65536;
+			small.infoBytes = 4096;
+			Slot large = new Slot();
+			large.texelBytes = largeInfo ? 65536 : 131072;
+			large.infoBytes = largeInfo ? 8192 : 4096;
+			pool.created();
+			pool.created();
+			// Recycle in reverse acquisition order, as can happen across render passes.
+			pool.retire(large);
+			pool.retire(small);
+			for (int frame = 0; frame < 100; frame++) {
+				Slot first = InstanceBuffers.takeReusable(pool, 1024, 262144, 16);
+				Slot second = InstanceBuffers.takeReusable(pool, large.texelBytes, 524288, large.infoBytes);
+				assertNotNull(second, "Unnecessary pair of GPU buffer allocations on frame " + frame);
+				assertSame(small, first);
+				assertSame(large, second);
+				pool.retire(second);
+				pool.retire(first);
+			}
+		}
+	}
+
 	private static class Buffer extends GpuBuffer {
 		final ByteBuffer memory = ByteBuffer.allocateDirect(4096);
 		int closes;

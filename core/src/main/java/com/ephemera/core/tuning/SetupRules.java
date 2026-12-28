@@ -15,7 +15,7 @@ import java.util.Set;
  */
 public final class SetupRules {
 	/** {@link #REPAIR} only corrects what is a bad fit for the PC and has no opinion on looks. */
-	public enum Goal { MAX_FPS, BALANCED, QUALITY, REPAIR }
+	public enum Goal { MAX_FPS, BALANCED, QUALITY, LOW_END, REPAIR }
 
 	/** Returns {@code value} itself when it fits, else the nearest one that does. */
 	public interface Rule {
@@ -44,7 +44,8 @@ public final class SetupRules {
 	 * 0. A setup that is already in place and still {@code tooSlow} goes lighter.
 	 */
 	public static Plan plan(Goal goal, PcProfile pc, Map<String, Object> values, int lighter, boolean tooSlow) {
-		int best = pc.tier().ordinal();
+		// Even a PC with many CPU threads can have a weak GPU. Start Low-end PC at BASIC.
+		int best = (goal == Goal.LOW_END ? Tier.BASIC : pc.tier()).ordinal();
 		int steps = goal == Goal.REPAIR ? 0 : Math.clamp(lighter, 0, best);
 		Map<String, Object> changes = changes(goal, pc, best - steps, values);
 		if (tooSlow && goal != Goal.REPAIR) {
@@ -75,6 +76,10 @@ public final class SetupRules {
 
 	static Map<String, Rule> rules(Goal goal, Tier tier, PcProfile pc) {
 		Map<String, Rule> r = new LinkedHashMap<>();
+		if (goal == Goal.LOW_END) {
+			lowEnd(r, tier == Tier.MINIMAL);
+			return r;
+		}
 		boolean slow = tier.compareTo(Tier.BASIC) <= 0;
 		for (String field : optimizations()) r.put(field, one(true));
 		r.put("leavesCullingMode", one("DEPTH", "CHECK_SURROUNDING", "FAST_OPAQUE"));
@@ -107,10 +112,7 @@ public final class SetupRules {
 		r.put("visualHeldWorldLight", one(false));
 	}
 
-	private static void maxFps(Map<String, Rule> r, Tier tier, boolean slow, int hz) {
-		r.put("options.renderDistance", range(2, pick(tier, 5, 8, 10, 12)));
-		r.put("options.simulationDistance", range(2, pick(tier, 5, 5, 8, 8)));
-		r.put("options.entityDistanceScaling", range(0, tier == Tier.MINIMAL ? 0.5 : slow ? 0.75 : 1));
+	private static void lighterEffects(Map<String, Rule> r, boolean slow) {
 		r.put("options.biomeBlendRadius", range(0, slow ? 0 : 1));
 		r.put("options.weatherRadius", range(0, slow ? 3 : 5));
 		r.put("options.renderClouds", one("OFF"));
@@ -120,9 +122,34 @@ public final class SetupRules {
 		r.put("options.improvedTransparency", one(false));
 		r.put("options.textureFiltering", one("NONE"));
 		r.put("options.chunkFade", range(0, 0));
-		r.put("options.prioritizeChunkUpdates", one("NONE"));
 		r.put("options.accessibility.menu_background_blurriness", range(0, 0));
 		if (slow) r.put("options.ao", one(false));
+		r.put("visualAnisotropicLevel", range(0, slow ? 0 : 2));
+		r.put("visualDynamicLights", one(false));
+		r.put("visualHeldWorldLight", one(false));
+		r.put("visualSmoothChunkFade", one(false));
+	}
+
+	/** Reduce work in busy scenes without changing the player's frame pacing or driver overrides. */
+	private static void lowEnd(Map<String, Rule> r, boolean minimal) {
+		lighterEffects(r, true);
+		r.put("options.renderDistance", range(2, minimal ? 5 : 8));
+		r.put("options.simulationDistance", range(2, 5));
+		r.put("drawDistanceLimits", one(true));
+		r.put("drawDistanceDetails", range(8, minimal ? 12 : 20));
+		r.put("drawDistanceBlockEntities", range(8, minimal ? 16 : 24));
+		r.put("drawDistanceSignText", range(8, minimal ? 12 : 16));
+		r.put("drawDistanceParticles", range(8, minimal ? 12 : 20));
+		r.put("particleCulling", one(true));
+		r.put("maxParticlesPerSheet", range(512, minimal ? 512 : 1024));
+	}
+
+	private static void maxFps(Map<String, Rule> r, Tier tier, boolean slow, int hz) {
+		lighterEffects(r, slow);
+		r.put("options.renderDistance", range(2, pick(tier, 5, 8, 10, 12)));
+		r.put("options.simulationDistance", range(2, pick(tier, 5, 5, 8, 8)));
+		r.put("options.entityDistanceScaling", range(0, tier == Tier.MINIMAL ? 0.5 : slow ? 0.75 : 1));
+		r.put("options.prioritizeChunkUpdates", one("NONE"));
 		r.put("options.vsync", one(false));
 		// Frames the screen cannot show only heat up a weak PC, which then slows down.
 		int limit = slow && hz > 0 ? Math.clamp((hz + 9) / 10 * 10, 60, 250) : 0;
@@ -134,10 +161,6 @@ public final class SetupRules {
 		r.put("drawDistanceLimits", one(true));
 		r.put("maxParticlesPerSheet", range(512, 4096));
 		r.put("guiGlintFps", range(10, 20));
-		r.put("visualAnisotropicLevel", range(0, slow ? 0 : 2));
-		r.put("visualDynamicLights", one(false));
-		r.put("visualHeldWorldLight", one(false));
-		r.put("visualSmoothChunkFade", one(false));
 	}
 
 	private static void balanced(Map<String, Rule> r, Tier tier, boolean slow) {

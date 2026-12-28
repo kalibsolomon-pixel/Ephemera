@@ -3,7 +3,6 @@ package com.ephemera.render.culling;
 import com.ephemera.EphemeraCommon;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.render.SheetCaps;
-import java.util.Arrays;
 import net.minecraft.client.Camera;
 import net.minecraft.client.particle.SingleQuadParticle;
 import net.minecraft.core.BlockPos;
@@ -18,12 +17,10 @@ public final class ParticleCullingManager {
 	private static final long[] lightKeys = new long[LIGHTS];
 	private static final long[] lightEpochs = new long[LIGHTS];
 	private static final int[] lightValues = new int[LIGHTS];
-	private static final SingleQuadParticle.Layer[] sheets = new SingleQuadParticle.Layer[64];
-	private static final int[] counts = new int[sheets.length];
+	private static final SheetCaps caps = new SheetCaps();
 	private static long lightEpoch = 1;
 	private static long lightEpochNs;
 	private static boolean active, culling, occlusion, remembersLight;
-	private static int limit;
 
 	private ParticleCullingManager() {}
 
@@ -33,8 +30,7 @@ public final class ParticleCullingManager {
 		culling = cfg.particleCulling;
 		occlusion = culling && cfg.particleOcclusionCulling && EntityOcclusionManager.isReadyForParticles(camera);
 		remembersLight = cfg.particleLightmapCache;
-		limit = cfg.maxParticlesPerSheet;
-		Arrays.fill(counts, 0);
+		caps.beginFrame(cfg.maxParticlesPerSheet);
 		long now = System.nanoTime();
 		if (now - lightEpochNs >= LIGHT_LIFETIME_NS) invalidateLight();
 		active = true;
@@ -43,7 +39,7 @@ public final class ParticleCullingManager {
 	public static void endFrame() {
 		if (!active) return;
 		active = false;
-		Arrays.fill(sheets, null);
+		caps.clear();
 	}
 
 	public static void invalidateLight() {
@@ -54,25 +50,14 @@ public final class ParticleCullingManager {
 	/** After the game found the particle on screen. */
 	public static boolean hides(SingleQuadParticle particle, SingleQuadParticle.Layer layer, double x, double y, double z, float partialTick) {
 		if (!active) return false;
+		if (caps.full(layer)) return true;
 		if (culling) {
 			if (DrawDistanceLimits.hidesParticle(x, y, z)) return true;
 			// The center can be a tick ahead of what is drawn; large ones get their full size.
 			if (occlusion && EntityOcclusionManager.particleOccludedFast(particle, x, y, z,
 					particle.getQuadSize(partialTick) * 1.5 + .25, Double.NaN)) return true;
 		}
-		return !SheetCaps.admit(counts, sheet(layer), limit);
-	}
-
-	private static int sheet(SingleQuadParticle.Layer layer) {
-		for (int i = 0; i < sheets.length; i++) {
-			SingleQuadParticle.Layer known = sheets[i];
-			if (known == layer) return i;
-			if (known == null) {
-				sheets[i] = layer;
-				return i;
-			}
-		}
-		return -1;
+		return !caps.admit(layer);
 	}
 
 	/** -1 when the light at this block is not known. */

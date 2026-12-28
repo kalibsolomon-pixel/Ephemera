@@ -13,6 +13,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
 
@@ -21,6 +22,7 @@ final class InstanceBuffers {
 	private InstanceBuffers() {}
 
 	private static final int MIN_BUFFER_BYTES = 64 * 1024;
+	private static final int MIN_INFO_BYTES = 4096;
 	private static final int MAX_SLOTS = 32;
 
 	/**
@@ -179,12 +181,19 @@ final class InstanceBuffers {
 
 	private static final Fit FIT = new Fit();
 
-	private static final class Fit implements Predicate<Slot> {
+	private static final class Fit implements Predicate<Slot>, ToLongFunction<Slot> {
 		long min, max, info;
 
 		@Override
 		public boolean test(Slot slot) {
 			return slot.texelBytes >= min && slot.texelBytes <= max && slot.infoBytes >= info;
+		}
+
+		@Override
+		public long applyAsLong(Slot slot) {
+			// Most uploads fit the minimum pair. Stop scanning immediately in that case.
+			return Math.max(0L, slot.texelBytes - Math.max(MIN_BUFFER_BYTES, min))
+				+ Math.max(0L, slot.infoBytes - Math.max(MIN_INFO_BYTES, info));
 		}
 	}
 
@@ -199,11 +208,8 @@ final class InstanceBuffers {
 		}
 		long needTexels = Math.max(MIN_BUFFER_BYTES, Long.highestOneBit(Math.max(1L, texelBytes) - 1L) << 1);
 		long wantTexels = Math.min(needTexels, limitBytes);
-		long wantInfo = Math.max(4096L, Long.highestOneBit(Math.max(1L, infoBytes) - 1L) << 1);
-		FIT.min = texelBytes;
-		FIT.max = Math.min(limitBytes, Math.max(wantTexels * 4L, MIN_BUFFER_BYTES));
-		FIT.info = infoBytes;
-		Slot slot = POOL.acquire(FIT);
+		long wantInfo = Math.max(MIN_INFO_BYTES, Long.highestOneBit(Math.max(1L, infoBytes) - 1L) << 1);
+		Slot slot = takeReusable(POOL, texelBytes, Math.min(limitBytes, wantTexels * 4L), infoBytes);
 		if (slot != null) {
 			return slot;
 		}
@@ -228,6 +234,13 @@ final class InstanceBuffers {
 	}
 
 	private static final int TEXEL_USAGE = GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER | GpuBuffer.USAGE_MAP_WRITE;
+
+	static @Nullable Slot takeReusable(RetiringPool<Slot> pool, long min, long max, long info) {
+		FIT.min = min;
+		FIT.max = max;
+		FIT.info = info;
+		return pool.acquire(FIT, FIT);
+	}
 
 	/** Fences buffers retired during a render pass; call only where no render pass is open. */
 	private static void fenceDeferred() {

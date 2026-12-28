@@ -24,7 +24,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * wall-clock idle eviction amortized to at most one idle close per frame (while enforcing hard
  * count and byte caps immediately) to avoid periodic GPU buffer destruction spikes.
  *
- * <p>Timestamps are stored in a flat 4-entry parallel array matching {@code EPHEMERA$MAX_IDLE_BUFFERS}
+ * <p>Timestamps are stored in flat parallel arrays sized for the small-buffer reserve
  * instead of a hash map, eliminating per-take {@code System.identityHashCode} and {@code shiftKeys}
  * overhead on every frame.
  */
@@ -32,6 +32,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class StagedVertexBufferPoolMixin {
 	@Unique private static final int EPHEMERA$MAX_IDLE_BUFFERS = 4;
 	@Unique private static final long EPHEMERA$MAX_IDLE_BYTES = 16L * 1024L * 1024L;
+	// Shared staging and vertex buffers can retire in groups of eight on OpenGL.
+	// Cutting them back to four forces repeated driver allocations on the next burst.
+	@Unique private static final int EPHEMERA$SMALL_POOL_COUNT = 8;
+	@Unique private static final long EPHEMERA$SMALL_POOL_BYTES = 2L * 1024L * 1024L;
+	// Vanilla rounds requests up to 256 KiB and accepts up to four times that rounded size.
+	@Unique private static final long EPHEMERA$FITS_SMALLEST_REQUEST = 4L * 256L * 1024L;
 	@Unique private static final long EPHEMERA$IDLE_EVICT_NS = 10_000_000_000L;
 	@Unique private static final int EPHEMERA$MAX_RECYCLE_LISTS = 4;
 	@Unique private static final int EPHEMERA$MAX_RETAINED_LIST_SIZE = 16;
@@ -45,6 +51,7 @@ abstract class StagedVertexBufferPoolMixin {
 	@Unique @SuppressWarnings("unchecked")
 	private final ArrayList<GpuBuffer>[] ephemera$recycleListPool = new ArrayList[EPHEMERA$MAX_RECYCLE_LISTS];
 	@Unique private int ephemera$recycleListPoolSize;
+	@Unique private final long[] ephemera$smallReserveProbe = new long[EPHEMERA$MAX_IDLE_BUFFERS + 1];
 
 	@Unique
 	private long ephemera$getIdleSince(GpuBuffer buf) {
@@ -64,8 +71,8 @@ abstract class StagedVertexBufferPoolMixin {
 		long[] times = this.ephemera$idleSince;
 		int count = this.ephemera$idleCount;
 		if (bufs == null) {
-			bufs = this.ephemera$idleBufs = new GpuBuffer[EPHEMERA$MAX_IDLE_BUFFERS + 2];
-			times = this.ephemera$idleSince = new long[EPHEMERA$MAX_IDLE_BUFFERS + 2];
+			bufs = this.ephemera$idleBufs = new GpuBuffer[EPHEMERA$SMALL_POOL_COUNT + 2];
+			times = this.ephemera$idleSince = new long[EPHEMERA$SMALL_POOL_COUNT + 2];
 		} else if (count == bufs.length) {
 			int next = bufs.length * 2;
 			bufs = this.ephemera$idleBufs = Arrays.copyOf(bufs, next);
@@ -191,7 +198,13 @@ abstract class StagedVertexBufferPoolMixin {
 			ephemera$clearIdle();
 			return true;
 		}
-		long now = System.nanoTime();
+		ephemera$trimIdleBuffers(avail, System.nanoTime());
+		// Tell vanilla the remaining available list needs no unconditional close+clear.
+		return true;
+	}
+
+	@Unique
+	void ephemera$trimIdleBuffers(List<GpuBuffer> avail, long now) {
 		if (now == Long.MIN_VALUE) {
 			now = Long.MIN_VALUE + 1L;
 		}
@@ -221,8 +234,10 @@ abstract class StagedVertexBufferPoolMixin {
 			totalBytes -= expired.size();
 			expired.close();
 		}
-		// 3. Enforce hard count and byte caps immediately, evicting oldest (largest on tie) first.
-		while (avail.size() > EPHEMERA$MAX_IDLE_BUFFERS || (totalBytes > EPHEMERA$MAX_IDLE_BYTES && !avail.isEmpty())) {
+		// 3. Enforce hard caps immediately, starting with the oldest (largest on a tie).
+		while (avail.size() > EPHEMERA$SMALL_POOL_COUNT
+				|| (avail.size() > EPHEMERA$MAX_IDLE_BUFFERS && totalBytes > EPHEMERA$SMALL_POOL_BYTES)
+				|| (totalBytes > EPHEMERA$MAX_IDLE_BYTES && !avail.isEmpty())) {
 			int victim = 0;
 			GpuBuffer vBuf = avail.get(0);
 			long vAge = now - ephemera$getIdleSince(vBuf);
@@ -238,13 +253,70 @@ abstract class StagedVertexBufferPoolMixin {
 					vSize = cSize;
 				}
 			}
+			// At the count cap only, a larger buffer in the first four size classes can
+			// handle every request a smaller one can. Keep it for the next burst instead
+			// of recreating it — unless dropping it preserves a >4-buffer small reserve
+			// within 2 MiB. Never extend its idle deadline or exceed the byte cap.
+			if (totalBytes <= EPHEMERA$MAX_IDLE_BYTES && vSize <= EPHEMERA$FITS_SMALLEST_REQUEST
+					&& !ephemera$preservesSmallReserve(avail, victim)) {
+				for (int i = 0, n = avail.size(); i < n; i++) {
+					GpuBuffer candidate = avail.get(i);
+					long cSize = candidate.size();
+					long cAge = now - ephemera$getIdleSince(candidate);
+					if (cSize < vSize || (cSize == vSize && cAge > vAge)) {
+						victim = i;
+						vBuf = candidate;
+						vAge = cAge;
+						vSize = cSize;
+					}
+				}
+			}
 			avail.remove(victim);
 			ephemera$removeIdle(vBuf);
 			totalBytes -= vSize;
 			vBuf.close();
 		}
-		// Tell vanilla the remaining available list needs no unconditional close+clear.
-		return true;
+	}
+
+	@Unique
+	private boolean ephemera$preservesSmallReserve(List<GpuBuffer> avail, int excludedVictim) {
+		long[] smallest = this.ephemera$smallReserveProbe;
+		int need = smallest.length;
+		int found = 0;
+		int maxIdx = 0;
+		long maxVal = -1L;
+		for (int i = 0, n = avail.size(); i < n; i++) {
+			if (i == excludedVictim) {
+				continue;
+			}
+			long size = avail.get(i).size();
+			if (found < need) {
+				smallest[found] = size;
+				if (size > maxVal) {
+					maxVal = size;
+					maxIdx = found;
+				}
+				found++;
+			} else if (size < maxVal) {
+				smallest[maxIdx] = size;
+				maxVal = smallest[0];
+				maxIdx = 0;
+				for (int j = 1; j < need; j++) {
+					if (smallest[j] > maxVal) {
+						maxVal = smallest[j];
+						maxIdx = j;
+					}
+				}
+			}
+		}
+		if (found < need) {
+			return false;
+		}
+		long sum = 0L;
+		for (int i = 0; i < need; i++) {
+			sum += smallest[i];
+		}
+		return sum <= EPHEMERA$SMALL_POOL_BYTES;
 	}
 
 	@Inject(method = "close", at = @At("TAIL"))

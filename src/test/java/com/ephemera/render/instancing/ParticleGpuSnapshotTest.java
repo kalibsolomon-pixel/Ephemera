@@ -122,6 +122,35 @@ final class ParticleGpuSnapshotTest {
 	}
 
 	@Test
+	void singleGpuLayerAfterMixedBuildUsesQueueOrderEvenInSlotOne() {
+		ParticleGpuSnapshot snap = new ParticleGpuSnapshot();
+		for (int count : new int[] {4, 256, 0, 130}) {
+			boolean mixed = count == 4 || count == 130;
+			snap.beginBuild(0, 0, 0, count + 1);
+			snap.layerCount = 2;
+			snap.layerSize[0] = snap.layerSize[1] = 0;
+			for (int i = 0; i < count; i++) {
+				if (i == 1) snap.addCpu(null);
+				int slot = mixed ? 1 - i % 2 : 1;
+				snap.addRecord(null, slot, i, 0, 0, i, 0, 0, 0, 0, 1, 0, 1, 0, 1, i, 0, 0, 0, 0);
+			}
+			snap.finishBuild();
+			assertEquals(count == 0 ? 0 : mixed ? 2 : 1, snap.gpuLayerCount);
+			if (count == 0) continue;
+			assertEquals(mixed ? count / 2 : 0, snap.layerStart[1]);
+			assertEquals(mixed ? count / 2 : count, snap.layerSize[1]);
+			snap.beginFrameLists();
+			for (int i = 0; i < count; i++) {
+				int slot = snap.recordLayer[i];
+				snap.markVisible(i);
+				int uploaded = snap.layerVisible[slot][snap.layerVisibleCount[slot] - 1];
+				assertEquals(mixed ? slot * (count / 2) + i / 2 : i, uploaded);
+				assertEquals(i, snap.sourceIndex(uploaded));
+			}
+		}
+	}
+
+	@Test
 	void sharedSheetsNeedEnoughRoomForAllGroups() {
 		assertTrue(com.ephemera.core.render.SheetCaps.fits(16380, 4, 16384, 16384));
 		assertTrue(!com.ephemera.core.render.SheetCaps.fits(16380, 5, 16385, 16384));
