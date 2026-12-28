@@ -54,7 +54,6 @@ public final class MeshletBaker {
 	public static final float AABB_SCALE = 255.0f / AABB_RANGE;
 
 	private static final float MAX_POS_ERROR = 1.0f / 1024.0f;
-	private static final float MAX_UV_ERROR = 2.0e-5f;
 
 	private static final VarHandle FLOAT = MethodHandles.byteArrayViewVarHandle(float[].class, ByteOrder.nativeOrder());
 	private static final VarHandle INT = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.nativeOrder());
@@ -272,32 +271,19 @@ public final class MeshletBaker {
 	/** Quantizes one vertex into {@code qOut}; false if it cannot be represented exactly enough. */
 	private static boolean packVertex(int[] qOut, int qWrite, float x, float y, float z, int color,
 									  float u, float tv, int lu, int lv) {
-		if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)
-			|| x < AABB_MIN || x > AABB_MAX || y < AABB_MIN || y > AABB_MAX || z < AABB_MIN || z > AABB_MAX) {
+		// Ordered bounds reject NaNs and infinities too. Scaling by powers of two is exact:
+		// positions round to [-2048, 18432], UVs to [0, 65533], with at most half a
+		// step of error (1/2048 and 1/65536). No per-vertex decode is needed to check it.
+		if (!(x >= AABB_MIN && x <= AABB_MAX && y >= AABB_MIN && y <= AABB_MAX
+			&& z >= AABB_MIN && z <= AABB_MAX && u >= 0f && u <= 1.9999f && tv >= 0f && tv <= 1.9999f)
+			|| ((lu | lv) & ~0xFF) != 0) {
 			return false;
 		}
 		int qx = Math.round(x * POS_SCALE);
 		int qy = Math.round(y * POS_SCALE);
 		int qz = Math.round(z * POS_SCALE);
-		if (qx < -32768 || qx > 32767 || qy < -32768 || qy > 32767 || qz < -32768 || qz > 32767
-			|| Math.abs(qx * INV_POS_SCALE - x) > MAX_POS_ERROR
-			|| Math.abs(qy * INV_POS_SCALE - y) > MAX_POS_ERROR
-			|| Math.abs(qz * INV_POS_SCALE - z) > MAX_POS_ERROR) {
-			return false;
-		}
-		if (!Float.isFinite(u) || !Float.isFinite(tv) || u < 0f || u > 1.9999f || tv < 0f || tv > 1.9999f) {
-			return false;
-		}
 		int qu = Math.round(u * UV_SCALE);
 		int qv = Math.round(tv * UV_SCALE);
-		if ((qu & ~0xFFFF) != 0 || (qv & ~0xFFFF) != 0
-			|| Math.abs(qu * INV_UV_SCALE - u) > MAX_UV_ERROR
-			|| Math.abs(qv * INV_UV_SCALE - tv) > MAX_UV_ERROR) {
-			return false;
-		}
-		if ((lu & ~0xFF) != 0 || (lv & ~0xFF) != 0) {
-			return false;
-		}
 		qOut[qWrite] = (qx & 0xFFFF) | ((qy & 0xFFFF) << 16);
 		qOut[qWrite + 1] = (qz & 0xFFFF) | (lu << 16) | (lv << 24);
 		qOut[qWrite + 2] = color;
@@ -356,12 +342,12 @@ public final class MeshletBaker {
 				int x = (short) xy;
 				int y = xy >> 16;
 				int z = (short) qOut[w + 1];
-				if (x < minX) minX = x;
-				if (y < minY) minY = y;
-				if (z < minZ) minZ = z;
-				if (x > maxX) maxX = x;
-				if (y > maxY) maxY = y;
-				if (z > maxZ) maxZ = z;
+				minX = Math.min(minX, x);
+				minY = Math.min(minY, y);
+				minZ = Math.min(minZ, z);
+				maxX = Math.max(maxX, x);
+				maxY = Math.max(maxY, y);
+				maxZ = Math.max(maxZ, z);
 			}
 			mOut[mIdx] = quadBase + q;
 			mOut[mIdx + 1] = (bucket << 6) | count;

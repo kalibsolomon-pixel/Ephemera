@@ -31,6 +31,7 @@ final class PresentPipelineOrderTest {
 	private static final long SWAPCHAIN = 1L;
 
 	private final List<String> calls = Collections.synchronizedList(new ArrayList<>());
+	private final List<Integer> presentModes = Collections.synchronizedList(new ArrayList<>());
 	private final AtomicInteger nextImage = new AtomicInteger();
 	private final AtomicLong submitEndNs = new AtomicLong();
 	private final AtomicLong presentStartNs = new AtomicLong();
@@ -69,6 +70,7 @@ final class PresentPipelineOrderTest {
 		@Override
 		public int present(VulkanAsyncPresenter.Jobs lane, VkQueue presentQueue, long swapchain, long semaphore,
 						   int imageIndex, long presentId) {
+			presentModes.add(lane.activePresentMode);
 			presentStartNs.set(System.nanoTime());
 			CountDownLatch entered = presentEntered;
 			if (entered != null) entered.countDown();
@@ -125,6 +127,25 @@ final class PresentPipelineOrderTest {
 		VulkanAsyncPresenter.useTestHooks(null, null);
 		VulkanAsyncPresenter.resetForTest();
 		setCaptureConfig(null);
+	}
+
+	@Test
+	void presentationModeIsSnapshottedPerFrameAndClearedForFixedSurfaces() throws InterruptedException {
+		presentEntered = new CountDownLatch(1);
+		presentGate = new CountDownLatch(1);
+		int mailbox = org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_MAILBOX_KHR;
+		int immediate = org.lwjgl.vulkan.KHRSurface.VK_PRESENT_MODE_IMMEDIATE_KHR;
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 100L, 0, 0L, -1, 1L, mailbox);
+		try {
+			assertTrue(presentEntered.await(5, TimeUnit.SECONDS));
+			VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN, 101L, 1, 0L, -1, 2L, immediate);
+		} finally {
+			presentGate.countDown();
+		}
+		VulkanAsyncPresenter.awaitIdle();
+		VulkanAsyncPresenter.dispatch(null, null, SWAPCHAIN + 1, 102L, 0, 0L, -1, 0L);
+		VulkanAsyncPresenter.awaitIdle();
+		assertEquals(List.of(mailbox, immediate, -1), presentModes);
 	}
 
 	@Test

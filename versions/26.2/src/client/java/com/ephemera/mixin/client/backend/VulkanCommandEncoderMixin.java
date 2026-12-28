@@ -15,6 +15,7 @@ import com.ephemera.render.backend.VulkanEncoderBridge;
 import com.ephemera.render.backend.VulkanLowLatencyRuntime;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanModernCapabilities;
+import com.ephemera.render.backend.VulkanTimelinePacing;
 import com.ephemera.render.backend.VulkanRenderPassBridge;
 import com.ephemera.render.backend.VulkanSharedFence;
 import com.ephemera.render.backend.VulkanSubmissionSingleStage;
@@ -902,8 +903,8 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 	 */
 	@ModifyReturnValue(method = "commandBuffer", at = @At("RETURN"))
 	private VkCommandBuffer ephemera$onCommandBuffer(VkCommandBuffer cmd) {
-		VulkanNativeLowLatency.onRenderStart();
-		ephemera$writeFrameStartTimestamp(cmd);
+		boolean nativeReflex = VulkanNativeLowLatency.onRenderStart();
+		if (!nativeReflex || EPHEMERA$DIAG_TIMESTAMPS) ephemera$writeFrameStartTimestamp(cmd);
 		return cmd;
 	}
 
@@ -1025,13 +1026,19 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		ephemera$submitEnqueueNs[slot] = nowNs;
 		ephemera$submitWasTick[slot] = EphemeraPacerRuntime.frameHadGameTick();
 		ephemera$submitReflexWaited[slot] = ephemera$currentFrameReflexWaited;
-		ephemera$waitDepth = SubmitDepth.select(
+		int targetDepth = SubmitDepth.select(
 			EphemeraCommon.config().backendVulkanThroughputQueue,
 			VulkanModernCapabilities.modernSyncActive()
 				&& VulkanAsyncPresenter.isDeepPipeline()
 				&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.ULTRA
 				&& EphemeraPacerRuntime.isUncappedThroughputFrame(),
 			ephemera$currentFrameReflexWaited);
+		// Recheck live blockers at submit. A cap or mode switch can occur during input.
+		if (targetDepth == SubmitDepth.DEEP && VulkanNativeLowLatency.useSpareSlot()
+				&& EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			targetDepth = SubmitDepth.MAX;
+		}
+		ephemera$waitDepth = SubmitDepth.ramp(ephemera$waitDepth, targetDepth);
 		ephemera$currentFrameReflexWaited = false;
 		if (VulkanDiagTracker.ENABLED) {
 			ephemera$submitStartNs = nowNs;
@@ -1092,6 +1099,51 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		return completedSubmitIndex >= submitIndex;
 	}
 
+	@Unique
+	private boolean ephemera$pollTimeline(long submit, long deadline, long interval) {
+		long nextQuery = System.nanoTime();
+		while (true) {
+			long now = System.nanoTime();
+			if (now >= deadline) return false;
+			if (now >= nextQuery) {
+				if (ephemera$isSubmitCompleteNonBlocking(submit)) return true;
+				nextQuery = now + interval;
+			}
+			Thread.onSpinWait();
+		}
+	}
+
+	@Unique
+	private boolean ephemera$awaitTimelineSlot(long retire, long lastSubmit) {
+		var timing = VulkanNativeLowLatency.timelineEstimator();
+		// Only poll at a sustained high cadence and stop at the first completed value.
+		// A slower frame falls back to the driver with the remaining time budget.
+		long start = System.nanoTime();
+		boolean poll = timing == null ? VulkanNativeLowLatency.pollFastSlot() : timing.shouldPoll(start);
+		if (!poll || !ephemera$pollTimeline(retire, start + (timing == null ? 190_000L : 1_200_000L),
+				timing == null ? 17_000L : 25_000L)) {
+			long remaining = VulkanTimelinePacing.PRE_INPUT_WAIT_BUDGET_NS - (System.nanoTime() - start);
+			if (remaining <= 0L || !awaitSubmitCompletion(retire, remaining)) {
+				if (timing != null) timing.invalidateCompletion();
+				return false;
+			}
+		}
+		if (timing == null) return true;
+		long done = System.nanoTime();
+		long delay = timing.observeCompletion(start, done);
+		if (delay > 0L) {
+			long tickDeadline = EphemeraPacerRuntime.nextTickDeadlineNs();
+			if (tickDeadline < Long.MAX_VALUE) {
+				delay = Math.min(delay, Math.max(0L, tickDeadline - done - 250_000L));
+			}
+		}
+		if (delay > 0L && completedSubmitIndex < lastSubmit && VulkanAsyncPresenter.isSubmitted(lastSubmit)) {
+			// Stop immediately if the newer submission completes. Never wait for it to be published.
+			ephemera$pollTimeline(lastSubmit, done + delay, 30_000L);
+		}
+		return true;
+	}
+
 	@Override
 	public boolean ephemera$awaitPreFrameLowLatency(EphemeraConfig.VulkanLowLatencyMode mode, boolean nextFrameIsTick) {
 		long lastSubmit = currentSubmitIndex - 1L;
@@ -1116,6 +1168,51 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		}
 		if (mode != EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
 			return false;
+		}
+		if (VulkanDxgiAsyncPresenter.isPreInputRetirementEligible()) {
+			ephemera$currentFrameReflexWaited = false;
+			long budgetRemaining = VulkanTimelinePacing.PRE_INPUT_WAIT_BUDGET_NS
+				- VulkanDxgiAsyncPresenter.lastPreInputSlotWaitNs();
+			if (budgetRemaining <= 0L) {
+				return false;
+			}
+			int depth = SubmitDepth.ramp(ephemera$waitDepth, SubmitDepth.DEEP);
+			long retire = SubmitDepth.retireIndex(currentSubmitIndex + 1L, depth);
+			if (retire <= completedSubmitIndex || VulkanAsyncPresenter.isSubmitFailed()
+					|| !VulkanAsyncPresenter.isSubmitted(retire)) {
+				return false;
+			}
+			ephemera$inPreFrameLowLatency = true;
+			try {
+				long start = System.nanoTime();
+				long pollBudget = Math.min(VulkanDxgiAsyncPresenter.preInputRetirementPollNs(), budgetRemaining);
+				if (!ephemera$pollTimeline(retire, start + pollBudget, 17_000L)) {
+					long remaining = budgetRemaining - (System.nanoTime() - start);
+					if (remaining <= 0L || !awaitSubmitCompletion(retire, remaining)) {
+						VulkanDxgiAsyncPresenter.checkDevice(device.vkDevice());
+						return false;
+					}
+				}
+				return true;
+			} finally {
+				ephemera$inPreFrameLowLatency = false;
+			}
+		}
+		if (VulkanNativeLowLatency.timelinePacing()) {
+			// Wait before input for the slot needed at the end of this frame.
+			// Never advance past the submit depth the encoder can actually reach.
+			ephemera$currentFrameReflexWaited = false;
+			int depth = SubmitDepth.ramp(ephemera$waitDepth, VulkanNativeLowLatency.preInputDepth());
+			long retire = SubmitDepth.retireIndex(currentSubmitIndex + 1L, depth);
+			if (retire <= completedSubmitIndex || !VulkanAsyncPresenter.isSubmitted(retire)) {
+				return false;
+			}
+			ephemera$inPreFrameLowLatency = true;
+			try {
+				return ephemera$awaitTimelineSlot(retire, lastSubmit);
+			} finally {
+				ephemera$inPreFrameLowLatency = false;
+			}
 		}
 		VulkanReflexController ctrl = VulkanLowLatencyRuntime.controller();
 		// Publish previous frame's worker vkQueueSubmit2KHR arrival timestamp (and earlier frame if worker just finished).
@@ -1416,10 +1513,14 @@ abstract class VulkanCommandEncoderMixin implements VulkanEncoderBridge {
 		long awaitSubNs = 0L;
 		if (timeoutNs != 0L) {
 			// Never wait on a timeline value whose vkQueueSubmit2KHR is still queued on the worker.
-			long as0 = VulkanDiagTracker.ENABLED ? System.nanoTime() : 0L;
+			boolean recordSubWait = !ephemera$inPreFrameLowLatency && FrameStallDiagnostics.isEnabled() && RenderSystem.isOnRenderThread();
+			long as0 = (VulkanDiagTracker.ENABLED || recordSubWait) ? System.nanoTime() : 0L;
 			VulkanAsyncPresenter.awaitSubmitted(submitIndex);
-			if (VulkanDiagTracker.ENABLED) {
+			if (as0 != 0L) {
 				awaitSubNs = System.nanoTime() - as0;
+				if (recordSubWait && awaitSubNs > 0L) {
+					FrameStallDiagnostics.addFenceWaitNs(awaitSubNs);
+				}
 			}
 			// N-2 has usually retired already: one counter query skips MemoryStack + vkWaitSemaphores.
 			long completed = ephemera$querySubmitCounter();

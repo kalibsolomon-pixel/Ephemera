@@ -133,9 +133,9 @@ public final class RenderPlatform {
 	 * OpenGL blits after {@code GameRenderer.render()} so waiting before input would serialize CPU
 	 * rendering against DXGI without reducing mouse-to-render staleness.
 	 */
-	public static long awaitDxgiSlotBeforeInput() {
+	public static long awaitDxgiSlotBeforeInput(boolean uncappedGameplay) {
 		if (VulkanDxgiAsyncPresenter.isActive()) {
-			return VulkanDxgiAsyncPresenter.awaitNextSlotBeforeInput();
+			return VulkanDxgiAsyncPresenter.awaitNextSlotBeforeInput(uncappedGameplay);
 		}
 		return 0L;
 	}
@@ -150,8 +150,8 @@ public final class RenderPlatform {
 	}
 
 	/** Runs pre-input Vulkan low-latency sync (Reflex / Ultra); returns true if the render thread waited. */
-	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick) {
-		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick);
+	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick, boolean uncappedGameplay) {
+		return VulkanLowLatencyRuntime.awaitPreFrame(nextFrameIsTick, uncappedGameplay);
 	}
 
 	/** Instead of the above when the frame is capped. */

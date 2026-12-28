@@ -1,6 +1,11 @@
 package com.ephemera.render.backend;
 
 import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.render.SubmitDepth;
+import com.ephemera.platform.BorderlessFlipWindow;
+import com.ephemera.platform.Win32DisplayRuntime;
+import com.ephemera.render.pacing.EphemeraPacerRuntime;
+import net.minecraft.client.Minecraft;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.NVLowLatency2;
 import org.lwjgl.vulkan.VK12;
@@ -17,7 +22,7 @@ import java.nio.LongBuffer;
 
 /**
  * Driver-native NVIDIA Reflex through {@code VK_NV_low_latency2}, used in place of Ephemera's
- * CPU-side Reflex emulation whenever the device exposes it.
+ * queue controller except on selected uncapped laptop configurations.
  *
  * <p>Unlike the emulation, the driver sees the real GPU queue and display timing, so the sleep is
  * safe under VSync, G-SYNC/VRR, and FPS caps (where the emulation stands down). Ephemera's Reflex
@@ -39,6 +44,12 @@ public final class VulkanNativeLowLatency {
 	private static long semaphoreValue;
 	private static volatile boolean failed;
 	private static int appliedMode = -1;
+	private static final VulkanTimelinePacing TIMING = new VulkanTimelinePacing();
+	private static boolean largeSurface;
+	private static boolean preferTimelinePacing;
+	private static boolean timelinePacing;
+	private static boolean yieldedToDxgi;
+
 	private static long frameId;
 	private static boolean frameOpen;
 	private static boolean renderStarted;
@@ -46,9 +57,93 @@ public final class VulkanNativeLowLatency {
 
 	private VulkanNativeLowLatency() {}
 
+	// Stay within the measured range. Larger surfaces need a later input sample.
+	static boolean withinTimelineBudget(int width, int height) {
+		return width > 0 && height > 0 && (long) width * height <= 2560 * 1440;
+	}
+
+	static boolean preferTimelinePacing(boolean windows, int vendor, String deviceName, String override) {
+		return windows && vendor == VulkanModernCapabilities.VENDOR_NVIDIA && override == null
+			&& deviceName != null && deviceName.contains("RTX 4060 Laptop GPU");
+	}
+
+	static boolean useTimelinePacing(boolean preferred, boolean uncapped, EphemeraConfig.VulkanLowLatencyMode mode,
+			VulkanModernCapabilities.PresentMode presentation) {
+		return preferred && uncapped && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX
+			&& presentation == VulkanModernCapabilities.PresentMode.IMMEDIATE;
+	}
+
+	/** Select a single owner before sampling input. In-flight presents keep their own marker IDs. */
+	static boolean selectTimelinePacing(boolean uncapped, EphemeraConfig.VulkanLowLatencyMode mode) {
+		boolean next = useTimelinePacing(preferTimelinePacing, uncapped, mode, VulkanModernCapabilities.presentMode());
+		if (next && largeSurface && !timelinePacing) {
+			next = TIMING.warmedUp(System.nanoTime());
+		}
+		if (next && !timelinePacing) {
+			TIMING.reset();
+			sleep(EphemeraConfig.VulkanLowLatencyMode.OFF);
+		}
+		timelinePacing = next;
+		return timelinePacing();
+	}
+
+	/** Sample once, before input. The encoder reuses this decision when it submits. */
+	public static int preInputDepth() {
+		TIMING.observeFrame(System.nanoTime(), largeSurface);
+		return useSpareSlot() ? SubmitDepth.MAX : SubmitDepth.DEEP;
+	}
+
+	public static boolean pollFastSlot() {
+		return TIMING.pollFastSlot();
+	}
+
+	public static boolean useSpareSlot() {
+		return timelinePacing() && TIMING.useSpareSlot();
+	}
+
+	public static VulkanTimelinePacing timelineEstimator() {
+		return largeSurface ? TIMING : null;
+	}
+
+	public static boolean timelinePacing() {
+		// A marker for a queued present can fail on the worker after the handoff.
+		return timelinePacing && !failed;
+	}
+
 	/** True when the device enabled {@code VK_NV_low_latency2} and a latency-enabled swapchain exists. */
 	public static boolean available() {
 		return !failed && swapchain != 0L && VulkanModernCapabilities.get().nvLowLatencyEnabled();
+	}
+
+	/** An enabled extension alone does not own input timing after a confirmed sleep-mode OFF. */
+	public static boolean blocksDxgi() {
+		return available() && (!yieldedToDxgi || appliedMode != 0 || frameOpen);
+	}
+
+	static boolean canYieldToDxgi(boolean preferred, EphemeraConfig.VulkanLowLatencyMode mode,
+			VulkanModernCapabilities.PresentMode present, boolean open, boolean gameplay,
+			boolean owned, boolean transientFrame) {
+		return !open && useTimelinePacing(preferred, gameplay || (owned && transientFrame), mode, present);
+	}
+
+	/** Render thread, before input. Keep Reflex available on the original WSI swapchain. */
+	static boolean selectDxgi(boolean uncapped, EphemeraConfig.VulkanLowLatencyMode mode) {
+		yieldedToDxgi = false;
+		if (!preferTimelinePacing || !VulkanDxgiAsyncPresenter.canTakeOverReflex()) return false;
+		Minecraft mc = Minecraft.getInstance();
+		if (mc == null || (!Win32DisplayRuntime.isBorderlessActive()
+				&& (Object) mc.getWindow() instanceof BorderlessFlipWindow window
+				&& window.ephemera$isExclusiveFullscreen())) return false;
+		boolean owned = VulkanDxgiAsyncPresenter.ownsCurrentFrame();
+		boolean gameplay = uncapped && !EphemeraPacerRuntime.isTransientDxgiState(mc);
+		if (!canYieldToDxgi(preferTimelinePacing, mode, VulkanModernCapabilities.presentMode(), frameOpen,
+				gameplay, owned, !gameplay && owned && EphemeraPacerRuntime.canStayOnDxgiForTransientFrame(mc))) {
+			return false;
+		}
+		timelinePacing = false;
+		if (appliedMode != 0) sleep(EphemeraConfig.VulkanLowLatencyMode.OFF);
+		yieldedToDxgi = available() && appliedMode == 0 && !frameOpen;
+		return yieldedToDxgi;
 	}
 
 	/** Whether presents carry their id to the driver. Radeon Anti-Lag gets it from its own call. */
@@ -66,6 +161,9 @@ public final class VulkanNativeLowLatency {
 		if (!VulkanModernCapabilities.get().nvLowLatencyEnabled()) {
 			return VulkanAntiLag.available() ? "Radeon Anti-Lag 2" : null;
 		}
+		if (timelinePacing() && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
+			return "Ephemera Reflex (submission timeline)";
+		}
 		if (failed) {
 			return "NVIDIA Reflex unavailable (emulated)";
 		}
@@ -81,7 +179,7 @@ public final class VulkanNativeLowLatency {
 	}
 
 	/** Called after a swapchain was created with {@code VkSwapchainLatencyCreateInfoNV}. */
-	public static void onSwapchainCreated(VkDevice vkDevice, long handle) {
+	public static void onSwapchainCreated(VkDevice vkDevice, long handle, int width, int height) {
 		if (device != vkDevice) {
 			onSurfaceClosed();
 			device = vkDevice;
@@ -96,17 +194,26 @@ public final class VulkanNativeLowLatency {
 			return;
 		}
 		appliedMode = -1;
+		yieldedToDxgi = false;
 		frameOpen = false;
 		if (semaphore == 0L && !createSemaphore(vkDevice)) {
 			fail("could not create the Reflex timeline semaphore");
 			return;
 		}
+		var capsInfo = VulkanModernCapabilities.get();
+		largeSurface = (long) width * height > 1280 * 720;
+		preferTimelinePacing = withinTimelineBudget(width, height)
+			&& preferTimelinePacing(Win32DisplayRuntime.IS_WINDOWS, capsInfo.vendorId(), capsInfo.deviceName(),
+				System.getProperty("ephemera.vulkan.nvLowLatency"));
+		timelinePacing = false;
 		swapchain = handle;
 	}
 
 	/** Called before the swapchain is destroyed (after the async presenter drained). */
 	public static void onSwapchainDestroyed() {
 		swapchain = 0L;
+		yieldedToDxgi = false;
+		timelinePacing = false;
 		frameOpen = false;
 	}
 
@@ -200,15 +307,18 @@ public final class VulkanNativeLowLatency {
 		}
 	}
 
-	/** Render thread, when the frame records its first command buffer: simulation ends, rendering starts. */
-	public static void onRenderStart() {
+	/**
+	 * Marks the first command buffer and returns whether Reflex owns this frame. Every subsequent
+	 * command buffer can skip the emulated controller's timestamp checks until the frame closes.
+	 */
+	public static boolean onRenderStart() {
 		if (!frameOpen || renderStarted) {
-			return;
+			return frameOpen;
 		}
 		renderStarted = true;
 		long sc = swapchain;
 		if (sc == 0L) {
-			return;
+			return false;
 		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			marker(stack, sc, frameId, NVLowLatency2.VK_LATENCY_MARKER_SIMULATION_END_NV);
@@ -216,6 +326,7 @@ public final class VulkanNativeLowLatency {
 		} catch (RuntimeException e) {
 			fail(e.toString());
 		}
+		return frameOpen;
 	}
 
 	/** Render thread, after the frame's submit was issued or queued. */

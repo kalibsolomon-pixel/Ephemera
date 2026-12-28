@@ -99,7 +99,7 @@ public final class VulkanLowLatencyRuntime {
 		VulkanEncoderBridge enc = activeEncoder;
 		return wantsHardwareGpuTimestamps(
 			mode,
-			VulkanNativeLowLatency.available(),
+			VulkanNativeLowLatency.blocksDxgi(),
 			VulkanAntiLag.available(),
 			EphemeraPacerRuntime.isUncappedThroughputFrame(),
 			VulkanDxgiAsyncPresenter.ownsCurrentFrame(),
@@ -198,7 +198,7 @@ public final class VulkanLowLatencyRuntime {
 			return "n/a (OpenGL)";
 		}
 		String nativeLabel = VulkanNativeLowLatency.statusLabel(mode);
-		if (nativeLabel != null) {
+		if (nativeLabel != null && !VulkanDxgiAsyncPresenter.ownsCurrentFrame()) {
 			return nativeLabel;
 		}
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
@@ -215,14 +215,14 @@ public final class VulkanLowLatencyRuntime {
 		return mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA ? "Ultra 1-frame (emulated)" : "Ephemera Reflex (emulated)";
 	}
 
-	/** True when the driver paces frames itself, which stays safe under VSync, VRR, and FPS caps. */
+	/** Whether native NVIDIA Reflex is available, including Boost and capped play. */
 	public static boolean nativeActive() {
 		return VulkanNativeLowLatency.available();
 	}
 
 	/** True when the driver times the current frame. Radeon Anti-Lag leaves capped frames to the frame pacer. */
 	public static boolean driverPacesFrame() {
-		return VulkanNativeLowLatency.available()
+		return (VulkanNativeLowLatency.available() && !VulkanNativeLowLatency.timelinePacing())
 			|| (VulkanAntiLag.available() || VulkanAsyncPresenter.isDualQueueActive() || VulkanDxgiAsyncPresenter.ownsCurrentFrame())
 				&& EphemeraPacerRuntime.isUncappedThroughputFrame();
 	}
@@ -236,10 +236,24 @@ public final class VulkanLowLatencyRuntime {
 	 * Invoked inside {@code Minecraft.run()} immediately before {@code RenderSystem.pollEvents(...)}.
 	 * Returns {@code true} if the render thread waited on Vulkan GPU/queue sync.
 	 */
-	public static boolean awaitPreFrame(boolean nextFrameIsTick) {
+	public static boolean awaitPreFrame(boolean nextFrameIsTick, boolean uncappedGameplay) {
 		VulkanAntiLag.newFrame();
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		if (VulkanNativeLowLatency.available()) {
+			if (VulkanNativeLowLatency.selectDxgi(uncappedGameplay, mode)) {
+				awaitEmulated(mode, nextFrameIsTick, uncappedGameplay);
+				// The caller records only driver-owned waits as native Reflex pacing.
+				return false;
+			}
+			VulkanEncoderBridge encoder = activeEncoder;
+			boolean deep = uncappedGameplay && encoder != null && VulkanModernCapabilities.modernSyncActive()
+				&& EphemeraCommon.config().backendVulkanThroughputQueue && VulkanAsyncPresenter.isDeepPipeline()
+				&& !VulkanAsyncPresenter.isDualQueueActive() && !VulkanDxgiAsyncPresenter.ownsCurrentFrame();
+			if (VulkanNativeLowLatency.selectTimelinePacing(deep, mode)) {
+				encoder.ephemera$awaitPreFrameLowLatency(mode, false);
+				// No native Reflex markers or sleep on this frame.
+				return false;
+			}
 			// Runs for OFF too, so turning Reflex off reaches the driver.
 			return VulkanNativeLowLatency.sleep(mode);
 		}
@@ -248,6 +262,11 @@ public final class VulkanLowLatencyRuntime {
 			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
 			return VulkanAntiLag.sleep(backlogged);
 		}
+		return awaitEmulated(mode, nextFrameIsTick, uncappedGameplay);
+	}
+
+	private static boolean awaitEmulated(EphemeraConfig.VulkanLowLatencyMode mode, boolean nextFrameIsTick,
+			boolean uncappedGameplay) {
 		if (mode == null || mode == EphemeraConfig.VulkanLowLatencyMode.OFF) {
 			if (lastMode != EphemeraConfig.VulkanLowLatencyMode.OFF) {
 				reset();
@@ -263,6 +282,10 @@ public final class VulkanLowLatencyRuntime {
 		syncDxgiOwnershipState(dxgiOwned);
 		if (dxgiOwned && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX) {
 			VulkanEncoderBridge encoder = activeEncoder;
+			if (uncappedGameplay && encoder != null && VulkanDxgiAsyncPresenter.isPreInputRetirementEligible()) {
+				dxgiLastFrameReflexWaited = false;
+				return encoder.ephemera$awaitPreFrameLowLatency(mode, nextFrameIsTick);
+			}
 			boolean backlogged = encoder != null && encoder.ephemera$isGpuBacklogged();
 			if (!updateDxgiBacklogHysteresis(backlogged, VulkanDxgiAsyncPresenter.isLowFpsMode(), dxgiLastFrameReflexWaited)) {
 				dxgiLastFrameReflexWaited = false;

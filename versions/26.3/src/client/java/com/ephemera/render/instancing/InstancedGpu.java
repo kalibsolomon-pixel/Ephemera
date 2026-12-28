@@ -802,4 +802,19 @@ public final class InstancedGpu {
 	static @Nullable RenderType standardItemGlintType() {
 		return null;
 	}
+
+	/** Device teardown may bypass world unload and the normal per-frame retirement poll. */
+	public static void closeVulkanDevice() {
+		if (!"Vulkan".equals(backend)) return;
+		ParticleGpuSnapshot.invalidateAll();
+		InstanceBuffers.closeDevice();
+		if (arena != null) arena.close();
+		arena = null;
+		arenaSlice = null;
+		arenaVersion = 0L;
+		maxTexels = 0;
+		backend = "";
+		MODEL_PIPELINES.clear();
+		PARTICLE_PIPELINES.clear();
+	}
 }

@@ -10,12 +10,31 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TerrainSamplingTest {
 	@Test
+	void linearMipSamplerPreservesTheFourRotatedSamplesForBothLayers() {
+		for (float cutout : new float[]{0f, 0.5f}) {
+			String shader = VulkanMeshShaders.buildFragmentGlsl(cutout, null, true);
+			assertTrue(shader.contains(ShaderSourcePatcher.RGSS_LINEAR_MIPS));
+			assertTrue(shader.contains("textureLod(source, uv + offsets[i] * pixelSize, mipLevelExact)"));
+			assertTrue(shader.contains("rgssColor *= 0.25;"));
+			assertFalse(shader.contains("rgssColorHigh"));
+			assertTrue(shader.indexOf("if (blendFactor <= 0.0)") < shader.indexOf("rgssColor +="));
+			assertTrue(shader.indexOf("if (blendFactor >= 1.0)") > shader.indexOf("rgssColor +="));
+			assertFalse(VulkanMeshShaders.buildFragmentGlsl(cutout, null, false).contains(ShaderSourcePatcher.RGSS_LINEAR_MIPS));
+		}
+	}
+
+	@Test
 	void currentMinecraftTerrainSamplerMatchesOnceAndKeepsGradients() throws IOException {
 		String root = "/assets/minecraft/shaders/";
 		String fragment = readShader(root + "core/terrain.fsh");
 		String source = fragment.contains("minecraft:texture_sampling.glsl")
 			? readShader(root + "include/texture_sampling.glsl") : fragment;
 		String patched = ShaderSourcePatcher.patchTerrainSampling(source);
+		String linear = ShaderSourcePatcher.patchTerrainSampling(source, true);
+		assertTrue(linear.contains(ShaderSourcePatcher.RGSS_LINEAR_MIPS));
+		assertFalse(linear.contains("rgssColorHigh"));
+		String altered = source.replace("rgssColorLow *= 0.25;", "rgssColorLow *= customWeight;");
+		assertFalse(ShaderSourcePatcher.patchTerrainSampling(altered, true).contains(ShaderSourcePatcher.RGSS_LINEAR_MIPS));
 		assertNotSame(source, patched);
 		assertTrue(patched.contains("clamp(texelScreenSize, pixelSize * 0.00001, pixelSize)"));
 		assertTrue(patched.contains("return textureGrad(source, uv, du, dv);"));

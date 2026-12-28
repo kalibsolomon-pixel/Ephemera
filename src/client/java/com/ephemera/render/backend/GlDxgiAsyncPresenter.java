@@ -623,7 +623,10 @@ public final class GlDxgiAsyncPresenter {
 	private static void importSharedTextures(Win32DxgiFlipCore c, int width, int height) {
 		drainGlErrors();
 		int ring = c.ringSize();
-		long allocSize = (long) width * (long) height * 4L;
+		// EXT_external_objects_win32 specifies zero for compatibility when importing
+		// dedicated D3D11 images. The handle already describes the tiled allocation.
+		long allocSize = "NVIDIA Corporation".equals(GL11.glGetString(GL11.GL_VENDOR))
+			? 0L : (long) width * (long) height * 4L;
 		for (int i = 0; i < ring; i++) {
 			long ntHandle = c.sharedHandle(i);
 			int memObj = EXTMemoryObject.glCreateMemoryObjectsEXT();

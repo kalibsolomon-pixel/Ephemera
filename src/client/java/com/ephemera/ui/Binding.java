@@ -197,6 +197,7 @@ abstract class Binding<T> {
 		@Override
 		void set(T value) {
 			meta.handle.set(cfg, value);
+			if (meta.name.equals("backendVulkanMailboxUncapped")) cfg.confirmMailboxChoice();
 			ConfigStore.sanitize(cfg);
 		}
 

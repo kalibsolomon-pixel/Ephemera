@@ -66,7 +66,7 @@ public final class VulkanModernCapabilities {
 	/** One startup snapshot for device-extension negotiation and presenter selection. */
 	static final String DXGI_MODE = System.getProperty("ephemera.vulkan.dxgiPresent");
 
-
+	private static volatile boolean swapchainMaintenance1Enabled;
 	private static volatile Snapshot current = Snapshot.INACTIVE;
 	private static volatile boolean checkpointsBypassed;
 	private static volatile String bypassedCheckpointExt;
@@ -341,7 +341,13 @@ public final class VulkanModernCapabilities {
 				antiLagFeats.pNext(feats2.pNext());
 				feats2.pNext(antiLagFeats.address());
 			}
+			var maintenance = VulkanMailboxMonitor.queryFeature(stack, vkPhys, vendorId, deviceName, feats2,
+				physicalDevice.hasDeviceExtension(VulkanMailboxMonitor.EXTENSION));
 			VK12.vkGetPhysicalDeviceFeatures2(vkPhys, feats2);
+			if (maintenance != null && maintenance.swapchainMaintenance1()) {
+				extensions.add(VulkanMailboxMonitor.EXTENSION);
+				features.add(VulkanFeatureDefs.SWAPCHAIN_MAINTENANCE);
+			}
 
 			if (cfg.backendVulkanModernGpu && vk12Feats.drawIndirectCount()) {
 				features.add(DRAW_INDIRECT_COUNT_FEATURE);
@@ -426,6 +432,8 @@ public final class VulkanModernCapabilities {
 			features.remove(FIFO_LATEST_READY_FEATURE);
 			features.remove(PRESENT_ID_FEATURE);
 			features.remove(ANTI_LAG_FEATURE);
+			extensions.remove(VulkanMailboxMonitor.EXTENSION);
+			features.remove(VulkanFeatureDefs.SWAPCHAIN_MAINTENANCE);
 			nvLowLatency = false;
 			amdAntiLag = false;
 			meshEnabled = false;
@@ -452,6 +460,7 @@ public final class VulkanModernCapabilities {
 		current = snap;
 		externalMemoryWin32Enabled = extMemWin32;
 		addedExternalMemoryWin32 = extMemAdded;
+		swapchainMaintenance1Enabled = features.contains(VulkanFeatureDefs.SWAPCHAIN_MAINTENANCE);
 		meshEngineActive = false;
 		setPresentMode(PresentMode.UNKNOWN);
 
@@ -461,7 +470,7 @@ public final class VulkanModernCapabilities {
 			meshEnabled, taskEnabled, preferredMeshWg, maxMeshVerts, maxMeshPrims,
 			drawIndirectCount, fullScreenExclusive, extMemWin32, fifoLatestReady, nvLowLatency, amdAntiLag, subgroupBallot, taskSubgroupBallot);
 
-		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency || amdAntiLag);
+		return new ProbeResult(meshEnabled, taskEnabled, drawIndirectCount, fullScreenExclusive, fifoLatestReady, nvLowLatency || amdAntiLag, features.contains(VulkanFeatureDefs.SWAPCHAIN_MAINTENANCE));
 	}
 
 	/** Called if vkCreateDevice fails and we retry without optional modern extensions. */
@@ -483,6 +492,8 @@ public final class VulkanModernCapabilities {
 		features.remove(FIFO_LATEST_READY_FEATURE);
 		features.remove(PRESENT_ID_FEATURE);
 		features.remove(ANTI_LAG_FEATURE);
+		extensions.remove(VulkanMailboxMonitor.EXTENSION);
+		features.remove(VulkanFeatureDefs.SWAPCHAIN_MAINTENANCE);
 		Snapshot old = current;
 		current = new Snapshot(
 			old.initialized(), old.vendorId(), old.deviceName(), old.apiVersion(),
@@ -492,13 +503,28 @@ public final class VulkanModernCapabilities {
 		);
 		meshEngineActive = false;
 		externalMemoryWin32Enabled = false;
+		swapchainMaintenance1Enabled = false;
 		setPresentMode(PresentMode.UNKNOWN);
 	}
 
 	public record ProbeResult(boolean meshEnabled, boolean taskEnabled, boolean drawIndirectCount,
-							  boolean fullScreenExclusive, boolean fifoLatestReady, boolean driverLowLatency) {
+							  boolean fullScreenExclusive, boolean fifoLatestReady, boolean driverLowLatency, boolean maintenance) {
 		public boolean anyAdded() {
-			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive || fifoLatestReady || driverLowLatency;
+			return meshEnabled || taskEnabled || drawIndirectCount || fullScreenExclusive || fifoLatestReady || driverLowLatency || maintenance;
 		}
+	}
+
+	/** The atlas has linear mip filtering on this Vulkan path. Other GPUs keep explicit LOD blending. */
+	public static boolean useLinearTerrainMips() {
+		var gpu = current;
+		return gpu.initialized() && useLinearTerrainMips(gpu.vendorId(), gpu.deviceName());
+	}
+
+	static boolean useLinearTerrainMips(int vendor, String name) {
+		return vendor == VENDOR_NVIDIA && name != null && name.contains("RTX 4060 Laptop GPU");
+	}
+
+	public static boolean swapchainMaintenance1Enabled() {
+		return swapchainMaintenance1Enabled;
 	}
 }

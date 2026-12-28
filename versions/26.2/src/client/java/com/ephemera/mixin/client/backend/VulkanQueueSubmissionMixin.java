@@ -1,5 +1,7 @@
 package com.ephemera.mixin.client.backend;
 
+import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
+import com.ephemera.render.backend.VulkanNvDxgiHeartbeat;
 import com.ephemera.render.backend.VulkanSubmissionSingleStage;
 import com.ephemera.render.backend.VulkanSubmitGuard;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
@@ -8,6 +10,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
 import it.unimi.dsi.fastutil.objects.ReferenceArrayList;
 import java.util.List;
+import org.lwjgl.vulkan.VK10;
 import org.lwjgl.vulkan.VkQueue;
 import org.lwjgl.vulkan.VkSubmitInfo2;
 import org.spongepowered.asm.mixin.Final;
@@ -69,10 +72,12 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 	)
 	private int ephemera$checkSubmitResult(VkQueue queue, VkSubmitInfo2.Buffer submits, long fence,
 										   Operation<Integer> original) {
-		boolean timeSubmit = FrameStallDiagnostics.isEnabled() && RenderSystem.isOnRenderThread();
+		boolean onRenderThread = RenderSystem.isOnRenderThread();
+		boolean timeSubmit = FrameStallDiagnostics.isEnabled() && onRenderThread;
 		long t0 = timeSubmit ? System.nanoTime() : 0L;
+		int res;
 		try {
-			return VulkanSubmitGuard.submit(() -> original.call(queue, submits, fence));
+			res = VulkanSubmitGuard.submit(() -> original.call(queue, submits, fence));
 		} catch (Throwable t) {
 			this.ephemera$submitFailed = true;
 			this.closed = true;
@@ -82,6 +87,11 @@ abstract class VulkanQueueSubmissionMixin implements VulkanSubmissionSingleStage
 				FrameStallDiagnostics.addSubmitNs(System.nanoTime() - t0);
 			}
 		}
+		if (res == VK10.VK_SUCCESS && onRenderThread && VulkanNvDxgiHeartbeat.isRequested()
+				&& VulkanDxgiAsyncPresenter.isActive()) {
+			VulkanNvDxgiHeartbeat.noteGraphicsSubmit();
+		}
+		return res;
 	}
 
 	@Override

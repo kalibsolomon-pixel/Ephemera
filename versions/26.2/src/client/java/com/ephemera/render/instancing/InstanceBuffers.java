@@ -302,6 +302,20 @@ final class InstanceBuffers {
 		trimFree();
 	}
 
+	/** Vulkan buffer close enqueues destruction on the still-live command encoder. */
+	static void closeDevice() {
+		if (ParticleGpuFrame.gpu instanceof Slot current) POOL.retire(current);
+		ParticleGpuFrame.gpu = null;
+		for (Slot slot : UNFENCED_SLOTS) POOL.retire(slot);
+		UNFENCED_SLOTS.clear();
+		SNAPSHOTS_USED.clear();
+		POOL.enqueueForDeviceClose();
+		for (Slot slot : RETIRED_ARENAS) RETIREMENT.destroy(slot);
+		for (Slot slot : UNFENCED_ARENAS) RETIREMENT.destroy(slot);
+		RETIRED_ARENAS.clear();
+		UNFENCED_ARENAS.clear();
+	}
+
 	static void finish(Object gpu, boolean particles) {
 		if (gpu == null && UNFENCED_ARENAS.isEmpty() && UNFENCED_SLOTS.isEmpty()
 				&& (!particles || SNAPSHOTS_USED.isEmpty())) return;

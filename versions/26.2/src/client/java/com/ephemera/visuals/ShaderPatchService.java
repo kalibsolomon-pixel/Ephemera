@@ -4,6 +4,7 @@ import com.ephemera.EphemeraClient;
 import com.ephemera.core.config.EphemeraConfig;
 import com.ephemera.core.diagnostics.MixinHealth;
 import com.ephemera.core.visuals.ShaderSourcePatcher;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.terrain.gl.GlSingleMdiTerrain;
 import com.mojang.blaze3d.shaders.ShaderType;
 import net.minecraft.resources.Identifier;
@@ -67,7 +68,7 @@ public final class ShaderPatchService {
 					// (the near-fade rewrite keeps the visibility argument last either way).
 					if (nearFadePatchEnabled(VisualsRuntime.externalShadersActive())) {
 						patched = ShaderSourcePatcher.patchNearChunkFadeFragment(patched);
-						patched = ShaderSourcePatcher.patchTerrainSampling(patched);
+						patched = ShaderSourcePatcher.patchTerrainSampling(patched, VulkanModernCapabilities.useLinearTerrainMips());
 					}
 					source = patched;
 				}

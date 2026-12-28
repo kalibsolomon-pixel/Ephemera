@@ -2,6 +2,7 @@ package com.ephemera.render.terrain.vulkan;
 
 import com.ephemera.core.visuals.ShaderSourcePatcher;
 import com.ephemera.platform.RenderPlatform;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import java.nio.ByteBuffer;
 import java.nio.LongBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -1011,6 +1012,10 @@ final class VulkanMeshShaders {
 	 * applying Ephemera's {@link ShaderSourcePatcher}.
 	 */
 	static String buildFragmentGlsl(float alphaCutout, ShaderSourcePatcher.Options visualOptions) {
+		return buildFragmentGlsl(alphaCutout, visualOptions, VulkanModernCapabilities.useLinearTerrainMips());
+	}
+
+	static String buildFragmentGlsl(float alphaCutout, ShaderSourcePatcher.Options visualOptions, boolean hardwareMipBlend) {
 		String cutoutDefine = alphaCutout > 0.0f ? ("#define ALPHA_CUTOUT " + alphaCutout + "\n") : "";
 		String base = "#version 450\n" + cutoutDefine + """
 			layout(set = 0, binding = 1, std140) uniform Fog {
@@ -1087,15 +1092,16 @@ final class VulkanMeshShaders {
 			    vec2 dv = dFdy(uv);
 			    vec2 texelScreenSize = sqrt(du * du + dv * dv);
 			""" + ShaderSourcePatcher.RGSS_FOOTPRINT + """
-			    float mipLevelLow = floor(mipLevelExact);
-			    float mipLevelHigh = mipLevelLow + 1.0;
-			    float mipBlend = fract(mipLevelExact);
 			    const vec2 offsets[4] = vec2[](
 			        vec2(0.125, 0.375),
 			        vec2(-0.125, -0.375),
 			        vec2(0.375, -0.125),
 			        vec2(-0.375, 0.125)
 			    );
+			""" + (hardwareMipBlend ? ShaderSourcePatcher.RGSS_LINEAR_MIPS : """
+			    float mipLevelLow = floor(mipLevelExact);
+			    float mipLevelHigh = mipLevelLow + 1.0;
+			    float mipBlend = fract(mipLevelExact);
 			    vec4 rgssColorLow = vec4(0.0);
 			    vec4 rgssColorHigh = vec4(0.0);
 			    for (int i = 0; i < 4; ++i) {
@@ -1106,6 +1112,7 @@ final class VulkanMeshShaders {
 			    rgssColorLow *= 0.25;
 			    rgssColorHigh *= 0.25;
 			    vec4 rgssColor = mix(rgssColorLow, rgssColorHigh, mipBlend);
+			""") + """
 			    if (blendFactor >= 1.0) {
 			        return rgssColor;
 			    }

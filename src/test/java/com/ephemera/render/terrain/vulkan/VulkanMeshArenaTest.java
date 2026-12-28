@@ -177,7 +177,17 @@ final class VulkanMeshArenaTest {
 	}
 
 	private static long bytes(int distance, boolean discrete, long available, long limit) {
-		return (long) VulkanMeshArena.worldQuadCapacity(distance, discrete, available, limit) * MeshletBaker.BYTES_PER_QUAD;
+		return (long) VulkanMeshArena.worldQuadCapacity(distance, discrete, available, limit, false) * MeshletBaker.BYTES_PER_QUAD;
+	}
+
+	@Test
+	void firstTurnReservationRespectsBudgetDeviceAndStorageLimit() {
+		int quads = (int) (MIB / MeshletBaker.BYTES_PER_QUAD);
+		assertEquals(256 * quads, VulkanMeshArena.worldQuadCapacity(16, true, 4096 * MIB, 256 * MIB, true));
+		assertEquals(128 * quads, VulkanMeshArena.worldQuadCapacity(19, true, 4096 * MIB, 256 * MIB - 1, true));
+		assertEquals(64 * quads, VulkanMeshArena.worldQuadCapacity(16, true, 4096 * MIB - 1, 256 * MIB, true));
+		assertEquals(64 * quads, VulkanMeshArena.worldQuadCapacity(16, false, 4096 * MIB, 256 * MIB, true));
+		assertEquals(64 * quads, VulkanMeshArena.worldQuadCapacity(15, true, 4096 * MIB, 256 * MIB, true));
 	}
 
 	@Test

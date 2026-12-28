@@ -1,6 +1,6 @@
 --- client/java/com/ephemera/ui/Binding.java
 +++ client/java/com/ephemera/ui/Binding.java
-@@ -304,7 +304,14 @@
+@@ -305,7 +305,14 @@
  				if (Language.getInstance().has(override)) return Component.translatable(override);
  			}
  			Tooltip tooltip = access.ephemera$tooltip().apply(get());
@@ -16,7 +16,7 @@
  		}
  
  		@Override
-@@ -319,11 +326,7 @@
+@@ -320,11 +327,7 @@
  
  		@Override
  		void set(T value) {

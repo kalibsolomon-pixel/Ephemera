@@ -109,6 +109,7 @@ public final class EphemeraPacerRuntime {
 	private static long renderOffsetNs;
 	private static float renderOffsetTicks;
 	private static long timeToNextTickNs = Long.MAX_VALUE;
+	private static long nextTickDeadlineNs = Long.MAX_VALUE;
 	private static boolean vsyncBypassLogged;
 	private static int rasterFrames;
 	private static boolean refreshLockLogged;
@@ -567,12 +568,17 @@ public final class EphemeraPacerRuntime {
 		return timeToNextTickNs;
 	}
 
+	/** Monotonic nanoTime deadline of the next 20 Hz game tick, or {@link Long#MAX_VALUE} when unknown. */
+	public static long nextTickDeadlineNs() {
+		return nextTickDeadlineNs;
+	}
+
 	/**
 	 * Called inside {@code Minecraft.run()} immediately BEFORE {@code RenderSystem.pollEvents(...)}.
 	 * Runs Vulkan Reflex / Ultra pre-input sync before polling OS events so mouse input is sampled
 	 * once right after any GPU wait. The emulated Reflex only runs on uncapped, non-VSync frames
 	 * (never colliding with VBlank or Ephemera's two-stage FPS cap pacer); driver-native NVIDIA
-	 * Reflex sees the display and queue itself, so it runs on every frame.
+	 * Reflex remains available for capped frames even on adapters using the submission timeline when uncapped.
 	 */
 	public static void onBeforeInputPoll(Minecraft mc) {
 		long beforeInputNow = System.nanoTime();
@@ -625,17 +631,24 @@ public final class EphemeraPacerRuntime {
 				}
 			}
 		}
-		if (!cappedOrVsync && mc != null && mc.isWindowActive() && !RenderPlatform.isWindowMinimized(mc)) {
-			RenderPlatform.awaitDxgiSlotBeforeInput();
+		boolean foregroundUncapped = !cappedOrVsync && mc != null && mc.isWindowActive()
+			&& !RenderPlatform.isWindowMinimized(mc);
+		boolean uncappedInLevel = foregroundUncapped && mc.level != null && !mc.isPaused()
+			&& !CaptureOptimizationService.isCaptureActive();
+		boolean uncappedGameplay = uncappedInLevel && !isTransientDxgiState(mc);
+		if (foregroundUncapped) {
+			RenderPlatform.awaitDxgiSlotBeforeInput(uncappedGameplay);
 		}
 		// Only the emulated Vulkan queue controller consumes tick predictions. In particular
 		// OpenGL needn't query the tick rate, cap and capture state twice per frame.
 		if (RenderPlatform.isVulkanNativeLowLatencyActive()) {
 			// A capable swapchain still needs the OFF transition sent to the driver.
 			// Only a successful Reflex wait owns timing for the rest of this frame.
+			long untilTick = uncappedInLevel ? nsUntilNextGameTick(mc) : Long.MAX_VALUE;
+			nextTickDeadlineNs = untilTick < Long.MAX_VALUE ? System.nanoTime() + untilTick : Long.MAX_VALUE;
 			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
-			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false);
+			nativeReflexPacedFrame = RenderPlatform.awaitVulkanLowLatencyPreFrame(false, uncappedInLevel);
 			PerformanceRecorder.exit();
 			if (refStart != 0L) {
 				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);
@@ -655,7 +668,7 @@ public final class EphemeraPacerRuntime {
 			boolean nextTickSoon = untilTick <= frameLeadWindowNs;
 			long refStart = FrameStallDiagnostics.isEnabled() ? System.nanoTime() : 0L;
 			PerformanceRecorder.enter(FrameRecorder.WAIT);
-			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon);
+			RenderPlatform.awaitVulkanLowLatencyPreFrame(nextTickSoon, uncappedGameplay);
 			PerformanceRecorder.exit();
 			if (refStart != 0L) {
 				FrameStallDiagnostics.addReflexWaitNs(System.nanoTime() - refStart);

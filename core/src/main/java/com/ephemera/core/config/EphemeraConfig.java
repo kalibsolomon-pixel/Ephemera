@@ -39,6 +39,21 @@ public final class EphemeraConfig {
 	public VulkanLowLatencyMode backendVulkanLowLatency = VulkanLowLatencyMode.REFLEX;
 	/** Prefer tear-free uncapped VK_PRESENT_MODE_MAILBOX_KHR over IMMEDIATE when VSync is off. */
 	public boolean backendVulkanMailboxUncapped = true;
+	// The settings screen and surface selector both see the live value. A save
+	// triggered by another option must not make a display-specific workaround permanent.
+	transient boolean mailboxAutoDisabled;
+
+	public void disableMailboxForSession() {
+		if (backendVulkanMailboxUncapped) {
+			mailboxAutoDisabled = true;
+			backendVulkanMailboxUncapped = false;
+		}
+	}
+
+	public void confirmMailboxChoice() {
+		mailboxAutoDisabled = false;
+	}
+
 	/** Opt in to VBlank-paced Latest Ready when VSync is off and Mailbox is unavailable. */
 	public boolean backendVulkanTearFreeUncapped = false;
 	/**

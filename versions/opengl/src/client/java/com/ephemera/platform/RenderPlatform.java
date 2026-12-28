@@ -26,12 +26,12 @@ public final class RenderPlatform {
 	// These two versions have no Vulkan.
 	public static boolean awaitVulkanAcquireReady() { return false; }
 	/** Pre-input wait is a no-op on OpenGL (blits after render, so CPU rendering overlaps DXGI). */
-	public static long awaitDxgiSlotBeforeInput() {
+	public static long awaitDxgiSlotBeforeInput(boolean uncappedGameplay) {
 		return 0L;
 	}
 	public static boolean isVulkanAsyncPresentActive() { return false; }
 	public static void holdVulkanPresentSpinUntil(long deadlineNs) {}
-	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick) { return false; }
+	public static boolean awaitVulkanLowLatencyPreFrame(boolean nextFrameIsTick, boolean uncappedGameplay) { return false; }
 	public static void skipVulkanLowLatencyPreFrame() {}
 	public static boolean isVulkanNativeLowLatencyActive() { return false; }
 	public static long vulkanEstimatedGpuBusyNs() { return 0L; }

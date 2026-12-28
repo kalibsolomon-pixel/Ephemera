@@ -17,6 +17,7 @@ import com.ephemera.render.pacing.CaptureOptimizationService;
 import com.ephemera.render.pacing.EphemeraPacerRuntime;
 import com.ephemera.render.pacing.FrameStallDiagnostics;
 import com.ephemera.render.backend.VulkanDiagTracker;
+import com.ephemera.render.backend.VulkanMailboxMonitor;
 import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanQueueWait;
@@ -126,6 +127,7 @@ abstract class VulkanGpuSurfaceMixin {
 	@Unique private long ephemera$presentStartNs;
 	@Unique private boolean ephemera$uncappedMode;
 	@Unique private final LatestReadyOverlap ephemera$overlap = new LatestReadyOverlap();
+	@Unique private VulkanMailboxMonitor ephemera$mailboxMonitor;
 	/** Which acquire semaphores are free; sized lazily to {@code acquireSemaphores}. */
 	@Unique private AcquireSemaphorePool ephemera$semaphores;
 	/** Acquired images no blit will consume: their semaphores are waited on at the next drain. */
@@ -330,6 +332,7 @@ abstract class VulkanGpuSurfaceMixin {
 
 	@Unique
 	private void ephemera$drainAsyncBeforeDestroy() {
+		ephemera$mailboxMonitor = null;
 		ephemera$dxgiActiveThisFrame = false;
 		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
@@ -615,7 +618,7 @@ abstract class VulkanGpuSurfaceMixin {
 			|| swapchain == 0L
 			|| ephemera$isExclusiveFullscreen()
 			|| CaptureOptimizationService.isCaptureActive()
-			|| (VulkanNativeLowLatency.available()
+			|| (VulkanNativeLowLatency.blocksDxgi()
 				&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.OFF)
 			|| EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
 		if (nativeRequired) {
@@ -695,7 +698,7 @@ abstract class VulkanGpuSurfaceMixin {
 		if (CaptureOptimizationService.isCaptureActive()) return "capture";
 		Minecraft mc = Minecraft.getInstance();
 		if (mc != null && com.ephemera.platform.RenderPlatform.isWindowMinimized(mc)) return "minimized";
-		if (VulkanNativeLowLatency.available()
+		if (VulkanNativeLowLatency.blocksDxgi()
 			&& EphemeraCommon.config().backendVulkanLowLatency != EphemeraConfig.VulkanLowLatencyMode.OFF) return "nvReflex";
 		if (EphemeraCommon.config().backendVulkanLowLatency == EphemeraConfig.VulkanLowLatencyMode.ULTRA) return "ultra";
 		if (EphemeraPacerRuntime.isUserGameplayFpsCapActive(mc)) return "userCap";
@@ -769,6 +772,13 @@ abstract class VulkanGpuSurfaceMixin {
 		int effectiveMode = VulkanModernCapabilities.useLatestReady(requested, mailbox, canFifoLatestReady,
 			EphemeraCommon.config().backendVulkanTearFreeUncapped, benchmark)
 			? KHRPresentModeFifoLatestReady.VK_PRESENT_MODE_FIFO_LATEST_READY_KHR : requestedMode;
+		var gpu = VulkanModernCapabilities.get();
+		boolean monitor = EphemeraCommon.config().backendVulkanMailboxUncapped
+			&& requested == VulkanModernCapabilities.PresentMode.MAILBOX && mailbox
+			&& VulkanMailboxMonitor.supported(Win32DisplayRuntime.IS_WINDOWS, gpu.vendorId(), gpu.deviceName(),
+				exclusive, EphemeraCommon.config().backendVulkanTearFreeUncapped,
+				supportedPresentModes.contains(GpuSurface.PresentMode.IMMEDIATE));
+		var candidate = monitor ? new VulkanMailboxMonitor() : null;
 		if (effectiveMode != requestedMode) {
 			createInfo.presentMode(effectiveMode);
 		}
@@ -781,18 +791,35 @@ abstract class VulkanGpuSurfaceMixin {
 					.fullScreenExclusive(EXTFullScreenExclusive.VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT);
 				createInfo.pNext(fseInfo.address());
 			}
+			long baseChain = createInfo.pNext();
+			if (candidate != null) candidate.prepare(vkDevice, createInfo, stack, disallowFse, ephemera$lastSurfaceMinImages);
 			long withoutLatency = createInfo.pNext();
 			boolean latencySwapchain = VulkanNativeLowLatency.wantsLatencySwapchain();
+			VkSwapchainLatencyCreateInfoNV latencyInfo = null;
 			if (latencySwapchain) {
 				// Lets the driver pace this swapchain with NVIDIA Reflex (VK_NV_low_latency2).
-				VkSwapchainLatencyCreateInfoNV latencyInfo = VkSwapchainLatencyCreateInfoNV.calloc(stack)
+				latencyInfo = VkSwapchainLatencyCreateInfoNV.calloc(stack)
 					.sType$Default()
 					.pNext(withoutLatency)
 					.latencyModeEnable(true);
 				createInfo.pNext(latencyInfo.address());
 			}
 			int res = original.call(vkDevice, createInfo, allocator, pSwapchain);
-			if (res != VK12.VK_SUCCESS && latencySwapchain) {
+			// A failed creation retires oldSwapchain. Never retry with a retired handle
+			// or mask a terminal device/surface failure as an optional feature failure.
+			boolean retry = createInfo.oldSwapchain() == 0L && res != VK12.VK_ERROR_DEVICE_LOST
+				&& res != KHRSurface.VK_ERROR_SURFACE_LOST_KHR;
+			if (res != VK12.VK_SUCCESS && retry && candidate != null && candidate.mode() >= 0) {
+				VulkanModernCapabilities.LOGGER.warn("Dynamic presentation unavailable ({}), retrying fixed Mailbox", res);
+				candidate.useFixedMode();
+				withoutLatency = baseChain;
+				createInfo.presentMode(effectiveMode);
+				if (latencyInfo != null) latencyInfo.pNext(baseChain);
+				else createInfo.pNext(baseChain);
+				res = original.call(vkDevice, createInfo, allocator, pSwapchain);
+			}
+			if (res != VK12.VK_SUCCESS && latencySwapchain && createInfo.oldSwapchain() == 0L
+					&& res != VK12.VK_ERROR_DEVICE_LOST && res != KHRSurface.VK_ERROR_SURFACE_LOST_KHR) {
 				VulkanNativeLowLatency.disable("latency-enabled swapchain creation returned " + res);
 				latencySwapchain = false;
 				createInfo.pNext(withoutLatency);
@@ -800,9 +827,10 @@ abstract class VulkanGpuSurfaceMixin {
 			}
 			if (res == VK12.VK_SUCCESS) VulkanNativeLowLatency.onDevice(vkDevice);
 			if (res == VK12.VK_SUCCESS && latencySwapchain) {
-				VulkanNativeLowLatency.onSwapchainCreated(vkDevice, pSwapchain.get(pSwapchain.position()));
+				VulkanNativeLowLatency.onSwapchainCreated(vkDevice, pSwapchain.get(pSwapchain.position()), createInfo.imageExtent().width(), createInfo.imageExtent().height());
 			}
 			if (res == VK12.VK_SUCCESS) {
+				ephemera$mailboxMonitor = candidate;
 				var configuredMode = VulkanModernCapabilities.PresentMode.fromVulkan(effectiveMode);
 				ephemera$effectiveFifoLatestReady = configuredMode == VulkanModernCapabilities.PresentMode.FIFO_LATEST_READY;
 				boolean immediate = supportedPresentModes.contains(GpuSurface.PresentMode.IMMEDIATE);
@@ -827,6 +855,7 @@ abstract class VulkanGpuSurfaceMixin {
 			return res;
 		} finally {
 			createInfo.pNext(prevPNext);
+			createInfo.presentMode(requestedMode);
 		}
 	}
 
@@ -932,8 +961,11 @@ abstract class VulkanGpuSurfaceMixin {
 		ephemera$dxgiActiveThisFrame = false;
 		ephemera$dxgiBlitRecorded = false;
 		ephemera$dxgiSlot = -1;
-		// Coalesce capture transitions on the render thread and reconfigure only if desired image count changes.
 		boolean captureNow = CaptureOptimizationService.isCaptureActive();
+		if (ephemera$mailboxMonitor != null) {
+			ephemera$mailboxMonitor.observe(startNs, !captureNow && !swapchainOutOfDate && !swapchainSuboptimal && swapchain != 0L);
+		}
+		// Coalesce capture transitions on the render thread and reconfigure only if desired image count changes.
 		if (captureNow != ephemera$lastCaptureActive && ephemera$lastSurfaceMinImages > 0 && swapchain != 0L && !swapchainOutOfDate) {
 			ephemera$lastCaptureActive = captureNow;
 			int desired = CapturePacingPolicy.preferredVulkanSwapchainImages(
@@ -1411,7 +1443,8 @@ abstract class VulkanGpuSurfaceMixin {
 			int semIdx = outstanding < desired ? ephemera$reserveAcquireSemaphore(pool) : -1;
 			VulkanAsyncPresenter.refreshArrivalRecording();
 			VulkanAsyncPresenter.dispatch(device.vkDevice(), presentQueue, swapchain, presentSem, imgIdx,
-				semIdx >= 0 ? acquireSemaphores[semIdx] : 0L, semIdx, VulkanNativeLowLatency.takePresentId());
+				semIdx >= 0 ? acquireSemaphores[semIdx] : 0L, semIdx, VulkanNativeLowLatency.takePresentId(),
+				ephemera$mailboxMonitor == null ? -1 : ephemera$mailboxMonitor.mode());
 			if (semIdx >= 0) {
 				outstanding++;
 			}
@@ -1450,24 +1483,25 @@ abstract class VulkanGpuSurfaceMixin {
 	)
 	private int ephemera$tagReflexPresent(VkQueue queue, VkPresentInfoKHR info, Operation<Integer> original) {
 		long presentId = VulkanNativeLowLatency.takePresentId();
-		if (presentId == 0L) {
-			return original.call(queue, info);
-		}
-		if (!VulkanNativeLowLatency.chainsPresentIds()) {
-			VulkanNativeLowLatency.markPresent(presentId, true);
+		int mode = ephemera$mailboxMonitor == null ? -1 : ephemera$mailboxMonitor.mode();
+		boolean tagId = presentId != 0 && VulkanNativeLowLatency.chainsPresentIds();
+		if (mode < 0 && !tagId) {
+			if (presentId != 0L) VulkanNativeLowLatency.markPresent(presentId, true);
 			return original.call(queue, info);
 		}
 		long prevPNext = info.pNext();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			VkPresentIdKHR ids = VkPresentIdKHR.calloc(stack)
-				.sType$Default()
-				.pNext(prevPNext)
-				.swapchainCount(1)
-				.pPresentIds(stack.longs(presentId));
-			info.pNext(ids.address());
-			VulkanNativeLowLatency.markPresent(presentId, true);
+			if (tagId) {
+				info.pNext(VkPresentIdKHR.calloc(stack).sType$Default().pNext(prevPNext)
+					.swapchainCount(1).pPresentIds(stack.longs(presentId)).address());
+			}
+			if (mode >= 0) {
+				info.pNext(org.lwjgl.vulkan.VkSwapchainPresentModeInfoKHR.calloc(stack).sType$Default()
+					.pNext(info.pNext()).pPresentModes(stack.ints(mode)).address());
+			}
+			if (presentId != 0L) VulkanNativeLowLatency.markPresent(presentId, true);
 			int res = original.call(queue, info);
-			VulkanNativeLowLatency.markPresent(presentId, false);
+			if (tagId) VulkanNativeLowLatency.markPresent(presentId, false);
 			return res;
 		} finally {
 			info.pNext(prevPNext);

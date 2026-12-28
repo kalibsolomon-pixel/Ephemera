@@ -8,6 +8,7 @@ import org.lwjgl.vulkan.VkPhysicalDeviceMeshShaderFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentIdFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceVulkan12Features;
+import org.lwjgl.vulkan.VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR;
 
 /** Optional Vulkan device features Ephemera enables, built with the 26.3 feature-struct API. */
 public final class VulkanFeatureDefs {
@@ -37,6 +38,13 @@ public final class VulkanFeatureDefs {
 	private static final VulkanPNextStruct ANTI_LAG_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceAntiLagFeaturesAMD.class);
 	public static final VulkanFeature ANTI_LAG = new VulkanFeature(
 		ANTI_LAG_FEATURES, "antiLag", VkPhysicalDeviceAntiLagFeaturesAMD.ANTILAG
+	);
+
+	private static final VulkanPNextStruct SWAPCHAIN_FEATURES = new VulkanPNextStruct(
+		VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR.class
+	);
+	public static final VulkanFeature SWAPCHAIN_MAINTENANCE = new VulkanFeature(
+		SWAPCHAIN_FEATURES, "swapchainMaintenance1", VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR.SWAPCHAINMAINTENANCE1
 	);
 
 	private VulkanFeatureDefs() {}

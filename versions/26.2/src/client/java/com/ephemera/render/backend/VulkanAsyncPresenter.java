@@ -21,6 +21,7 @@ import org.lwjgl.vulkan.VK12;
 import org.lwjgl.vulkan.VkDevice;
 import org.lwjgl.vulkan.VkPresentIdKHR;
 import org.lwjgl.vulkan.VkPresentInfoKHR;
+import org.lwjgl.vulkan.VkSwapchainPresentModeInfoKHR;
 import org.lwjgl.vulkan.VkQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -252,6 +253,9 @@ public final class VulkanAsyncPresenter {
 		final int[] imageIndex = new int[RING_CAP];
 		final long[] acquireSem = new long[RING_CAP];
 		final long[] presentId = new long[RING_CAP];
+		final int[] presentMode = new int[RING_CAP];
+		/** Worker-owned snapshot. Never consult the render thread's current surface from the worker. */
+		int activePresentMode;
 		final long[] requiredSubmit = new long[RING_CAP];
 		/** Worker-owned VkPresentInfoKHR block, see {@link #PRESENT_BLOCK_SIZE}. */
 		long presentBlock;
@@ -268,7 +272,9 @@ public final class VulkanAsyncPresenter {
 	private static final int ACQUIRE_INDEX_OFFSET = PRESENT_INDEX_OFFSET + 4;
 	private static final int PRESENT_ID_STRUCT_OFFSET = (ACQUIRE_INDEX_OFFSET + 4 + 7) & ~7;
 	private static final int PRESENT_ID_VALUE_OFFSET = (PRESENT_ID_STRUCT_OFFSET + VkPresentIdKHR.SIZEOF + 7) & ~7;
-	private static final int PRESENT_BLOCK_SIZE = PRESENT_ID_VALUE_OFFSET + 8;
+	private static final int PRESENT_MODE_OFFSET = PRESENT_ID_VALUE_OFFSET + 8;
+	private static final int PRESENT_MODE_VALUE_OFFSET = PRESENT_MODE_OFFSET + VkSwapchainPresentModeInfoKHR.SIZEOF;
+	private static final int PRESENT_BLOCK_SIZE = PRESENT_MODE_VALUE_OFFSET + 4;
 
 	/** Queue and swapchain calls the workers make. Replaced only by tests. */
 	interface Backend {
@@ -296,7 +302,13 @@ public final class VulkanAsyncPresenter {
 			MemoryUtil.memPutLong(block + PRESENT_SWAPCHAIN_OFFSET, swapchain);
 			MemoryUtil.memPutInt(block + PRESENT_INDEX_OFFSET, imageIndex);
 			MemoryUtil.memPutLong(block + PRESENT_ID_VALUE_OFFSET, presentId);
-			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, presentId != 0L && VulkanNativeLowLatency.chainsPresentIds() ? block + PRESENT_ID_STRUCT_OFFSET : 0L);
+			long next = presentId != 0L && VulkanNativeLowLatency.chainsPresentIds() ? block + PRESENT_ID_STRUCT_OFFSET : 0L;
+			if (lane.activePresentMode >= 0) {
+				MemoryUtil.memPutInt(block + PRESENT_MODE_VALUE_OFFSET, lane.activePresentMode);
+				MemoryUtil.memPutAddress(block + PRESENT_MODE_OFFSET + VkSwapchainPresentModeInfoKHR.PNEXT, next);
+				next = block + PRESENT_MODE_OFFSET;
+			}
+			MemoryUtil.memPutAddress(block + VkPresentInfoKHR.PNEXT, next);
 			VulkanNativeLowLatency.markPresent(presentId, true);
 			int result = KHRSwapchain.nvkQueuePresentKHR(queue, block);
 			VulkanNativeLowLatency.markPresent(presentId, false);
@@ -484,6 +496,13 @@ public final class VulkanAsyncPresenter {
 	public static void dispatch(VkDevice device, VkQueue presentQueue, long swapchain,
 								long presentSemaphore, int presentImageIndex,
 								long acquireSemaphore, int acquireSemaphoreIndex, long presentId) {
+		dispatch(device, presentQueue, swapchain, presentSemaphore, presentImageIndex, acquireSemaphore,
+			acquireSemaphoreIndex, presentId, -1);
+	}
+
+	public static void dispatch(VkDevice device, VkQueue presentQueue, long swapchain,
+								long presentSemaphore, int presentImageIndex,
+								long acquireSemaphore, int acquireSemaphoreIndex, long presentId, int presentMode) {
 		checkAsyncError();
 		if (acquireSemaphore != 0L && !ACQUIRES.offer(acquireSemaphoreIndex)) {
 			throw new IllegalStateException("Too many swapchain images acquired ahead");
@@ -500,6 +519,7 @@ public final class VulkanAsyncPresenter {
 		jobs.imageIndex[i] = presentImageIndex;
 		jobs.acquireSem[i] = acquireSemaphore;
 		jobs.presentId[i] = presentId;
+		jobs.presentMode[i] = presentMode;
 		jobs.requiredSubmit[i] = lastEnqueuedSubmitIndex;
 		presentEnqueuedSeq++;
 		publishSlot(presentLane);
@@ -834,7 +854,7 @@ public final class VulkanAsyncPresenter {
 		EphemeraConfig.VulkanLowLatencyMode mode = EphemeraCommon.config().backendVulkanLowLatency;
 		boolean need = mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX
 			|| mode == EphemeraConfig.VulkanLowLatencyMode.ULTRA;
-		if (need && (VulkanNativeLowLatency.available() || VulkanAntiLag.available())) {
+		if (need && (VulkanNativeLowLatency.blocksDxgi() || VulkanAntiLag.available())) {
 			need = false;
 		}
 		recordSubmitArrivals = need;
@@ -1292,6 +1312,7 @@ public final class VulkanAsyncPresenter {
 			} else {
 				long t0 = System.nanoTime();
 				long c0 = VulkanDiagTracker.ENABLED ? Win32DisplayRuntime.currentThreadCycles() : 0L;
+				jobs.activePresentMode = jobs.presentMode[i];
 				presRes = backend.present(jobs, queue, jobs.swapchain[i], jobs.presentSem[i], jobs.imageIndex[i], jobs.presentId[i]);
 				presNs = System.nanoTime() - t0;
 				if (VulkanDiagTracker.ENABLED) {
@@ -1378,6 +1399,8 @@ public final class VulkanAsyncPresenter {
 			MemoryUtil.memPutInt(ids + VkPresentIdKHR.STYPE, KHRPresentId.VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
 			MemoryUtil.memPutInt(ids + VkPresentIdKHR.SWAPCHAINCOUNT, 1);
 			MemoryUtil.memPutAddress(ids + VkPresentIdKHR.PPRESENTIDS, block + PRESENT_ID_VALUE_OFFSET);
+			VkSwapchainPresentModeInfoKHR.create(block + PRESENT_MODE_OFFSET).sType$Default()
+				.pPresentModes(MemoryUtil.memIntBuffer(block + PRESENT_MODE_VALUE_OFFSET, 1));
 			lane.presentBlock = block;
 		}
 		return block;

@@ -34,6 +34,8 @@ abstract class VulkanInstanceMixin {
 			&& supportedExtensions.contains(KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
 			enabledExtensions.add(KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
 			VulkanModernCapabilities.noteSurfaceCapabilities2Enabled();
+			String maintenance = org.lwjgl.vulkan.KHRSurfaceMaintenance1.VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
+			if (com.ephemera.render.backend.VulkanMailboxMonitor.wantsSurfaceMaintenance1() && supportedExtensions.contains(maintenance)) enabledExtensions.add(maintenance);
 		}
 		return original.call(debugVerbosity, useLabels, supportedExtensions, enabledExtensions);
 	}

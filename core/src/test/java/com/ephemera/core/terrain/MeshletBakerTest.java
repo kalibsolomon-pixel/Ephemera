@@ -29,6 +29,60 @@ final class MeshletBakerTest {
 	}
 
 	@Test
+	void packingAcceptsClosedBoundsAndRoundsHalfStepsTowardPositiveInfinity() {
+		var baker = new MeshletBaker();
+		var layer = baker.beginLayer(0, 1, null);
+		for (int i = 0; i < 4; i++) {
+			layer.putVertex(-2f, 18f, -1.5f / 1024f, 42, 0.5f / 32768f, 1.9999f, 255, 0);
+		}
+		assertEquals(1, layer.endLayer());
+		var packed = baker.finishPooled(0, 0, 0);
+		try {
+			assertEquals(0x4800F800, packed.quadWords[0]);
+			assertEquals(0x00FFFFFF, packed.quadWords[1]);
+			assertEquals(42, packed.quadWords[2]);
+			assertEquals(0xFFFD0001, packed.quadWords[3]);
+		} finally {
+			MeshletBaker.recycle(packed);
+		}
+	}
+
+	@Test
+	void invalidVertexRejectsTheEntireLayer() {
+		var baker = new MeshletBaker();
+		for (int field = 0; field < 5; field++) {
+			float min = field < 3 ? -2f : 0f;
+			float max = field < 3 ? 18f : 1.9999f;
+			for (float bad : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
+					Math.nextDown(min), Math.nextUp(max)}) {
+				float[] v = new float[5];
+				v[field] = bad;
+				baker.beginSection();
+				var layer = baker.beginLayer(0, 1, null);
+				for (int i = 0; i < 3; i++) layer.putVertex(0, 0, 0, 0, 0, 0, 0, 0);
+				layer.putVertex(v[0], v[1], v[2], 0, v[3], v[4], 0, 0);
+				assertEquals(0, layer.endLayer());
+				assertNull(baker.finishPooled(0, 0, 0));
+			}
+		}
+	}
+
+	@Test
+	void lightCoordinatesMustEachFitOneByte() {
+		var baker = new MeshletBaker();
+		for (int invalid : new int[] {-1, 256, Integer.MIN_VALUE}) {
+			for (boolean sky : new boolean[] {false, true}) {
+				baker.beginSection();
+				var layer = baker.beginLayer(0, 1, null);
+				for (int i = 0; i < 4; i++) {
+					layer.putVertex(0, 0, 0, 0, 0, 0, sky ? 0 : invalid, sky ? invalid : 0);
+				}
+				assertEquals(0, layer.endLayer());
+			}
+		}
+	}
+
+	@Test
 	void packsRoundTripVerticesAndSplitsInto32QuadMeshlets() {
 		SectionVertexBaker vb = new SectionVertexBaker();
 		ByteBuffer solid = blockQuads(70, 0f, 0f, 0f);

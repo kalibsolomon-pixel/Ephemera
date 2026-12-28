@@ -1,6 +1,7 @@
 package com.ephemera.mixin.common;
 
 import java.util.concurrent.atomic.AtomicReference;
+import net.minecraft.CrashReport;
 import net.minecraft.ReportedException;
 import org.junit.jupiter.api.Test;
 
@@ -40,6 +41,9 @@ class WaveNPalettedContainerLockTest {
 
 	@Test
 	void crossThreadContentionThrowsOnBothThreads() throws InterruptedException {
+		// The first ReportedException probes system hardware. Keep that one-time
+		// Windows initialization outside the five-second deadlock check.
+		CrashReport.preload();
 		DummyContainer container = new DummyContainer();
 		container.acquire();
 

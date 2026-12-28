@@ -457,7 +457,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 					}
 					mc.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
 					mc.options.guiScale().set(3);
-					mc.options.renderDistance().set(VISTA_RD);
+					setRenderDistance(mc, VISTA_RD);
 					mc.gui.setScreen(null);
 					// The copied benchmark world uses commands to drive the workload. Logging
 					// every teleport, fill and summon can block the render thread on file I/O.
@@ -497,7 +497,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 			case SCENE1_SETUP -> {
 				mc.gui.setScreen(null);
-				mc.options.renderDistance().set(VISTA_RD);
+				setRenderDistance(mc, VISTA_RD);
 				if (mc.player != null) {
 					mc.player.absSnapTo(0.5, 128.0, 0.5, 0.0f, 16.0f);
 				}
@@ -556,7 +556,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case SCENE2_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(16);
+					setRenderDistance(mc, 16);
 					return;
 				}
 				if (phaseTicks < 6) {
@@ -620,7 +620,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 			case SCENE3_SETUP -> {
 				// Chunk streaming / meshing burst: jump 384 blocks away at VISTA_RD and measure full chunk build + 1% lows!
-				mc.options.renderDistance().set(VISTA_RD);
+				setRenderDistance(mc, VISTA_RD);
 				send(mc, "kill @e[type=!player]");
 				send(mc, "tp @s 384.5 135.0 384.5 45 20");
 				chunkBurstStartNs = now;
@@ -645,7 +645,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 				}
 			}
 			case SCENE4_SETUP -> {
-				mc.options.renderDistance().set(16);
+				setRenderDistance(mc, 16);
 				if (mc.player != null) {
 					inventoryOpenStartNs = System.nanoTime();
 					mc.gui.setScreen(new InventoryScreen(mc.player));
@@ -675,7 +675,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case G1_MOUSE_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(VISTA_RD);
+					setRenderDistance(mc, VISTA_RD);
 					return;
 				}
 				if (phaseTicks < 6) {
@@ -710,7 +710,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case G2_FLUID_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(16);
+					setRenderDistance(mc, 16);
 					return;
 				}
 				if (phaseTicks < 6) {
@@ -770,7 +770,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case G3_FLIGHT_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(VISTA_RD);
+					setRenderDistance(mc, VISTA_RD);
 					return;
 				}
 				if (phaseTicks < 6) {
@@ -810,7 +810,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case G4_WORLDGEN_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(16);
+					setRenderDistance(mc, 16);
 					return;
 				}
 				if (phaseTicks < 6) {
@@ -852,7 +852,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case SERVER_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(10);
+					setRenderDistance(mc, 10);
 				} else if (phaseTicks >= 6 && arenaLoaded(mc)) {
 					if (WATER) setupWater(mc);
 					else setupServer(mc);
@@ -889,7 +889,7 @@ public final class BenchProbeClient implements ClientModInitializer {
 			case PVP_ARENA_SETUP -> {
 				if (phaseTicks == 1) {
 					mc.gui.setScreen(null);
-					mc.options.renderDistance().set(10);
+					setRenderDistance(mc, 10);
 				} else if (phaseTicks >= 6 && arenaLoaded(mc)) {
 					setupPvpArena(mc);
 					enter(Phase.PVP_DUEL_SETUP, now);
@@ -1741,6 +1741,13 @@ public final class BenchProbeClient implements ClientModInitializer {
 			}
 		}
 		return count;
+	}
+
+	private static void setRenderDistance(Minecraft mc, int chunks) {
+		mc.options.renderDistance().set(chunks);
+		// Changing the option outside the video settings screen leaves the integrated
+		// server using the player's old chunk radius until the client sends its options.
+		mc.options.broadcastOptions();
 	}
 
 	private static void send(Minecraft mc, String cmd) {

@@ -17,9 +17,11 @@
  															Set<String> supportedExtensions,
  															Set<String> enabledExtensions,
  															Operation<VulkanDebug> original) {
-@@ -35,6 +35,6 @@
+@@ -35,8 +35,8 @@
  			enabledExtensions.add(KHRGetSurfaceCapabilities2.VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
  			VulkanModernCapabilities.noteSurfaceCapabilities2Enabled();
+ 			String maintenance = org.lwjgl.vulkan.KHRSurfaceMaintenance1.VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME;
+ 			if (com.ephemera.render.backend.VulkanMailboxMonitor.wantsSurfaceMaintenance1() && supportedExtensions.contains(maintenance)) enabledExtensions.add(maintenance);
  		}
 -		return original.call(debugVerbosity, useLabels, supportedExtensions, enabledExtensions);
 +		return original.call(debugVerbosity, supportedExtensions, enabledExtensions);

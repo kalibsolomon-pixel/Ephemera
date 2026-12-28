@@ -54,8 +54,8 @@ out vec4 overlayColor;
 
 out vec2 texCoord0;
 
-ivec2 ephemeraShorts(uint packed) {
-    return ivec2(int(packed << 16u) >> 16, int(packed) >> 16);
+ivec2 ephemeraShorts(uint pairBits) {
+    return ivec2(int(pairBits << 16u) >> 16, int(pairBits) >> 16);
 }
 
 void main() {

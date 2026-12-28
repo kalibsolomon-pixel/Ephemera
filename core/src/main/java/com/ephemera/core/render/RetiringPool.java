@@ -90,6 +90,18 @@ public final class RetiringPool<T> {
 		free.clear();
 	}
 
+	/**
+	 * Transfers all returned slots to the backend destruction queue at device close.
+	 * Only valid when destroy() itself defers freeing resources until GPU users retire.
+	 */
+	public void enqueueForDeviceClose() {
+		for (T slot : retiring) retirement.destroy(slot);
+		for (T slot : free) retirement.destroy(slot);
+		live -= retiring.size() + free.size();
+		retiring.clear();
+		free.clear();
+	}
+
 	public int live() {
 		return live;
 	}

@@ -41,6 +41,26 @@ final class RetiringPoolTest {
 	}
 
 	@Test
+	void deviceCloseReleasesBothFreeAndPendingSlotsWithoutWaiting() {
+		var pool = pool(2);
+		Slot free = new Slot(64);
+		Slot pending = new Slot(128);
+		pending.fence = Long.MAX_VALUE;
+		pool.created();
+		pool.created();
+		pool.retire(free);
+		pool.retire(pending);
+		pool.poll();
+		assertEquals(1, pool.busy());
+		assertEquals(1, pool.freeCount());
+		pool.enqueueForDeviceClose();
+		assertTrue(free.destroyed);
+		assertTrue(pending.destroyed);
+		assertEquals(0, pool.live());
+		assertNull(pool.acquire(s -> true));
+	}
+
+	@Test
 	void slotIsReusedOnlyAfterItsFenceSignals() {
 		RetiringPool<Slot> pool = pool(4);
 		assertNull(pool.acquire(s -> true));

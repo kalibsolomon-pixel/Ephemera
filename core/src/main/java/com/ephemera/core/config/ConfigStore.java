@@ -88,7 +88,13 @@ public final class ConfigStore {
 				Files.createDirectories(parent);
 			}
 			Path tmp = path.resolveSibling(path.getFileName().toString() + ".tmp");
-			Files.writeString(tmp, GSON.toJson(config) + "\n", StandardCharsets.UTF_8);
+			Object saved = config;
+			if (config.mailboxAutoDisabled) {
+				var snapshot = GSON.toJsonTree(config).getAsJsonObject();
+				snapshot.addProperty("backendVulkanMailboxUncapped", true);
+				saved = snapshot;
+			}
+			Files.writeString(tmp, GSON.toJson(saved) + "\n", StandardCharsets.UTF_8);
 			try {
 				Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
 			} catch (AtomicMoveNotSupportedException e) {

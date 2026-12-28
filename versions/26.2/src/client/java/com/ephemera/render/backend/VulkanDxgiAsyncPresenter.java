@@ -1,5 +1,8 @@
 package com.ephemera.render.backend;
 
+import com.ephemera.EphemeraCommon;
+import com.ephemera.core.config.EphemeraConfig;
+import com.ephemera.core.render.SubmitDepth;
 import com.ephemera.platform.RenderPlatform;
 import com.ephemera.core.pacing.VulkanTrialGuard;
 import com.ephemera.platform.Win32DisplayRuntime;
@@ -62,7 +65,11 @@ public final class VulkanDxgiAsyncPresenter {
 	private static final VulkanTrialGuard TRIAL = new VulkanTrialGuard();
 	private static final boolean ENABLED = Platform.get() == Platform.WINDOWS
 		&& (AUTO || com.ephemera.core.pacing.DxgiOwnershipPolicy.isRequested(PROP));
-	private static final int MAX_QUEUED_PROP = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued", 2);
+	private static final Integer MAX_QUEUED_OVERRIDE = Integer.getInteger("ephemera.vulkan.dxgiMaxQueued");
+	private static final boolean NV_PREIN_RETIRE_REQUESTED = Platform.get() == Platform.WINDOWS
+		&& Boolean.getBoolean("ephemera.vulkan.nvDxgiPreInRetire");
+	private static final boolean DXGI_ASYNC_SUBMIT = Boolean.getBoolean("ephemera.vulkan.dxgiAsyncSubmit");
+	private static final long MAX_PREIN_RETIRE_PIXELS = 3_686_400L;
 	private static final boolean WORKER_TIMELINE =
 		!"false".equalsIgnoreCase(System.getProperty("ephemera.vulkan.dxgiWorkerTimeline", "true"));
 	private static final int DEFAULT_MAX_FRAME_LATENCY = 2;
@@ -168,6 +175,11 @@ public final class VulkanDxgiAsyncPresenter {
 	private static long diagLastReportNs;
 	private static long diagFrames;
 	private static long diagVkWaitNs;
+	private static int activeMaxQueued = 2;
+	private static boolean activeNvPreInRetire;
+	// Render thread only. Consumed once by prepareFrame, never inherited by the next frame.
+	private static boolean retireBeforeInput;
+	private static long lastPreInputSlotWaitNs;
 
 	private VulkanDxgiAsyncPresenter() {}
 
@@ -190,8 +202,20 @@ public final class VulkanDxgiAsyncPresenter {
 
 	public static boolean isEnabled() {
 		return ENABLED && !permanentFallback
+			// Preserve sticky ownership through pause and focus changes. Once WSI owns
+			// the window again, do not restart a failed NVIDIA heartbeat trial.
+			&& (owningCurrentFrame || !activeNvPreInRetire || !VulkanNvDxgiHeartbeat.retiredForDevice(vkDevice))
 			&& VulkanModernCapabilities.externalMemoryWin32Enabled()
 			&& VulkanModernCapabilities.modernSyncActive();
+	}
+
+	static boolean canTakeOverReflex() {
+		return NV_PREIN_RETIRE_REQUESTED && VulkanNvDxgiHeartbeat.isRequested() && WORKER_TIMELINE
+			&& !DXGI_ASYNC_SUBMIT && Win32DxgiFlipCore.preInputWaitEnabled()
+			&& VulkanModernCapabilities.swapchainMaintenance1Enabled() && isEnabled()
+			&& SubmitDepth.ALLOWED && EphemeraCommon.config().backendVulkanThroughputQueue
+			&& VulkanLowLatencyRuntime.hasEncoder() && !CaptureOptimizationService.isCaptureActive()
+			&& (cooldownUntilNs == 0L || System.nanoTime() >= cooldownUntilNs);
 	}
 
 	public static boolean isActive() {
@@ -201,7 +225,7 @@ public final class VulkanDxgiAsyncPresenter {
 
 	/** True while a prior generation's imported Vulkan surfaces await timeline completion for deferred cleanup. */
 	public static boolean hasRetiredImports() {
-		return retiredImports != null;
+		return retiredImports != null || VulkanNvDxgiHeartbeat.hasRetiredGenerations();
 	}
 
 	/** True only while DXGI actively owns the current frame (false during native WSI fallback/capped/unfocused frames). */
@@ -222,6 +246,7 @@ public final class VulkanDxgiAsyncPresenter {
 	static long cachedCompletedD3dFence() { Win32DxgiFlipCore c = core; return c != null ? c.cachedCompletedFence() : -1L; }
 
 	private static void setOwningCurrentFrame(boolean owned) {
+		if (!owned) retireBeforeInput = false;
 		if (owningCurrentFrame != owned) {
 			owningCurrentFrame = owned;
 			VulkanLowLatencyRuntime.onPresentationPathChanged();
@@ -233,7 +258,54 @@ public final class VulkanDxgiAsyncPresenter {
 	 * advance, and mouse consumption so copy-queue backpressure never makes aim or animation
 	 * timestamps stale. Never mutates {@code lastPrepareNs} or disables DXGI on failure.
 	 */
-	public static long awaitNextSlotBeforeInput() {
+	static int resolveMaxQueued(int vendorId, boolean discrete, int ringSize, int width, int height,
+								Integer maxQueuedOverride, boolean nvPreInRetireRequested,
+								boolean workerTimeline, boolean asyncSubmit) {
+		int def = (vendorId == VulkanModernCapabilities.VENDOR_NVIDIA && discrete
+			&& nvPreInRetireRequested && workerTimeline && !asyncSubmit
+			&& ringSize >= 8 && (long) width * height <= MAX_PREIN_RETIRE_PIXELS) ? 3 : 2;
+		int raw = maxQueuedOverride != null ? maxQueuedOverride : def;
+		return Math.max(2, Math.min(ringSize - 1, raw));
+	}
+
+	static int resolveMaxFrameLatency(int vendorId, boolean discrete, int ringSize, int width, int height,
+									  boolean nvPreInRetireRequested, boolean workerTimeline, boolean asyncSubmit) {
+		return (vendorId == VulkanModernCapabilities.VENDOR_NVIDIA && discrete
+			&& nvPreInRetireRequested && workerTimeline && !asyncSubmit
+			&& ringSize >= 8 && (long) width * height <= MAX_PREIN_RETIRE_PIXELS) ? 3 : DEFAULT_MAX_FRAME_LATENCY;
+	}
+
+	public static long lastPreInputSlotWaitNs() {
+		return lastPreInputSlotWaitNs;
+	}
+
+	static boolean canRetireBeforeInput(boolean uncappedGameplay, EphemeraConfig.VulkanLowLatencyMode mode,
+			boolean deepQueue, boolean lowFps, boolean healthy, int width, int height) {
+		return uncappedGameplay && mode == EphemeraConfig.VulkanLowLatencyMode.REFLEX && deepQueue
+			&& !lowFps && healthy && width > 0 && height > 0 && (long) width * height <= MAX_PREIN_RETIRE_PIXELS;
+	}
+
+	/** A kernel wait parks the core and wakes it late. Poll through a normal frame, then fall back to the driver. */
+	static long retirementPollNs(int width, int height) {
+		return (long) width * height > 921_600L ? 1_200_000L : 600_000L;
+	}
+
+	public static long preInputRetirementPollNs() {
+		Win32DxgiFlipCore c = core;
+		return c == null ? 0L : retirementPollNs(c.width(), c.height());
+	}
+
+	public static boolean isPreInputRetirementEligible() {
+		return retireBeforeInput;
+	}
+
+	static int frameQueueLimit(int configured, boolean managed, boolean retire) {
+		return managed && !retire ? 2 : configured;
+	}
+
+	public static long awaitNextSlotBeforeInput(boolean uncappedGameplay) {
+		retireBeforeInput = false;
+		lastPreInputSlotWaitNs = 0L;
 		if (!Win32DxgiFlipCore.preInputWaitEnabled()) {
 			return 0L;
 		}
@@ -241,10 +313,17 @@ public final class VulkanDxgiAsyncPresenter {
 		if (c == null || !owningCurrentFrame || permanentFallback || c.hasFailed()) {
 			return 0L;
 		}
+		if (activeNvPreInRetire && VulkanLowLatencyRuntime.hasEncoder() && !VulkanNativeLowLatency.blocksDxgi()) {
+			EphemeraConfig config = EphemeraCommon.config();
+			boolean deep = SubmitDepth.select(config.backendVulkanThroughputQueue,
+				VulkanAsyncPresenter.isDeepPipeline(), false) == SubmitDepth.DEEP;
+			retireBeforeInput = canRetireBeforeInput(uncappedGameplay, config.backendVulkanLowLatency,
+				deep, c.isLowFpsMode(), VulkanNvDxgiHeartbeat.isHealthyForCurrentDevice(vkDevice), c.width(), c.height());
+		}
 		long nextSeq = renderSeq + 1L;
 		int slot = (int) ((nextSeq - 1L) & c.ringMask());
 		long prevSeq = slotLastSeq[slot];
-		int maxQueued = Math.max(2, Math.min(c.ringSize() - 1, MAX_QUEUED_PROP));
+		int maxQueued = frameQueueLimit(activeMaxQueued, activeNvPreInRetire, retireBeforeInput);
 		boolean slotReady = c.isSlotImmediatelyReady(nextSeq, prevSeq, maxQueued);
 		// Zero-JNI fast exit on CPU-bound frames where the next slot is already free and retired.
 		if (slotReady && !B1_EXPERIMENT_ACTIVE) {
@@ -315,6 +394,7 @@ public final class VulkanDxgiAsyncPresenter {
 				}
 			}
 		}
+		lastPreInputSlotWaitNs = queueWaitedNs;
 		return queueWaitedNs + b1WaitedNs;
 	}
 
@@ -357,6 +437,7 @@ public final class VulkanDxgiAsyncPresenter {
 	/** Marks the current frame as native WSI and disarms any pending DXGI child-window show. */
 	public static void noteNativeFrame() {
 		setOwningCurrentFrame(false);
+		VulkanNvDxgiHeartbeat.noteNativePresent();
 		lastPreInputExitNs = 0L;
 		ewmaPreInputIntervalNs = 0L;
 		Win32DxgiFlipCore c = core;
@@ -400,6 +481,7 @@ public final class VulkanDxgiAsyncPresenter {
 
 	/** Render thread: non-blocking poll promoting GPU-completed Vulkan frames to {@code Ephemera-DxgiPresent}. */
 	public static void pollReadyFrames() {
+		VulkanNvDxgiHeartbeat.tryReapRetired();
 		if (retiredImports != null) {
 			tryReapRetiredImports(null);
 		}
@@ -438,6 +520,7 @@ public final class VulkanDxgiAsyncPresenter {
 	 * Returns slot index {@code >= 0}, or {@code -1} to fall back to native Vulkan WSI.
 	 */
 	public static int prepareFrame(long windowHandle, VulkanDevice device, int width, int height) {
+		VulkanNvDxgiHeartbeat.tryReapRetired();
 		// Always reap any retired Vulkan imports even after permanentFallback so VRAM and child
 		// handles are freed as soon as the GPU finishes (required before vkDestroyDevice).
 		if (retiredImports != null && !tryReapRetiredImports(device != null ? device.vkDevice() : null)) {
@@ -482,13 +565,16 @@ public final class VulkanDxgiAsyncPresenter {
 				return -1;
 			}
 			c = core;
+		} else if (!owningCurrentFrame) {
+			VulkanNvDxgiHeartbeat.onSafeBoundary(device);
 		}
 
 		c.syncChildVisibility();
 		long nextSeq = renderSeq + 1L;
 		int slot = (int) ((nextSeq - 1L) & c.ringMask());
 		long prevSeq = slotLastSeq[slot];
-		int maxQueued = Math.max(2, Math.min(c.ringSize() - 1, MAX_QUEUED_PROP));
+		int maxQueued = frameQueueLimit(activeMaxQueued, activeNvPreInRetire, retireBeforeInput);
+		retireBeforeInput = false;
 
 		long t0 = DIAG ? System.nanoTime() : 0L;
 		boolean ready;
@@ -545,6 +631,7 @@ public final class VulkanDxgiAsyncPresenter {
 		if (DIAG) {
 			diagVkWaitNs += System.nanoTime() - t0;
 		}
+		if (activeNvPreInRetire) c.updateVulkanFrameLatency(maxQueued);
 		setOwningCurrentFrame(true);
 		return slot;
 	}
@@ -611,6 +698,10 @@ public final class VulkanDxgiAsyncPresenter {
 			}
 		}
 		c.syncChildVisibility();
+		if (VulkanNvDxgiHeartbeat.isRequested()) {
+			VulkanNvDxgiHeartbeat.maybeBeat(ownerDevice,
+				!VulkanAsyncPresenter.isSubmitFailed() && VulkanAsyncPresenter.isIdle());
+		}
 
 		if (DIAG) {
 			diagFrames++;
@@ -860,18 +951,20 @@ public final class VulkanDxgiAsyncPresenter {
 		if (core != null || workerHook != null) {
 			destroyInternal(true, true);
 		}
-		if (LINGERING_VULKAN_HOOKS.isEmpty()) {
-			return;
-		}
-		long deadline = System.nanoTime() + Math.max(0L, waitNs);
-		for (WorkerTimelineHook hook : LINGERING_VULKAN_HOOKS) {
-			long rem = Math.max(0L, deadline - System.nanoTime());
-			if (hook.closeVulkanAccess(rem)) {
-				LINGERING_VULKAN_HOOKS.remove(hook);
-			} else {
-				throw new IllegalStateException(
-					"DXGI presenter worker is still executing a Vulkan semaphore call; aborting unsafe Vulkan teardown");
+		if (!LINGERING_VULKAN_HOOKS.isEmpty()) {
+			long deadline = System.nanoTime() + Math.max(0L, waitNs);
+			for (WorkerTimelineHook hook : LINGERING_VULKAN_HOOKS) {
+				long rem = Math.max(0L, deadline - System.nanoTime());
+				if (hook.closeVulkanAccess(rem)) {
+					LINGERING_VULKAN_HOOKS.remove(hook);
+				} else {
+					throw new IllegalStateException(
+						"DXGI presenter worker is still executing a Vulkan semaphore call; aborting unsafe Vulkan teardown");
+				}
 			}
+		}
+		if (VulkanNvDxgiHeartbeat.isRequested()) {
+			VulkanNvDxgiHeartbeat.ensureStoppedForShutdown(waitNs);
 		}
 	}
 
@@ -923,8 +1016,10 @@ public final class VulkanDxgiAsyncPresenter {
 
 	/** Full shutdown cleanup (call from {@code VulkanGpuSurface.close()}). */
 	public static void destroy() {
+		VkDevice closingDev = ownerDevice != null ? ownerDevice.vkDevice() : vkDevice;
 		boolean skipQueueWait = VulkanAsyncPresenter.isWorkerTimedOut() || VulkanAsyncPresenter.isGpuDrainTimedOut();
 		destroyInternal(false, skipQueueWait);
+		VulkanNvDxgiHeartbeat.destroyForDevice(closingDev, VulkanQueueWait.TEARDOWN_WAIT_NS);
 		if (retiredImports != null) {
 			if (!tryReapRetiredImports(null) && !skipQueueWait && VulkanAsyncPresenter.isIdle()) {
 				// Surface is shutting down cleanly before VkDevice destruction; give pending
@@ -957,6 +1052,8 @@ public final class VulkanDxgiAsyncPresenter {
 			VkPhysicalDevice phys = dev.getPhysicalDevice();
 
 			long vkLuid;
+			int vendorId;
+			boolean discrete;
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				// 1. Verify Vulkan physical device LUID for exact same-GPU D3D11 pairing.
 				VkPhysicalDeviceIDProperties idProps = VkPhysicalDeviceIDProperties.calloc(stack).sType$Default();
@@ -964,10 +1061,10 @@ public final class VulkanDxgiAsyncPresenter {
 					.sType$Default()
 					.pNext(idProps.address());
 				VK11.vkGetPhysicalDeviceProperties2(phys, props2);
-				int vendorId = props2.properties().vendorID();
+				vendorId = props2.properties().vendorID();
+				discrete = props2.properties().deviceType() == VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 				if (!com.ephemera.core.pacing.DxgiOwnershipPolicy.vulkanAllowed(PROP, vendorId,
-						props2.properties().deviceType() == VK10.VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
-						props2.properties().deviceNameString())) {
+						discrete, props2.properties().deviceNameString())) {
 					LOGGER.info("Vulkan DXGI selection declined {}. Using native WSI.", props2.properties().deviceNameString());
 					permanentFallback = true;
 					return false;
@@ -1043,10 +1140,20 @@ public final class VulkanDxgiAsyncPresenter {
 
 			int vkSigInt = chooseSignalInterval(ring);
 			boolean vkSigBefore = chooseSignalBeforePresent(ring);
+			int maxQ = resolveMaxQueued(vendorId, discrete, ring, width, height,
+				MAX_QUEUED_OVERRIDE, NV_PREIN_RETIRE_REQUESTED, WORKER_TIMELINE, DXGI_ASYNC_SUBMIT);
+			int maxLat = resolveMaxFrameLatency(vendorId, discrete, ring, width, height,
+				NV_PREIN_RETIRE_REQUESTED, WORKER_TIMELINE, DXGI_ASYNC_SUBMIT);
 			Win32DxgiFlipCore newCore = new Win32DxgiFlipCore(
 				"Vulkan", hwnd, vkLuid, width, height, DIAG, hook,
-				DEFAULT_MAX_FRAME_LATENCY, vkSigInt, vkSigBefore);
+				maxLat, vkSigInt, vkSigBefore);
 			core = newCore;
+			// The ring survives same-size-class resizes. Check the live pixel count at each frame.
+			activeNvPreInRetire = NV_PREIN_RETIRE_REQUESTED && vendorId == VulkanModernCapabilities.VENDOR_NVIDIA
+				&& discrete && WORKER_TIMELINE && !DXGI_ASYNC_SUBMIT && ring >= 8
+				&& (MAX_QUEUED_OVERRIDE == null || MAX_QUEUED_OVERRIDE >= 3);
+			activeMaxQueued = activeNvPreInRetire && MAX_QUEUED_OVERRIDE == null ? 3 : maxQ;
+			retireBeforeInput = false;
 			vkImages = new long[ring];
 			vkMemories = new long[ring];
 			slotLastSeq = new long[ring];
@@ -1056,10 +1163,11 @@ public final class VulkanDxgiAsyncPresenter {
 			nextToDxgi = 1L;
 
 			importSharedTextures(newCore, dev, phys, width, height);
+			VulkanNvDxgiHeartbeat.ensureInitialized(device, vendorId, discrete);
 			if (AUTO) LOGGER.info("Vulkan DXGI auto selected a discrete Radeon RX and verified same-adapter imports");
 
 			LOGGER.info("Enabled Windows async Vulkan->DXGI Flip-Model presenter ({}x{}, ring={}, maxQ={}, maxLat={}, sigInt={}, sigBeforePres={}, workerTimeline={}, catchupUs={}, catchupRatio={}/16, gpuPrio={}, LUID=0x{}, workerSpinUs={})",
-				width, height, ring, Math.max(2, Math.min(ring - 1, MAX_QUEUED_PROP)),
+				width, height, ring, activeMaxQueued,
 				newCore.configuredMaxFrameLatency(), newCore.signalInterval(), newCore.signalBeforePresent(),
 				WORKER_TIMELINE, CATCHUP_SMOOTH_NS / 1_000L, CATCHUP_SMOOTH_RATIO_16,
 				newCore.gpuPriorityVerified() ? newCore.appliedGpuPriority() : "default",
@@ -1229,7 +1337,9 @@ public final class VulkanDxgiAsyncPresenter {
 			VkDevice dev = device.vkDevice();
 			releaseVulkanImports(dev);
 			c.resizeAfterQuiesce(width, height);
+			retireBeforeInput = false;
 			importSharedTextures(c, dev, dev.getPhysicalDevice(), width, height);
+			VulkanNvDxgiHeartbeat.onSafeBoundary(device);
 			return true;
 		} catch (Throwable t) {
 			LOGGER.warn("Vulkan->DXGI resize ({}x{}) failed ({}); falling back to native WSI", width, height, t.toString());

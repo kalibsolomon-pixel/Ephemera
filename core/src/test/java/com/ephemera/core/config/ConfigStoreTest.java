@@ -108,6 +108,25 @@ final class ConfigStoreTest {
 	}
 
 	@Test
+	void mailboxRecoveryDoesNotOverwritePlayerPreference(@TempDir Path dir) {
+		var store = new ConfigStore(dir.resolve("ephemera.json"));
+		var config = store.load();
+		config.disableMailboxForSession();
+		config.extendedFpsLimit = 237;
+		store.save(config);
+		assertFalse(config.backendVulkanMailboxUncapped);
+		assertTrue(store.load().backendVulkanMailboxUncapped);
+		assertEquals(237, store.load().extendedFpsLimit);
+
+		config.backendVulkanMailboxUncapped = true;
+		config.confirmMailboxChoice();
+		config.backendVulkanMailboxUncapped = false;
+		config.disableMailboxForSession();
+		store.save(config);
+		assertFalse(store.load().backendVulkanMailboxUncapped);
+	}
+
+	@Test
 	void preservesSubRefreshCapAcrossRestarts(@TempDir Path dir) {
 		ConfigStore store = new ConfigStore(dir.resolve("ephemera.json"));
 		var settings = new EphemeraConfig();

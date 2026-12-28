@@ -244,6 +244,8 @@ public final class Win32DxgiFlipCore {
 	private long pSetMaxFrameLatency;
 	private final AtomicInteger desiredMaxLatency = new AtomicInteger(0);
 	private volatile int appliedMaxLatency;
+	private volatile boolean dynamicVulkanLatency;
+	private volatile boolean vulkanLatencyChangeFailed;
 	private int stalledDepth, stalledLimit, stalledLatency, stalledTarget;
 	private int appliedGpuPriority;
 	private boolean gpuPriorityVerified;
@@ -557,6 +559,14 @@ public final class Win32DxgiFlipCore {
 	public int signalInterval() { return signalInterval; }
 	public long pairedSignals() { return pairedSignals; }
 	public int configuredMaxFrameLatency() { return configuredMaxFrameLatency; }
+	/** The Vulkan render thread requests a limit. Only the presentation worker changes D3D state. */
+	void updateVulkanFrameLatency(int maxQueued) {
+		if (MAX_FRAME_LATENCY_PROP != null || appliedMaxLatency <= 0 || vulkanLatencyChangeFailed) return;
+		if (!dynamicVulkanLatency) dynamicVulkanLatency = true;
+		int target = lowFpsMode || maxQueued < 3 ? 2 : 3;
+		if (desiredMaxLatency.get() != target) desiredMaxLatency.set(target);
+	}
+
 	public boolean signalBeforePresent() { return signalBeforePresent; }
 	public int appliedGpuPriority() { return appliedGpuPriority; }
 	public boolean gpuPriorityVerified() { return gpuPriorityVerified; }
@@ -837,7 +847,7 @@ public final class Win32DxgiFlipCore {
 							if (++lowFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 								lowFpsMode = true;
 								highFpsStreak = 0;
-								if (configuredMaxFrameLatency > 0) {
+								if (!dynamicVulkanLatency && configuredMaxFrameLatency > 0) {
 									desiredMaxLatency.set(Math.min(2, configuredMaxFrameLatency));
 								}
 							}
@@ -849,7 +859,7 @@ public final class Win32DxgiFlipCore {
 							if (++highFpsStreak >= LOW_FPS_STREAK_THRESHOLD) {
 								lowFpsMode = false;
 								lowFpsStreak = 0;
-								if (configuredMaxFrameLatency > 0) {
+								if (!dynamicVulkanLatency && configuredMaxFrameLatency > 0) {
 									desiredMaxLatency.set(configuredMaxFrameLatency);
 								}
 							}
@@ -1281,15 +1291,15 @@ public final class Win32DxgiFlipCore {
 					bmpDumped = true;
 					dumpBackbufferBmp(back, width, height, DUMP_BMP_PATH);
 				}
-				int wantLatency = desiredMaxLatency.get();
+				int wantLatency = vulkanLatencyChangeFailed ? appliedMaxLatency : desiredMaxLatency.get();
 				// Lowering the limit under a backlog can block the next Present. Let already
 				// submitted copies retire first. No waits and no writes to the render-thread cache.
 				boolean defer = false;
-				if (glWorker && wantLatency > 0 && wantLatency < appliedMaxLatency
+				if (wantLatency > 0 && wantLatency < appliedMaxLatency && (glWorker || dynamicVulkanLatency)
 						&& pFenceGetCompletedValue != 0L && d3dDxDoneFence != 0L) {
 					long completed = JNI.callPP(d3dDxDoneFence, pFenceGetCompletedValue);
 					if (completed == -1L) {
-						markFailed("Device removed while checking GL presentation backlog");
+						markFailed("Device removed while checking presentation backlog");
 						break;
 					}
 					defer = com.ephemera.core.pacing.DxgiOwnershipPolicy.deferGlLatencyReduction(
@@ -1302,6 +1312,7 @@ public final class Win32DxgiFlipCore {
 					if (latHr >= 0) {
 						appliedMaxLatency = wantLatency;
 					} else {
+						if (dynamicVulkanLatency) vulkanLatencyChangeFailed = true;
 						desiredMaxLatency.set(appliedMaxLatency);
 					}
 				}

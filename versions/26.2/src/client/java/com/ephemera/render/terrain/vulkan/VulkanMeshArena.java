@@ -6,6 +6,7 @@ import com.ephemera.core.terrain.BakedSectionMeshlets;
 import com.ephemera.core.terrain.MeshletBaker;
 import com.ephemera.core.terrain.MeshletSlabAllocator;
 import com.ephemera.render.backend.VulkanEncoderBridge;
+import com.ephemera.render.backend.VulkanModernCapabilities;
 import com.mojang.blaze3d.systems.DeviceType;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vulkan.VulkanCommandEncoder;
@@ -392,12 +393,15 @@ final class VulkanMeshArena {
 	GpuBuf cullParamsBuf() { return cullParamsRing[ringSlot]; }
 	GpuBuf meshFrameBuf() { return meshFrameRing[ringSlot]; }
 
-	static int worldQuadCapacity(int renderDistance, boolean discrete, long freeBytes, long maxStorageBytes) {
+	static int worldQuadCapacity(int renderDistance, boolean discrete, long freeBytes, long maxStorageBytes,
+			boolean reserveForFirstTurn) {
 		if (!discrete || renderDistance < MEDIUM_VIEW_DISTANCE) return INITIAL_QUADS;
 		// Keep the same free-memory floor for either reservation. A world can
 		// start at 16 chunks before its final view distance takes effect.
 		long minFreeBytes = 16L * LARGE_WORLD_QUADS * MeshletBaker.BYTES_PER_QUAD;
-		int target = renderDistance >= LARGE_VIEW_DISTANCE ? LARGE_WORLD_QUADS : INITIAL_QUADS * 2;
+		boolean large = renderDistance >= LARGE_VIEW_DISTANCE || (reserveForFirstTurn
+			&& maxStorageBytes >= (long) LARGE_WORLD_QUADS * MeshletBaker.BYTES_PER_QUAD);
+		int target = large ? LARGE_WORLD_QUADS : INITIAL_QUADS * 2;
 		return freeBytes >= minFreeBytes && maxStorageBytes >= (long) target * MeshletBaker.BYTES_PER_QUAD
 			? target : INITIAL_QUADS;
 	}
@@ -413,6 +417,7 @@ final class VulkanMeshArena {
 		boolean discrete = device.getDeviceInfo().type() == DeviceType.DISCRETE;
 		if (!discrete || distance < MEDIUM_VIEW_DISTANCE || quadAlloc.used() != 0) return;
 		int capacity;
+		boolean reserveForFirstTurn;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			var physical = device.vkDevice().getPhysicalDevice();
 			var props = VkPhysicalDeviceProperties.calloc(stack);
@@ -428,13 +433,23 @@ final class VulkanMeshArena {
 				var budget = budgets.get(i);
 				available = Math.max(available, Math.min(heap.size(), budget.budget()) - budget.usage());
 			}
+			// On the 4060 Laptop a world opening at RD 16 can switch to RD 20 after
+			// uploads begin. A later grow copies 128 MiB during the first camera turn.
+			reserveForFirstTurn = distance < LARGE_VIEW_DISTANCE
+				&& props.vendorID() == VulkanModernCapabilities.VENDOR_NVIDIA
+				&& props.deviceNameString().contains("RTX 4060 Laptop GPU");
 			capacity = worldQuadCapacity(distance, discrete, available,
-				Integer.toUnsignedLong(props.limits().maxStorageBufferRange()));
+				Integer.toUnsignedLong(props.limits().maxStorageBufferRange()), reserveForFirstTurn);
 		}
 		if (capacity <= quadAlloc.capacity()) return;
 		int usage = VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK12.VK_BUFFER_USAGE_TRANSFER_DST_BIT
 			| VK12.VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
 		var fresh = createDeviceBuffer((long) capacity * MeshletBaker.BYTES_PER_QUAD, usage, true);
+		if (fresh == null && reserveForFirstTurn && capacity == LARGE_WORLD_QUADS) {
+			capacity = INITIAL_QUADS * 2;
+			if (capacity <= quadAlloc.capacity()) return;
+			fresh = createDeviceBuffer((long) capacity * MeshletBaker.BYTES_PER_QUAD, usage, true);
+		}
 		if (fresh == null) return;
 		replaceDeviceBuffer(encoder, quadBuf, fresh);
 		quadAlloc.grow(capacity);

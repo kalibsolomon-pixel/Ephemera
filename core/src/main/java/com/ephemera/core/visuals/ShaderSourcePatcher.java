@@ -282,6 +282,10 @@ public final class ShaderSourcePatcher {
 	 * Keep the original gradients for mip and anisotropy selection, including on grazing faces.
 	 */
 	public static String patchTerrainSampling(String source) {
+		return patchTerrainSampling(source, false);
+	}
+
+	public static String patchTerrainSampling(String source, boolean linearMipSampler) {
 		String signature = "vec4 sampleNearest(sampler2D source, vec2 uv, vec2 pixelSize, vec2 du, vec2 dv, vec2 texelScreenSize) {";
 		String offset = "texelOffset = (texelOffset - 0.5f) * pixelSize / texelScreenSize + 0.5f;";
 		if (source == null || count(source, signature) != 1) {
@@ -303,7 +307,7 @@ public final class ShaderSourcePatcher {
 			.replace(GRADIENT_SAMPLE, source.contains(FILTER_UNIFORM) ? PLAIN_SAMPLE + GRADIENT_SAMPLE
 				// The 26.3 include does not declare the uniform itself.
 				: "#ifdef MINECRAFT_GLOBALS_GLSL\n" + PLAIN_SAMPLE + "#endif\n" + GRADIENT_SAMPLE);
-		return patchRgss(source.substring(0, open) + patched + source.substring(close));
+		return patchRgss(source.substring(0, open) + patched + source.substring(close), linearMipSampler);
 	}
 
 	/** Value of {@code UseRgss} for {@link #PLAIN_SAMPLE}. The game only tests for 1. */
@@ -337,7 +341,31 @@ public final class ShaderSourcePatcher {
 		    float mipLevelExact = 0.25 * log2(max(1.0, dot(dx, dx) * dot(dy, dy)));
 		""";
 
-	private static String patchRgss(String source) {
+	// Blending the same two mip levels commutes with the four-tap average. Keep the
+	// footprint, rotation and nearest transition identical to the explicit LOD path.
+	public static final String RGSS_LINEAR_MIPS = """
+		    vec4 rgssColor = vec4(0.0);
+		    for (int i = 0; i < 4; ++i) {
+		        rgssColor += textureLod(source, uv + offsets[i] * pixelSize, mipLevelExact);
+		    }
+		    rgssColor *= 0.25;
+		""";
+
+	private static final String RGSS_EXPLICIT_MIPS = """
+		    vec4 rgssColorLow = vec4(0.0);
+		    vec4 rgssColorHigh = vec4(0.0);
+		    for (int i = 0; i < 4; ++i) {
+		        vec2 sampleUV = uv + offsets[i] * pixelSize;
+		        rgssColorLow += textureLod(source, sampleUV, mipLevelLow);
+		        rgssColorHigh += textureLod(source, sampleUV, mipLevelHigh);
+		    }
+		    rgssColorLow *= 0.25;
+		    rgssColorHigh *= 0.25;
+
+		    vec4 rgssColor = mix(rgssColorLow, rgssColorHigh, mipBlend);
+		""";
+
+	private static String patchRgss(String source, boolean linearMipSampler) {
 		String signature = "vec4 sampleRGSS(sampler2D source, vec2 uv, vec2 pixelSize) {";
 		if (count(source, signature) != 1) return source;
 		int open = source.indexOf(signature) + signature.length() - 1;
@@ -366,6 +394,9 @@ public final class ShaderSourcePatcher {
 		if (count(body, original) != 1 || count(body, nearest) != 1
 			|| !body.contains("vec4 rgssColor = mix(rgssColorLow, rgssColorHigh, mipBlend);")
 			|| !body.endsWith("return mix(nearestColor, rgssColor, blendFactor);\n")) return source;
+		if (linearMipSampler && count(body, RGSS_EXPLICIT_MIPS) == 1) {
+			body = body.replace(RGSS_EXPLICIT_MIPS, RGSS_LINEAR_MIPS);
+		}
 		return source.substring(0, open) + body.replace(original, RGSS_FOOTPRINT)
 			.replace(nearest, "    if (blendFactor >= 1.0) return rgssColor;\n" + nearest) + source.substring(close);
 	}

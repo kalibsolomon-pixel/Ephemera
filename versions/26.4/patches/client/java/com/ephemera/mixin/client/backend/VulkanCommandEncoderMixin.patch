@@ -8,7 +8,7 @@
  import com.ephemera.render.backend.VulkanDiagTracker;
  import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
  import com.ephemera.render.backend.VulkanEncoderBridge;
-@@ -51,13 +50,10 @@
+@@ -52,13 +51,10 @@
  import org.lwjgl.system.MemoryStack;
  import org.lwjgl.system.MemoryUtil;
  import org.lwjgl.vulkan.EXTMeshShader;
@@ -22,7 +22,7 @@
  import org.lwjgl.vulkan.VkCommandBuffer;
  import org.lwjgl.vulkan.VkDependencyInfo;
  import org.lwjgl.vulkan.VkMemoryBarrier2;
-@@ -65,9 +61,6 @@
+@@ -66,9 +62,6 @@
  import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
  import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
  import org.lwjgl.vulkan.VkQueueFamilyProperties;
@@ -32,7 +32,7 @@
  import org.lwjgl.vulkan.VkSemaphoreWaitInfo;
  import org.spongepowered.asm.mixin.Final;
  import org.spongepowered.asm.mixin.Mixin;
-@@ -154,31 +147,11 @@
+@@ -155,31 +148,11 @@
  	@Shadow protected abstract VkCommandBuffer commandBuffer();
  	@Shadow private void endCommandBuffer() { throw new AssertionError(); }
  	@Shadow protected abstract void memoryBarrier(MemoryStack stack);
@@ -64,7 +64,7 @@
  
  	@Unique private boolean ephemera$pendingGraphics;
  	@Unique private boolean ephemera$pendingImageTransfer;
-@@ -217,31 +190,7 @@
+@@ -218,31 +191,7 @@
  	@Unique private long ephemera$lastObservedArrivalId = Long.MIN_VALUE;
  	@Unique private final long[] ephemera$awaitBlockSubmitId = new long[]{-1L, -1L, -1L, -1L};
  	@Unique private final long[] ephemera$awaitBlockReturnNs = new long[4];
@@ -96,7 +96,7 @@
  
  	@Override
  	public VulkanDevice ephemera$device() {
-@@ -250,8 +199,6 @@
+@@ -251,8 +200,6 @@
  
  	@Override
  	public VkCommandBuffer ephemera$commandBuffer() {
@@ -105,7 +105,7 @@
  		ephemera$graphicsReads.markUntracked();
  		return commandBuffer();
  	}
-@@ -263,15 +210,11 @@
+@@ -264,15 +211,11 @@
  
  	@Override
  	public void ephemera$prepareForBlit() {
@@ -121,7 +121,7 @@
  		ephemera$flushBarriers();
  		if (EPHEMERA$SINGLE_STAGE_SUBMIT
  			&& currentRenderPass == null
-@@ -285,57 +228,6 @@
+@@ -286,57 +229,6 @@
  		}
  		waitSemaphore(semaphore, value, stageMask);
  		return false;
@@ -179,7 +179,7 @@
  	}
  
  	@Override
-@@ -497,130 +389,6 @@
+@@ -498,130 +390,6 @@
  			int res = VK12.vkGetSemaphoreCounterValue(device.vkDevice(), submitSemaphore, pVal);
  			return res == VK12.VK_SUCCESS ? pVal.get(0) : -1L;
  		}
@@ -310,7 +310,7 @@
  	}
  
  	@Redirect(
-@@ -635,152 +403,26 @@
+@@ -636,152 +404,26 @@
  		RenderPass.RenderArea area,
  		int outWidth,
  		int outHeight,
@@ -469,7 +469,7 @@
  		RenderPassBackend pass = original.call(descriptor);
  		if (!(pass instanceof VulkanRenderPassBridge)) {
  			ephemera$graphicsReads.markUntracked();
-@@ -788,111 +430,9 @@
+@@ -789,111 +431,9 @@
  		return pass;
  	}
  
@@ -581,7 +581,7 @@
  	}
  
  	/**
-@@ -999,8 +539,6 @@
+@@ -1000,8 +540,6 @@
  
  	@Inject(method = "submit", at = @At("HEAD"))
  	private void ephemera$diagSubmitStart(CallbackInfo ci) {
@@ -590,7 +590,7 @@
  		VulkanLowLatencyRuntime.registerEncoder(this);
  		// Fallback end timestamp if a frame submitted without blitFromTexture (e.g. minimized/headless).
  		if (ephemera$tsStartWritten) {
-@@ -1270,9 +808,6 @@
+@@ -1367,9 +905,6 @@
  	/** {@code destroy()} closes the submission + waits the queue; {@code getTimestampNow()} submits directly. */
  	@Inject(method = "destroy", at = @At("HEAD"))
  	private void ephemera$drainAsyncQueueOnDestroy(CallbackInfo ci) {
@@ -600,7 +600,7 @@
  		VulkanLowLatencyRuntime.unregisterEncoder(this);
  		Throwable drainErr = null;
  		try {
-@@ -1312,8 +847,6 @@
+@@ -1409,8 +944,6 @@
  
  	@Inject(method = "getTimestampNow", at = @At("HEAD"))
  	private void ephemera$drainAsyncQueueOnTimestamp(CallbackInfoReturnable<Long> cir) {
@@ -609,7 +609,7 @@
  		VulkanAsyncPresenter.awaitIdle();
  	}
  
-@@ -1337,9 +870,6 @@
+@@ -1434,9 +967,6 @@
  		if (scratch != 0L) {
  			ephemera$scratch = 0L;
  			MemoryUtil.nmemFree(scratch);
@@ -619,7 +619,7 @@
  		}
  	}
  
-@@ -1496,13 +1026,8 @@
+@@ -1597,13 +1127,8 @@
  		}
  	}
  
@@ -633,7 +633,7 @@
  		VulkanRenderPass closing = currentRenderPass;
  		original.call();
  		if (closing instanceof VulkanRenderPassBridge bridge) {
-@@ -1513,25 +1038,6 @@
+@@ -1614,25 +1139,6 @@
  				bridge.ephemera$releaseBindings();
  			}
  		}
@@ -659,7 +659,7 @@
  	}
  
  	@WrapOperation(
-@@ -1586,7 +1092,6 @@
+@@ -1687,7 +1193,6 @@
  			ci.cancel();
  			return;
  		}
@@ -667,7 +667,7 @@
  		if (!VulkanModernCapabilities.modernSyncActive()) {
  			return;
  		}
-@@ -1634,8 +1139,6 @@
+@@ -1735,8 +1240,6 @@
  	@Inject(method = "writeToTexture", at = @At("HEAD"))
  	private void ephemera$syncBeforeWriteTexture(GpuTexture texture, ByteBuffer data, int mip, int depthOrLayer,
  												 int x, int y, int width, int height, CallbackInfo ci) {
@@ -676,7 +676,7 @@
  		if (VulkanModernCapabilities.modernSyncActive()) {
  			// Whole image: sub-rectangle writes share one layout and are not split by range.
  			long handle = texture instanceof VulkanGpuTexture vk ? vk.vkImage() : 0L;
-@@ -1660,7 +1163,6 @@
+@@ -1761,7 +1264,6 @@
  	 */
  	@Inject(method = "copyToBuffer", at = @At("HEAD"), cancellable = true)
  	private void ephemera$syncBeforeCopyBuffer(GpuBufferSlice src, GpuBufferSlice dst, CallbackInfo ci) {
@@ -684,7 +684,7 @@
  		if (!VulkanModernCapabilities.modernSyncActive()) {
  			return;
  		}
-@@ -1700,125 +1202,15 @@
+@@ -1801,125 +1303,15 @@
  		}
  	}
  
@@ -812,7 +812,7 @@
  	}
  
  	@WrapOperation(
-@@ -1838,19 +1230,17 @@
+@@ -1939,19 +1331,17 @@
  	// --- GPU-to-CPU readback (screenshots / pixel reads): flush first, then narrow transfer->host barrier ---
  
  	@Inject(

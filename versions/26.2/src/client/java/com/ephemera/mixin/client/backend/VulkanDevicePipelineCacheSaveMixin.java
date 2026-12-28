@@ -4,6 +4,7 @@ import com.ephemera.render.backend.VulkanDxgiAsyncPresenter;
 import com.ephemera.render.backend.VulkanNativeLowLatency;
 import com.ephemera.render.backend.VulkanPipelineCacheStore;
 import com.ephemera.render.backend.VulkanQueueWait;
+import com.ephemera.render.instancing.InstancedGpu;
 import com.ephemera.render.terrain.vulkan.VulkanMeshTerrainEngine;
 import com.ephemera.visuals.AnisotropyService;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -26,7 +27,11 @@ abstract class VulkanDevicePipelineCacheSaveMixin {
 	@Inject(method = "close", at = @At("HEAD"))
 	private void ephemera$saveAndDestroyPipelineCache(CallbackInfo ci) {
 		try {
-			VulkanMeshTerrainEngine.get().closeDevice((VulkanDevice) (Object) this);
+			try {
+				InstancedGpu.closeVulkanDevice();
+			} finally {
+				VulkanMeshTerrainEngine.get().closeDevice((VulkanDevice) (Object) this);
+			}
 		} finally {
 			try {
 				// Anisotropy samplers are owned Blaze3D objects; close them while the device can
