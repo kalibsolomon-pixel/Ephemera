@@ -189,7 +189,7 @@ public final class Win32BufferedRawMouse {
 			return false;
 		}
 		// If capture was re-activated (rapid release->grab), Ephemera owns raw input again.
-		if (desiredRegistered && isSupported()) {
+		if (desiredRegistered && !unavailable && !sawAbsolutePointer && !shutdownRequested) {
 			needsGlfwRestore = false;
 			pendingRestoreGen = 0L;
 			return false;
